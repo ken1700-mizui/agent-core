@@ -150,9 +150,27 @@
 
 **すべて成功しました。** 内訳：秘密情報の走査、`uv lock`（変更なし）、`uv sync`（変更なし）、ruff check、ruff format（291 ファイル）、mypy（291 ファイル）、import-linter（10 の契約）、pytest（2 971 成功、131 は対象外。対象外の内訳は sandbox 56、simulation 34、e5 39、e5_candidate 2）。
 
-### 7.2 試験の組み合わせ（commit `ba9e5e8` の clone と作業ツリー）
+### 7.2 試験の組み合わせ（実行できる全試験を 2 回）
 
-（7.2 は、組み合わせの実行の後に記録する。下の表を参照）
+対象は commit `ba9e5e8`（D30-01〜05 の修正。A は一般の利用者 `nobody` の所有する clone、ほかは作業ツリー）です。
+
+| # | 組み合わせ | 結果 |
+|---|---|---|
+| A | 一般の利用者（`nobody`）、`-m "not privileged"` | **2 964 成功**、138 は対象外（privileged 7、sandbox 56、simulation 34、e5 39、e5_candidate 2） |
+| B | root、特権の試験（`-m privileged`） | **7 成功** |
+| C | root、Sandbox の開発用の試験（`-m sandbox`、Docker あり） | **56 成功** |
+| D | simulation（`-m simulation`） | **34 成功**（317 秒） |
+| E | ネットワークの遮断（`unshare -n`）、既定の試験 | **2 971 成功** |
+| F | ネットワークの遮断、Sandbox | **56 成功** |
+| G | 実行できる全試験（1 回目） | **3 061 成功**、41 は対象外（e5 39、e5_candidate 2：適合するホストでない） |
+| H | 実行できる全試験（2 回目） | **3 061 成功**、同上 |
+| I | Journal v3・v4 の互換（`test_event_versions.py`、`test_wp2_01_journal_v4.py`、`test_types_serialization.py`） | **103 成功** |
+| J | 予算と Recovery（`test_budget_ledger.py`、`test_wp12_recovery.py`、`test_wp2_08_experiment_budget.py`） | **115 成功** |
+
+- **失敗は 0 件です。** 実行していないのは e5 の 39 件と e5_candidate の 2 件だけで、成功には含めていません。
+- CI の失敗の判定の回帰（`test_e5_result_checker.py`）と成果物の公開の拒否の回帰（`test_e5_d25_artifacts.py`、`test_e5_d26_public_output.py`、`test_ci_e5_definition.py`）は、A・E・G・H に含まれ、成功しました。
+- **D28 の CLI の時間切れ**（`test_wp10_cli_process.py::test_a_whole_session_in_a_child_process`）：8 種類の検査、A、E、G、H のどれでも**再発していません**。
+- 別の UID の P1・P2 による inbox の実際の受け渡し（D30-04）は、**未実行**です。この環境では、新しい OS の利用者を加えずに行える試験がありません。
 
 ### 7.3 Codex の環境で環境起因とされた 388 件
 
