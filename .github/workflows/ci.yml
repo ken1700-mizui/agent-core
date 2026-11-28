@@ -194,6 +194,7 @@ jobs:
             bash tools/e5/setup_host.sh
 
       - name: E-5 tests (e5 category, as root in this runner)
+        shell: bash
         run: |
           set +e
           cd /opt/agent-core
@@ -203,19 +204,35 @@ jobs:
             AGENTCORE_E5_WORKDIR=/var/lib/agentcore-e5 \
             AGENTCORE_E5_DS_UNIT=agentcore-deadline-supervisor.service \
             AGENTCORE_E5_DS_SOCKET=/run/agentcore-ds/ds.sock \
+            AGENTCORE_E5_DS_RECORD=/var/lib/agentcore-ds/deadline-supervisor.log \
             AGENTCORE_E5_P2_DS_KEY=/etc/agentcore-p2/ds.key \
             AGENTCORE_E5_IMAGE_DIGEST=busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec \
             AGENTCORE_E5_IMAGE_ID=sha256:30ecbe1509090b38ef3260f3609d64d8261230464eaa4d235901db496e9647fb \
             /opt/agent-core/.venv/bin/python -m pytest -p no:cacheprovider -m e5 -rA \
-            --junitxml="$AGENTCORE_E5_OUT/e5.xml" 2>&1 | tee "$AGENTCORE_E5_OUT/pytest.log"
-          echo "pytest exit ${PIPESTATUS[0]} (not the decision: see the next step)"
+            --junitxml="$AGENTCORE_E5_OUT/e5.xml" > "$AGENTCORE_E5_OUT/pytest.log" 2>&1
+          code=$?
+          echo "$code" > "$AGENTCORE_E5_OUT/pytest-exit-code"
+          tail -n 80 "$AGENTCORE_E5_OUT/pytest.log"
+          echo "pytest exit ${code} (recorded; the next steps decide)"
+
+      - name: Collect the evidence (always; no keys, no secrets)
+        if: always()
+        run: |
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            ImageOS="${ImageOS:-}" ImageVersion="${ImageVersion:-}" \
+            bash tools/e5/collect_evidence.sh "$AGENTCORE_E5_OUT"
 
       - name: Decide from the counts (success only if every expected e5 test passed)
         run: |
           python -I tools/e5/check_results.py \
             --junit "$AGENTCORE_E5_OUT/e5.xml" --log "$AGENTCORE_E5_OUT/pytest.log" \
+            --pytest-exit "$AGENTCORE_E5_OUT/pytest-exit-code" \
             --expected tools/e5/expected_e5_tests.txt --out "$AGENTCORE_E5_OUT/verdict.json" \
-            | tee -a "${GITHUB_STEP_SUMMARY}"
+            > "$AGENTCORE_E5_OUT/verdict.txt" 2>&1 && rc=0 || rc=$?
+          # E5-R01 (D24): the decision's exit code is kept (no pipe into tee).
+          cat "$AGENTCORE_E5_OUT/verdict.txt" >> "${GITHUB_STEP_SUMMARY}"
+          cat "$AGENTCORE_E5_OUT/verdict.txt"
+          exit "$rc"
 
       - name: Keep the results
         if: always()

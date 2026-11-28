@@ -13,9 +13,8 @@ Commands:
   leaf, makes ``sandboxes/r-e5``, enables controllers), tries writes outside
   its subtree, writes ``ready.json``, waits for ``go``, then writes
   ``sandboxes/r-e5/cgroup.kill`` and waits for ``populated 0``; ``result.json``.
-- ``p2-supervised <dir> <deadline_ms>``: run as ``agentcore-p2``: creates the
-  fixed ``diag.sleep`` container, registers it with the installed supervisor,
-  confirms, starts it and reports the pid, then exits (P2 is gone).
+- ``p2-broker <dir> <program> <deadline_ms> <grace_ms> exit|tick``: run as
+  ``agentcore-p2``: the product's A1 path through P2's real Broker (D24).
 - ``ds-status``: run as ``agentcore-p2``: the supervisor's status, or why it
   cannot be reached.
 - ``ds-register-unseen``: run as ``agentcore-p2``: registers and confirms a
@@ -203,10 +202,26 @@ def ds_register_again(receipt: str, attempt: str, container: str) -> dict[str, A
     return {"refused": None}
 
 
-def p2_supervised(directory: Path, deadline_ms: int) -> dict[str, Any]:
-    from agent_core.types.ids import ReceiptId
+class _Monotonic:
+    def monotonic_ms(self) -> int:
+        return int(time.monotonic() * 1000)
+
+
+def p2_broker(
+    directory: Path, program: str, deadline_ms: int, grace_ms: int, mode: str
+) -> dict[str, Any]:
+    """D24: P2's real Broker with the real supervisor (``SupervisorClient``) and
+    Docker, the product's A1 path: reserve, create with CgroupParent, register,
+    confirm, start, report the pid. ``mode``: ``exit`` (P2 is gone right after
+    the start) or ``tick`` (P2 stays and enforces its own deadline)."""
+    from agent_core.types.ids import AttemptId, BrokerInstanceId, PermitId, RequestId
+    from agent_core.types.ids import ReceiptId as Rid
+    from agent_core.types.sandbox import StartRequest
     from agent_core_broker.docker_api import DockerAPI
     from agent_core_broker.docker_backend import DockerProfile, DockerSandbox, program_ref
+    from agent_core_broker.record import ExecutionRecord
+    from agent_core_broker.server import Broker
+    from support import broker_world as bw
 
     profile = DockerProfile(
         image_digest=os.environ["AGENTCORE_E5_IMAGE_DIGEST"],
@@ -215,32 +230,63 @@ def p2_supervised(directory: Path, deadline_ms: int) -> dict[str, Any]:
     staging = directory / "staging"
     staging.mkdir(parents=True, exist_ok=True)
     backend = DockerSandbox(DockerAPI(), profile, staging)
-    diagnosis = backend.self_diagnose()
-    receipt = _new(ReceiptId)
-    cid = backend.create(receipt, program_ref("diag.sleep"), deadline_ms)
-    client = _client()
-    reg = _registration(cid, deadline_ms, receipt=str(receipt))
-    client.register(reg)
-    client.confirm_start(receipt)
-    backend.start_created(receipt)
-    pid = backend.pid_of(receipt)
-    view = client.started(receipt, pid) if pid is not None else None
-    return {
-        "receipt": str(receipt),
+    backend.self_diagnose()
+    record = directory / "exec.log"
+    if not record.exists():
+        ExecutionRecord.create(record, bw.KEY).close()
+    broker = Broker.open(
+        record_path=record,
+        sandbox=backend,
+        key=bw.KEY,
+        p1_uid=os.getuid(),
+        instance_id=_new(BrokerInstanceId),
+        clock=_Monotonic(),
+        allowed_profiles=frozenset({profile.profile_hash()}),
+        supervisor=_client(),  # the real supervisor: no dev diagnostics mode
+    )
+    start = StartRequest(
+        request_id=_new(RequestId),
+        attempt_id=_new(AttemptId),
+        permit_id=_new(PermitId),
+        receipt_id=_new(Rid),
+        owner_epoch=1,
+        sandbox_profile_hash=profile.profile_hash(),
+        program_ref=program_ref(program),
+        deadline_ms=deadline_ms,
+        grace_ms=grace_ms,
+    )
+    started = bw.make_client(broker).start(start)
+    cid = backend._container(start.receipt_id)
+    pid = backend.pid_of(start.receipt_id)
+    inspected = backend.api.call("GET", f"/containers/{cid}/json") if cid else {}
+    found: dict[str, Any] = {
+        "receipt": str(start.receipt_id),
         "container": cid,
         "pid": pid,
-        "state_after_start": None if view is None else view.state.value,
-        "target": None if view is None else view.target,
-        "diagnosis": diagnosis.checks,
+        "status": started.status.value,
+        "cgroup_parent": (inspected.get("HostConfig") or {}).get("CgroupParent"),
+        "proc_cgroup": None if pid is None else Path(f"/proc/{pid}/cgroup").read_text().strip(),
+        "p2_mode": mode,
+        "started_monotonic_s": time.monotonic(),
     }
+    if mode == "tick":  # P2 stays and enforces its own deadline (real clock)
+        for _ in range(int((deadline_ms + grace_ms) / 100) + 100):
+            broker.tick()
+            state = (backend.api.call("GET", f"/containers/{cid}/json").get("State")) or {}
+            if not state.get("Running"):
+                break
+            time.sleep(0.1)
+        found["p2_record"] = broker.record_latest(start.receipt_id)
+    broker.close()
+    return found
 
 
 def main(argv: list[str]) -> int:
     command = argv[0]
     if command == "a1-hold":
         return a1_hold(Path(argv[1]), Path(argv[2]))
-    if command == "p2-supervised":
-        found = p2_supervised(Path(argv[1]), int(argv[2]))
+    if command == "p2-broker":
+        found = p2_broker(Path(argv[1]), argv[2], int(argv[3]), int(argv[4]), argv[5])
     elif command == "ds-status":
         found = ds_status()
     elif command == "ds-register-unseen":

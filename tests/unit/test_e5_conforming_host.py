@@ -17,9 +17,9 @@ Each test name says which kind of evidence it is (D22):
 - ``test_ds_service_*``: the installed supervisor service (``agentcore-ds``).
   Its restart is four separate checks: the abnormal exit, the refusal while
   down, a new instance, the restored deadlines.
-- ``test_supervised_docker_*``: the real supervisor with a real container, in the
-  current product layout. If A1's layout does not hold there, this test fails:
-  it is reported as not achieved, never hidden.
+- the supervised Docker tests (the real supervisor with real containers, the
+  product's A1 layout): ``test_e5_supervised_docker.py`` (D24). A failure there
+  is reported as not achieved, never hidden.
 - ``test_existing_*``: the existing suites again on this host. The Docker ones
   run in the dev mode without a supervisor (``diagnostics_without_supervisor``):
   they are **not** supervised tests.
@@ -110,6 +110,20 @@ def test_container_profile_passes_all_nine_self_diagnosis_checks() -> None:
     diagnosis = dw.sandbox(h.workdir("diag")).self_diagnose()
     assert len(diagnosis.checks) == 9, diagnosis.checks
     assert all(diagnosis.checks.values()), diagnosis.checks
+
+
+def test_container_confinement_is_verified_and_only_then_untrusted_could_be_allowed() -> None:
+    """E5-R05 (D24): the host's MAC is on AND a real container of the profile is
+    seen confined; only both together would allow untrusted code (still unused)."""
+    dw.remove_managed_containers()
+    backend = dw.sandbox(h.workdir("confinement"))
+    assert backend.diagnosis is not None
+    before = backend.diagnosis.untrusted_allowed  # not before the verification
+    verified, label = backend.verify_confinement()
+    after = backend.diagnosis.untrusted_allowed
+    assert verified, label
+    assert (before, after) == (False, True)
+    dw.remove_managed_containers()
 
 
 def test_container_has_no_network() -> None:
@@ -262,27 +276,10 @@ def test_ds_service_restores_the_existing_deadlines() -> None:
 
 
 # ---------------------------------------------------------------- the real supervisor and Docker
-
-
-def test_supervised_docker_the_supervisor_stops_a_container_after_p2_is_gone() -> None:
-    """Current product layout (DS-05 open): the supervisor kills the container's
-    own cgroup. If A1 does not hold there, this fails and is reported as not
-    achieved."""
-    dw.remove_managed_containers()
-    deadline_ms = 3_000
-    directory = h.workdir("supervised")
-    p2 = pwd.getpwnam(h.P2)
-    os.chown(directory, p2.pw_uid, p2.pw_gid)  # P2 writes its staging there
-    started = h.probe_json(h.P2, "p2-supervised", str(directory), str(deadline_ms))
-    assert started["pid"] is not None
-    assert started["state_after_start"] == "ATTACHED", started
-    time.sleep((deadline_ms + 5_000) / 1000)  # P2 is gone; only the supervisor acts
-    api = dw.sandbox(h.workdir("supervised-check"), diagnose=False).api
-    state = api.call("GET", f"/containers/{started['container']}/json")["State"]
-    assert not state["Running"], "the supervisor did not stop the container (A1 not achieved)"
-    status = h.probe_json(h.P2, "ds-status")
-    assert status.get("health") == "OK", status  # a kill it could not confirm is FAIL_SAFE
-    dw.remove_managed_containers()
+# D24: the supervised Docker tests (the product's A1 path) are in
+# test_e5_supervised_docker.py. The D22 test of the old layout
+# (test_supervised_docker_the_supervisor_stops_a_container_after_p2_is_gone)
+# was replaced by them (E5_E6_EXECUTION_PLAN.md 6.2).
 
 
 # ---------------------------------------------------------------- the existing suites on this host
@@ -299,6 +296,8 @@ def test_supervised_docker_the_supervisor_stops_a_container_after_p2_is_gone() -
         "tests/unit/test_sr04_docker_io_residual.py",  # dev mode: no supervisor
         "tests/unit/test_ds04_docker_identity.py",  # create and start split, no supervisor
         "tests/unit/test_sr01_deadline_supervisor.py",  # the supervisor's contract (Fake cgroups)
+        "tests/unit/test_e5_r03_a1_parent.py",  # A1's contract (Fake cgroups)
+        "tests/unit/test_e5_r03_docker_parent.py",  # CgroupParent read back (no supervisor)
     ],
 )
 def test_existing_dev_mode_and_contract_suites_pass_on_this_host(target: str) -> None:

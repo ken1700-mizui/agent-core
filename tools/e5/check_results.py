@@ -9,8 +9,16 @@ Also reported, separately:
 
 - ``a1``: ``FEASIBLE`` only when every ``test_e5_a1_feasibility.py`` test passed;
   ``NOT_FEASIBLE`` when one failed; ``NOT_DETERMINED`` when one did not run.
-- ``supervised_docker``: ``ACHIEVED`` only when the real supervisor stopped the
-  real container; otherwise ``NOT_ACHIEVED`` (never hidden).
+- ``supervised_docker``: ``ACHIEVED`` only when every ``test_supervised_docker_*``
+  test (the product's A1 path with the real supervisor and real containers)
+  passed; otherwise ``NOT_ACHIEVED`` (never hidden).
+- ``independent_stop``: ``ACHIEVED`` only when the supervisor's independent stop
+  test passed (P-5 items 3, 8, H, A).
+
+E5-R01 (D24): pytest's own exit code is required (``--pytest-exit``): missing,
+unreadable, or anything but 0 (all passed) or 1 (some failed) is an abnormal end
+and fails the job; so does an exit code that contradicts the JUnit results.
+The workflow keeps this script's exit code (it is never piped into ``tee``).
 
 Usage: ``python -I tools/e5/check_results.py --junit F --log F --expected F
 --out verdict.json``; exit 0 only when the job may report success.
@@ -28,6 +36,7 @@ from typing import Any
 
 A1_FILE = "tests/unit/test_e5_a1_feasibility.py"
 SUPERVISED = "test_supervised_docker_"
+INDEPENDENT = "test_supervised_docker_the_supervisor_stops_it_alone_p1_and_p2_gone"
 
 
 def expected_ids(path: Path) -> list[str]:
@@ -51,7 +60,22 @@ def junit_results(path: Path) -> dict[str, str]:
     return found
 
 
-def decide(expected: list[str], results: dict[str, str], log: str) -> dict[str, Any]:
+def pytest_exit_code(path: Path | None) -> int | None:
+    if path is None:
+        return None
+    try:
+        text = path.read_text().strip()
+    except OSError:
+        return None
+    return int(text) if text.lstrip("-").isdigit() else None
+
+
+def decide(
+    expected: list[str],
+    results: dict[str, str],
+    log: str,
+    pytest_exit: int | None = 0,
+) -> dict[str, Any]:
     missing = [t for t in expected if t not in results]
     by_status: dict[str, list[str]] = {}
     for nodeid, status in sorted(results.items()):
@@ -68,6 +92,13 @@ def decide(expected: list[str], results: dict[str, str], log: str) -> dict[str, 
             problems.append(f"{len(by_status[status])} {status}")
     if not_run_line:
         problems.append("E5_NOT_RUN reported: " + not_run_line[0].strip())
+    failed_any = bool(by_status.get("failed") or by_status.get("error"))
+    if pytest_exit is None:
+        problems.append("pytest's exit code is missing (abnormal end)")
+    elif pytest_exit not in (0, 1):
+        problems.append(f"pytest ended abnormally (exit code {pytest_exit})")
+    elif (pytest_exit == 1) != failed_any:
+        problems.append(f"pytest's exit code {pytest_exit} contradicts the JUnit results")
     a1 = [t for t in expected if t.startswith(A1_FILE + "::")]
     if any(results.get(t) in ("failed", "error") for t in a1):
         a1_verdict = "NOT_FEASIBLE"
@@ -89,6 +120,12 @@ def decide(expected: list[str], results: dict[str, str], log: str) -> dict[str, 
         "a1": a1_verdict,
         "a1_failed": [t for t in a1 if results.get(t) in ("failed", "error")],
         "supervised_docker": "ACHIEVED" if supervised_ok else "NOT_ACHIEVED",
+        "independent_stop": (
+            "ACHIEVED"
+            if any(t.endswith("::" + INDEPENDENT) and results.get(t) == "passed" for t in expected)
+            else "NOT_ACHIEVED"
+        ),
+        "pytest_exit": pytest_exit,
     }
 
 
@@ -98,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--expected", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--pytest-exit", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         results = junit_results(args.junit)
@@ -105,9 +143,10 @@ def main(argv: list[str] | None = None) -> int:
         results = {}
         print(f"no readable JUnit results: {exc}", file=sys.stderr)
     log = args.log.read_text(errors="replace") if args.log.exists() else ""
-    verdict = decide(expected_ids(args.expected), results, log)
+    verdict = decide(expected_ids(args.expected), results, log, pytest_exit_code(args.pytest_exit))
     args.out.write_text(json.dumps(verdict, indent=2, sort_keys=True))
-    print(json.dumps({k: verdict[k] for k in ("success", "a1", "supervised_docker")}))
+    keys = ("success", "a1", "supervised_docker", "independent_stop")
+    print(json.dumps({k: verdict[k] for k in keys}))
     for problem in verdict["problems"]:
         print(f"E-5 not successful: {problem}")
     return 0 if verdict["success"] else 1

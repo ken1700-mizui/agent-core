@@ -93,3 +93,34 @@ def test_setup_host_refuses_outside_a_github_hosted_runner() -> None:
     )
     assert done.returncode == 1
     assert "not a GitHub-hosted (disposable) runner" in done.stderr
+
+
+def test_e5_r01_and_r06_the_evidence_is_kept_and_the_exit_codes_are_not_lost() -> None:
+    job = _job("sandbox-e5")
+    tests = job.index("- name: E-5 tests")
+    collect = job.index("- name: Collect the evidence")
+    decide = job.index("- name: Decide from the counts")
+    upload = job.index(UPLOAD_ARTIFACT)
+    assert tests < collect < decide < upload
+    assert "if: always()" in job[collect:decide]
+    assert "pytest-exit-code" in job[tests:collect]
+    assert "--pytest-exit" in job[decide:upload]
+    assert "| tee" not in job[decide:upload]  # D23: tee lost the checker's exit code
+    assert 'exit "$rc"' in job[decide:upload]
+    assert "tools/e5/collect_evidence.sh" in job
+
+
+def test_collect_evidence_refuses_outside_the_runner_and_never_reads_keys() -> None:
+    script = (ROOT / "tools/e5/collect_evidence.sh").read_text()
+    assert "/etc/agentcore" not in script  # the key directories are never read
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "RUNNER_"))}
+    done = subprocess.run(
+        ["bash", str(ROOT / "tools/e5/collect_evidence.sh"), "/nonexistent"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 1
+    assert "REFUSED" in done.stderr

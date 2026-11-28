@@ -1,4 +1,4 @@
-# E-5 (D22): every e5 test that must run and pass. Fixed before the run;
+# E-5 (D22, D24): every e5 test that must run and pass. Fixed before the run;
 # tools/e5/check_results.py fails the job if any is missing, failed or skipped.
 # Regenerate only with a reviewed change (test_e5_result_checker checks it).
 tests/unit/test_e5_a1_feasibility.py::test_a1_docker_places_the_container_under_the_supervisor_subtree
@@ -9,6 +9,7 @@ tests/unit/test_e5_a1_feasibility.py::test_a1_the_supervisor_user_builds_its_own
 tests/unit/test_e5_a1_feasibility.py::test_a1_the_supervisor_user_cannot_move_a_foreign_process_into_its_subtree
 tests/unit/test_e5_a1_feasibility.py::test_a1_the_supervisor_user_cannot_write_outside_its_subtree
 tests/unit/test_e5_a1_feasibility.py::test_a1_the_supervisor_user_kills_the_container_through_its_parent
+tests/unit/test_e5_conforming_host.py::test_container_confinement_is_verified_and_only_then_untrusted_could_be_allowed
 tests/unit/test_e5_conforming_host.py::test_container_has_no_network
 tests/unit/test_e5_conforming_host.py::test_container_profile_passes_all_nine_self_diagnosis_checks
 tests/unit/test_e5_conforming_host.py::test_container_runs_confined_by_the_approved_mac_profile
@@ -17,6 +18,8 @@ tests/unit/test_e5_conforming_host.py::test_ds_service_refuses_new_work_while_do
 tests/unit/test_e5_conforming_host.py::test_ds_service_restores_the_existing_deadlines
 tests/unit/test_e5_conforming_host.py::test_ds_service_starts_a_new_instance
 tests/unit/test_e5_conforming_host.py::test_existing_dev_mode_and_contract_suites_pass_on_this_host[tests/unit/test_ds04_docker_identity.py]
+tests/unit/test_e5_conforming_host.py::test_existing_dev_mode_and_contract_suites_pass_on_this_host[tests/unit/test_e5_r03_a1_parent.py]
+tests/unit/test_e5_conforming_host.py::test_existing_dev_mode_and_contract_suites_pass_on_this_host[tests/unit/test_e5_r03_docker_parent.py]
 tests/unit/test_e5_conforming_host.py::test_existing_dev_mode_and_contract_suites_pass_on_this_host[tests/unit/test_sr01_deadline_supervisor.py]
 tests/unit/test_e5_conforming_host.py::test_existing_dev_mode_and_contract_suites_pass_on_this_host[tests/unit/test_sr04_docker_io.py]
 tests/unit/test_e5_conforming_host.py::test_existing_dev_mode_and_contract_suites_pass_on_this_host[tests/unit/test_sr04_docker_io_residual.py]
@@ -31,4 +34,9 @@ tests/unit/test_e5_conforming_host.py::test_os_p1_reaches_neither_docker_nor_the
 tests/unit/test_e5_conforming_host.py::test_os_the_supervisor_service_has_no_root_no_capabilities_no_docker
 tests/unit/test_e5_conforming_host.py::test_os_users_p1_p2_and_the_supervisor_are_distinct_and_not_root
 tests/unit/test_e5_conforming_host.py::test_root_cgroup_kill_and_populated_work_on_this_kernel_not_a1_evidence
-tests/unit/test_e5_conforming_host.py::test_supervised_docker_the_supervisor_stops_a_container_after_p2_is_gone
+tests/unit/test_e5_supervised_docker.py::test_supervised_docker_a_natural_exit_is_not_a_stop
+tests/unit/test_e5_supervised_docker.py::test_supervised_docker_a_supervisor_crash_never_leaves_it_unsupervised
+tests/unit/test_e5_supervised_docker.py::test_supervised_docker_p2_stops_it_at_its_own_deadline_when_alive
+tests/unit/test_e5_supervised_docker.py::test_supervised_docker_the_container_runs_under_its_reserved_parent
+tests/unit/test_e5_supervised_docker.py::test_supervised_docker_the_in_container_timeout_is_told_apart
+tests/unit/test_e5_supervised_docker.py::test_supervised_docker_the_supervisor_stops_it_alone_p1_and_p2_gone
