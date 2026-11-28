@@ -92,6 +92,8 @@ class _Experiment:
     scores: list[e.ScoreRecord] = field(default_factory=list)
     retried: set[TrialId] = field(default_factory=set)
     retries: int = 0
+    # D30-02: (task, config, repeat index) -> its one original trial
+    slots: dict[tuple[str, str, int], TrialId] = field(default_factory=dict)
 
 
 class _Registry:
@@ -172,14 +174,23 @@ class _Registry:
         current = e.cost_summary(exp.trials.values(), exp.reconciliations)
         if current.upper_bound + t.cost.upper_bound > s.budget.experiment_cap_xtu:
             raise ResultsStoreRefusedError("the trial's cost is above the experiment cap")
+        if t.repeat_index >= s.repeats:  # D30-02: the frozen slots only
+            raise ResultsStoreRefusedError("the trial's repeat index is outside the frozen repeats")
+        slot = (str(t.task_ref), str(t.config_hash), t.repeat_index)
+        if t.retry_of is None and slot in exp.slots:
+            raise ResultsStoreRefusedError("the trial's slot has its original trial already")
         if t.retry_of is not None:
             original = exp.trials.get(t.retry_of)
             if original is None or original.validity is not e.Validity.INVALID:
                 raise ResultsStoreRefusedError(
                     "a retry repeats an INVALID_ENV trial of the experiment"
                 )
-            slot = (original.task_ref, original.config_hash, original.repeat_index)
-            if (t.task_ref, t.config_hash, t.repeat_index) != slot:
+            original_slot = (
+                str(original.task_ref),
+                str(original.config_hash),
+                original.repeat_index,
+            )
+            if slot != original_slot:
                 raise ResultsStoreRefusedError("a retry repeats the same task, config and repeat")
             if t.retry_of in exp.retried:
                 raise ResultsStoreRefusedError("a retry of an invalid trial is made once")
@@ -204,6 +215,9 @@ class _Registry:
         elif isinstance(record, e.TrialRecord):
             exp = self.experiments[record.experiment_id]
             exp.trials[record.trial_id] = record
+            if record.retry_of is None:
+                slot = (str(record.task_ref), str(record.config_hash), record.repeat_index)
+                exp.slots[slot] = record.trial_id
             if record.retry_of is not None:
                 exp.retried.add(record.retry_of)
                 exp.retries += 1
