@@ -104,7 +104,23 @@
 
 ## 7. 品質の検査
 
-（実行中。結果は次のコミットで記録する。対象 `86a0a29`。）
+対象は `86a0a29`（最後の製品のコードと試験の変更。その後のコミットは文書だけ）。失敗は0件。
+
+| 区分 | 結果 | 未実行（成功に数えない） |
+|---|---|---|
+| 8種類の検査（秘密の走査、lock、sync、ruff、format、mypy、import-linter（10 の契約）、pytest） | すべて成功。pytest 2790 passed | sandbox 53、simulation 34、e5 31 は選ばれない |
+| A：nobody の clone、特権なし | 2784 passed | 特権の6、sandbox 53、simulation 34、e5 31 |
+| B：root、特権の試験 | 6 passed | — |
+| C：root、sandbox（実際の Docker、Supervisor なしの開発のモード） | 53 passed | — |
+| D：simulation | 34 passed | — |
+| E：`unshare -n`（ネットワークの遮断）、既定 | 2790 passed | 同上 |
+| F：`unshare -n`、sandbox | 53 passed | — |
+| G：全体の1回目 | 2877 passed | **e5 31（E5_NOT_RUN。理由：`AGENTCORE_E5=1` がない、cgroup v2 でない、systemd が PID 1 でない、強制の AppArmor・SELinux がない）** |
+| H：全体の2回目 | 2877 passed | 同上 |
+| I：Journal v3・v4 の互換 | 103 passed | — |
+| J：予算と Recovery | 115 passed | — |
+
+この環境の sandbox の試験の成功は、Supervisor なしの開発のモードの結果で、**Supervisor 付きの Docker の試験の合格ではない**。Fake と cgroup v1 の上の成功は、実環境の安全の根拠にしない。
 
 ## 8. 未実行の試験
 
