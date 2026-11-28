@@ -104,3 +104,22 @@
 5. P-5 の全受入条件。今は満たしていない（S-R05）。
 6. WP2-01〜08・11 の審査の合格と、オーナーの受入。
 7. 信頼しないコードの実行は、SG-1 の合格の後に別に承認する。
+
+
+### 1.6 D21：Docker への入出力（2026-11-28）
+
+| 経路 | 実装 | 試験 |
+|---|---|---|
+| P1 → P2 の受け渡し | P1 は確かめた束を、参照の名前で inbox に1回だけ書く（`adapters/sandbox_inbox.py`。0640、O_EXCL、fsync）。P2 は `prepare` の時に、承認された `workspace_ref` の名前の束を `read_bundle` で確かめ直す（通常のファイル、大きさ、内容のハッシュ、参照）。壊れていれば `prepare` を拒否し、実行の前に中止する | `test_sr04_docker_io.py`（Docker なし）：受け渡し、壊れた束の拒否、1回だけの書き込み、Receipt を通る全経路 |
+| Docker への入力 | P2 は確かめた束を staging に書く（`stage_bundle`、入れ子のパス、通常のファイルだけ、O_EXCL）。コンテナの作成の時に、`/in` に**読みだけ**で bind する | sandbox：Mounts が `/in`・RW=false、コンテナが入力を読む |
+| 出力 | 終わったコンテナの標準の出力から、`AGENTCORE-OUT <パス> <base64>` の行だけを取る（`outputs_from_log`）。ログはログの driver で 1 MiB に限られる（承認済みの dockerd の設定）。書ける mount は加えていない。パス、件数、大きさ、base64、ハッシュを確かめ、どれかが違えば何も取らない | Docker なし：形式と上限の拒否。sandbox：宣言した出力の取り出し |
+| 反映 | 変えていない。WP-08 の書き込みの提案だけで、承認、Permit、Receipt、File Broker を通る（D20 の試験のまま） | 既存の `test_sr04_sandbox_io.py` |
+
+**承認、Permit、Receipt、費用の保留を迂回しないこと：**
+- 入力は、承認された `workspace_ref` の名前でだけ受け取られる。
+- 開始は、P1 の Receipt が消費された後の `start` だけである。
+- 取り出しの失敗は、開始の後なので OUTCOME_UNKNOWN と保留になる（D20 の試験）。
+
+**この環境でできない試験（E-5）：**
+- cgroup v2 と、AppArmor の強制の下での、同じ経路。
+- inbox の群（`agentcore-ipc`）の権限での受け渡し。今は同じ利用者の試験だけで、別の OS 利用者での試験は E-5 で行う。

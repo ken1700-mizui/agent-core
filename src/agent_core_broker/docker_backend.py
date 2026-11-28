@@ -43,8 +43,10 @@ from typing import Any
 
 from agent_core.types.ids import ReceiptId
 from agent_core.types.sandbox import Containment, SandboxState
+from agent_core.types.sandbox_io import InputBundle, OutputFile
 from agent_core.types.values import sha256_digest
 from agent_core_broker.backend import Observation
+from agent_core_broker.bundle import outputs_from_log
 from agent_core_broker.docker_api import DockerAPI, DockerError
 
 LABEL = "agent_core.managed"
@@ -109,6 +111,9 @@ DIAGNOSTIC_PROGRAMS: dict[str, str] = {
     "diag.sleep": "sleep 3600",
     "diag.ignore_term": "trap '' TERM; while :; do sleep 1; done",
     "diag.identity": "echo uid=$(id -u) gid=$(id -g)",
+    # S-R04 (D21): fixed programs for the input and output channels.
+    "diag.read_input": "cat /in/a.txt",
+    "diag.write_output": 'printf "AGENTCORE-OUT out/hello.txt %s\\n" "$(printf hello | base64)"',
     "diag.network": (
         "if wget -q -T 2 -O /dev/null http://1.1.1.1/ 2>/dev/null"
         " || nslookup example.com >/dev/null 2>&1; then echo NETWORK_REACHABLE; exit 3;"
@@ -275,6 +280,30 @@ class DockerSandbox:
             finally:
                 os.close(out)
         return target
+
+    def stage_bundle(self, key: str, bundle: InputBundle) -> Path:
+        """S-R04: write a checked input bundle into P2's staging area as the
+        read-only input of one container (nested paths, regular files only)."""
+        target = self.staging / f"in-{key}"
+        target.mkdir(mode=0o755)
+        for f in bundle.files:
+            path = target / f.path
+            path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            try:
+                data = f.data
+                if os.write(out, data) != len(data):
+                    raise OSError("a partial input write")
+            finally:
+                os.close(out)
+        return target
+
+    def outputs_of(self, receipt_id: ReceiptId) -> tuple[OutputFile, ...]:
+        """S-R04: the files a finished container declared on its standard output."""
+        cid = self._container(receipt_id)
+        if cid is None:
+            return ()
+        return outputs_from_log(self._output(cid))
 
     # ------------------------------------------------------------ lifecycle
 

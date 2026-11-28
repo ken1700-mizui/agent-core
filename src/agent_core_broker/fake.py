@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from agent_core.types.ids import ReceiptId
 from agent_core.types.sandbox import Containment, SandboxState
-from agent_core.types.sandbox_io import OutputFile
+from agent_core.types.sandbox_io import InputBundle, OutputFile
 from agent_core.types.values import sha256_digest
 from agent_core_broker.backend import Observation
 
@@ -92,10 +93,21 @@ class FakeSandbox:
     created: dict[ReceiptId, tuple[str, str]] = field(default_factory=dict)  # receipt -> (cid, ref)
 
     # DS-04: create, then start, so the container is registered in between.
-    def create(self, receipt_id: ReceiptId, ref: str, deadline_ms: int) -> str:
+    staged: dict[str, InputBundle] = field(default_factory=dict)
+    inputs: dict[ReceiptId, str] = field(default_factory=dict)  # receipt -> staged input
+
+    def stage_bundle(self, key: str, bundle: InputBundle) -> Path:
+        self.staged[key] = bundle
+        return Path(f"/fake-staging/in-{key}")
+
+    def create(
+        self, receipt_id: ReceiptId, ref: str, deadline_ms: int, *, input_dir: Path | None = None
+    ) -> str:
         del deadline_ms
         cid = container_id_of(receipt_id)
         self.created[receipt_id] = (cid, ref)
+        if input_dir is not None:
+            self.inputs[receipt_id] = str(input_dir)
         return cid
 
     def start_created(self, receipt_id: ReceiptId) -> Containment:

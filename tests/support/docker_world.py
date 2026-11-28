@@ -42,7 +42,13 @@ def sandbox(directory: Path, *, diagnose: bool = True) -> DockerSandbox:
     return found
 
 
-def broker(directory: Path, *, clock: Any = None, backend: DockerSandbox | None = None) -> Broker:
+def broker(
+    directory: Path,
+    *,
+    clock: Any = None,
+    backend: DockerSandbox | None = None,
+    inbox: Path | None = None,
+) -> Broker:
     directory.mkdir(parents=True, exist_ok=True)
     path = bw.record_path(directory)
     if not path.exists():
@@ -59,6 +65,7 @@ def broker(directory: Path, *, clock: Any = None, backend: DockerSandbox | None 
         # Supervisor: only the fixed diagnostics run here (D17, D20). Not SG-1.
         supervisor=None,
         diagnostics_without_supervisor=True,
+        inbox=inbox,
     )
 
 

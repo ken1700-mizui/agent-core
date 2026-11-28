@@ -65,6 +65,7 @@ from agent_core.types.sandbox import (
 )
 from agent_core.types.sandbox_io import DEFAULT_LIMITS, OutputFile, check_limits
 from agent_core.types.supervisor import DsHealth, DsRefusal, Registration
+from agent_core_broker.bundle import BundleRefusedError, read_bundle
 from agent_core_broker.record import ExecutionRecord, ExecutionRecordError
 from agent_core_supervisor.client import DsUnavailableError, SupervisorPort
 from agent_core_supervisor.supervisor import DsRefusedError
@@ -155,7 +156,11 @@ class Broker:
         supervisor: SupervisorPort | None,
         diagnostics_without_supervisor: bool = False,
         boot: BootClock = system_boot_clock,
+        inbox: Path | None = None,
     ) -> None:
+        # S-R04 (D21): where P1 places input bundles (named by workspace_ref).
+        self._inbox = inbox
+        self._inputs: dict[str, Path] = {}
         # S-R01 (D20): every start is registered with the Deadline Supervisor
         # first. Without one, nothing starts, unless this broker was explicitly
         # opened for the dev environment's fixed diagnostics (D17): never a
@@ -190,6 +195,7 @@ class Broker:
         supervisor: SupervisorPort | None,
         diagnostics_without_supervisor: bool = False,
         boot: BootClock = system_boot_clock,
+        inbox: Path | None = None,
     ) -> Broker:
         """A broker whose record cannot be opened (missing, broken, held by another
         broker) still answers, refusing everything."""
@@ -210,6 +216,7 @@ class Broker:
             supervisor=supervisor,
             diagnostics_without_supervisor=diagnostics_without_supervisor,
             boot=boot,
+            inbox=inbox,
         )
 
     def _boot_now(self) -> tuple[str, int] | None:
@@ -360,11 +367,30 @@ class Broker:
         del record
         ready = bool(getattr(self.sandbox, "ready", True))  # Docker: self-diagnosis passed
         ready = ready and self._boot_now() is not None  # S-R02: a restorable deadline
+        prepared = ready and body.sandbox_profile_hash in self._profiles
+        if prepared:
+            prepared = self._stage_input(body)
         return PrepareResult(
-            request_id=body.request_id,
-            attempt_id=body.attempt_id,
-            prepared=ready and body.sandbox_profile_hash in self._profiles,
+            request_id=body.request_id, attempt_id=body.attempt_id, prepared=prepared
         )
+
+    def _stage_input(self, body: PrepareRequest) -> bool:
+        """S-R04: a bundle named by the approved workspace_ref, checked (regular
+        file, size, digests, reference) and staged read-only; False refuses."""
+        if self._inbox is None:
+            return True
+        path = self._inbox / (body.workspace_ref.split(":", 1)[1] + ".json")
+        if not path.exists():
+            return True  # no input for this program
+        stage = getattr(self.sandbox, "stage_bundle", None)
+        if stage is None:
+            return False
+        try:
+            bundle = read_bundle(path, body.workspace_ref)
+            self._inputs[str(body.attempt_id)] = stage(str(body.attempt_id).split("_")[-1], bundle)
+        except (BundleRefusedError, OSError, ValueError):
+            return False
+        return True
 
     @staticmethod
     def _containment(receipt_id: ReceiptId, record: ExecutionRecord) -> Containment:
@@ -407,8 +433,12 @@ class Broker:
             if supervised:
                 containment = self.sandbox.start_created(body.receipt_id)
             else:
+                staged = self._inputs.get(str(body.attempt_id))
                 containment = self.sandbox.start(
-                    body.receipt_id, body.program_ref, body.deadline_ms
+                    body.receipt_id,
+                    body.program_ref,
+                    body.deadline_ms,
+                    **({} if staged is None else {"input_dir": staged}),
                 )
             record.update(body.receipt_id, containment=containment.value)
             self._report_started(body.receipt_id, record)
@@ -445,8 +475,14 @@ class Broker:
                 raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
         except (DsRefusedError, DsUnavailableError) as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
+        staged = self._inputs.get(str(body.attempt_id))
         try:
-            container_id = create(body.receipt_id, body.program_ref, body.deadline_ms)
+            container_id = create(
+                body.receipt_id,
+                body.program_ref,
+                body.deadline_ms,
+                **({} if staged is None else {"input_dir": staged}),
+            )
         except Exception as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
         try:

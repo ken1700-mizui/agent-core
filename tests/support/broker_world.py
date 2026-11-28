@@ -63,6 +63,7 @@ def make_broker(
     sandbox: FakeSandbox | None = None,
     boot: Any = None,
     supervisor: Any = "fake",
+    inbox: Path | None = None,
 ) -> Broker:
     """``supervisor="fake"`` (the default): the real Deadline Supervisor with
     cgroups emulated over the FakeSandbox (``broker.ds``, ``broker.ds_cgroups``);
@@ -96,6 +97,7 @@ def make_broker(
         clock=clock,
         allowed_profiles=frozenset({PROFILE}),
         supervisor=supervisor,
+        inbox=inbox,
         **({} if boot is None else {"boot": boot}),
     )
     broker.ds = supervisor  # type: ignore[attr-defined]

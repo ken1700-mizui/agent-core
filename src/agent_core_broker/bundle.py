@@ -1,4 +1,12 @@
-"""P2's check of an input bundle before it reaches a sandbox (S-R04)."""
+"""P2's side of S-R04: the input bundle's check before it reaches a sandbox,
+and the output files read back from a finished sandbox.
+
+Output channel (D21): a sandbox declares a file by a line on its standard
+output, ``AGENTCORE-OUT <relative path> <base64 content>``. The container's
+log is capped by the log driver (1 MiB, the approved daemon settings), so no
+writable mount is needed; every other line is ignored. The files are checked
+(path, size, count, digest) and treated as untrusted (D4).
+"""
 
 from __future__ import annotations
 
@@ -8,7 +16,13 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from agent_core.types.sandbox_io import DEFAULT_LIMITS, InputBundle, IoLimits, check_limits
+from agent_core.types.sandbox_io import (
+    DEFAULT_LIMITS,
+    InputBundle,
+    IoLimits,
+    OutputFile,
+    check_limits,
+)
 
 
 class BundleRefusedError(ValueError):
@@ -41,3 +55,37 @@ def read_bundle(
     if bundle.bundle_ref() != workspace_ref:
         raise BundleRefusedError("INPUT_MISMATCH")
     return bundle
+
+
+OUTPUT_PREFIX = b"AGENTCORE-OUT "
+
+
+def outputs_from_log(data: bytes, *, limits: IoLimits = DEFAULT_LIMITS) -> tuple[OutputFile, ...]:
+    """The declared output files, or ValueError for any malformed or
+    over-limit declaration (nothing is taken from a log that fails)."""
+    import base64
+    import binascii
+    import hashlib
+
+    files = []
+    for line in data.splitlines():
+        if not line.startswith(OUTPUT_PREFIX):
+            continue
+        parts = line[len(OUTPUT_PREFIX) :].split(b" ")
+        if len(parts) != 2:
+            raise ValueError("MALFORMED_OUTPUT_LINE")
+        try:
+            path = parts[0].decode("utf-8")
+            content = base64.b64decode(parts[1], validate=True)
+        except (UnicodeDecodeError, binascii.Error) as exc:
+            raise ValueError("MALFORMED_OUTPUT_LINE") from exc
+        files.append(
+            OutputFile(
+                path=path,
+                content_b64=base64.b64encode(content).decode(),
+                digest="sha256:" + hashlib.sha256(content).hexdigest(),
+            )
+        )
+    found = tuple(sorted(files, key=lambda f: f.path))
+    check_limits(found, limits)
+    return found
