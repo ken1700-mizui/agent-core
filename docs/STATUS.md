@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-11-28（D23：E-5 の1回の実行（run 46166454491）の結果。以前：D22 の Batch 2.7）
+> 文書の状態：**DRAFT**　最終更新：2026-11-28（D24：Batch 2.8：A1 の正式な実装と E-5 の残りの修正（E5-R01〜R06）。以前：D23 の E-5 の1回の実行）
 >
 > この文書は、**進捗の正本**である（CP-6）。次のセッションでは、まずこの文書を読む。
 > - 予定の正本は `docs/design/phase-0/ROADMAP.md`。
@@ -11,8 +11,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：E-5 を1回実行した（D23、run `46166454491`、審査待ち）。** 結果：<br>- **A1：FEASIBLE**（8件すべて成功）。ただし成り立ったのは E-5 の仮説の配置（cgroupfs の driver、DS が作る親、`CgroupParent`、親の `cgroup.kill`）で、今の製品の配置ではない<br>- **Supervisor 付きの Docker：NOT_ACHIEVED**（DS の cgroup の所属の判定の不具合と推定：`ReadWritePaths` の bind mount）<br>- E-5 の 31 件のうち 27 成功、4 失敗（製品の不具合 1、試験の環境の不備 2、環境に依存する試験 1）、未実行 0<br>- `checks` のジョブは成功<br>- **CI の判定の手順の不具合：** `sandbox-e5` のジョブは、判定が不成功なのに success と表示された（`tee` への管、`pipefail` なし）<br>- 課金：billable 0 ms<br><br>**DS と P-5 の安全の条件は未達成。** SG-1 の合格ではない。Phase 2 の正式な完了ではない。再実行はしていない |
-| 次の作業 | オーナーの判断を待つ：`docs/reviews/E5_RUN_46166454491.md` の8章（CI の判定の手順の修正、DS の所属の判定の修正、本番の A1 の配置の変更、試験の環境と試験の修正、E-5 の再実行）。dev タスク 0.2.0、E-6（SG-1）の担当と環境 |
+| 今の段階 | **Phase 2：Batch 2.8 の承認の範囲を完了（D24、審査待ち）。** D23 の E-5 の判定（オーナー）：A1 の実現の可否 FEASIBLE、E-5 の全体 FAIL、Supervisor 付きの Docker NOT_ACHIEVED、SG-1 未達成。GitHub の success の表示は正式な合格ではない。<br>- E5-R01：CI の判定が終了の状態を失わない（試験で確かめた）<br>- E5-R02：cgroup の所属の判定を mountinfo の root の欄から（確かめられなければ拒否）<br>- E5-R03：**A1 の正式な製品の実装**（登録ごとの親、`CgroupParent`、親の単位の期限、cgroupfs の driver、テンプレート）<br>- E5-R04：試験の環境の配置を1か所で定義<br>- E5-R05：信頼しないコードには MAC と実際のコンテナの閉じ込めの確認の両方が要る<br>- E5-R06：次の E-5 の証拠の収集<br>- P-5 と独立の停止の e5 試験（4つの終わり方を区別）。e5 は 39 件<br><br>**この環境には cgroup v2、systemd、MAC がないので、A1 の製品の動作、DS と P-5 の安全の条件は未達成（E-5 で未実行）。** SG-1 の合格ではない。GitHub Actions は実行していない。Phase 2 の正式な完了ではない |
+| 次の作業 | オーナーの判断を待つ：次の E-5 の1回の実行の承認（文案は `docs/reviews/PHASE_2_BATCH_2_8_REPORT.md` の8章、`E5_E6_EXECUTION_PLAN.md` の6章）。そのほか：dev タスク 0.2.0、E-6（SG-1）の担当と環境 |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
@@ -108,6 +108,7 @@
 | **D21：資産・Template・Workflow** | 設計とロードマップ（`4d08f0a`）。記録は `docs/design/core-extensions/ASSET_TEMPLATE_WORKFLOW_DESIGN.md`、`ROADMAP.md` の 0.3 | 5.1〜5.7 の設計、AW.N1〜N7（案）、Phase 4〜8 への位置付け、21 の WP の案 | 実装（Phase 4〜8、各 Phase の承認） |
 | **D22：E-5 の準備** | 実装と試験（`b79c6f2`、`865cd22`、`6fa914d`、`86a0a29`、審査待ち）。記録は `E5_E6_EXECUTION_PLAN.md` の5章、`SG1_AND_SR04_PLAN.md` の 1.7 | Docker の入出力の残り（回帰の試験 16 件）。E-5 の試験 31 件（A1 の8件を含む）。CI の定義の試験、判定の試験。setup は runner の外で拒否 | E-5 の実行（未承認）。A1 の配置（E-5 の結果で判断）。Supervisor 付きの Docker の試験（今の配置では失敗の見込み） |
 | **D23：E-5 の実行** | run `46166454491`（1回）。記録は `docs/reviews/E5_RUN_46166454491.md` | A1 FEASIBLE（E-5 の仮説の配置）。MAC の強制（実際のコンテナ）、OS の分離、DS の停止と復旧（4件）、自己診断の9項目、ネットワークの隔離、S-R04 の入出力（開発のモード）が runner の上で成功 | Supervisor 付きの Docker（未達成）。本番の A1 の配置。CI の判定の手順の不具合 |
+| **D24：A1 の正式な実装と E-5 の残りの修正** | 実装と試験（`7b96680`〜`6d72983`、審査待ち）。記録は `DEADLINE_SUPERVISOR_DESIGN.md` の13章、`E5_E6_EXECUTION_PLAN.md` の6章 | 所属の判定（16）、A1 の契約（14）、Docker の CgroupParent（3、sandbox）、配置と MAC（7）、判定と CI の定義（31）。この環境の全試験は成功 | cgroup v2・systemd・MAC の下での A1 の製品の動作、独立の停止、DS の再起動の扱い（次の E-5） |
 
 ## 3. オーナーの方針（2026-11-26）
 

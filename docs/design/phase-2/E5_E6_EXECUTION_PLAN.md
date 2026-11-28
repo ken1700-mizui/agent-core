@@ -252,3 +252,61 @@ D21 の 16 件との対応：名前を確認内容に合わせて変え、分け
 - 承認の SHA、workflow の SHA、checkout のどれかが違えば、何もせずに止まる。
 - `check_results.py` が成功と判定しなければ、ジョブは失敗で終わる。E5_NOT_RUN、skip、失敗、未実行は、どれも成功にしない。
 - 失敗しても、承認なしに再実行しない。結果を報告して止まる。
+
+## 6. D24：次の E-5 の準備（CI と製品のコードの修正。実行は別の承認）
+
+> GitHub Actions は実行していない。前回の run `46166454491` の記録（success の誤った表示を含む）は `docs/reviews/E5_RUN_46166454491.md` のまま残す。
+
+### 6.1 修正（E5-R01〜R06）
+
+| # | 修正 | 試験 |
+|---|---|---|
+| E5-R01 | 判定の手順は `check_results.py` の終了の状態を変数に取り、最後に `exit "$rc"` で返す（`tee` への管をやめた）。pytest の終了の状態を file に記録し、判定に必須とした（欠け、2〜5、JUnit との矛盾は失敗）。JUnit の欠け、終了の状態の file の欠け、判定の台本の異常終了も失敗。失敗の時も証拠と成果物は残す（`if: always()`）。`checks` のジョブは変えていない | `test_e5_result_checker.py`（GitHub の既定の `bash -e` で、判定の手順の台本そのものを 0・1・2 の終了の状態で動かす試験を含む）、`test_ci_e5_definition.py` |
+| E5-R02 | 所属の判定を mountinfo の root の欄から求める。確かめられなければ所属しない。pidfd で pid を固定 | `test_e5_r02_cgroup_membership.py`（16） |
+| E5-R03 | A1 の正式な製品の実装（`DEADLINE_SUPERVISOR_DESIGN.md` の13章） | `test_e5_r03_a1_parent.py`（14）、`test_e5_r03_docker_parent.py`（3、sandbox） |
+| E5-R04 | OS の利用者の試験の配置を `tests/support/os_layout.py` に1か所で定義。`os_world` は違いを名指して拒否。`setup_host.sh` が runner の中でだけ同じ配置を作る（`agentcore-ipc` の群は P1 と P2 だけ） | `test_e5_r04_os_layout.py` |
+| E5-R05 | 信頼しないコードの許可は、9項目と、**実際のコンテナの閉じ込めの確認**（`verify_confinement`）の両方が要る。MAC が有効なだけでは許さない | `test_wp2_03_docker.py`（環境に依らない形に直した）、`test_e5_r04_os_layout.py`、e5 の `test_container_confinement_is_verified_...` |
+| E5-R06 | `tools/e5/collect_evidence.sh`：runner の事実、DS の unit とプロセス（利用者、能力）、cgroup の木（所有者、mode、制御器）、DS の journal、DS の記録の事象（MAC の欄を除く）、A1 の probe の事実、試験ごとの証拠（期限と停止の確認の時刻、再起動の前後）、残ったコンテナ。鍵の directory は読まない | `test_ci_e5_definition.py` |
+
+### 6.2 E-5 の試験の旧と新の対応（31 件 → 39 件）
+
+| D22 の試験（31） | D24 |
+|---|---|
+| `test_e5_a1_feasibility.py` の8件 | 変えない（A1 の実現の可否。一時の service） |
+| `test_host_*`（3）、`test_container_*`（3）、`test_os_*`（3）、`test_root_cgroup_*`（1）、`test_ds_service_*`（4） | 変えない |
+| — | **追加**：`test_container_confinement_is_verified_and_only_then_untrusted_could_be_allowed`（E5-R05） |
+| `test_supervised_docker_the_supervisor_stops_a_container_after_p2_is_gone`（旧の配置、D23 で失敗） | **置き換え**：`test_e5_supervised_docker.py` の6件（製品の A1 の経路）：`..._the_container_runs_under_its_reserved_parent`、`..._the_supervisor_stops_it_alone_p1_and_p2_gone`（独立の停止。P-5 の 3、8、H、A）、`..._a_natural_exit_is_not_a_stop`、`..._the_in_container_timeout_is_told_apart`、`..._p2_stops_it_at_its_own_deadline_when_alive`、`..._a_supervisor_crash_never_leaves_it_unsupervised` |
+| `test_existing_..._on_this_host`（8） | 変えない。**追加**2件：`test_e5_r03_a1_parent.py`、`test_e5_r03_docker_parent.py` |
+
+新しい固定の一覧：`tools/e5/expected_e5_tests.txt`（39 件）。D22 の 31 件のうち 30 件はそのまま、1件を6件で置き換え、3件を加えた（30 ＋ 6 ＋ 3 ＝ 39）。
+
+### 6.3 判定の基準（次の E-5。結果を見た後に変えない）
+
+| 判定 | 基準 |
+|---|---|
+| E-5 の全体 | 39 件がすべて実行され成功し、pytest の終了の状態が 0。どれか1つでも違えばジョブは失敗 |
+| A1 の実現の可否（`a1`） | `test_e5_a1_feasibility.py` の8件（前回と同じ） |
+| **A1 の正式な製品の実装**（`supervised_docker`） | `test_e5_supervised_docker.py` の6件がすべて成功。加えて、配置の試験で、親が DS の所有、子が Docker（root）の所有、`/proc` の cgroup が `<unit>/sandboxes/r-<hash>/<container id>` |
+| **P-5 と独立の停止**（`independent_stop`） | `test_supervised_docker_the_supervisor_stops_it_alone_p1_and_p2_gone`：P2 がいない状態で、SIGTERM を無視するプログラムが、DS の記録の KILL_REQUESTED（期限 ＋ 猶予 ＋ 余裕の後、3秒以内）と KILLED で止まり、コンテナの中の時間切れより前に終わり、終了の code 137。自然な終了・コンテナの中の時間切れ・P2 の停止は、それぞれ別の試験で DS の KILL_REQUESTED がないことを確かめる |
+| DS の再起動 | `test_ds_service_*` の4件と、`test_supervised_docker_a_supervisor_crash_never_leaves_it_unsupervised`（systemd の扱いを証拠に記録し、どちらの場合もコンテナが期限を越えて動かず、DS が OK か UNCONFIRMED_STOP で戻る） |
+
+### 6.4 runner で要る設定（D22 から変わった点）
+
+- `agentcore-ipc` の群（P1・P2）と、`os_layout` の配置。
+- Docker：`deploy/deadline-supervisor/daemon.json.example`（cgroupfs の driver。`cgroup-parent` の既定は使わない）。
+- DS：`deploy/deadline-supervisor` の unit をそのまま（`--cgroup-root` は unit 自身の cgroup、`--cgroup-layout a1-parent`、`KillMode=control-group`、cgroup の `ReadWritePaths` なし）。`RestartSec=3` だけ E-5 用に変える。
+- 証拠の収集（`collect_evidence.sh`）。
+
+### 6.5 追加の課金がないことの確かめ方（実行の直前）
+
+1. GitHub の検索の API でリポジトリが公開（`visibility: public`）であることを確かめる。
+2. GitHub の Actions の課金の文書で、公開のリポジトリの標準の runner が無料であることをもう一度読む。
+3. workflow の `runs-on` が `ubuntu-24.04`（標準）だけであることを確かめる（larger runner、self-hosted なし）。
+4. 成果物は1つ（14日）で、それまでの成果物は前回の 10 447 バイトだけ。
+5. 実行の後、`get_workflow_run_usage` の billable を記録する。請求の画面はオーナーが確かめる。
+
+### 6.6 失敗の時の停止の条件
+
+- SHA（workflow、対象、checkout）が違えば、何もせず止まる。
+- 手順の失敗はその場で止まる。判定が成功でなければジョブは失敗で終わる（E5-R01）。
+- 失敗しても再実行しない。結果を記録して報告し、止まる。
