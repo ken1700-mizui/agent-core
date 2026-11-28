@@ -11,6 +11,17 @@ change or drop a done step, change the completion criteria or the task, go
 back in version, or need more than the remaining budget (``step_cost_xtu``
 per step not yet done, a conservative estimate). A failed step with no
 revision left stops the plan.
+
+D30-03 (D31): the final verification is enforced by the dependencies. Every
+other step is a transitive prerequisite of the plan's last step (a
+verification), so no work path is left unverified and it cannot finish first.
+``Progress`` keeps the completion order: a step that finished before all its
+prerequisites had is refused (``check_against``, run by ``status`` before any
+DONE). A step finished again after its dependents makes them stale (an artifact
+changed after it was verified): they must be done again. After a revision the
+new final verification depends on the new steps, so an earlier verification
+never stands for new work; done steps and the order are kept, never rewritten.
+A failure of a step a revision dropped stays in the history only.
 """
 
 from __future__ import annotations
@@ -111,7 +122,22 @@ def validate(plan: Plan, limits: PlanLimits) -> Plan:
     _no_cycle(plan)
     if plan.steps[-1].kind is not StepKind.VERIFICATION:
         raise PlanRejectedError("a plan ends with a verification step")
+    final = plan.steps[-1].key
+    if _ancestors(plan, final) != set(keys) - {final}:
+        raise PlanRejectedError("every step is a prerequisite of the final verification")
     return plan
+
+
+def _ancestors(plan: Plan, key: str) -> set[str]:
+    deps = {s.key: set(s.depends_on) for s in plan.steps}
+    found: set[str] = set()
+    todo = list(deps[key])
+    while todo:
+        k = todo.pop()
+        if k not in found:
+            found.add(k)
+            todo.extend(deps[k])
+    return found
 
 
 def _no_cycle(plan: Plan) -> None:
@@ -145,40 +171,67 @@ def simple_plan(*, task_ref: Digest, criteria: tuple[Digest, ...]) -> Plan:
 
 @dataclass(frozen=True)
 class Progress:
-    """What happened to the plan's steps (recorded by the runtime's Steps)."""
+    """What happened to the plan's steps (recorded by the runtime's Steps).
+    ``order`` is every completion in the order it happened (a step may repeat)."""
 
     done_keys: frozenset[str] = frozenset()
     failed_keys: frozenset[str] = frozenset()
+    order: tuple[str, ...] = ()
 
     def done(self, key: str) -> Progress:
-        return Progress(self.done_keys | {key}, self.failed_keys - {key})
+        return Progress(self.done_keys | {key}, self.failed_keys - {key}, (*self.order, key))
 
     def failed(self, key: str) -> Progress:
-        return Progress(self.done_keys, self.failed_keys | {key})
+        return Progress(self.done_keys, self.failed_keys | {key}, self.order)
 
     def check_against(self, plan: Plan) -> None:
         deps = {s.key: set(s.depends_on) for s in plan.steps}
-        for key in self.done_keys | self.failed_keys:
+        if set(self.order) != self.done_keys:
+            raise PlanRejectedError("the progress has no completion order for its done steps")
+        for key in self.done_keys:
             if key not in deps:
                 raise PlanRejectedError("progress names a step outside the plan")
+        for key in self.failed_keys & deps.keys():
             if not deps[key] <= self.done_keys:
                 raise PlanRejectedError("a step finished that was not ready")
+        finished: set[str] = set()
+        for key in self.order:
+            if not deps[key] <= finished:
+                raise PlanRejectedError("a step finished that was not ready")
+            finished.add(key)
+
+
+def _current(plan: Plan, progress: Progress) -> set[str]:
+    """Done steps whose last completion came after the last completion of each
+    prerequisite, and whose prerequisites are current too (D30-03)."""
+    last = {key: i for i, key in enumerate(progress.order)}
+    deps = {s.key: set(s.depends_on) for s in plan.steps}
+    current: set[str] = set()
+    pending = [s.key for s in plan.steps]
+    while pending:  # in dependency order
+        free = [k for k in pending if not deps[k] & set(pending)]
+        if not free:  # pragma: no cover - validated plans have no cycle
+            raise PlanRejectedError("the plan has a cycle")
+        for key in free:
+            pending.remove(key)
+            if key in last and all(d in current and last[d] < last[key] for d in deps[key]):
+                current.add(key)
+    return current
 
 
 def ready(plan: Plan, progress: Progress) -> tuple[str, ...]:
-    if progress.failed_keys:
+    keys = set(plan.keys())
+    if progress.failed_keys & keys:
         return ()
-    return tuple(
-        s.key
-        for s in plan.steps
-        if s.key not in progress.done_keys and set(s.depends_on) <= progress.done_keys
-    )
+    current = _current(plan, progress)
+    return tuple(s.key for s in plan.steps if s.key not in current and set(s.depends_on) <= current)
 
 
 def status(plan: Plan, progress: Progress, *, revisions_left: int) -> PlanStatus:
-    if set(plan.keys()) <= progress.done_keys:
+    progress.check_against(plan)  # D30-03: never judged on inconsistent progress
+    if _current(plan, progress) == set(plan.keys()):
         return PlanStatus.DONE
-    if progress.failed_keys:
+    if progress.failed_keys & set(plan.keys()):
         return PlanStatus.NEEDS_REVISION if revisions_left > 0 else PlanStatus.STOPPED
     return PlanStatus.RUNNING
 
