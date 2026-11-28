@@ -39,6 +39,17 @@ name: ci
 
 on:
   workflow_dispatch:
+    # E-5 only (D22). Empty (the default): the sandbox-e5 job does not run, and a
+    # dispatch is exactly the former one (only the checks job).
+    inputs:
+      e5_sha:
+        description: "E-5 only: the owner-approved full commit SHA to test (empty: no E-5)"
+        required: false
+        default: ""
+      e5_workflow_sha:
+        description: "E-5 only: the owner-approved full commit SHA of this workflow file"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -111,3 +122,106 @@ jobs:
 
       - name: pytest (privileged tests, as root)
         run: sudo "${PWD}/.venv/bin/python" -m pytest -p no:cacheprovider -m privileged
+
+  # E-5 (D22): a developer check of A1 on a conforming host. NOT SG-1.
+  # Manual dispatch only, and only when e5_sha is given. Runs only in this
+  # disposable GitHub-hosted runner: tools/e5/setup_host.sh creates OS users,
+  # rewrites the Docker daemon settings, installs the supervisor's systemd unit
+  # and creates cgroups here, never in a development environment. No secret is
+  # used. The outcome is decided by tools/e5/check_results.py from the counts
+  # (every expected e5 test ran and passed; E5_NOT_RUN, a skip, a failure or a
+  # missing test fail the job), not by pytest's exit code alone.
+  # Action pinned to its full commit SHA, read on 2026-11-28 from the official
+  # repository (git ls-remote; lightweight tag, so the SHA is the commit; runs
+  # on node24):
+  #   actions/upload-artifact v7.0.2  cf430e030ddbb5b0abf93d22962f4752f3646cd9
+  sandbox-e5:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.e5_sha != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      UV_VERSION: "0.11.32"
+      UV_PYTHON_DOWNLOADS: never
+      UV_NO_PROGRESS: "1"
+      AGENTCORE_E5_SHA: ${{ inputs.e5_sha }}
+      AGENTCORE_E5_WORKFLOW_SHA: ${{ inputs.e5_workflow_sha }}
+    steps:
+      - name: Check the approved SHAs before anything else
+        env:
+          RUNNING_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          [[ "$AGENTCORE_E5_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "e5_sha is not a full SHA"; exit 1; }
+          [[ "$AGENTCORE_E5_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "e5_workflow_sha is not a full SHA"; exit 1; }
+          [[ "$RUNNING_WORKFLOW_SHA" == "$AGENTCORE_E5_WORKFLOW_SHA" ]] \
+            || { echo "the running workflow is $RUNNING_WORKFLOW_SHA, not the approved one"; exit 1; }
+          echo "approved target ${AGENTCORE_E5_SHA}, workflow ${RUNNING_WORKFLOW_SHA}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          echo "AGENTCORE_E5_OUT=${RUNNER_TEMP}/e5-results" >> "${GITHUB_ENV}"
+
+      - name: Check out the approved commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.e5_sha }}
+          persist-credentials: false
+
+      - name: The checkout is the approved commit
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$AGENTCORE_E5_SHA" ]] || { echo "checkout differs"; exit 1; }
+          [[ -f tools/e5/setup_host.sh && -f tools/e5/check_results.py ]] \
+            || { echo "the approved commit has no E-5 setup"; exit 1; }
+          mkdir -p "$AGENTCORE_E5_OUT"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Secret scan of the checked-out commit (stdlib only, before any download)
+        run: python -I tools/secret_scan.py --mode commit --rev HEAD
+
+      - name: Install uv (hash-checked, binary only) and the locked dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: --no-deps -r tools/ci/uv-requirements.txt
+          uv lock --check
+          uv sync --locked
+          uv sync --locked --offline --check
+
+      - name: Prepare this disposable runner (users, Docker, the supervisor unit)
+        run: |
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            AGENTCORE_E5_SRC="$PWD" AGENTCORE_E5_SHA="$AGENTCORE_E5_SHA" AGENTCORE_E5_OUT="$AGENTCORE_E5_OUT" \
+            bash tools/e5/setup_host.sh
+
+      - name: E-5 tests (e5 category, as root in this runner)
+        run: |
+          set +e
+          cd /opt/agent-core
+          sudo env AGENTCORE_E5=1 \
+            AGENTCORE_E5_REPO=/opt/agent-core \
+            AGENTCORE_E5_PYTHON=/opt/agent-core/.venv/bin/python \
+            AGENTCORE_E5_WORKDIR=/var/lib/agentcore-e5 \
+            AGENTCORE_E5_DS_UNIT=agentcore-deadline-supervisor.service \
+            AGENTCORE_E5_DS_SOCKET=/run/agentcore-ds/ds.sock \
+            AGENTCORE_E5_P2_DS_KEY=/etc/agentcore-p2/ds.key \
+            AGENTCORE_E5_IMAGE_DIGEST=busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec \
+            AGENTCORE_E5_IMAGE_ID=sha256:30ecbe1509090b38ef3260f3609d64d8261230464eaa4d235901db496e9647fb \
+            /opt/agent-core/.venv/bin/python -m pytest -p no:cacheprovider -m e5 -rA \
+            --junitxml="$AGENTCORE_E5_OUT/e5.xml" 2>&1 | tee "$AGENTCORE_E5_OUT/pytest.log"
+          echo "pytest exit ${PIPESTATUS[0]} (not the decision: see the next step)"
+
+      - name: Decide from the counts (success only if every expected e5 test passed)
+        run: |
+          python -I tools/e5/check_results.py \
+            --junit "$AGENTCORE_E5_OUT/e5.xml" --log "$AGENTCORE_E5_OUT/pytest.log" \
+            --expected tools/e5/expected_e5_tests.txt --out "$AGENTCORE_E5_OUT/verdict.json" \
+            | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e5-results
+          path: ${{ runner.temp }}/e5-results
+          if-no-files-found: error
+          retention-days: 14

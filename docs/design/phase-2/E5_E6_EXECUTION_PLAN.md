@@ -1,6 +1,6 @@
 # E-5 の承認の案と、E-6（SG-1）の実行の条件
 
-> 文書の状態：**DRAFT**（次回の承認の案。D20、D21 では実行も CI の設定の変更もしていない）　作成：2026-11-28　更新：2026-11-28（D21：4章）
+> 文書の状態：**DRAFT**（次回の承認の案。D20、D21 では実行も CI の設定の変更もしていない）　作成：2026-11-28　更新：2026-11-28（D21：4章、D22：5章。CI の設定は D22 で変えた。**実行はしていない**）
 > **E-5 は SG-1 ではない。** 開発者が、適合しうる環境での動作を確かめるだけである。SG-1 は E-6（開発者から独立した担当、適合する環境）で行う。
 
 ## 1. E-5：GitHub Actions の標準の runner での確認（承認の案）
@@ -174,3 +174,81 @@ jobs:
 3. `actions/upload-artifact` の追加（固定の SHA）。
 4. 対象の SHA を固定した、1回の実行。
 5. 追加の課金がないことの確認の結果。
+
+## 5. D22：E-5 の準備の完了（CI の設定と、セットアップの台本。実行は別の承認）
+
+> 4章の案を、D22 の承認のとおり実装した。**GitHub Actions は実行していない。** この開発の環境では、OS の利用者の追加、systemd の設定、cgroup の委任をしていない（`setup_host.sh` は GitHub が用意する使い捨ての runner の外では拒否する）。
+
+### 5.1 DS-05：A1 の実現の可否を確かめる計画
+
+配置は机上では決めない。E-5 の結果だけで判断する。本番の A1 の配置の変更は、その結果の後の承認とする（D22）。A2（root）には切り替えない。
+
+| # | 確かめること | 試験（`test_e5_a1_feasibility.py`。DS の利用者で動く） |
+|---|---|---|
+| 1 | systemd の委任の実際の範囲：unit の cgroup と、その `cgroup.procs`、`cgroup.subtree_control`、`cgroup.threads` が DS の利用者のもので、親は違う | `test_a1_systemd_delegates_only_the_units_own_subtree` |
+| 2 | root でなく、能力（CAP_KILL を含む）がなく、NoNewPrivs | `test_a1_the_probe_runs_without_root_or_capabilities` |
+| 3 | DS の専用の部分木：自分を葉に移し、`sandboxes/r-<id>` を作り、制御器を有効にできる | `test_a1_the_supervisor_user_builds_its_own_subtree` |
+| 4 | Docker の cgroup の driver と `CgroupParent`：コンテナの cgroup が DS の親の下にできる（`/proc/<pid>/cgroup` で確かめる） | `test_a1_docker_places_the_container_under_the_supervisor_subtree`、`test_host_docker_uses_cgroup_v2_and_the_configured_driver` |
+| 5 | DS の利用者が、**自分が持つ親**の `cgroup.kill` でコンテナを止め、`populated 0` を確かめられる | `test_a1_the_supervisor_user_kills_the_container_through_its_parent` |
+| 6 | 範囲の外を操作できない：unit の親、根の `subtree_control`、root が持つ見張りの cgroup（中のプロセスが生き残る） | `test_a1_the_supervisor_user_cannot_write_outside_its_subtree` |
+| 7 | 他のプロセスを自分の部分木に移せない | `test_a1_the_supervisor_user_cannot_move_a_foreign_process_into_its_subtree` |
+| 8 | （判断の材料）コンテナ自身の cgroup は root のもので、DS はその `cgroup.kill` を直接は書けない | `test_a1_records_the_container_cgroup_owner_and_its_direct_kill` |
+
+確かめる手段：試験（root）は `systemd-run --uid=agentcore-ds -p Delegate=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet=` で一時の service を作り、その中で `tests/support/e5_probe.py a1-hold` を動かす（DS の unit と同じ仕組み）。**root での cgroup の操作は、A1 の根拠に数えない**（`test_root_cgroup_*` は、核の機能が動くことの確認だけ）。
+
+**仮説（E-5 で確かめる）：** Docker の driver を cgroupfs にし、`HostConfig.CgroupParent` で DS の部分木の下にコンテナを作らせ、DS は自分が作った親の `cgroup.kill` を書く。systemd の driver では `CgroupParent` は slice でなければならず、service の委任の部分木には置けない（Docker の仕様。**未検証**）。
+
+**A1 の判定の基準（`tools/e5/check_results.py`）：**
+- `FEASIBLE`：上の8つの試験がすべて成功。
+- `NOT_FEASIBLE`：どれか1つでも失敗。失敗した試験の名前を記録する。
+- `NOT_DETERMINED`：どれかが実行されなかった。
+- **FEASIBLE でも、本番の配置の変更は別の承認の後。** FEASIBLE は「この仮説の配置が、この runner で成り立った」ことだけを意味する（SG-1 ではない）。
+
+**Supervisor 付きの Docker の試験**（`test_supervised_docker_the_supervisor_stops_a_container_after_p2_is_gone`）は、**今の製品の配置**（DS はコンテナ自身の cgroup を止める。`--cgroup-layout cgroupfs`、根は `/sys/fs/cgroup/agentcore-sandboxes`）で、本物の DS と本物のコンテナを使う。DS-05 の見立てでは、DS はコンテナの cgroup（root のもの）に書けないので**失敗する見込み**。失敗なら「未達成」（`supervised_docker: NOT_ACHIEVED`）と報告する。開発のモード（Supervisor なし）の Docker の試験と混同しない。
+
+### 5.2 E-5 の試験（31 件。`tools/e5/expected_e5_tests.txt` に固定）
+
+| 種類 | 試験 | 件数 |
+|---|---|---|
+| ホストの事実 | `test_host_*`（cgroup v2 と systemd、MAC の強制、Docker の cgroup v2 と driver） | 3 |
+| 本物のコンテナ（Supervisor なし） | `test_container_*`（実際のプロセスの MAC のプロファイル、自己診断の9項目、ネットワークなし） | 3 |
+| OS の分離 | `test_os_*`（3つの利用者、DS の service に root・能力・Docker がない、P1 は Docker にも DS にも届かない） | 3 |
+| root の cgroup の操作（A1 の根拠にしない） | `test_root_cgroup_kill_and_populated_work_on_this_kernel_not_a1_evidence` | 1 |
+| DS の専用の利用者の操作（A1） | `test_e5_a1_feasibility.py` | 8 |
+| DS の service の再起動（4つに分けた） | `test_ds_service_abnormal_exit_is_observed`（NRestarts と MainPID）、`..._refuses_new_work_while_down`、`..._starts_a_new_instance`（instance_id が変わる）、`..._restores_the_existing_deadlines`（同じ登録が DUPLICATE で拒否される） | 4 |
+| 本物の Docker と DS の接続 | `test_supervised_docker_*` | 1 |
+| 既存の試験の再実行（開発のモード、Supervisor なし） | `test_existing_dev_mode_and_contract_suites_pass_on_this_host`（8つの file） | 8 |
+
+D21 の 16 件との対応：名前を確認内容に合わせて変え、分けた。D21 の `test_a_real_cgroup_kill_is_confirmed_by_populated_zero`（root で動いていた）は `test_root_cgroup_..._not_a1_evidence` になった。`test_a1_the_supervisor_writes_only_inside_its_delegated_subtree`（`setpriv` で、systemd の委任なし）は `test_e5_a1_feasibility.py` の8件に置き換えた。`test_the_supervisor_service_restarts_...`（active の表示だけ）は4件に分けた。D21 の e5 の試験は、試験の中のネットワークの遮断のために Docker のソケットに届かなかった（`conftest.py` を直した）。
+
+### 5.3 runner の中で行う操作（`tools/e5/setup_host.sh`）
+
+| 操作 | 内容 |
+|---|---|
+| 拒否の条件 | `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted`、root、checkout が承認の SHA と同じ、のどれかが違えば何もせず終了 |
+| 事実の記録 | カーネル、cgroup の種類、PID 1、AppArmor、SELinux、systemd、Docker |
+| OS の利用者 | `agentcore-p1`、`agentcore-p2`、`agentcore-ds`（system の利用者、login なし、home なし）。`agentcore-p2` だけ `docker` の群。`agentcore-p2` は DS のソケットのために `agentcore-ds` の群にも入る（DS-05 の5の決定。E-5 の選択） |
+| コード | checkout と固定の `.venv` を `/opt/agent-core` に写し、root の所有、他の利用者は読みだけ。`.pth` で `src` を読む |
+| Docker | `/etc/docker/daemon.json`：承認済みの E-1 の設定に、cgroupfs の driver と `cgroup-parent: /agentcore-sandboxes` を加える。再起動。固定のイメージをダイジェストで取得し、イメージの ID を確かめる |
+| DS | 鍵を runner の中で作る（表示しない、記録に残さない。DS と P2 の写しは各利用者の 0600）。`deploy/deadline-supervisor` のテンプレートから unit を作る（P2 の uid、cgroup の根、`--cgroup-layout cgroupfs`、`RestartSec=3`）。記録を `init`。起動 |
+| 試験 | root で `pytest -m e5`。DS と P2 の操作は `setpriv` で各利用者として行う |
+| 結果 | JUnit、pytest の出力、`verdict.json`、ホストの事実、unit を、成果物（14日）に残す |
+
+**要る OS の権限（runner の中だけ）：** root（sudo）。利用者と群の作成、`/etc/docker/daemon.json` の書き換えと Docker の再起動、`/etc/systemd/system` への unit の設置と起動、`systemd-run` による一時の service、`/sys/fs/cgroup` の下の cgroup の作成。**開発の環境では、どれも行わない。**
+
+### 5.4 未検証の項目（実行の前に、または結果で確かめる）
+
+1. GitHub の標準の runner（ubuntu-24.04）が cgroup v2、systemd、AppArmor の強制であること（最初の手順で記録する。満たさなければ全体が失敗）。
+2. 分岐の ref への `workflow_dispatch` で、その ref の `ci.yml` の `inputs` が使えること。
+3. `github.workflow_sha` が、分岐の先頭のコミットを指すこと。
+4. Docker の cgroupfs の driver で、`CgroupParent` が service の委任の部分木の中に作られること。systemd が、委任の部分木の中の root の cgroup に手を出さないこと。
+5. `cgroup.kill` が、DS が持つ親から、root が持つ子の cgroup のプロセスまで止めること。
+6. setup-python の Python（hosted toolcache）を、他の利用者が実行できること。
+7. 標準の runner の利用が、公開のリポジトリで無料であること（実行の直前に確かめる）。
+
+### 5.5 失敗の時の停止の条件
+
+- どの手順でも失敗すれば、その時点でジョブは止まる（`set -e`、手順ごとの検査）。成果物は残す。
+- 承認の SHA、workflow の SHA、checkout のどれかが違えば、何もせずに止まる。
+- `check_results.py` が成功と判定しなければ、ジョブは失敗で終わる。E5_NOT_RUN、skip、失敗、未実行は、どれも成功にしない。
+- 失敗しても、承認なしに再実行しない。結果を報告して止まる。
