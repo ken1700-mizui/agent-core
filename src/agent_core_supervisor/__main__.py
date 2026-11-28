@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import socket
 import stat
 import sys
@@ -19,7 +20,14 @@ import threading
 import time
 from pathlib import Path
 
-from agent_core_supervisor.cgroups import CgroupV2
+from agent_core.types.supervisor import LAYOUTS
+from agent_core_supervisor.cgroups import (
+    CgroupV2,
+    cgroup2_location,
+    cgroup_of_pid,
+    parse_mountinfo,
+    prepare_a1_subtree,
+)
 from agent_core_supervisor.server import SupervisorServer
 from agent_core_supervisor.supervisor import Supervisor
 
@@ -30,6 +38,31 @@ def systemd_unavailable() -> str | None:
     if not Path("/run/systemd/system").is_dir():
         return "systemd is not the init system"
     return None
+
+
+def a1_root(unit: Path) -> Path | str:
+    """The ``sandboxes`` root inside this process's own delegated cgroup, or
+    why not (the given directory is not where the kernel says we are, or it
+    is not ours)."""
+    if systemd_unavailable() is not None:
+        return "not started by systemd"
+    try:
+        mounts = parse_mountinfo(Path("/proc/self/mountinfo").read_text())
+    except (OSError, ValueError) as exc:
+        return f"no mountinfo: {exc}"
+    own = cgroup_of_pid(os.getpid())
+    where = cgroup2_location(Path(os.path.realpath(unit)), mounts)
+    if own is None or where is None:
+        return "the unit's cgroup cannot be located"
+    leaf = posixpath.normpath(own)
+    if leaf not in (where, posixpath.join(where, "supervisor")):
+        return f"--cgroup-root is not this unit's cgroup ({where} vs {leaf})"
+    if os.lstat(unit).st_uid != os.geteuid():
+        return "the unit's cgroup is not delegated to this user"
+    try:
+        return prepare_a1_subtree(unit, pid=os.getpid())
+    except OSError as exc:
+        return f"cannot prepare the delegated subtree: {exc}"
 
 
 def _notify(message: str) -> None:
@@ -60,13 +93,22 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--cgroup-root", type=Path, required=True)
     serve.add_argument("--p2-uid", type=int, required=True)
     serve.add_argument("--tick-s", type=float, default=1.0)
-    serve.add_argument("--cgroup-layout", choices=("systemd", "cgroupfs"), default="systemd")
+    serve.add_argument("--cgroup-layout", choices=LAYOUTS, default="systemd")
     args = parser.parse_args(argv)
     if args.command == "init":
         Supervisor.initialize(args.record, _key(args.key_file))
         print("record created", flush=True)
         return 0
-    cgroups = CgroupV2(args.cgroup_root)
+    root = args.cgroup_root
+    if args.cgroup_layout == "a1-parent":
+        # A1 (E5-R03): --cgroup-root is this unit's own delegated cgroup. Refuse
+        # anything else, then move into a leaf and use <unit>/sandboxes.
+        found = a1_root(args.cgroup_root)
+        if isinstance(found, str):
+            print(f"refused: {found}", file=sys.stderr, flush=True)
+            return 2
+        root = found
+    cgroups = CgroupV2(root)
     for reason in (systemd_unavailable(), cgroups.unavailable()):
         if reason is not None:
             print(f"refused: {reason}", file=sys.stderr, flush=True)

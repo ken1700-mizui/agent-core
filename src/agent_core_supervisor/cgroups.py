@@ -38,7 +38,7 @@ class CgroupPort(Protocol):
 
     def targets(self) -> tuple[str, ...]: ...
 
-    def contains(self, target: str, pid: int) -> bool | None:
+    def contains(self, target: str, pid: int, child: str | None = None) -> bool | None:
         """True: a member; False: alive in another cgroup; None: the process is gone."""
         ...
 
@@ -127,6 +127,41 @@ def read_pinned(pid: int, read: Callable[[], str]) -> str | None:
         os.close(fd)
 
 
+CONTROLLERS = ("cpu", "memory", "pids")
+
+
+def _plain_mkdir(path: Path) -> Path:
+    path.mkdir(mode=0o755)
+    return path
+
+
+def enable_controllers(cgroup: Path) -> None:
+    """Enable the wanted controllers that the cgroup offers, for its children."""
+    offered = (cgroup / "cgroup.controllers").read_text().split()
+    wanted = " ".join(f"+{c}" for c in CONTROLLERS if c in offered)
+    if wanted:
+        (cgroup / "cgroup.subtree_control").write_text(wanted)
+
+
+def prepare_a1_subtree(
+    unit: Path, *, pid: int, make_cgroup: Callable[[Path], Path] = _plain_mkdir
+) -> Path:
+    """A1 (E5-R03): inside the unit's delegated cgroup, move the supervisor into
+    a leaf (cgroup v2 allows no processes next to enabled controllers), enable
+    the controllers, and make ``sandboxes`` for the registrations' parents.
+    Returns the ``sandboxes`` directory (the supervisor's root)."""
+    leaf = unit / "supervisor"
+    if not leaf.exists():
+        make_cgroup(leaf)
+    (leaf / "cgroup.procs").write_text(str(pid))
+    enable_controllers(unit)
+    sandboxes = unit / "sandboxes"
+    if not sandboxes.exists():
+        make_cgroup(sandboxes)
+    enable_controllers(sandboxes)
+    return sandboxes
+
+
 def cgroup_of_pid(pid: int, proc: Path = Path("/proc")) -> str | None:
     """The process's cgroup v2 path (the "0::" line), or None (gone)."""
     text = read_pinned(pid, lambda: (proc / str(pid) / "cgroup").read_text())
@@ -149,11 +184,13 @@ class CgroupV2:
         is_cgroup2: Callable[[Path], bool] = mounted_cgroup2,
         cgroup_of: Callable[[int], str | None] = cgroup_of_pid,
         mountinfo: Callable[[], str] = _read_mountinfo,
+        make_cgroup: Callable[[Path], Path] = _plain_mkdir,
     ) -> None:
         self._root = root
         self._is_cgroup2 = is_cgroup2
         self._cgroup_of = cgroup_of
         self._mountinfo = mountinfo
+        self._make_cgroup = make_cgroup
 
     def unavailable(self) -> str | None:
         try:
@@ -227,12 +264,59 @@ class CgroupV2:
             return None
         return cgroup2_location(Path(os.path.realpath(self._root)), mounts)
 
-    def contains(self, target: str, pid: int) -> bool | None:
-        """True: the kernel's cgroup of ``pid`` is ``<root>/<target>`` or below
-        it (A1: Docker's container cgroup under the registration's parent).
-        None: the process is gone. False: anything else, including when the
-        location cannot be established (E5-R02: never a wrong "yes")."""
+    # ------------------------------------------------------------ A1 parents (E5-R03)
+
+    def create(self, target: str) -> None:
+        """Make a registration's parent (owned by this user) and enable the
+        controllers for Docker's child cgroup."""
+        path = self._dir(target)
+        if os.path.lexists(path):
+            raise CgroupError(f"{target} exists already")
+        try:
+            self._make_cgroup(path)
+            enable_controllers(path)
+        except OSError as exc:
+            raise CgroupError(f"cannot prepare {target}: {exc}") from exc
+
+    def owned(self, target: str) -> bool:
+        try:
+            return os.lstat(self._dir(target)).st_uid == os.geteuid()
+        except FileNotFoundError:
+            return True  # nothing there to distrust
+
+    def children(self, target: str) -> tuple[str, ...]:
+        import stat
+
+        found = []
+        path = self._dir(target)
+        for name in sorted(os.listdir(path)):
+            st = os.lstat(path / name)
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                found.append(name)
+        return tuple(found)
+
+    def remove(self, target: str, *, rmdir: Callable[[Path], None] = os.rmdir) -> None:
+        """Remove an empty parent and its empty (Docker's) children; the
+        kernel refuses a cgroup that still has processes (CgroupError)."""
+        path = self._dir(target)
+        if not os.path.lexists(path):
+            return
+        try:
+            for name in self.children(target):
+                rmdir(path / name)
+            rmdir(path)
+        except OSError as exc:
+            raise CgroupError(f"cannot remove {target}: {exc}") from exc
+
+    def contains(self, target: str, pid: int, child: str | None = None) -> bool | None:
+        """True: the kernel's cgroup of ``pid`` is ``<root>/<target>`` (or
+        ``<root>/<target>/<child>``) or below it (A1: Docker's container cgroup
+        under the registration's parent). None: the process is gone. False:
+        anything else, including when the location cannot be established
+        (E5-R02: never a wrong "yes")."""
         self._dir(target)  # a valid target name only
+        if child is not None and not re.fullmatch(r"[0-9a-f]{64}", child):
+            return False
         location = self.location()
         if location is None:
             return False
@@ -241,6 +325,6 @@ class CgroupV2:
             return None
         if not found.startswith("/") or "/.." in found or "//" in found:
             return False  # outside the reader's cgroup namespace or malformed
-        expected = posixpath.join(location, target)
+        expected = posixpath.join(location, target, *(() if child is None else (child,)))
         normal = posixpath.normpath(found)
         return normal == expected or normal.startswith(expected + "/")

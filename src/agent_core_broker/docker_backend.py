@@ -79,9 +79,15 @@ class DockerProfile:
         # The container's own /tmp (a tmpfs inside it), not a host path.
         return {CONTAINER_TMP: f"rw,noexec,nosuid,nodev,size={self.tmpfs_bytes}"}
 
-    def host_config(self, input_dir: Path | None) -> dict[str, Any]:
+    def host_config(
+        self, input_dir: Path | None, cgroup_parent: str | None = None
+    ) -> dict[str, Any]:
         binds = [] if input_dir is None else [f"{input_dir}:/in:ro"]
+        # A1 (E5-R03): the Deadline Supervisor's parent for this Receipt; read back
+        # and compared like every other setting before the start.
+        parent = {} if cgroup_parent is None else {"CgroupParent": cgroup_parent}
         return {
+            **parent,
             "NetworkMode": "none",
             "Privileged": False,
             "ReadonlyRootfs": True,
@@ -322,10 +328,14 @@ class DockerSandbox:
 
     # ------------------------------------------------------------ lifecycle
 
-    def _verify(self, inspected: dict[str, Any], input_dir: Path | None) -> list[str]:
+    def _verify(
+        self, inspected: dict[str, Any], input_dir: Path | None, cgroup_parent: str | None = None
+    ) -> list[str]:
         host = inspected.get("HostConfig") or {}
         config = inspected.get("Config") or {}
-        expected = self.profile.host_config(input_dir)
+        expected = self.profile.host_config(input_dir, cgroup_parent)
+        if cgroup_parent is None and host.get("CgroupParent") not in ("", None):
+            return ["CgroupParent"]  # a parent nobody asked for
         problems = [
             k
             for k, v in expected.items()
@@ -359,15 +369,17 @@ class DockerSandbox:
         *,
         input_dir: Path | None = None,
         overrides: dict[str, Any] | None = None,
+        cgroup_parent: str | None = None,
     ) -> str:
         """DS-04: create the container (not started), verified against the
-        profile; returns its ID (64 hex digits) for the Deadline Supervisor."""
+        profile; returns its ID (64 hex digits) for the Deadline Supervisor.
+        ``cgroup_parent`` (A1): the supervisor's reserved parent."""
         if not self.knows_program(ref):
             raise DockerError("not an allowed program")
         script = DIAGNOSTIC_PROGRAMS[_BY_REF[ref]]
         # The supervisor is a backstop after P2's own deadline (P2 stops first).
         seconds = max(1, -(-(deadline_ms + SUPERVISOR_MARGIN_MS) // 1000))
-        host = self.profile.host_config(input_dir)
+        host = self.profile.host_config(input_dir, cgroup_parent)
         if input_dir is not None and input_dir.parent != self.staging:
             raise DockerError("the input is not a staged input of this area")
         if overrides:  # tests only: a container that differs from the profile
@@ -391,7 +403,10 @@ class DockerSandbox:
         created = self.api.call("POST", f"/containers/create?name={name}", body)
         cid = str(created["Id"])
         inspected = self.api.call("GET", f"/containers/{cid}/json")
-        problems = self._verify(inspected, input_dir)
+        expected_parent = cgroup_parent
+        if overrides and "CgroupParent" in overrides and cgroup_parent is None:
+            expected_parent = overrides["CgroupParent"]  # tests only (E-5 A1 probe)
+        problems = self._verify(inspected, input_dir, expected_parent)
         labels = (inspected.get("Config") or {}).get("Labels") or {}
         if labels.get("agent_core.receipt_id") != str(receipt_id):
             problems.append("Labels")  # the container is bound to this Receipt

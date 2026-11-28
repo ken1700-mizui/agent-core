@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from agent_core.types.ids import ReceiptId
-from agent_core.types.supervisor import DsRefusal, DsStatus, Registration, TargetView
+from agent_core.types.supervisor import DsRefusal, DsStatus, Registration, Reservation, TargetView
 from agent_core_supervisor.ipc import (
     REQUEST,
     RESPONSE,
@@ -25,6 +25,8 @@ from agent_core_supervisor.supervisor import DsRefusedError
 
 class SupervisorPort(Protocol):
     def status(self) -> DsStatus: ...
+
+    def reserve(self, receipt: ReceiptId) -> Reservation: ...
 
     def register(self, reg: Registration) -> TargetView: ...
 
@@ -86,6 +88,11 @@ class SupervisorClient:
 
     def status(self) -> DsStatus:
         return DsStatus.model_validate_json(_json(self._call("status")))
+
+    def reserve(self, receipt: ReceiptId) -> Reservation:
+        return Reservation.model_validate_json(
+            _json(self._call("reserve", receipt_id=str(receipt)))
+        )
 
     def register(self, reg: Registration) -> TargetView:
         return TargetView.model_validate_json(

@@ -1,8 +1,9 @@
 {
   "userns-remap": "default",
-  "exec-opts": ["native.cgroupdriver=systemd"],
-  "cgroup-parent": "agentcore-sandbox.slice",
   "no-new-privileges": true,
   "icc": false,
-  "live-restore": false
+  "live-restore": false,
+  "log-driver": "json-file",
+  "log-opts": {"max-size": "1m", "max-file": "1"},
+  "exec-opts": ["native.cgroupdriver=cgroupfs"]
 }

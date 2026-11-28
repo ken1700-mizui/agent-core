@@ -186,3 +186,47 @@ DS の利用者だけが読み書きできるディレクトリ（0700）に置�
 4. **Watchdog と再起動。** `Type=notify`、`WatchdogSec=5`、`Restart=always`。DS は 1 秒ごとに `WATCHDOG=1` を送る。止まれば systemd が再起動し、再起動の後は記録から期限を戻す。**この環境では動かせない**（E-5）。
 5. **IPC の権限。** ソケットの置き場所は `RuntimeDirectory`（0750）。ソケットは 0660。P2 の利用者が届くには、群（`agentcore-ipc`）に入れるか、ソケットの群を設定する必要がある。テンプレートはまだ群を決めていない（E-5 の前に決める）。SO_PEERCRED で P2 の uid を確かめる。
 6. **systemd がない環境。** サービスは動かない（終了の状態 2）。P2 は DS なしでは開始しない。
+
+## 13. D24：A1 の正式な製品の実装（E5-R02、E5-R03）
+
+> 状態：**実装と、この環境での契約の試験**（Fake の cgroup、一時の directory の cgroup の file、この host の Docker）。cgroup v2 と systemd の委任の下での動作は、次の E-5 で確かめる（未実行）。
+
+### 13.1 構成
+
+| 部品 | 内容 |
+|---|---|
+| DS | root でない `agentcore-ds`。能力なし、`NoNewPrivileges`。Docker のソケット、Journal、台帳、承認、Permit、再実行の経路を持たない（import の試験と OS の利用者の試験） |
+| 委任 | systemd の `Delegate=yes` で、DS の unit 自身の cgroup。DS は起動の時に `supervisor/` の葉に移り、制御器（cpu、memory、pids）を有効にし、`sandboxes/` を根にする（`prepare_a1_subtree`）。`--cgroup-root` が自分の cgroup でなければ起動しない |
+| 登録ごとの親 | `reserve(receipt)`：`r-<Receipt の hash の 32 桁>` を作り（DS が所有）、記録に durable に書き、`HostConfig.CgroupParent` のための path を返す。1つの Receipt に1つの親（`DUPLICATE`） |
+| Docker | cgroupfs の driver。P2 は返された path で `CgroupParent` を指定してコンテナを作る。作成の後に読み返して比べ、違えば消して開始しない |
+| 登録 | 予約があり、親が空（子なし、プロセスなし、DS の所有）でなければ拒否 |
+| 開始の確認 | 同上（開始の前に監督の責任が成立している） |
+| 所属 | `started(pid)`：プロセスが `<親>/<container id>`（またはその下）にあること。mountinfo の root の欄から求める（E5-R02）。求められなければ所属しない（False）。pidfd で pid を固定し、読む間の再利用を見つける |
+| 期限 | 親の `cgroup.kill`（停止の要求、KILL_REQUESTED、`kill_at_ms`）と、親の `populated 0`（停止の確認、KILLED、`closed_at_ms`）を分ける。確かめられなければ KILL_UNCONFIRMED、新しい作業は拒否 |
+| 範囲 | 予約と登録の親だけを触る。FAIL_SAFE の時は根の直下の `r-*` などの対象の名前だけ |
+| 回収 | release の後と、使われなかった予約（開始の窓の後）の親を消す。中の Docker の空の子も消す。失敗は `cleanup_pending` に数え、毎 tick やり直す。予約の中にプロセスが現れれば殺す |
+| 費用の保留 | 変えていない。開始の後の不明は P1 で OUTCOME_UNKNOWN と保留（既存） |
+
+### 13.2 DS の異常終了と再起動の保証の範囲
+
+| 事象 | 扱い | 確かめたところ |
+|---|---|---|
+| DS の SIGKILL | `KillMode=control-group` により、systemd が unit の cgroup の中の残りのプロセスを止める。委任の親の下のコンテナも含む（**見込み**）。委任の部分木が消されるかは未確認 | **E-5 で確かめる**（未実行） |
+| 停止の間の新しい作業 | P2 から DS に届かないので、予約も登録もできず、開始しない（DS なしでは開始しない：D20） | E-5（run 46166454491）で成功 |
+| 再起動の後の記録 | 記録から予約と登録を戻す。**記録が戻ることは、対象と期限が戻ることを意味しない**：毎 tick、実際の cgroup（存在、所有者、プロセス）を見て判断する | 契約の試験（`test_a_restart_restores_the_record_but_trusts_only_what_the_cgroups_show`） |
+| 親が消えていた | プロセスがないものとして扱う。期限の前の ATTACHED はそのまま、期限の後は EXPIRED_UNSEEN（監視を続ける） | 同上 |
+| 遅れて完了した Docker の開始（DS-03） | 親が root に作り直されていれば、DS は止められないので KILL_UNCONFIRMED とし、新しい作業を拒否する。親が DS のものなら、許されない所のプロセスとして止める（DS-03 のまま） | 同上（Fake）。実環境は E-5 |
+| 別の boot | 直ちに止める（既存） | 既存の試験 |
+
+**保証しないこと：** DS の停止の間（`RestartSec`）のコンテナの実行（systemd が止める見込みだが、E-5 で確かめるまで主張しない）。記録と head の一貫した巻き戻し、root による変更。
+
+### 13.3 P-5 の残りの項目と DS の受入の条件の対応
+
+| P-5 の項目 | 内容 | 対応する DS の受入の条件（8章） | 確かめる試験 |
+|---|---|---|---|
+| 3 | 上限を過ぎた処理が、猶予の後に必ず止まる（SIGTERM の無視を含む） | 1（P1・P2 の停止の後の停止）、6（停止を確かめられない場合） | e5：`test_supervised_docker_the_supervisor_stops_a_container_after_p2_is_gone`（SIGTERM を無視するプログラム）。契約：`test_with_p1_and_p2_gone_...`（stubborn） |
+| 8 | P1 を SIGKILL しても、コンテナの側で止まる | 1 | e5：同上（P1 も P2 も動いていない状態） |
+| H | P1 を SIGKILL した後も期限で止まる | 1、3（時計） | e5：同上 |
+| A | P2 の外からの期限の停止が P1 の監視なしで働く | 1、2（DS の SIGKILL と再起動） | e5：同上と `test_ds_service_*` |
+
+独立の停止の判定（e5）は、4つを区別する：自然な終了（DS の記録に KILL_REQUESTED がなく、終了の code 0）、コンテナの中の時間切れ（DS の記録に KILL_REQUESTED がない、`timeout` の後の時刻）、P2 の停止（P2 はいない：probe は開始の後に終わる）、**DS の独立の停止**（DS の記録に、その Receipt の KILL_REQUESTED（`kill_at_ms`）と KILLED（`closed_at_ms`）があり、コンテナの実行の時間がコンテナの中の時間切れより短い）。最後にコンテナが止まっていることだけでは合格にしない。

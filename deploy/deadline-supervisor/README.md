@@ -1,33 +1,29 @@
-# Deadline Supervisor の設定のテンプレート（A1。適用していない）
+# Deadline Supervisor の設定のテンプレート（A1。この環境では適用していない）
 
-> 状態：**テンプレートだけ**（D20）。この環境では適用していない。
-> OS の利用者の追加、cgroup の委任、systemd の設定の適用、Docker の設定の変更は、適合する環境（E-5・E-6）での**別の承認**とする。
+> 状態：**テンプレート**（D20、D24 で A1 の正式な配置に更新）。この開発の環境では適用していない（OS の利用者、systemd、cgroup、Docker の設定は変えない）。適合する環境（E-5 の runner、E-6）でだけ使う。
 > A2（root の方式）は承認されていないので、テンプレートもない。
 
 | ファイル | 内容 |
 |---|---|
-| `agentcore-sandbox.slice` | Sandbox だけを置く親の cgroup。中身は Agent Core の Sandbox だけにする |
-| `agentcore-deadline-supervisor.service` | DS の service。利用者は `agentcore-ds`（root でない）。能力は持たせない。`Delegate=yes` で、自分の cgroup の部分木だけを書ける。`Restart=always`、`WatchdogSec=` |
-| `daemon.json.example` | dockerd の例。`cgroup-parent` で、コンテナを委任の部分木の下に置く。userns-remap は WP2-03 のまま |
+| `agentcore-deadline-supervisor.service` | DS の service。利用者は `agentcore-ds`（root でない）。能力なし、`NoNewPrivileges`、`Delegate=yes`、`KillMode=control-group`、`Restart=always`、`WatchdogSec=`。`--cgroup-root` は**この unit 自身の cgroup**、`--cgroup-layout a1-parent` |
+| `daemon.json.example` | dockerd の例。**cgroupfs の driver**（systemd の driver では `CgroupParent` は slice でなければならず、service の委任の部分木に置けない）。userns-remap、no-new-privileges、ログの上限。`cgroup-parent` の既定は使わない（コンテナごとに `HostConfig.CgroupParent`） |
 
-## 確かめていないこと（E-5・E-6 で確かめる）
+**A1 の配置（E5-R03、D24。E-5 の run 46166454491 で実現の可否を確かめた方式）：**
 
-1. systemd の版での `Delegate=` の挙動。
-   - Docker が作るコンテナの cgroup が、DS の service の委任の部分木の下に入るか。
-   - 入らない場合の方式：DS の service が自分の部分木の下に `sandboxes/` を作り、dockerd の `cgroup-parent` にそこを指す。この方式の可否も確かめる。
-2. `cgroup.kill` の動作（カーネル 5.14 以上）と、`cgroup.events` の `populated 0` での確認。
-3. userns-remap のコンテナの cgroup の所有者と、`agentcore-ds` が `cgroup.kill` を書けるか。
-4. DS が委任の部分木の外に書けないこと（`ProtectSystem=strict`、`ReadWritePaths=`）。
+```
+/sys/fs/cgroup/system.slice/agentcore-deadline-supervisor.service   (agentcore-ds が所有。systemd が委任)
+├── supervisor/            DS 自身（起動の時に移る。cgroup v2 の「中のプロセスと制御器は同居しない」の決まり）
+└── sandboxes/             DS の根（CgroupV2 の root）
+    └── r-<32桁>/          登録ごとの親（reserve で DS が作る。DS が所有）
+        └── <container id>/   Docker が作るコンテナの cgroup（root が所有）
+```
 
-## D21（DS-05）の確認の結果
+- 期限：DS は親の `cgroup.kill` を書く（子も止まる）。親の `cgroup.events` の `populated 0` で停止を確かめる。
+- 親が DS のものでない（例：再起動の後に root が作り直した）なら、強制できないので KILL_UNCONFIRMED とし、新しい作業を拒否する。
+- 以前のテンプレートの `agentcore-sandbox.slice` は廃止した（D21 の DS-05 で、別の slice は委任されないことを確かめた）。
 
-`Delegate=yes` は、DS の service 自身の cgroup の部分木を渡すだけである。別の slice（`agentcore-sandbox.slice`）の所有権は得られない。また、Docker が作るコンテナの cgroup は root が所有する。
+## 確かめていないこと（E-5 で確かめる）
 
-そのため、このテンプレートの組み合わせ（独立の slice と、委任の根の直下のコンテナの cgroup）は **A1 を満たさない見込みが高い**。
-
-案：
-- DS の service の委任の部分木の中に、DS が登録ごとの親の cgroup を作る。
-- コンテナは `HostConfig.CgroupParent` でその下に作らせる。
-- DS は親の `cgroup.kill` を書く。
-
-詳細は `docs/design/phase-2/DEADLINE_SUPERVISOR_DESIGN.md` の 12.1。**E-5 で確かめるまで、テンプレートは確定しない。**
+1. DS の SIGKILL と再起動の時の systemd の扱い：`KillMode=control-group` で、委任の親の下のコンテナも止められるか。委任の部分木（`sandboxes/`、`r-*`）が消されるか残るか。
+2. 再起動の後に、遅れて完了した Docker の開始が、root の所有の親を作り直した場合に、DS が KILL_UNCONFIRMED にすること（契約の試験は Fake で確かめた）。
+3. `ProtectSystem=strict` の下で、`/sys/fs/cgroup` の委任の部分木に書けること（`ReadWritePaths=` を使わない）。

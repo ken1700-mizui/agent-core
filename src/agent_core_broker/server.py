@@ -515,14 +515,18 @@ class Broker:
                 raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
         except (DsRefusedError, DsUnavailableError) as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
-        staged = self._inputs.get(str(body.attempt_id))
         try:
-            container_id = create(
-                body.receipt_id,
-                body.program_ref,
-                body.deadline_ms,
-                **({} if staged is None else {"input_dir": staged}),
-            )
+            # A1 (E5-R03): the supervisor's parent for this Receipt, before the
+            # container exists (None in the layouts without a parent).
+            reservation = ds.reserve(body.receipt_id)
+        except (DsRefusedError, DsUnavailableError, ValueError) as exc:
+            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
+        staged = self._inputs.get(str(body.attempt_id))
+        extra: dict[str, Any] = {} if staged is None else {"input_dir": staged}
+        if reservation.cgroup_parent is not None:
+            extra["cgroup_parent"] = reservation.cgroup_parent
+        try:
+            container_id = create(body.receipt_id, body.program_ref, body.deadline_ms, **extra)
         except Exception as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
         try:

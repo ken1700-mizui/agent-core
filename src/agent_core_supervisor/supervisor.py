@@ -28,6 +28,18 @@ every sandbox cgroup under the delegated root is killed and everything refused.
 A record that BREAKS while running (a failed write or fsync) refuses new work but
 keeps enforcing every deadline it already holds in memory.
 
+A1 in the product (layout ``a1-parent``; E5-R03, D24): step 0 is ``reserve``:
+the supervisor creates the Receipt's parent ``r-<hash>`` (its own, under its
+delegated root), records it durably and returns its path for P2's
+``HostConfig.CgroupParent``. ``register`` then needs that reservation and an
+empty parent; ``started`` needs the process in ``<parent>/<container id>``;
+the deadline is enforced on the parent. A parent that is not the supervisor's
+own (e.g. recreated by root after a restart) cannot be enforced: it is
+KILL_UNCONFIRMED and new work is refused. A reservation never registered is
+removed after the start window (any process in it is killed first). Parents
+are removed after release; a failed removal is counted (``cleanup_pending``)
+and retried every tick.
+
 Scope: normally only registered targets are touched. In FAIL_SAFE, every
 sandbox-named cgroup directly under the delegated root (which holds Agent Core
 sandboxes only). Nothing outside the delegated root, ever.
@@ -47,8 +59,10 @@ from agent_core.types.supervisor import (
     DsRefusal,
     DsStatus,
     Registration,
+    Reservation,
     TargetState,
     TargetView,
+    parent_name,
     target_name,
 )
 from agent_core_supervisor.cgroups import CgroupError, CgroupPort
@@ -85,7 +99,8 @@ class Supervisor:
         margin_ms: int = 1_000,
         confirm_ms: int = 2_000,
     ) -> None:
-        target_name("0" * 64, layout)  # an unknown layout is refused at once
+        if layout != "a1-parent":
+            target_name("0" * 64, layout)  # an unknown layout is refused at once
         self._record = record
         self.record_error = record_error  # set: untrusted (FAIL_SAFE)
         self.broken: str | None = None  # set: a write failed (no new work)
@@ -98,6 +113,8 @@ class Supervisor:
         self._confirm = confirm_ms
         self._lock = threading.Lock()
         self._targets: dict[str, dict[str, Any]] = {}
+        self._reserved: dict[str, dict[str, Any]] = {}  # A1: reserved, not yet registered
+        self._cleanup: dict[str, str] = {}  # A1: parent -> why its removal failed
         if record is not None:
             for event in record.entries:
                 self._apply(event)
@@ -144,8 +161,21 @@ class Supervisor:
 
     # ------------------------------------------------------------ state
 
+    @property
+    def _a1(self) -> bool:
+        return self._layout == "a1-parent"
+
+    def record_entries(self) -> list[dict[str, Any]]:
+        """The record's events (tests and E-5 evidence; no secrets in them)."""
+        return [] if self._record is None else list(self._record.entries)
+
     def _apply(self, event: dict[str, Any]) -> None:
-        if event["kind"] == "register":
+        if event["kind"] == "reserve":
+            self._reserved[event["receipt_id"]] = dict(event)
+        elif event["kind"] == "unreserve":
+            self._reserved.pop(event["receipt_id"], None)
+        elif event["kind"] == "register":
+            self._reserved.pop(event["receipt_id"], None)
             self._targets[event["receipt_id"]] = dict(event, state=S.REGISTERED.value)
         else:
             self._targets[event["receipt_id"]].update(
@@ -227,19 +257,76 @@ class Supervisor:
                 reason=reason,
                 active=len(active),
                 unconfirmed=sum(t["state"] == S.KILL_UNCONFIRMED.value for t in active),
+                cleanup_pending=len(self._cleanup),
             )
+
+    def reserve(self, receipt_id: ReceiptId) -> Reservation:
+        """A1 step 0: the Receipt's own parent cgroup, before its container exists."""
+        receipt = str(receipt_id)
+        if not self._a1:
+            return Reservation(receipt_id=receipt_id, target=None, cgroup_parent=None)
+        with self._lock:
+            boot_id, now = self._require_ok()
+            if receipt in self._targets or receipt in self._reserved:
+                raise DsRefusedError(DsRefusal.DUPLICATE, "receipt already reserved")
+            target = parent_name(receipt)
+            location = self._cgroups.location()  # type: ignore[attr-defined]
+            if location is None:
+                raise DsRefusedError(DsRefusal.UNAVAILABLE, "the delegated root is not located")
+            try:
+                if self._cgroups.exists(target):
+                    raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the parent exists already")
+                self._cgroups.create(target)  # type: ignore[attr-defined]
+            except (CgroupError, OSError) as exc:
+                raise DsRefusedError(DsRefusal.UNAVAILABLE, f"cannot reserve: {exc}") from exc
+            self._write(
+                {
+                    "kind": "reserve",
+                    "receipt_id": receipt,
+                    "target": target,
+                    "boot_id": boot_id,
+                    "at_boot_ms": now,
+                    "start_by_boot_ms": now + self._start_window,
+                },
+                durable=True,
+            )
+            return Reservation(
+                receipt_id=receipt_id, target=target, cgroup_parent=f"{location}/{target}"
+            )
+
+    def _parent_empty(self, target: str) -> bool:
+        return (
+            self._cgroups.exists(target)
+            and self._cgroups.owned(target)  # type: ignore[attr-defined]
+            and not self._cgroups.children(target)  # type: ignore[attr-defined]
+            and not self._cgroups.populated(target)
+        )
 
     def register(self, reg: Registration) -> TargetView:
         with self._lock:
             boot_id, now = self._require_ok()
             receipt = str(reg.receipt_id)
-            target = target_name(reg.container_id, self._layout)
             if receipt in self._targets:
                 raise DsRefusedError(DsRefusal.DUPLICATE, "receipt already registered")
             if any(t["container_id"] == reg.container_id for t in self._targets.values()):
                 raise DsRefusedError(DsRefusal.DUPLICATE, "container already registered")
-            if self._cgroups.exists(target):
-                raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the target exists before its start")
+            if self._a1:
+                reserved = self._reserved.get(receipt)
+                if reserved is None or reserved["boot_id"] != boot_id:
+                    raise DsRefusedError(DsRefusal.STATE_MISMATCH, "no reservation for it")
+                target = reserved["target"]
+                try:
+                    empty = self._parent_empty(target)
+                except (CgroupError, OSError):
+                    empty = False
+                if not empty:
+                    raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the parent is not empty")
+            else:
+                target = target_name(reg.container_id, self._layout)
+                if self._cgroups.exists(target):
+                    raise DsRefusedError(
+                        DsRefusal.STATE_MISMATCH, "the target exists before its start"
+                    )
             self._write(
                 {
                     "kind": "register",
@@ -272,7 +359,14 @@ class Supervisor:
             if now > t["start_by_boot_ms"] or now >= t["deadline_boot_ms"]:
                 self._set(str(receipt), S.EXPIRED_UNSEEN, closed_at_ms=now)  # still watched
                 raise DsRefusedError(DsRefusal.EXPIRED_BEFORE_START)
-            if self._cgroups.exists(t["target"]):
+            if self._a1:
+                try:
+                    ready = self._parent_empty(t["target"])
+                except (CgroupError, OSError):
+                    ready = False
+                if not ready:
+                    raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the parent is not empty")
+            elif self._cgroups.exists(t["target"]):
                 raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the target exists before its start")
             self._set(str(receipt), S.CONFIRMED, durable=True, confirmed_at_ms=now)
             return self._view(str(receipt))
@@ -285,7 +379,10 @@ class Supervisor:
             if t["state"] not in (S.CONFIRMED.value, S.ATTACHED.value):
                 raise DsRefusedError(DsRefusal.STATE_MISMATCH, t["state"])
             try:
-                member = self._cgroups.contains(t["target"], pid)
+                if self._a1:
+                    member = self._cgroups.contains(t["target"], pid, t["container_id"])
+                else:
+                    member = self._cgroups.contains(t["target"], pid)
             except (CgroupError, OSError):
                 member = False
             if member is False:  # alive, in another cgroup: not supervised
@@ -303,7 +400,20 @@ class Supervisor:
                 if self._cgroups.exists(t["target"]) and self._cgroups.populated(t["target"]):
                     raise DsRefusedError(DsRefusal.STILL_RUNNING)
                 self._set(str(receipt), S.RELEASED)
+            if self._a1:
+                self._remove_parent(t["target"])
             return self._view(str(receipt))
+
+    def _remove_parent(self, target: str) -> None:
+        """A1: remove a parent with nothing in it; a failure is kept (counted
+        in the status) and retried by every tick, never dropped."""
+        try:
+            if self._cgroups.exists(target) and not self._cgroups.populated(target):
+                self._cgroups.remove(target)  # type: ignore[attr-defined]
+            if not self._cgroups.exists(target):
+                self._cleanup.pop(target, None)
+        except (CgroupError, OSError) as exc:
+            self._cleanup[target] = f"{type(exc).__name__}: {exc}"
 
     def view(self, receipt: ReceiptId) -> TargetView:
         with self._lock:
@@ -334,6 +444,34 @@ class Supervisor:
             boot = self._boot_now()
             for receipt, t in list(self._targets.items()):
                 self._enforce(receipt, t, S(t["state"]), boot)
+            if self._a1:
+                self._enforce_reservations(boot)
+                for target in list(self._cleanup):
+                    self._remove_parent(target)
+                for t in self._targets.values():
+                    if t["state"] in (S.RELEASED.value, S.KILLED.value):
+                        self._remove_parent(t["target"])
+
+    def _enforce_reservations(self, boot: tuple[str, int] | None) -> None:
+        """A reserved parent may hold nothing before its registration: any
+        process there is killed; after the start window it is removed."""
+        for receipt, r in list(self._reserved.items()):
+            target = r["target"]
+            try:
+                populated = self._cgroups.exists(target) and self._cgroups.populated(target)
+            except (CgroupError, OSError):
+                populated = True
+            if populated:
+                try:
+                    self._cgroups.kill(target)
+                except (CgroupError, OSError) as exc:
+                    self._cleanup[target] = f"kill failed: {exc}"
+                continue
+            same_boot = boot is not None and boot[0] == r["boot_id"]
+            if not same_boot or (boot is not None and boot[1] > r["start_by_boot_ms"]):
+                self._remove_parent(target)
+                if not self._cgroups.exists(target):
+                    self._write({"kind": "unreserve", "receipt_id": receipt}, durable=False)
 
     def _enforce(
         self, receipt: str, t: dict[str, Any], state: TargetState, boot: tuple[str, int] | None
@@ -341,6 +479,16 @@ class Supervisor:
         same_boot = boot is not None and boot[0] == t["boot_id"]
         now = boot[1] if boot is not None else 0
         expired = not same_boot or now >= t["deadline_boot_ms"]
+        if self._a1 and state is not S.KILL_UNCONFIRMED:
+            try:
+                foreign = self._cgroups.exists(t["target"]) and not self._cgroups.owned(  # type: ignore[attr-defined]
+                    t["target"]
+                )
+            except (CgroupError, OSError):
+                foreign = True
+            if foreign:  # not the supervisor's own: it cannot be enforced
+                self._set(receipt, S.KILL_UNCONFIRMED, foreign_at_ms=now)
+                return
         try:
             populated = self._cgroups.exists(t["target"]) and self._cgroups.populated(t["target"])
         except (CgroupError, OSError):

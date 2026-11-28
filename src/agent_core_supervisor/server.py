@@ -43,6 +43,9 @@ class SupervisorServer:
             kind = data.get("kind")
             if kind == "status":
                 return self._answer(rid, ok=True, body=self._ds.status().model_dump(mode="json"))
+            if kind == "reserve":  # A1 (E5-R03): the parent before the container
+                found = self._ds.reserve(ReceiptId(str(data.get("receipt_id"))))
+                return self._answer(rid, ok=True, body=found.model_dump(mode="json"))
             if kind == "register":
                 view = self._ds.register(
                     Registration.model_validate_json(json.dumps(data.get("body")))

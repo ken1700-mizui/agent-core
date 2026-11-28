@@ -95,19 +95,28 @@ class FakeSandbox:
     # DS-04: create, then start, so the container is registered in between.
     staged: dict[str, InputBundle] = field(default_factory=dict)
     inputs: dict[ReceiptId, str] = field(default_factory=dict)  # receipt -> staged input
+    cgroup_parents: dict[ReceiptId, str] = field(default_factory=dict)  # A1 (E5-R03)
 
     def stage_bundle(self, key: str, bundle: InputBundle) -> Path:
         self.staged[key] = bundle
         return Path(f"/fake-staging/in-{key}")
 
     def create(
-        self, receipt_id: ReceiptId, ref: str, deadline_ms: int, *, input_dir: Path | None = None
+        self,
+        receipt_id: ReceiptId,
+        ref: str,
+        deadline_ms: int,
+        *,
+        input_dir: Path | None = None,
+        cgroup_parent: str | None = None,
     ) -> str:
         del deadline_ms
         cid = container_id_of(receipt_id)
         self.created[receipt_id] = (cid, ref)
         if input_dir is not None:
             self.inputs[receipt_id] = str(input_dir)
+        if cgroup_parent is not None:
+            self.cgroup_parents[receipt_id] = cgroup_parent  # A1: where it will run
         return cid
 
     def start_created(self, receipt_id: ReceiptId) -> Containment:

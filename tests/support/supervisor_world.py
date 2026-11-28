@@ -13,6 +13,7 @@ from typing import Any
 
 from agent_core.types.sandbox import SandboxState
 from agent_core_broker.fake import FakeSandbox, container_id_of, fake_pid
+from agent_core_supervisor.cgroups import CgroupError
 from agent_core_supervisor.supervisor import Supervisor
 
 DS_KEY = b"synthetic deadline supervisor key, test only"
@@ -133,3 +134,85 @@ class DirCgroups:
 
     def killed(self, target: str) -> bool:
         return (self.root / target / "cgroup.kill").read_text() == "1"
+
+
+@dataclass
+class ParentCgroups:
+    """A1's product layout (E5-R03, D24) over FakeSandbox: the supervisor
+    reserves a parent per registration under its delegated root
+    (``LOCATION``); a container created with that ``cgroup_parent`` runs in
+    ``<parent>/<container id>``. ``foreign`` parents are not the supervisor's
+    own (e.g. recreated by root after a restart); ``resist`` ignores a kill;
+    ``fail_remove`` makes removals fail (clean-up errors are counted)."""
+
+    sandbox: FakeSandbox
+    parents: dict[str, set[str]] = field(default_factory=dict)  # target -> children
+    foreign: set[str] = field(default_factory=set)
+    resist: set[str] = field(default_factory=set)
+    fail_remove: int = 0
+    kills: list[str] = field(default_factory=list)
+    reason: str | None = None
+
+    LOCATION = "/system.slice/agentcore-deadline-supervisor.service/sandboxes"
+
+    def _in(self, target: str) -> list[Any]:
+        found = []
+        for receipt, container in self.sandbox.containers.items():
+            if self.sandbox.cgroup_parents.get(receipt) == f"{self.LOCATION}/{target}":
+                found.append((receipt, container))
+        return found
+
+    def unavailable(self) -> str | None:
+        return self.reason
+
+    def location(self) -> str | None:
+        return self.LOCATION
+
+    def exists(self, target: str) -> bool:
+        return target in self.parents
+
+    def create(self, target: str) -> None:
+        if target in self.parents:
+            raise CgroupError("exists")
+        self.parents[target] = set()
+
+    def owned(self, target: str) -> bool:
+        return target not in self.foreign
+
+    def children(self, target: str) -> tuple[str, ...]:
+        for receipt, container in self._in(target):
+            if container.state is SandboxState.RUNNING:
+                self.parents.setdefault(target, set()).add(container_id_of(receipt))
+        return tuple(sorted(self.parents.get(target, set())))
+
+    def populated(self, target: str) -> bool:
+        return any(c.state is SandboxState.RUNNING for _, c in self._in(target))
+
+    def kill(self, target: str) -> None:
+        self.kills.append(target)
+        if target in self.resist:
+            return
+        for _, container in self._in(target):
+            if container.state is SandboxState.RUNNING:
+                container.state = SandboxState.STOPPED
+
+    def remove(self, target: str) -> None:
+        if self.fail_remove:
+            self.fail_remove -= 1
+            raise CgroupError("busy")
+        self.parents.pop(target, None)
+
+    def targets(self) -> tuple[str, ...]:
+        return tuple(sorted(self.parents))
+
+    def contains(self, target: str, pid: int, child: str | None = None) -> bool | None:
+        for receipt, container in self.sandbox.containers.items():
+            if pid != fake_pid(receipt):
+                continue
+            if container.state is not SandboxState.RUNNING:
+                return None
+            parent = self.sandbox.cgroup_parents.get(receipt, "/elsewhere")
+            actual = f"{parent}/{container_id_of(receipt)}"
+            expected = f"{self.LOCATION}/{target}" + ("" if child is None else f"/{child}")
+            return actual == expected or actual.startswith(expected + "/")
+        return False
