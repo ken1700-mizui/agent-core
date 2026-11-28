@@ -58,34 +58,63 @@ def read_bundle(
 
 
 OUTPUT_PREFIX = b"AGENTCORE-OUT "
+OUTPUT_END = b"AGENTCORE-OUT-END"
 
 
-def outputs_from_log(data: bytes, *, limits: IoLimits = DEFAULT_LIMITS) -> tuple[OutputFile, ...]:
-    """The declared output files, or ValueError for any malformed or
-    over-limit declaration (nothing is taken from a log that fails)."""
+def outputs_from_log(
+    data: bytes, *, truncated: bool = False, limits: IoLimits = DEFAULT_LIMITS
+) -> tuple[OutputFile, ...]:
+    """The declared output files, or ValueError (nothing is taken) when:
+    the log was truncated (``OUTPUT_TRUNCATED``), a declaration is malformed or
+    follows the closing line, the closing count is missing or differs from the
+    declarations (``OUTPUT_INCOMPLETE``: cut off or lost), a file's content does
+    not match its declared digest (``OUTPUT_CORRUPT``), a path repeats or a
+    limit is exceeded. Format (D22): ``AGENTCORE-OUT <path> <sha256 hex>
+    <base64>`` per file, then ``AGENTCORE-OUT-END <count>`` as the last line."""
     import base64
     import binascii
     import hashlib
 
+    if truncated:
+        raise ValueError("OUTPUT_TRUNCATED")
     files = []
-    for line in data.splitlines():
+    closed: int | None = None
+    lines = data.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    for n, line in enumerate(lines):
+        if line.startswith(OUTPUT_END):
+            parts = line.split(b" ")
+            if closed is not None or len(parts) != 2 or not parts[1].isdigit():
+                raise ValueError("MALFORMED_OUTPUT_LINE")
+            if n != len(lines) - 1:
+                raise ValueError("MALFORMED_OUTPUT_LINE")  # the closing line is the last
+            closed = int(parts[1])
+            continue
         if not line.startswith(OUTPUT_PREFIX):
             continue
         parts = line[len(OUTPUT_PREFIX) :].split(b" ")
-        if len(parts) != 2:
+        if len(parts) != 3:
             raise ValueError("MALFORMED_OUTPUT_LINE")
         try:
             path = parts[0].decode("utf-8")
-            content = base64.b64decode(parts[1], validate=True)
+            declared = parts[1].decode("ascii")
+            content = base64.b64decode(parts[2], validate=True)
         except (UnicodeDecodeError, binascii.Error) as exc:
             raise ValueError("MALFORMED_OUTPUT_LINE") from exc
+        if len(declared) != 64 or hashlib.sha256(content).hexdigest() != declared:
+            raise ValueError("OUTPUT_CORRUPT")
         files.append(
             OutputFile(
                 path=path,
                 content_b64=base64.b64encode(content).decode(),
-                digest="sha256:" + hashlib.sha256(content).hexdigest(),
+                digest="sha256:" + declared,
             )
         )
+    if closed is None and not files:
+        return ()
     found = tuple(sorted(files, key=lambda f: f.path))
     check_limits(found, limits)
+    if closed is None or closed != len(files):
+        raise ValueError("OUTPUT_INCOMPLETE")
     return found

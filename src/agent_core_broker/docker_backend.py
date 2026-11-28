@@ -45,11 +45,13 @@ from agent_core.types.ids import ReceiptId
 from agent_core.types.sandbox import Containment, SandboxState
 from agent_core.types.sandbox_io import InputBundle, OutputFile
 from agent_core.types.values import sha256_digest
+from agent_core_broker import staging as staging_area
 from agent_core_broker.backend import Observation
 from agent_core_broker.bundle import outputs_from_log
 from agent_core_broker.docker_api import DockerAPI, DockerError
 
 LABEL = "agent_core.managed"
+INPUT_LABEL = "agent_core.input"  # the staged input's directory name (D22)
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_INPUT_FILES = 64
 MAX_INPUT_BYTES = 1024 * 1024
@@ -113,7 +115,18 @@ DIAGNOSTIC_PROGRAMS: dict[str, str] = {
     "diag.identity": "echo uid=$(id -u) gid=$(id -g)",
     # S-R04 (D21): fixed programs for the input and output channels.
     "diag.read_input": "cat /in/a.txt",
-    "diag.write_output": 'printf "AGENTCORE-OUT out/hello.txt %s\\n" "$(printf hello | base64)"',
+    "diag.write_output": (
+        'printf "AGENTCORE-OUT out/hello.txt %s %s\\n"'
+        ' "$(printf hello | sha256sum | cut -d" " -f1)" "$(printf hello | base64)";'
+        " echo AGENTCORE-OUT-END 1"
+    ),
+    # D22: more than the copy-out limit, then a valid declaration (must be refused).
+    "diag.flood_output": (
+        "head -c 70000 /dev/zero | tr '\\0' x; echo;"
+        ' printf "AGENTCORE-OUT a %s %s\\n"'
+        ' "$(printf 1 | sha256sum | cut -d" " -f1)" "$(printf 1 | base64)";'
+        " echo AGENTCORE-OUT-END 1"
+    ),
     "diag.network": (
         "if wget -q -T 2 -O /dev/null http://1.1.1.1/ 2>/dev/null"
         " || nslookup example.com >/dev/null 2>&1; then echo NETWORK_REACHABLE; exit 3;"
@@ -205,6 +218,7 @@ class DockerSandbox:
     _ids: dict[ReceiptId, str] = field(default_factory=dict)
     _stopped: set[ReceiptId] = field(default_factory=set)
     outputs: dict[ReceiptId, bytes] = field(default_factory=dict)
+    _inputs: dict[ReceiptId, str] = field(default_factory=dict)  # receipt -> staged dir name
 
     # ------------------------------------------------------------ diagnosis
 
@@ -284,7 +298,7 @@ class DockerSandbox:
     def stage_bundle(self, key: str, bundle: InputBundle) -> Path:
         """S-R04: write a checked input bundle into P2's staging area as the
         read-only input of one container (nested paths, regular files only)."""
-        target = self.staging / f"in-{key}"
+        target = self.staging / f"{staging_area.PREFIX}{key}"
         target.mkdir(mode=0o755)
         for f in bundle.files:
             path = target / f.path
@@ -303,7 +317,8 @@ class DockerSandbox:
         cid = self._container(receipt_id)
         if cid is None:
             return ()
-        return outputs_from_log(self._output(cid))
+        data, truncated = self._read_log(cid)
+        return outputs_from_log(data, truncated=truncated)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -353,6 +368,8 @@ class DockerSandbox:
         # The supervisor is a backstop after P2's own deadline (P2 stops first).
         seconds = max(1, -(-(deadline_ms + SUPERVISOR_MARGIN_MS) // 1000))
         host = self.profile.host_config(input_dir)
+        if input_dir is not None and input_dir.parent != self.staging:
+            raise DockerError("the input is not a staged input of this area")
         if overrides:  # tests only: a container that differs from the profile
             host.update(overrides)
         body = {
@@ -366,6 +383,7 @@ class DockerSandbox:
                 LABEL: "true",
                 "agent_core.receipt_id": str(receipt_id),
                 "agent_core.deadline_unix_ms": str(int(time.time() * 1000) + deadline_ms),
+                **({} if input_dir is None else {INPUT_LABEL: input_dir.name}),
             },
             "HostConfig": host,
         }
@@ -381,6 +399,8 @@ class DockerSandbox:
             self.api.call("DELETE", f"/containers/{cid}?force=true&v=true", ok=(204, 404))
             raise DockerError("the container differs from the profile: " + ",".join(problems))
         self._ids[receipt_id] = cid
+        if input_dir is not None:
+            self._inputs[receipt_id] = input_dir.name
         return cid
 
     def start_created(self, receipt_id: ReceiptId) -> Containment:
@@ -390,9 +410,20 @@ class DockerSandbox:
 
     def discard(self, receipt_id: ReceiptId) -> None:
         """A created container that was never started (its registration failed)."""
-        cid = self._ids.pop(receipt_id, None)
-        if cid is not None:
-            self.api.call("DELETE", f"/containers/{cid}?force=true&v=true", ok=(204, 404))
+        self.reap(receipt_id)
+
+    def never_started(self, receipt_id: ReceiptId) -> bool:
+        """True only when Docker shows the container created and never started
+        (D22: P2 died between the acceptance and the start)."""
+        cid = self._container(receipt_id)
+        if cid is None:
+            return False
+        state = (self.api.call("GET", f"/containers/{cid}/json").get("State")) or {}
+        return (
+            state.get("Status") == "created"
+            and not state.get("Running")
+            and _parse_time(str(state.get("StartedAt", ""))) is None
+        )
 
     def pid_of(self, receipt_id: ReceiptId) -> int | None:
         """The container's init process as the kernel numbers it (for the
@@ -459,11 +490,17 @@ class DockerSandbox:
             max(0, int((finished - started) * 1000)),
         )
 
-    def _output(self, cid: str) -> bytes:
+    def _read_log(self, cid: str) -> tuple[bytes, bool]:
+        """The standard output up to the limit, and whether it was cut (D22: a
+        cut log is never taken as a complete result)."""
         status, data = self.api.raw("GET", f"/containers/{cid}/logs?stdout=1&stderr=0")
         if status != 200:
             raise DockerError(f"logs answered {status}", status)
-        return _demux(data)[:MAX_OUTPUT_BYTES]
+        whole = _demux(data)
+        return whole[:MAX_OUTPUT_BYTES], len(whole) > MAX_OUTPUT_BYTES
+
+    def _output(self, cid: str) -> bytes:
+        return self._read_log(cid)[0]
 
     def stop(self, receipt_id: ReceiptId, grace_ms: int) -> bool:
         cid = self._container(receipt_id)
@@ -480,15 +517,31 @@ class DockerSandbox:
         return stopped
 
     def reap(self, receipt_id: ReceiptId) -> None:
+        """Remove the container, then its staged input (P-5 item 9: temporary
+        data goes with the container; nested directories included). A failed
+        removal raises ``StagingCleanupError`` (the caller does not report it reaped)."""
         cid = self._container(receipt_id)
+        names = {f"{staging_area.PREFIX}{_hex(receipt_id)}"}  # stage_input's copy
+        if receipt_id in self._inputs:
+            names.add(self._inputs[receipt_id])
         if cid is not None:
+            inspected = self.api.call("GET", f"/containers/{cid}/json", ok=(200, 404)) or {}
+            label = ((inspected.get("Config") or {}).get("Labels") or {}).get(INPUT_LABEL)
+            if label:
+                names.add(str(label))
             self.api.call("DELETE", f"/containers/{cid}?force=true&v=true", ok=(204, 404))
         self._ids.pop(receipt_id, None)
-        staged = self.staging / f"in-{_hex(receipt_id)}"
-        if staged.is_dir():  # P-5 item 9: temporary data goes with the container
-            for item in staged.iterdir():
-                item.unlink()
-            staged.rmdir()
+        for name in sorted(names):
+            staging_area.remove(self.staging, self.staging / name)
+        self._inputs.pop(receipt_id, None)
+
+    def sweep_staging(self) -> list[str]:
+        """After P2's restart (``adopt`` first): remove staged inputs whose
+        container no longer exists (left by a crash)."""
+        keep = set(self._inputs.values()) | {
+            f"{staging_area.PREFIX}{_hex(receipt)}" for receipt in self._ids
+        }
+        return staging_area.sweep(self.staging, keep)
 
     def adopt(self) -> list[tuple[ReceiptId, str, bool, int]]:
         """Containers created by a broker (by label): receipt, id, running, deadline."""
@@ -499,6 +552,8 @@ class DockerSandbox:
             labels = item.get("Labels") or {}
             receipt = ReceiptId(labels["agent_core.receipt_id"])
             self._ids[receipt] = str(item["Id"])
+            if labels.get(INPUT_LABEL):
+                self._inputs[receipt] = str(labels[INPUT_LABEL])
             deadline = int(labels.get("agent_core.deadline_unix_ms", "0"))
             adopted.append((receipt, str(item["Id"]), item.get("State") == "running", deadline))
         return adopted

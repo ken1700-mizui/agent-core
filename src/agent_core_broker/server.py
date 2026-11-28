@@ -63,12 +63,16 @@ from agent_core.types.sandbox import (
     StopRequest,
     StopResult,
 )
-from agent_core.types.sandbox_io import DEFAULT_LIMITS, OutputFile, check_limits
+from agent_core.types.sandbox_io import DEFAULT_LIMITS, InputBundle, OutputFile, check_limits
 from agent_core.types.supervisor import DsHealth, DsRefusal, Registration
 from agent_core_broker.bundle import BundleRefusedError, read_bundle
+from agent_core_broker.docker_api import DockerError
 from agent_core_broker.record import ExecutionRecord, ExecutionRecordError
+from agent_core_broker.staging import StagingCleanupError
 from agent_core_supervisor.client import DsUnavailableError, SupervisorPort
 from agent_core_supervisor.supervisor import DsRefusedError
+
+EMPTY_INPUT_REF = InputBundle(files=()).bundle_ref()  # a program without input
 
 _PEERCRED = struct.Struct("3i")
 CONNECTION_TIMEOUT_S = 5.0
@@ -250,8 +254,20 @@ class Broker:
         done: list[str] = []
         with self._lock:
             record = self._usable_record()
+            never_started = getattr(self.sandbox, "never_started", None)
             for receipt, _cid, running, _deadline in adopt():
                 state = record.state(receipt)
+                if (
+                    state is SandboxState.ACCEPTED
+                    and not running
+                    and never_started is not None
+                    and never_started(receipt)
+                ):
+                    # Created and accepted, but P2 died before the start (D22): the
+                    # container is removed and must never start now. Nothing ran.
+                    record.stopped(receipt, reason="never-started-before-restart")
+                    done.append(self._reap_left(receipt, record, "never started"))
+                    continue
                 if state is SandboxState.ACCEPTED and running:
                     done.append(f"kept {receipt} (running; its deadline is enforced)")
                     continue
@@ -262,10 +278,32 @@ class Broker:
                         continue
                 if running:
                     self.sandbox.stop(receipt, 0)
-                self.sandbox.reap(receipt)
+                try:
+                    self.sandbox.reap(receipt)
+                except StagingCleanupError as exc:
+                    done.append(f"clean-up failed {receipt}: {exc}")  # retried by a reap
+                    continue
                 self._release(receipt)
                 done.append(f"reaped {receipt} ({state.value})")
+            sweep = getattr(self.sandbox, "sweep_staging", None)
+            if sweep is not None:
+                done.extend(f"swept {name}" for name in sweep())
         return done
+
+    def _reap_left(self, receipt: ReceiptId, record: ExecutionRecord, why: str) -> str:
+        try:
+            self.sandbox.reap(receipt)
+        except StagingCleanupError as exc:
+            record.update(receipt, cleanup_error=type(exc).__name__)
+            return f"clean-up failed {receipt} ({why}): {exc}"
+        record.reaped(receipt, reason="never-started-before-restart")
+        self._release(receipt)
+        return f"reaped {receipt} ({why})"
+
+    def record_latest(self, receipt_id: ReceiptId) -> dict[str, Any] | None:
+        with self._lock:
+            record = self._opened
+            return None if record is None else record.latest(receipt_id)
 
     # ------------------------------------------------------------ responses
 
@@ -379,9 +417,11 @@ class Broker:
         file, size, digests, reference) and staged read-only; False refuses."""
         if self._inbox is None:
             return True
+        if body.workspace_ref == EMPTY_INPUT_REF:
+            return True  # the approved program has no input
         path = self._inbox / (body.workspace_ref.split(":", 1)[1] + ".json")
         if not path.exists():
-            return True  # no input for this program
+            return False  # named by the approval but not delivered: never run without it
         stage = getattr(self.sandbox, "stage_bundle", None)
         if stage is None:
             return False
@@ -614,10 +654,11 @@ class Broker:
     def _outputs(self, receipt_id: ReceiptId) -> tuple[OutputFile, ...]:
         """S-R04: P2's own limits on what is copied out (P1 checks again)."""
         outputs_of = getattr(self.sandbox, "outputs_of", None)
-        found = () if outputs_of is None else tuple(outputs_of(receipt_id))
         try:
+            found = () if outputs_of is None else tuple(outputs_of(receipt_id))
             check_limits(found, DEFAULT_LIMITS)
-        except ValueError as exc:
+        except (ValueError, OSError, DockerError) as exc:
+            # truncated, incomplete, corrupt or over the limits: nothing is copied out
             raise _RefusedError(ipc.RefusalCode.SANDBOX_FAILURE) from exc
         return found
 
@@ -627,7 +668,12 @@ class Broker:
         if state not in NOTHING_RUNS:
             raise _RefusedError(ipc.RefusalCode.NOT_FINISHED)
         if state is not SandboxState.REAPED:
-            self.sandbox.reap(body.receipt_id)
+            try:
+                self.sandbox.reap(body.receipt_id)
+            except StagingCleanupError as exc:
+                # not reaped: recorded, refused, retried by the next reap (D22)
+                record.update(body.receipt_id, cleanup_error=type(exc).__name__)
+                raise _RefusedError(ipc.RefusalCode.SANDBOX_FAILURE) from exc
             record.reaped(body.receipt_id)
             self._release(body.receipt_id)
         return ReapResult(

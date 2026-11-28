@@ -92,23 +92,33 @@ def test_the_whole_path_with_input_goes_through_the_receipt(tmp_path: Path) -> N
 
 
 def _line(path: str, data: bytes) -> bytes:
-    return b"AGENTCORE-OUT " + path.encode() + b" " + base64.b64encode(data)
+    """D22 format: path, the content's sha256 and the content (base64)."""
+    import hashlib
+
+    digest = hashlib.sha256(data).hexdigest().encode()
+    return b"AGENTCORE-OUT " + path.encode() + b" " + digest + b" " + base64.b64encode(data)
+
+
+def _end(count: int) -> bytes:
+    return b"AGENTCORE-OUT-END " + str(count).encode()
 
 
 def test_the_output_channel_takes_only_declared_well_formed_files() -> None:
-    log = b"\n".join([b"ordinary output", _line("out/a.txt", b"x"), b"more"])
+    log = b"\n".join([b"ordinary output", _line("out/a.txt", b"x"), b"more", _end(1)])
     found = outputs_from_log(log)
     assert [(f.path, f.data) for f in found] == [("out/a.txt", b"x")]
     for bad in (
         b"AGENTCORE-OUT only-one-part",
-        b"AGENTCORE-OUT ../x " + base64.b64encode(b"x"),
-        b"AGENTCORE-OUT a.txt not-base64!",
-        b"\n".join([_line("a", b"1"), _line("a", b"2")]),
+        _line("../x", b"x") + b"\n" + _end(1),
+        b"AGENTCORE-OUT a.txt " + b"0" * 64 + b" not-base64!",
+        b"\n".join([_line("a", b"1"), _line("a", b"2"), _end(2)]),
     ):
         with pytest.raises(ValueError):  # noqa: PT011
             outputs_from_log(bad)
     with pytest.raises(ValueError, match="FILE_TOO_LARGE"):
-        outputs_from_log(_line("a", b"x" * 100), limits=IoLimits(max_file_bytes=10))
+        outputs_from_log(
+            _line("a", b"x" * 100) + b"\n" + _end(1), limits=IoLimits(max_file_bytes=10)
+        )
 
 
 # ---------------------------------------------------------------- with Docker

@@ -360,5 +360,7 @@ class ExecutionRecord:
     def stopped(self, receipt_id: ReceiptId, *, reason: str) -> None:
         self._state(receipt_id, SandboxState.STOPPED, stop_reason=reason)
 
-    def reaped(self, receipt_id: ReceiptId) -> None:
-        self._state(receipt_id, SandboxState.REAPED)
+    def reaped(self, receipt_id: ReceiptId, *, reason: str | None = None) -> None:
+        self._state(
+            receipt_id, SandboxState.REAPED, **({} if reason is None else {"reap_reason": reason})
+        )
