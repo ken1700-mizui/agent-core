@@ -12,6 +12,7 @@ existing ones (D25): nothing is relaxed. Anything that cannot be established
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -244,4 +245,142 @@ def judge_restart(facts: dict[str, Any]) -> dict[str, Any]:
         if main_killed
         else ("unit stopped" if stopped else "unconfirmed"),
     }
+    return verdict
+
+
+# ---------------------------------------------------------------- D30-05: the supervisor's crash
+
+_MONO = re.compile(r"^\[\s*(\d+\.\d+)\]\s")
+_CLIENT_SIGNAL = re.compile(r"Sending signal SIGKILL to process (\d+) \(.*\) on client request")
+_MAIN_SIGNAL = re.compile(r"Sent signal SIGKILL to main process (\d+) \(.*\) on client request")
+_CGROUP_KILL = re.compile(r"Killing process (\d+) \(.*\) with signal SIGKILL")
+_LEFT_OVER = re.compile(r"Found left-over process (\d+) \(")
+
+
+def journal_facts(lines: list[str]) -> dict[str, Any]:
+    """What systemd says about the unit (``journalctl -o short-monotonic``):
+    the PIDs signalled at a client's request, the main process signalled, the
+    PIDs systemd itself killed (control-group clean-up) and left-over PIDs at
+    the restart, with the monotonic second of each line."""
+    found: dict[str, Any] = {
+        "client_signalled": [],
+        "main_signalled": [],
+        "cgroup_killed": [],
+        "left_over": [],
+        "main_exited_s": None,
+        "restarted_s": None,
+    }
+    for line in lines:
+        m = _MONO.match(line)
+        at = float(m.group(1)) if m else None
+        for key, pattern in (
+            ("client_signalled", _CLIENT_SIGNAL),
+            ("main_signalled", _MAIN_SIGNAL),
+            ("cgroup_killed", _CGROUP_KILL),
+            ("left_over", _LEFT_OVER),
+        ):
+            hit = pattern.search(line)
+            if hit:
+                found[key].append({"pid": int(hit.group(1)), "at_s": at})
+        if MAIN_KILLED in line and found["main_exited_s"] is None:
+            found["main_exited_s"] = at
+        if "Scheduled restart job" in line and found["restarted_s"] is None:
+            found["restarted_s"] = at
+    return found
+
+
+def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
+    """D30-05: who stopped the container when the supervisor crashed, from the
+    evidence only (never from the closeness of times alone). ``facts``:
+
+    - ``mode``: ``main`` (the main process only) or ``unit`` (the whole unit);
+    - ``journal``: the unit's lines since the kill (short-monotonic);
+    - ``old_main_pid``, ``container_pid`` (Docker's ``State.Pid``);
+    - ``events``: the Receipt's record events (``receipt_events``) and
+      ``seq_before_kill``; ``deadline_boot_ms`` from its registration;
+    - ``new_instance_start_boot_ms``: the new main process's start on the
+      boot clock (systemd's monotonic start plus the measured offset);
+    - ``docker``: the container's final state, ``finished_boot_ms`` (Docker's
+      FinishedAt on the boot clock, by the measured offset);
+    - ``down_status``, ``down_new_work``, ``before``, ``after``,
+      ``shown_before``, ``shown_after`` as for ``judge_restart``.
+
+    The cause is one of: ``systemd control-group kill``, ``explicit unit-wide
+    kill request``, ``restarted supervisor``, or ``unknown`` (no signature, or
+    more than one)."""
+    j = journal_facts(facts["journal"])
+    old_main, cpid = facts["old_main_pid"], facts.get("container_pid")
+    others_signalled = [x for x in j["client_signalled"] if x["pid"] != old_main]
+    main_only = bool(j["main_signalled"]) and not others_signalled
+    container_signalled = cpid is not None and any(x["pid"] == cpid for x in j["client_signalled"])
+    container_cgroup_killed = cpid is not None and any(x["pid"] == cpid for x in j["cgroup_killed"])
+    later = [e for e in facts["events"] if e["_seq"] > facts["seq_before_kill"]]
+    requested = next((e for e in later if e.get("state") == "KILL_REQUESTED"), None)
+    killed = next(
+        (
+            e
+            for e in later
+            if e.get("state") == "KILLED" and requested and e["_seq"] > requested["_seq"]
+        ),
+        None,
+    )
+    new_start = facts.get("new_instance_start_boot_ms")
+    by_new_instance = (
+        requested is not None and new_start is not None and requested["kill_at_ms"] >= new_start
+    )
+    signatures = []
+    if container_cgroup_killed:
+        signatures.append("systemd control-group kill")
+    if container_signalled:
+        signatures.append("explicit unit-wide kill request")
+    if by_new_instance and killed is not None:
+        signatures.append("restarted supervisor")
+    cause = signatures[0] if len(signatures) == 1 else "unknown"
+    docker = facts["docker"]
+    deadline = facts["deadline_boot_ms"]
+    finished = facts.get("finished_boot_ms")
+    stopped = docker.get("Running") is False and finished is not None
+    within_deadline = stopped and finished <= deadline + 3 * DS_TICK_MS + DS_CONFIRM_MS
+    before, after = facts["shown_before"], facts["shown_after"]
+    verdict: dict[str, Any] = {
+        "cause": cause,
+        "signatures": signatures,
+        "kill_was_main_only": main_only,
+        "kill_was_unit_wide": bool(others_signalled),
+        "container_stopped": stopped,
+        "container_within_its_deadline": within_deadline,
+        "status_unavailable_while_down": "unavailable" in facts["down_status"],
+        "new_work_refused_while_down": "refused" in facts["down_new_work"]
+        and "reserved" not in facts["down_new_work"],
+        "new_instance": facts["after"].get("health") == "OK"
+        and facts["after"].get("instance_id") != facts["before"].get("instance_id")
+        and after.get("MainPID") != before.get("MainPID")
+        and after.get("InvocationID") != before.get("InvocationID")
+        and int(after.get("NRestarts", 0)) == int(before.get("NRestarts", 0)) + 1,
+        "deadline_kept": not any(
+            e.get("kind") == "register" and e["_seq"] > facts["seq_before_kill"]
+            for e in facts["events"]
+        ),
+        "left_over_at_restart": [x["pid"] for x in j["left_over"]],
+        "stop_request_after_crash": None if requested is None else requested["kill_at_ms"],
+        "stop_confirmed_after_crash": None if killed is None else killed["closed_at_ms"],
+    }
+    if facts["mode"] == "main":
+        verdict["passed"] = (
+            main_only
+            and cause != "unknown"
+            and within_deadline
+            and verdict["status_unavailable_while_down"]
+            and verdict["new_work_refused_while_down"]
+            and verdict["new_instance"]
+            and verdict["deadline_kept"]
+        )
+    else:
+        verdict["passed"] = (
+            bool(others_signalled)
+            and cause == "explicit unit-wide kill request"
+            and within_deadline
+            and verdict["new_instance"]
+            and verdict["deadline_kept"]
+        )
     return verdict

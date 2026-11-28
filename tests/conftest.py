@@ -104,22 +104,25 @@ SANDBOX_USERS = ("agentcore-p1", "agentcore-p2")
 # Separate categories (deselected unless ``-m`` names them, so the existing CI
 # command is unchanged; never counted as passed when not run): ``sandbox``
 # (D17, needs E-1/E-2) and ``simulation`` (WP2-07, D 16.1: long).
-SEPARATE_CATEGORIES = ("sandbox", "simulation", "e5")
+# ``e5_candidate`` (D31): E-5 checks prepared for approval but not in the fixed
+# E-5 list; run only when named, on a conforming host, never by ``-m e5``.
+SEPARATE_CATEGORIES = ("sandbox", "simulation", "e5", "e5_candidate")
+_CONFORMING_HOST = ("e5", "e5_candidate")
 
 
 def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
     expression = config.getoption("-m") or ""
     for category in SEPARATE_CATEGORIES:
-        if category in expression and category != "e5":
+        if category in expression and category not in _CONFORMING_HOST:
             continue
-        if category == "e5" and category in expression:
+        if category in _CONFORMING_HOST and category in expression:
             # E-5 (D21): named, but run only on a conforming, opted-in host.
             from support import e5_env
 
             reasons = e5_env.problems()
             if not reasons:
                 continue
-            config._e5_reasons = reasons
+            setattr(config, f"_{category}_reasons", reasons)
         selected: list[Any] = []
         deselected: list[Any] = []
         for item in items:

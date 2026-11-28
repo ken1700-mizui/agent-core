@@ -1,0 +1,210 @@
+"""D30-05 (D31): the supervisor's crash with a running container, as two
+separate cases. CANDIDATES for the fixed E-5 list (``e5_candidate``): not run
+by ``-m e5`` and not in ``tools/e5/expected_e5_tests.txt`` until the owner
+approves the change of that list (proposal: ``docs/reviews/D31_D30_FIXES.md``).
+
+A. ``systemctl kill --kill-whom=main --signal=KILL``: the supervisor's MAIN
+   process alone exits abnormally; whatever then stops the container is
+   systemd's own reaction or the restarted supervisor -- found from evidence.
+B. ``systemctl kill --kill-whom=all --signal=KILL``: an explicit request to
+   the whole unit (what D29's crash test did); systemd signals every process
+   of the unit's cgroup, the container's included.
+
+Each records the container's state, the supervisor's main PID, its start time
+and InvocationID, the old and new instance, the parent cgroup (exists, owner,
+membership, populated) before and right after, the refusals while it is down,
+the record's stop request and confirmation, the journal, and the clocks (the
+record's CLOCK_BOOTTIME ms, systemd's and the journal's CLOCK_MONOTONIC,
+Docker's UTC times; their offsets measured at the kill). The cause is decided
+by ``e5_judge.judge_crash`` (never by the closeness of times alone; unknown
+when it cannot be told). The product's deadline conditions are unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_core.types.supervisor import parent_name
+from support import docker_world as dw
+from support import e5_host as h
+from support import e5_judge as j
+
+pytestmark = pytest.mark.e5_candidate
+DEADLINE_MS, GRACE_MS = 12_000, 1_000
+SHOWN = ("MainPID", "InvocationID", "NRestarts", "ExecMainStartTimestampMonotonic")
+
+
+def _p2(program: str) -> dict[str, Any]:
+    directory = h.workdir(f"p2-{time.time_ns()}")
+    p2 = pwd.getpwnam(h.P2)
+    os.chown(directory, p2.pw_uid, p2.pw_gid)
+    return h.probe_json(
+        h.P2, "p2-broker", str(directory), program, str(DEADLINE_MS), str(GRACE_MS), "exit"
+    )
+
+
+def _docker_state(cid: str) -> dict[str, Any]:
+    api = dw.sandbox(h.workdir("check"), diagnose=False).api
+    state: dict[str, Any] = api.call("GET", f"/containers/{cid}/json")["State"]
+    return state
+
+
+def _record_lines() -> list[str]:
+    return Path(h.env("DS_RECORD")).read_text().splitlines()
+
+
+def _parent(receipt: str) -> Path:
+    unit_cg = h.systemctl_show(h.env("DS_UNIT"), "ControlGroup")["ControlGroup"]
+    return Path(f"/sys/fs/cgroup{unit_cg}/sandboxes/{parent_name(receipt)}")
+
+
+def _cgroup(parent: Path, pid: int | None) -> dict[str, Any]:
+    exists = parent.is_dir()
+    events = (parent / "cgroup.events").read_text() if exists else ""
+    try:
+        member = None if pid is None else Path(f"/proc/{pid}/cgroup").read_text().strip()
+    except FileNotFoundError:
+        member = None
+    return {
+        "exists": exists,
+        "owner_uid": parent.stat().st_uid if exists else None,
+        "populated": "populated 1" in events if exists else None,
+        "container_process_cgroup": member,
+    }
+
+
+def _clocks() -> dict[str, int]:
+    return {
+        "monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC),
+        "boottime_ns": time.clock_gettime_ns(time.CLOCK_BOOTTIME),
+        "realtime_ns": time.time_ns(),
+    }
+
+
+def _utc_ms(text: str) -> float:
+    return datetime.fromisoformat(text[:26].rstrip("Z") + "+00:00").timestamp() * 1000
+
+
+def _crash(mode: str) -> dict[str, Any]:
+    dw.remove_managed_containers()
+    unit = h.env("DS_UNIT")
+    found = _p2("diag.ignore_term")  # runs until stopped; P2 is gone after the start
+    receipt, cid, pid = found["receipt"], found["container"], found["pid"]
+    parent = _parent(receipt)
+    before = h.probe_json(h.P2, "ds-status")
+    shown_before = h.systemctl_show(unit, *SHOWN)
+    seq_before = max(json.loads(line)["seq"] for line in _record_lines())
+    cgroup_before = _cgroup(parent, pid)
+    running_before = bool(_docker_state(cid).get("Running"))
+    clocks = _clocks()
+    whom = "--kill-whom=main" if mode == "main" else "--kill-whom=all"
+    subprocess.run(["systemctl", "kill", whom, "--signal=KILL", unit], check=True)
+    down_status = h.probe_json(h.P2, "ds-status")
+    down_new_work = h.probe_json(h.P2, "ds-reserve-new")
+    time.sleep(0.5)
+    right_after = {
+        "container_running": bool(_docker_state(cid).get("Running")),
+        "cgroup": _cgroup(parent, pid),
+    }
+    after: dict[str, Any] = {}
+    for _ in range(100):
+        after = h.probe_json(h.P2, "ds-status")
+        if "instance_id" in after:
+            break
+        time.sleep(0.2)
+    shown_after = h.systemctl_show(unit, *SHOWN)
+    limit = (DEADLINE_MS + GRACE_MS + j.DS_MARGIN_MS + 3 * j.DS_TICK_MS + j.DS_CONFIRM_MS) / 1000
+    end = time.monotonic() + limit + 5
+    state = _docker_state(cid)
+    while state.get("Running") and time.monotonic() < end:
+        time.sleep(0.2)
+        state = _docker_state(cid)
+    time.sleep(2 * j.DS_TICK_MS / 1000)  # the supervisor's confirmation, if it stopped it
+    events = j.receipt_events(_record_lines(), receipt)
+    register = next(e for e in events if e.get("kind") == "register")
+    journal = subprocess.run(
+        [
+            "journalctl",
+            "-u",
+            unit,
+            "--no-hostname",
+            "--no-pager",
+            "-o",
+            "short-monotonic",
+            f"--since=@{clocks['realtime_ns'] / 1e9 - 1:.0f}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout.splitlines()
+    boot_minus_mono_ms = (clocks["boottime_ns"] - clocks["monotonic_ns"]) / 1e6
+    boot_minus_real_ms = (clocks["boottime_ns"] - clocks["realtime_ns"]) / 1e6
+    start_us = int(shown_after.get("ExecMainStartTimestampMonotonic") or 0)
+    finished = state.get("FinishedAt") if not state.get("Running") else None
+    facts = {
+        "mode": mode,
+        "journal": journal,
+        "old_main_pid": int(shown_before["MainPID"]),
+        "container_pid": pid,
+        "events": events,
+        "seq_before_kill": seq_before,
+        "deadline_boot_ms": register["deadline_boot_ms"],
+        "new_instance_start_boot_ms": start_us / 1000 + boot_minus_mono_ms if start_us else None,
+        "docker": state,
+        "finished_boot_ms": None if not finished else _utc_ms(finished) + boot_minus_real_ms,
+        "down_status": down_status,
+        "down_new_work": down_new_work,
+        "before": before,
+        "after": after,
+        "shown_before": shown_before,
+        "shown_after": shown_after,
+    }
+    verdict = j.judge_crash(facts)
+    evidence = {
+        **{k: v for k, v in facts.items() if k != "journal"},
+        "probe": found,
+        "running_before": running_before,
+        "cgroup_before": cgroup_before,
+        "right_after": right_after,
+        "clocks_at_kill": clocks,
+        "clock_note": "record: CLOCK_BOOTTIME ms; systemd start and journal: CLOCK_MONOTONIC; "
+        "Docker: UTC; converted by the offsets measured at the kill",
+        "journal_unit_lines": [line for line in journal if unit.split(".")[0] in line],
+        "verdict": verdict,
+    }
+    name = "supervisor_crash_main" if mode == "main" else "supervisor_crash_unit"
+    (h.workdir("evidence") / f"{name}.json").write_text(json.dumps(evidence, indent=2, default=str))
+    dw.remove_managed_containers()
+    return verdict
+
+
+def test_e5_candidate_the_supervisors_main_process_alone_crashes_with_a_running_container() -> None:
+    verdict = _crash("main")
+    assert verdict["kill_was_main_only"], verdict
+    assert verdict["status_unavailable_while_down"], verdict
+    assert verdict["new_work_refused_while_down"], verdict
+    assert verdict["new_instance"], verdict
+    assert verdict["deadline_kept"], verdict
+    assert verdict["container_within_its_deadline"], verdict
+    assert verdict["cause"] != "unknown", verdict  # the cause is shown by evidence
+    assert verdict["passed"], verdict
+
+
+def test_e5_candidate_an_explicit_kill_of_the_whole_unit_with_a_running_container() -> None:
+    verdict = _crash("unit")
+    assert verdict["kill_was_unit_wide"], verdict
+    assert verdict["cause"] == "explicit unit-wide kill request", verdict
+    assert verdict["new_instance"], verdict
+    assert verdict["deadline_kept"], verdict
+    assert verdict["container_within_its_deadline"], verdict
+    assert verdict["passed"], verdict
