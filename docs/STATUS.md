@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-11-28（D21：Batch 2.6：DS-01〜05、Docker と DS の接続、S-R04 の Docker の入出力、E-5 の試験の区分と計画、資産・Template・Workflow の設計とロードマップ。以前：D20 の Batch 2.5）
+> 文書の状態：**DRAFT**　最終更新：2026-11-28（D22：Batch 2.7：E-5 の実環境の検証の準備。資産・Template・Workflow の基本設計の受入、DS-05 の A1 の実現の可否の試験、E-5 の試験の補強、Docker の入出力の残りの修正、`sandbox-e5` のジョブとセットアップ。以前：D21 の Batch 2.6）
 >
 > この文書は、**進捗の正本**である（CP-6）。次のセッションでは、まずこの文書を読む。
 > - 予定の正本は `docs/design/phase-0/ROADMAP.md`。
@@ -11,8 +11,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：Batch 2.6 の承認の範囲を完了（D21、審査待ち）。** Batch 2.5 は CONDITIONAL_PASS。<br>- DS-01〜04 を修正した（記録の欠損と明示の初期化、耐久性と排他、開始と期限の競合、Docker の作成と開始の分離とコンテナの ID の照合）。DS-05 は確認の結果を記録した（**A1 の今の配置は成立しない見込みが高い**。案は E-5 で確かめる）<br>- S-R04 の Docker の入出力（読みだけの `/in`、標準の出力からの限られた取り出し、WP-08 の経路だけで反映）<br>- E-5 の試験の区分 `e5`（この環境では E5_NOT_RUN）と、workflow の変更の案（文書だけ）<br>- 資産の管理・Template Engine・Workflow Engine の設計とロードマップ（製品のコードなし）<br>- dev タスク 0.2.0 の修正の案（固定していない）<br><br>**この環境には cgroup v2、systemd、MAC がないので、DS と P-5 の安全の条件は未達成。** SG-1 の合格ではない。信頼しないコードは実行していない。Phase 2 の正式な完了ではない |
-| 次の作業 | 審査（ChatGPT）とオーナーの判断を待つ。対象は次のとおり。<br>- E-5 の承認（`E5_E6_EXECUTION_PLAN.md` の4章：workflow の追加、`tools/e5/setup_host.sh`、upload-artifact、SHA、課金の確認）<br>- DS-05 の A1 の配置（`CgroupParent`）の実装の承認（E-5 の結果の後）<br>- dev タスク 0.2.0 の作成と固定（`WP2-11_GRADING_SPEC.md` の 3.1）<br>- 資産・Template・Workflow の設計の受け入れ（`docs/design/core-extensions/ASSET_TEMPLATE_WORKFLOW_DESIGN.md`）<br>- E-6（SG-1）の担当と環境<br><br>報告：`docs/reviews/PHASE_2_BATCH_2_6_REPORT.md` |
+| 今の段階 | **Phase 2：Batch 2.7 の承認の範囲を完了（D22、審査待ち）。E-5 の準備は完了。E-5 は未実行（別の承認）。** Batch 2.6 は CONDITIONAL_PASS。<br>- 資産・Template・Workflow の基本設計を受け入れた（PROVISIONAL、AW.N1〜N7、7A・7B）。追加の要求を記録した（製品の実装なし）<br>- DS-05：A1 の実現の可否の試験（DS の利用者で、systemd の委任の下で）を用意した。配置は E-5 の結果で判断する<br>- E-5 の試験を証拠の種類ごとに分けて名前を直した（31 件）。root の cgroup の操作は A1 の根拠にしない。DS の再起動は4つに分けた<br>- Docker の入出力の残りを直した（束の入力が消されていなかった、切り詰めたログ、取り出しの失敗、回収の失敗、未開始の孤立のコンテナ、届かない入力）<br>- `sandbox-e5` のジョブ（手動だけ）、`tools/e5/setup_host.sh`（runner の中だけ）、件数による判定<br><br>**この環境には cgroup v2、systemd、MAC がないので、DS と P-5 の安全の条件は未達成。** SG-1 の合格ではない。GitHub Actions は実行していない。Phase 2 の正式な完了ではない |
+| 次の作業 | オーナーの判断を待つ：E-5 の1回の実行の承認（文案は `docs/reviews/PHASE_2_BATCH_2_7_REPORT.md` の9章）。E-5 の結果の後：A1 の配置の判断と、本番の配置の変更の承認。そのほか：dev タスク 0.2.0、E-6（SG-1）の担当と環境 |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
@@ -106,6 +106,7 @@
 | **D21：S-R04 の Docker の入出力** | 実装と試験（`d592aec`、審査待ち）。記録は `SG1_AND_SR04_PLAN.md` の 1.6 | P1 の inbox への1回の書き込み、P2 の確かめ直し、読みだけの `/in`、標準の出力の `AGENTCORE-OUT` の行からの限られた取り出し（ログは 1 MiB）、反映は WP-08 の経路だけ | 別の OS 利用者（`agentcore-ipc`）での受け渡し、cgroup v2 と MAC の下での同じ経路（E-5） |
 | **D21：E-5 の準備** | 試験の区分と計画（`a001b26`）。記録は `E5_E6_EXECUTION_PLAN.md` の4章 | `e5` の 16 件。適合しない環境では選ばず E5_NOT_RUN と理由を表示（この環境では 16 件が未実行） | E-5 の実行（未承認）。CI は変えていない |
 | **D21：資産・Template・Workflow** | 設計とロードマップ（`4d08f0a`）。記録は `docs/design/core-extensions/ASSET_TEMPLATE_WORKFLOW_DESIGN.md`、`ROADMAP.md` の 0.3 | 5.1〜5.7 の設計、AW.N1〜N7（案）、Phase 4〜8 への位置付け、21 の WP の案 | 実装（Phase 4〜8、各 Phase の承認） |
+| **D22：E-5 の準備** | 実装と試験（`b79c6f2`、`865cd22`、`6fa914d`、`86a0a29`、審査待ち）。記録は `E5_E6_EXECUTION_PLAN.md` の5章、`SG1_AND_SR04_PLAN.md` の 1.7 | Docker の入出力の残り（回帰の試験 16 件）。E-5 の試験 31 件（A1 の8件を含む）。CI の定義の試験、判定の試験。setup は runner の外で拒否 | E-5 の実行（未承認）。A1 の配置（E-5 の結果で判断）。Supervisor 付きの Docker の試験（今の配置では失敗の見込み） |
 
 ## 3. オーナーの方針（2026-11-26）
 
