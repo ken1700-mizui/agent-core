@@ -164,7 +164,9 @@ def test_a_crashing_checker_exits_non_zero(tmp_path: Path) -> None:
         check=False,
     )
     assert done.returncode != 0
-    assert "Traceback" in done.stderr
+    # D26: a crash prints a fixed message with the exception's class only
+    assert '"checker": "failed"' in done.stdout
+    assert "Traceback" not in done.stderr
 
 
 def _decide_step() -> str:

@@ -214,7 +214,7 @@ jobs:
             --junitxml="$AGENTCORE_E5_OUT/e5.xml" > "$AGENTCORE_E5_OUT/pytest.log" 2>&1
           code=$?
           echo "$code" > "$AGENTCORE_E5_OUT/pytest-exit-code"
-          tail -n 80 "$AGENTCORE_E5_OUT/pytest.log"
+          # D26: the log is not printed (unchecked); only the exit code is.
           echo "pytest exit ${code} (recorded; the next steps decide)"
 
       - name: Collect the evidence (always; no keys, no secrets)
@@ -230,10 +230,13 @@ jobs:
             --junit "$AGENTCORE_E5_OUT/e5.xml" --log "$AGENTCORE_E5_OUT/pytest.log" \
             --pytest-exit "$AGENTCORE_E5_OUT/pytest-exit-code" \
             --expected tools/e5/expected_e5_tests.txt --out "$AGENTCORE_E5_OUT/verdict.json" \
-            > "$AGENTCORE_E5_OUT/verdict.txt" 2>&1 && rc=0 || rc=$?
+            > "$AGENTCORE_E5_OUT/verdict-public.txt" 2> "$AGENTCORE_E5_OUT/checker-errors.log" \
+            && rc=0 || rc=$?
           # E5-R01 (D24): the decision's exit code is kept (no pipe into tee).
-          cat "$AGENTCORE_E5_OUT/verdict.txt" >> "${GITHUB_STEP_SUMMARY}"
-          cat "$AGENTCORE_E5_OUT/verdict.txt"
+          # D26: only the checker's public summary (fixed keys, enums, counts and
+          # problem codes) is shown; its error output stays in the RAW directory.
+          cat "$AGENTCORE_E5_OUT/verdict-public.txt" >> "${GITHUB_STEP_SUMMARY}"
+          cat "$AGENTCORE_E5_OUT/verdict-public.txt"
           exit "$rc"
 
       - name: Stage the checked diagnostics (nothing unchecked is published)

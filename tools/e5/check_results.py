@@ -83,22 +83,30 @@ def decide(
     not_run_line = [line for line in log.splitlines() if "E5_NOT_RUN" in line]
     passed = [t for t in expected if results.get(t) == "passed"]
     problems = []
+    codes = []  # D26: fixed problem codes, the only problem output that is printed
     if not expected:
         problems.append("the expected list is empty")
+        codes.append("expected-list-empty")
     if missing:
         problems.append(f"{len(missing)} expected tests did not run")
+        codes.append("not-run")
     for status in ("failed", "error", "skipped"):
         if by_status.get(status):
             problems.append(f"{len(by_status[status])} {status}")
+            codes.append(status)
     if not_run_line:
-        problems.append("E5_NOT_RUN reported: " + not_run_line[0].strip())
+        problems.append("E5_NOT_RUN reported")  # D26: the log's line itself is not copied
+        codes.append("e5-not-run-reported")
     failed_any = bool(by_status.get("failed") or by_status.get("error"))
     if pytest_exit is None:
         problems.append("pytest's exit code is missing (abnormal end)")
+        codes.append("pytest-exit-missing")
     elif pytest_exit not in (0, 1):
         problems.append(f"pytest ended abnormally (exit code {pytest_exit})")
+        codes.append("pytest-exit-abnormal")
     elif (pytest_exit == 1) != failed_any:
         problems.append(f"pytest's exit code {pytest_exit} contradicts the JUnit results")
+        codes.append("pytest-exit-contradicts-junit")
     a1 = [t for t in expected if t.startswith(A1_FILE + "::")]
     if any(results.get(t) in ("failed", "error") for t in a1):
         a1_verdict = "NOT_FEASIBLE"
@@ -111,6 +119,7 @@ def decide(
     return {
         "success": not problems,
         "problems": problems,
+        "problem_codes": codes,
         "expected": len(expected),
         "ran": len([t for t in expected if t in results]),
         "passed": len(passed),
@@ -129,7 +138,41 @@ def decide(
     }
 
 
+PUBLIC_KEYS = (
+    "success",
+    "a1",
+    "supervised_docker",
+    "independent_stop",
+    "pytest_exit",
+    "expected",
+    "ran",
+    "passed",
+    "problem_codes",
+)
+
+
+def public_summary(verdict: dict[str, Any]) -> dict[str, Any]:
+    """D26: what may be printed (public log, Job Summary): fixed keys, fixed
+    values, counts. No test name, path, log line or exception text."""
+    summary = {k: verdict[k] for k in PUBLIC_KEYS}
+    summary["failed"] = len(verdict["failed"])
+    summary["skipped"] = len(verdict["skipped"])
+    summary["not_run"] = len(verdict["not_run"])
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Prints only ``public_summary``; the full verdict goes to ``--out`` (RAW,
+    scanned before it is published). A failure of this script prints only a
+    fixed message and the exception's class name."""
+    try:
+        return _main(argv)
+    except Exception as exc:  # noqa: BLE001 (fails closed, with a fixed message)
+        print(json.dumps({"checker": "failed", "error": type(exc).__name__}))
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(prog="check_results")
     parser.add_argument("--junit", type=Path, required=True)
     parser.add_argument("--log", type=Path, required=True)
@@ -139,16 +182,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         results = junit_results(args.junit)
-    except (OSError, ET.ParseError) as exc:
-        results = {}
-        print(f"no readable JUnit results: {exc}", file=sys.stderr)
+    except (OSError, ET.ParseError):
+        results = {}  # nothing ran, as far as can be told: every expected test is "not run"
     log = args.log.read_text(errors="replace") if args.log.exists() else ""
     verdict = decide(expected_ids(args.expected), results, log, pytest_exit_code(args.pytest_exit))
     args.out.write_text(json.dumps(verdict, indent=2, sort_keys=True))
-    keys = ("success", "a1", "supervised_docker", "independent_stop")
-    print(json.dumps({k: verdict[k] for k in keys}))
-    for problem in verdict["problems"]:
-        print(f"E-5 not successful: {problem}")
+    print(json.dumps(public_summary(verdict), sort_keys=True))
     return 0 if verdict["success"] else 1
 
 

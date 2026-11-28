@@ -29,10 +29,17 @@
 #      initialises its record and starts it.
 # It does not use any secret, does not reach any host other than the package
 # mirrors and Docker Hub (the image by digest), and does not run untrusted code.
-set -euo pipefail
+#
+# D26: after the first checks, everything this script and its commands print
+# goes to OUT/setup.log (RAW: scanned before anything is published, never
+# printed). The public log gets only fixed step names, and on a failure the
+# fixed step name and the exit code. Fixed messages never embed command output.
+set -Eeuo pipefail
 
-log() { printf '[setup_host] %s\n' "$*"; }
-fail() { printf '[setup_host] REFUSED: %s\n' "$*" >&2; exit 1; }
+STEP="checks"
+log() { printf '[setup_host] %s\n' "$1" >&3; }
+fail() { printf '[setup_host] REFUSED: %s\n' "$1" >&3; exit 1; }
+exec 3>&2
 
 # ---------------------------------------------------------------- 1. where we are
 [[ "${GITHUB_ACTIONS:-}" == "true" ]] || fail "not inside GitHub Actions"
@@ -41,10 +48,13 @@ fail() { printf '[setup_host] REFUSED: %s\n' "$*" >&2; exit 1; }
 SRC="${AGENTCORE_E5_SRC:?the checkout directory}"
 WANT="${AGENTCORE_E5_SHA:?the approved commit SHA}"
 OUT="${AGENTCORE_E5_OUT:?the results directory}"
-HAVE="$(git -C "$SRC" rev-parse HEAD)"
-[[ "$HAVE" == "$WANT" ]] || fail "checkout is $HAVE, approved is $WANT"
+[[ "$WANT" =~ ^[0-9a-f]{40}$ ]] || fail "the approved SHA is not a full SHA"
+HAVE="$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" || fail "the checkout cannot be read"
+[[ "$HAVE" == "$WANT" ]] || fail "the checkout is not the approved commit"
 [[ -f "$SRC/tools/e5/setup_host.sh" ]] || fail "the approved commit has no setup_host.sh"
 mkdir -p "$OUT"
+exec >>"$OUT/setup.log" 2>&1  # from here on: RAW only
+trap 'printf "[setup_host] FAILED at step %s (exit %s)\n" "$STEP" "$?" >&3' ERR
 
 IMAGE_DIGEST="busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 IMAGE_ID="sha256:30ecbe1509090b38ef3260f3609d64d8261230464eaa4d235901db496e9647fb"
@@ -52,6 +62,7 @@ OPT=/opt/agent-core
 UNIT=agentcore-deadline-supervisor.service
 
 # ---------------------------------------------------------------- 2. host facts
+STEP="host-facts"; log "$STEP"
 {
   echo "commit: $HAVE"
   echo "kernel: $(uname -srm)"
@@ -61,9 +72,10 @@ UNIT=agentcore-deadline-supervisor.service
   echo "selinux enforce: $(cat /sys/fs/selinux/enforce 2>/dev/null || echo absent)"
   echo "systemd: $(systemctl --version | head -1)"
   echo "docker (before): $(docker info --format '{{.ServerVersion}} cgroup v{{.CgroupVersion}} driver {{.CgroupDriver}} {{json .SecurityOptions}}')"
-} | tee "$OUT/host-facts-before.txt"
+} > "$OUT/host-facts-before.txt"
 
 # ---------------------------------------------------------------- 3. users
+STEP="users"; log "$STEP"
 for user in agentcore-p1 agentcore-p2 agentcore-ds; do
   id "$user" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$user"
 done
@@ -72,9 +84,10 @@ usermod -aG docker agentcore-p2
 usermod -aG agentcore-ds agentcore-p2
 usermod -aG agentcore-ipc agentcore-p1
 usermod -aG agentcore-ipc agentcore-p2
-id agentcore-p1 agentcore-p2 agentcore-ds | tee "$OUT/users.txt"
+id agentcore-p1 agentcore-p2 agentcore-ds > "$OUT/users.txt"
 
 # ---------------------------------------------------------------- 4. the code, read-only
+STEP="code"; log "$STEP"
 rm -rf "$OPT"
 cp -a "$SRC" "$OPT"
 chown -R root:root "$OPT"
@@ -85,21 +98,24 @@ echo "$OPT/src" > "$SITE/agentcore_e5_src.pth"
   || fail "the copied environment cannot import the project"
 install -d -m 0755 /var/lib/agentcore-e5 /var/lib/agentcore-e5/evidence
 # E5-R04: the OS-user tests' layout, defined once in tests/support/os_layout.py
+STEP="os-layout"; log "$STEP"
 (cd "$OPT/tests" && GITHUB_ACTIONS=true "$OPT/.venv/bin/python" -m support.os_layout apply) \
-  | tee "$OUT/os-layout.txt"
+  > "$OUT/os-layout.txt"
 
 # ---------------------------------------------------------------- 5. Docker
+STEP="docker"; log "$STEP"
 install -m 0644 "$OPT/deploy/deadline-supervisor/daemon.json.example" /etc/docker/daemon.json
 grep -q '"native.cgroupdriver=cgroupfs"' /etc/docker/daemon.json || fail "daemon.json template"
 systemctl restart docker
 for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
 docker pull --quiet "$IMAGE_DIGEST"
 GOT_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE_DIGEST")"
-[[ "$GOT_ID" == "$IMAGE_ID" ]] || fail "image ID $GOT_ID is not $IMAGE_ID"
+[[ "$GOT_ID" == "$IMAGE_ID" ]] || fail "the image ID does not match"
 docker info --format 'docker (after): {{.ServerVersion}} cgroup v{{.CgroupVersion}} driver {{.CgroupDriver}} {{json .SecurityOptions}}' \
-  | tee "$OUT/docker-after.txt"
+  > "$OUT/docker-after.txt"
 
 # ---------------------------------------------------------------- 6. the Deadline Supervisor (A1)
+STEP="supervisor"; log "$STEP"
 install -d -m 0700 -o agentcore-ds -g agentcore-ds /etc/agentcore-ds /var/lib/agentcore-ds
 install -d -m 0700 -o agentcore-p2 -g agentcore-p2 /etc/agentcore-p2
 umask 077
@@ -128,7 +144,7 @@ setpriv --reuid=agentcore-ds --regid=agentcore-ds --init-groups \
 systemctl daemon-reload
 systemctl start "$UNIT"
 for _ in $(seq 30); do [[ -S /run/agentcore-ds/ds.sock ]] && break; sleep 1; done
-systemctl --no-pager status "$UNIT" | tee "$OUT/supervisor-status.txt" || true
+systemctl --no-pager status "$UNIT" > "$OUT/supervisor-status.txt" || true
 systemctl is-active --quiet "$UNIT" || fail "the supervisor unit is not active"
 [[ -S /run/agentcore-ds/ds.sock ]] || fail "the supervisor socket is missing"
-log "done: users, OS layout, read-only code, Docker (cgroupfs), supervisor $UNIT (a1-parent)"
+STEP="done"; log "done"

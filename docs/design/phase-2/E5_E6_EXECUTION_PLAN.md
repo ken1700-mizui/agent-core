@@ -330,3 +330,7 @@ D21 の 16 件との対応：名前を確認内容に合わせて変え、分け
 - **独立の停止：** 停止の要求（KILL_REQUESTED の `kill_at_ms`）が期限（期限 ＋ 猶予 ＋ 余裕）の後 3 tick 以内であることに加え、**停止の確認（KILLED の `closed_at_ms`）が要求から `confirm_ms`（2 秒）以内**であることを確かめ、`independent_stop.json` の `deadline_check` に記録する。KILL_UNCONFIRMED があれば失敗。
 - **Supervisor の異常終了の後の停止の原因：** `supervisor_crash.json` の `stopped_by` に、証拠から判断した原因を記録する：`restarted supervisor`（異常終了の後の記録に、その Receipt の KILL_REQUESTED がある）、`systemd (KillMode=control-group ...)`（DS の停止の記録がなく、異常終了から 2 秒以内に終わった）、`in-container timeout`（DS の停止の記録がなく、実行の時間がコンテナの中の時間切れと 1.5 秒以内で一致）、どれでもなければ `unconfirmed`（推測しない）。この区別は報告で、試験の合否は「期限を越えて動かない」と「DS が戻る」のまま。
 - **E-5 の成功は SG-1 の合格ではない。**
+
+## 8. D26：公開のログと証拠の判定
+
+`docs/reviews/D26_E5_FINAL_FIXES.md`。公開のログと Job Summary は、固定の文、手順の名前、終了の状態、件数、固定の符号だけ。証拠は命令の成功、空でない、形式と内容の検証の後だけ収集済み（`evidence_lib.sh`、`stage_artifacts.py` の `VALIDATORS`）。publishable（検査済みで公開できる）、evidence_complete（必須の証拠がそろい正しい）、E-5 の合格（`check_results.py`）を区別する。39 件と合格の基準は変えていない。
