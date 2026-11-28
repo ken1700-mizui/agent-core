@@ -1,7 +1,9 @@
 """The only thing the Deadline Supervisor acts on: cgroups directly under its
 delegated root (A1: a cgroup v2 subtree delegated to the DS user; no root, no
-CAP_KILL). A target is one path component named ``agentcore-...``; links,
-other names and anything outside the root are refused."""
+CAP_KILL). A target is one path component derived from a Docker container ID
+(``docker-<id>.scope`` or ``<id>``); links, other names and anything outside
+the root are refused. ``contains`` checks, from /proc (the kernel's view, not
+Docker's), that a process is a member of the target cgroup."""
 
 from __future__ import annotations
 
@@ -33,9 +35,13 @@ class CgroupPort(Protocol):
 
     def targets(self) -> tuple[str, ...]: ...
 
+    def contains(self, target: str, pid: int) -> bool | None:
+        """True: a member; False: alive in another cgroup; None: the process is gone."""
+        ...
 
-def mounted_cgroup2(path: Path) -> bool:
-    """Whether ``path`` lies on a cgroup2 mount (from /proc/self/mountinfo)."""
+
+def _mount_of(path: Path) -> tuple[str, str]:
+    """(mount point, filesystem type) of the mount holding ``path``."""
     real = os.path.realpath(path)
     best, fstype = "", ""
     try:
@@ -43,22 +49,47 @@ def mounted_cgroup2(path: Path) -> bool:
             for line in f:
                 left, _, right = line.partition(" - ")
                 point = left.split()[4]
-                if (real == point or real.startswith(point.rstrip("/") + "/")) and len(point) > len(
-                    best
-                ):
+                inside = real == point or real.startswith(point.rstrip("/") + "/")
+                if inside and len(point) > len(best):
                     best, fstype = point, right.split()[0]
     except (OSError, IndexError):
-        return False
-    return fstype == "cgroup2"
+        return "", ""
+    return best, fstype
+
+
+def mounted_cgroup2(path: Path) -> bool:
+    """Whether ``path`` lies on a cgroup2 mount (from /proc/self/mountinfo)."""
+    return _mount_of(path)[1] == "cgroup2"
+
+
+def cgroup_of_pid(pid: int, proc: Path = Path("/proc")) -> str | None:
+    """The process's cgroup v2 path (the "0::" line), or None."""
+    try:
+        text = (proc / str(pid) / "cgroup").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return None
 
 
 class CgroupV2:
     """``cgroup.kill`` (Linux 5.14+) kills every process of the cgroup and its
     children; ``cgroup.events`` tells whether any is left (``populated 0``)."""
 
-    def __init__(self, root: Path, *, is_cgroup2: Callable[[Path], bool] = mounted_cgroup2) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        is_cgroup2: Callable[[Path], bool] = mounted_cgroup2,
+        cgroup_of: Callable[[int], str | None] = cgroup_of_pid,
+        mount_point: Callable[[Path], str] = lambda p: _mount_of(p)[0],
+    ) -> None:
         self._root = root
         self._is_cgroup2 = is_cgroup2
+        self._cgroup_of = cgroup_of
+        self._mount_point = mount_point
 
     def unavailable(self) -> str | None:
         try:
@@ -123,3 +154,13 @@ class CgroupV2:
                 if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
                     found.append(name)
         return tuple(found)
+
+    def contains(self, target: str, pid: int) -> bool | None:
+        """The kernel's cgroup of ``pid`` is exactly ``<root>/<target>``
+        (None: the process is gone, e.g. it already finished)."""
+        expected = os.path.realpath(self._dir(target))
+        found = self._cgroup_of(pid)
+        if found is None:
+            return None
+        mount = self._mount_point(self._root)
+        return bool(mount) and os.path.normpath(mount + "/" + found.lstrip("/")) == expected

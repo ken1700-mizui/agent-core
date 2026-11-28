@@ -30,7 +30,7 @@ class SupervisorPort(Protocol):
 
     def confirm_start(self, receipt: ReceiptId) -> TargetView: ...
 
-    def started(self, receipt: ReceiptId) -> TargetView: ...
+    def started(self, receipt: ReceiptId, pid: int) -> TargetView: ...
 
     def release(self, receipt: ReceiptId) -> TargetView: ...
 
@@ -97,8 +97,10 @@ class SupervisorClient:
             _json(self._call("confirm_start", receipt_id=str(receipt)))
         )
 
-    def started(self, receipt: ReceiptId) -> TargetView:
-        return TargetView.model_validate_json(_json(self._call("started", receipt_id=str(receipt))))
+    def started(self, receipt: ReceiptId, pid: int) -> TargetView:
+        return TargetView.model_validate_json(
+            _json(self._call("started", receipt_id=str(receipt), pid=pid))
+        )
 
     def release(self, receipt: ReceiptId) -> TargetView:
         return TargetView.model_validate_json(_json(self._call("release", receipt_id=str(receipt))))

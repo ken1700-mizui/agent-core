@@ -64,7 +64,7 @@ from agent_core.types.sandbox import (
     StopResult,
 )
 from agent_core.types.sandbox_io import DEFAULT_LIMITS, OutputFile, check_limits
-from agent_core.types.supervisor import DsHealth, Registration
+from agent_core.types.supervisor import DsHealth, DsRefusal, Registration
 from agent_core_broker.record import ExecutionRecord, ExecutionRecordError
 from agent_core_supervisor.client import DsUnavailableError, SupervisorPort
 from agent_core_supervisor.supervisor import DsRefusedError
@@ -393,7 +393,7 @@ class Broker:
         boot = self._boot_now()
         if boot is None:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # before acceptance
-        self._supervise(body)  # before acceptance: a refusal is "not run"
+        supervised = self._supervise(body)  # before acceptance: a refusal is "not run"
         record.accept(  # synced before the run
             body,
             started_ms=self._clock.monotonic_ms(),
@@ -404,7 +404,12 @@ class Broker:
         # From here on the backend may have run something: no failure may be
         # answered as "not run" (RECORD_UNAVAILABLE is for before this point).
         try:
-            containment = self.sandbox.start(body.receipt_id, body.program_ref, body.deadline_ms)
+            if supervised:
+                containment = self.sandbox.start_created(body.receipt_id)
+            else:
+                containment = self.sandbox.start(
+                    body.receipt_id, body.program_ref, body.deadline_ms
+                )
             record.update(body.receipt_id, containment=containment.value)
             self._report_started(body.receipt_id, record)
             state = self._observe(body.receipt_id, record)
@@ -422,25 +427,34 @@ class Broker:
             state=state,
         )
 
-    def _supervise(self, body: StartRequest) -> None:
-        """Register with the Deadline Supervisor and confirm the start (S-R01).
-        Any refusal or failure here is DEADLINE_UNAVAILABLE: nothing started."""
+    def _supervise(self, body: StartRequest) -> bool:
+        """DS-04: create the container (not started), register it with the
+        Deadline Supervisor by its container ID, and confirm the start. Any
+        refusal or failure here is DEADLINE_UNAVAILABLE: nothing started, and
+        the created container is discarded. True: supervised (start_created)."""
         ds = self._supervisor
         if ds is None:
             if not self._diagnostics_only:
                 raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
-            return
-        target_of = getattr(self.sandbox, "target_of", None)
-        if target_of is None:
+            return False
+        create = getattr(self.sandbox, "create", None)
+        if create is None:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # no supervised target
         try:
             if ds.status().health is not DsHealth.OK:
                 raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
+        except (DsRefusedError, DsUnavailableError) as exc:
+            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
+        try:
+            container_id = create(body.receipt_id, body.program_ref, body.deadline_ms)
+        except Exception as exc:
+            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
+        try:
             ds.register(
                 Registration(
                     receipt_id=body.receipt_id,
                     attempt_id=body.attempt_id,
-                    target=target_of(body.receipt_id),
+                    container_id=container_id,
                     deadline_ms=body.deadline_ms,
                     grace_ms=body.grace_ms,
                     p2_instance=self._instance,
@@ -448,17 +462,31 @@ class Broker:
             )
             ds.confirm_start(body.receipt_id)
         except (DsRefusedError, DsUnavailableError, ValueError) as exc:
+            with contextlib.suppress(Exception):
+                self.sandbox.discard(body.receipt_id)  # never started
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
+        return True
 
     def _report_started(self, receipt_id: ReceiptId, record: ExecutionRecord) -> None:
-        """After the start: a failed report changes nothing (the supervisor
-        enforces the registered deadline either way); it is recorded."""
+        """After the start, report the container's init process. If the
+        supervisor finds it outside the registered cgroup, the container is not
+        supervised: P2 stops it now and the outcome stays unknown."""
         if self._supervisor is None:
             record.update(receipt_id, supervised="dev-diagnostics-without-supervisor")
             return
+        pid = self.sandbox.pid_of(receipt_id)
+        if pid is None:
+            record.update(receipt_id, supervisor_report="no-pid")  # finished or not seen
+            return
         try:
-            self._supervisor.started(receipt_id)
-        except (DsRefusedError, DsUnavailableError) as exc:
+            self._supervisor.started(receipt_id, pid)
+        except DsRefusedError as exc:
+            if exc.code is DsRefusal.NOT_A_MEMBER:
+                self.sandbox.stop(receipt_id, 0)
+                record.update(receipt_id, supervisor_report="NOT_A_MEMBER", stopped_by="p2")
+                raise
+            record.update(receipt_id, supervisor_report=exc.code.value)
+        except DsUnavailableError as exc:
             record.update(receipt_id, supervisor_report=type(exc).__name__)
 
     def _release(self, receipt_id: ReceiptId) -> None:

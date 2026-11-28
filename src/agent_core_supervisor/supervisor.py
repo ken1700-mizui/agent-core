@@ -1,26 +1,36 @@
 """The Deadline Supervisor's rules (S-R01; ``DEADLINE_SUPERVISOR_DESIGN.md``).
 
 Contract with P2 (each step refused unless the supervisor is healthy):
-1. ``register`` before anything starts: the target must not exist yet; the
-   registration is synced to the record before the answer.
-2. ``confirm_start`` just before the start: refused when the start window
-   (``start_window_ms`` from the registration) has passed, the boot changed, the
+1. ``register`` after the container is CREATED and before it is started: by its
+   container ID; the target cgroup must not exist yet; synced before the answer.
+2. ``confirm_start`` just before the start request: refused when the start
+   window (``start_window_ms``) or the deadline has passed, the boot changed, the
    target already exists, or the registration is not waiting for a start.
-3. ``started`` after the start: the cgroup is now expected.
-4. ``release`` after P2 reaped it: refused while the cgroup still has processes.
+3. ``started(pid)`` after the start: the container's init process must be a
+   member of the registered cgroup (/proc), so a name alone is never trusted.
+4. ``release`` after P2 removed the container: refused while it has processes.
 
 The deadline counts from the registration on the boot clock (boot ID and
-CLOCK_BOOTTIME: a wall clock moved back changes nothing). At the deadline the
-supervisor writes ``cgroup.kill`` (a stop REQUEST) and records a stop as
-CONFIRMED only when the cgroup has no process left; a kill not confirmed within
-``confirm_ms`` is KILL_UNCONFIRMED, and new work is refused until it is.
-A different boot ID means the deadline cannot be restored: it is killed now.
+CLOCK_BOOTTIME). At the deadline the supervisor writes ``cgroup.kill`` (a stop
+REQUEST) and records a stop as KILLED only when the cgroup has no process left;
+a kill not confirmed within ``confirm_ms`` is KILL_UNCONFIRMED, and new work is
+refused until it is confirmed. A different boot ID: killed now.
 
-Scope: in normal operation only registered targets are touched. FAIL_SAFE
-(the record cannot be trusted, so nothing is known to be registered) kills
-every sandbox-named cgroup directly under the delegated root, which holds
-Agent Core sandboxes only, and refuses everything until the owner restores a
-record. Nothing outside the delegated root is ever touched.
+DS-03 (D21): nothing that cannot be proven never to have started leaves the
+watch. A registration past its start window or deadline with no process seen is
+EXPIRED_UNSEEN, not "not running"; every registration (even RELEASED) stays
+watched, and any process that appears where it is not allowed -- unconfirmed,
+late, after a kill, after a release -- is killed at once.
+
+Records (DS-01, DS-02): an untrusted record (missing, empty, cut, replaced,
+changed; see ``record.py``) is FAIL_SAFE: nothing is known to be registered, so
+every sandbox cgroup under the delegated root is killed and everything refused.
+A record that BREAKS while running (a failed write or fsync) refuses new work but
+keeps enforcing every deadline it already holds in memory.
+
+Scope: normally only registered targets are touched. In FAIL_SAFE, every
+sandbox-named cgroup directly under the delegated root (which holds Agent Core
+sandboxes only). Nothing outside the delegated root, ever.
 """
 
 from __future__ import annotations
@@ -39,11 +49,15 @@ from agent_core.types.supervisor import (
     Registration,
     TargetState,
     TargetView,
+    target_name,
 )
 from agent_core_supervisor.cgroups import CgroupError, CgroupPort
 from agent_core_supervisor.record import SupervisorRecord, SupervisorRecordError
 
 BootClock = Callable[[], tuple[str, int]]
+S = TargetState
+_RUN_ALLOWED = (S.CONFIRMED, S.ATTACHED)
+_KILLING = (S.KILL_REQUESTED, S.KILL_UNCONFIRMED)
 
 
 def system_boot_clock() -> tuple[str, int]:
@@ -66,15 +80,19 @@ class Supervisor:
         cgroups: CgroupPort,
         instance_id: str,
         boot: BootClock = system_boot_clock,
+        layout: str = "systemd",
         start_window_ms: int = 10_000,
         margin_ms: int = 1_000,
         confirm_ms: int = 2_000,
     ) -> None:
+        target_name("0" * 64, layout)  # an unknown layout is refused at once
         self._record = record
-        self.record_error = record_error
+        self.record_error = record_error  # set: untrusted (FAIL_SAFE)
+        self.broken: str | None = None  # set: a write failed (no new work)
         self._cgroups = cgroups
         self._instance = instance_id
         self._boot = boot
+        self._layout = layout
         self._start_window = start_window_ms
         self._margin = margin_ms
         self._confirm = confirm_ms
@@ -86,6 +104,11 @@ class Supervisor:
         else:
             self._fail_safe_kill()
 
+    @staticmethod
+    def initialize(record_path: Path, key: bytes) -> None:
+        """The explicit first initialisation (``agent_core_supervisor init``)."""
+        SupervisorRecord.create(record_path, key).close()
+
     @classmethod
     def open(
         cls,
@@ -95,8 +118,9 @@ class Supervisor:
         cgroups: CgroupPort,
         instance_id: str,
         boot: BootClock = system_boot_clock,
-        **kw: int,
+        **kw: Any,
     ) -> Supervisor:
+        """Never creates a record: a missing one is a lost one (FAIL_SAFE)."""
         try:
             record: SupervisorRecord | None = SupervisorRecord.open(record_path, key)
             error = None
@@ -122,24 +146,34 @@ class Supervisor:
 
     def _apply(self, event: dict[str, Any]) -> None:
         if event["kind"] == "register":
-            self._targets[event["receipt_id"]] = dict(event, state=TargetState.REGISTERED.value)
+            self._targets[event["receipt_id"]] = dict(event, state=S.REGISTERED.value)
         else:
             self._targets[event["receipt_id"]].update(
                 state=event["state"], **{k: v for k, v in event.items() if k.endswith("_ms")}
             )
 
-    def _write(self, event: dict[str, Any]) -> None:
+    def _write(self, event: dict[str, Any], *, durable: bool) -> None:
+        """Apply in memory always (enforcement never loses what it holds); for
+        a ``durable`` step (a registration, a start confirmation) a failed write
+        is a refusal."""
         if self._record is None:
             raise DsRefusedError(DsRefusal.FAIL_SAFE, self.record_error or "")
-        try:
-            self._record.append(event)
-        except OSError as exc:
-            self._record, self.record_error = None, f"write failed: {exc}"
-            raise DsRefusedError(DsRefusal.RECORD_UNAVAILABLE) from exc
+        failed: str | None = self.broken
+        if failed is None:
+            try:
+                self._record.append(event)
+            except OSError as exc:
+                failed = self.broken = f"write failed: {exc}"
         self._apply(event)
+        if failed is not None and durable:
+            raise DsRefusedError(DsRefusal.RECORD_UNAVAILABLE, failed)
 
-    def _set(self, receipt: str, state: TargetState, **extra: Any) -> None:
-        self._write({"kind": "state", "receipt_id": receipt, "state": state.value, **extra})
+    def _set(
+        self, receipt: str, state: TargetState, *, durable: bool = False, **extra: Any
+    ) -> None:
+        self._write(
+            {"kind": "state", "receipt_id": receipt, "state": state.value, **extra}, durable=durable
+        )
 
     def _boot_now(self) -> tuple[str, int] | None:
         try:
@@ -150,12 +184,14 @@ class Supervisor:
     def _health(self) -> tuple[DsHealth, str | None]:
         if self._record is None:
             return DsHealth.FAIL_SAFE, self.record_error
+        if self.broken is not None:
+            return DsHealth.FAIL_SAFE, f"record broken: {self.broken}"
         reason = self._cgroups.unavailable()
         if reason is not None:
             return DsHealth.UNAVAILABLE, reason
         if self._boot_now() is None:
             return DsHealth.UNAVAILABLE, "no boot clock"
-        if any(t["state"] == TargetState.KILL_UNCONFIRMED.value for t in self._targets.values()):
+        if any(t["state"] == S.KILL_UNCONFIRMED.value for t in self._targets.values()):
             return DsHealth.UNCONFIRMED_STOP, "a kill is not confirmed"
         return DsHealth.OK, None
 
@@ -169,14 +205,14 @@ class Supervisor:
 
     def _view(self, receipt: str) -> TargetView:
         t = self._targets[receipt]
-        state = TargetState(t["state"])
+        state = S(t["state"])
         return TargetView(
             receipt_id=ReceiptId(receipt),
+            container_id=t["container_id"],
             target=t["target"],
             state=state,
-            stop_requested=state
-            in (TargetState.KILL_REQUESTED, TargetState.KILL_UNCONFIRMED, TargetState.KILLED),
-            stop_confirmed=state is TargetState.KILLED,
+            stop_requested=state in (*_KILLING, S.KILLED),
+            stop_confirmed=state is S.KILLED,
         )
 
     # ------------------------------------------------------------ the contract
@@ -184,40 +220,40 @@ class Supervisor:
     def status(self) -> DsStatus:
         with self._lock:
             health, reason = self._health()
-            active = [t for t in self._targets.values() if TargetState(t["state"]).active]
+            active = [t for t in self._targets.values() if S(t["state"]).active]
             return DsStatus(
                 instance_id=self._instance,
                 health=health,
                 reason=reason,
                 active=len(active),
-                unconfirmed=sum(t["state"] == TargetState.KILL_UNCONFIRMED.value for t in active),
+                unconfirmed=sum(t["state"] == S.KILL_UNCONFIRMED.value for t in active),
             )
 
     def register(self, reg: Registration) -> TargetView:
         with self._lock:
             boot_id, now = self._require_ok()
             receipt = str(reg.receipt_id)
+            target = target_name(reg.container_id, self._layout)
             if receipt in self._targets:
                 raise DsRefusedError(DsRefusal.DUPLICATE, "receipt already registered")
-            if any(
-                t["target"] == reg.target and TargetState(t["state"]).active
-                for t in self._targets.values()
-            ):
-                raise DsRefusedError(DsRefusal.DUPLICATE, "target already registered")
-            if self._cgroups.exists(reg.target):
+            if any(t["container_id"] == reg.container_id for t in self._targets.values()):
+                raise DsRefusedError(DsRefusal.DUPLICATE, "container already registered")
+            if self._cgroups.exists(target):
                 raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the target exists before its start")
             self._write(
                 {
                     "kind": "register",
                     "receipt_id": receipt,
                     "attempt_id": str(reg.attempt_id),
-                    "target": reg.target,
+                    "container_id": reg.container_id,
+                    "target": target,
                     "p2_instance": str(reg.p2_instance),
                     "boot_id": boot_id,
                     "at_boot_ms": now,
                     "start_by_boot_ms": now + self._start_window,
                     "deadline_boot_ms": now + reg.deadline_ms + reg.grace_ms + self._margin,
-                }
+                },
+                durable=True,
             )
             return self._view(receipt)
 
@@ -231,34 +267,42 @@ class Supervisor:
         with self._lock:
             boot_id, now = self._require_ok()
             t = self._known(receipt)
-            if t["state"] != TargetState.REGISTERED.value or t["boot_id"] != boot_id:
+            if t["state"] != S.REGISTERED.value or t["boot_id"] != boot_id:
                 raise DsRefusedError(DsRefusal.STATE_MISMATCH, t["state"])
             if now > t["start_by_boot_ms"] or now >= t["deadline_boot_ms"]:
-                self._set(str(receipt), TargetState.NOT_RUNNING, closed_at_ms=now)
+                self._set(str(receipt), S.EXPIRED_UNSEEN, closed_at_ms=now)  # still watched
                 raise DsRefusedError(DsRefusal.EXPIRED_BEFORE_START)
             if self._cgroups.exists(t["target"]):
                 raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the target exists before its start")
-            self._set(str(receipt), TargetState.CONFIRMED, confirmed_at_ms=now)
+            self._set(str(receipt), S.CONFIRMED, durable=True, confirmed_at_ms=now)
             return self._view(str(receipt))
 
-    def started(self, receipt: ReceiptId) -> TargetView:
-        """A report after the start (accepted even when unhealthy: the deadline
-        is enforced either way)."""
+    def started(self, receipt: ReceiptId, pid: int) -> TargetView:
+        """After the start: the container's init process must be in the
+        registered cgroup. Accepted even when unhealthy (a report)."""
         with self._lock:
             t = self._known(receipt)
-            if t["state"] != TargetState.CONFIRMED.value:
+            if t["state"] not in (S.CONFIRMED.value, S.ATTACHED.value):
                 raise DsRefusedError(DsRefusal.STATE_MISMATCH, t["state"])
-            if self._cgroups.exists(t["target"]):
-                self._set(str(receipt), TargetState.ATTACHED)
+            try:
+                member = self._cgroups.contains(t["target"], pid)
+            except (CgroupError, OSError):
+                member = False
+            if member is False:  # alive, in another cgroup: not supervised
+                raise DsRefusedError(DsRefusal.NOT_A_MEMBER, "not the registered cgroup")
+            if member and t["state"] == S.CONFIRMED.value:
+                self._set(str(receipt), S.ATTACHED)
+            # None: the process is already gone (finished); it stays CONFIRMED,
+            # watched until released, like any start not seen.
             return self._view(str(receipt))
 
     def release(self, receipt: ReceiptId) -> TargetView:
         with self._lock:
             t = self._known(receipt)
-            if TargetState(t["state"]).active:
+            if t["state"] != S.RELEASED.value:
                 if self._cgroups.exists(t["target"]) and self._cgroups.populated(t["target"]):
                     raise DsRefusedError(DsRefusal.STILL_RUNNING)
-                self._set(str(receipt), TargetState.RELEASED)
+                self._set(str(receipt), S.RELEASED)
             return self._view(str(receipt))
 
     def view(self, receipt: ReceiptId) -> TargetView:
@@ -271,7 +315,11 @@ class Supervisor:
     def _fail_safe_kill(self) -> None:
         if self._cgroups.unavailable() is not None:
             return
-        for target in self._cgroups.targets():
+        try:
+            names = self._cgroups.targets()
+        except (CgroupError, OSError):
+            return
+        for target in names:
             try:
                 self._cgroups.kill(target)
             except (CgroupError, OSError):
@@ -285,9 +333,7 @@ class Supervisor:
                 return
             boot = self._boot_now()
             for receipt, t in list(self._targets.items()):
-                state = TargetState(t["state"])
-                if state.active:
-                    self._enforce(receipt, t, state, boot)
+                self._enforce(receipt, t, S(t["state"]), boot)
 
     def _enforce(
         self, receipt: str, t: dict[str, Any], state: TargetState, boot: tuple[str, int] | None
@@ -296,41 +342,37 @@ class Supervisor:
         now = boot[1] if boot is not None else 0
         expired = not same_boot or now >= t["deadline_boot_ms"]
         try:
-            exists = self._cgroups.exists(t["target"])
-            populated = exists and self._cgroups.populated(t["target"])
+            populated = self._cgroups.exists(t["target"]) and self._cgroups.populated(t["target"])
         except (CgroupError, OSError):
-            exists = populated = True  # cannot tell: treated as running
-        if state is TargetState.REGISTERED and exists:
-            expired = True  # started without a confirmed start: a mismatch, killed now
-        if state in (TargetState.KILL_REQUESTED, TargetState.KILL_UNCONFIRMED):
-            expired = True  # a requested stop is followed until it is confirmed
-        if state in (TargetState.REGISTERED, TargetState.CONFIRMED) and not exists:
-            if now > t["start_by_boot_ms"] or expired:
-                self._set(receipt, TargetState.NOT_RUNNING, closed_at_ms=now)
-            return
-        if not expired:
-            return
+            populated = True  # cannot tell: treated as running
+        allowed = state in _RUN_ALLOWED and not expired
         if not populated:
-            closed = (
-                TargetState.KILLED if state.name.startswith("KILL") else TargetState.NOT_RUNNING
-            )
-            self._set(receipt, closed, closed_at_ms=now)
+            if state in _KILLING:
+                self._set(receipt, S.KILLED, closed_at_ms=now)
+            elif state in (S.REGISTERED, S.CONFIRMED, S.ATTACHED) and (
+                expired or (state is not S.ATTACHED and now > t["start_by_boot_ms"])
+            ):
+                self._set(receipt, S.EXPIRED_UNSEEN, closed_at_ms=now)  # still watched
             return
+        if allowed:
+            return  # running within its deadline (CONFIRMED: the start is being reported)
+        # A process where none may run: past the deadline, unconfirmed, late,
+        # after a kill or a release. Kill it, then confirm.
         try:
             self._cgroups.kill(t["target"])
             written = True
         except (CgroupError, OSError):
             written = False
-        if state not in (TargetState.KILL_REQUESTED, TargetState.KILL_UNCONFIRMED):
-            self._set(receipt, TargetState.KILL_REQUESTED, kill_at_ms=now, written=written)
+        if state not in _KILLING:
+            self._set(receipt, S.KILL_REQUESTED, kill_at_ms=now, written=written)
             return
         try:
             gone = not self._cgroups.populated(t["target"])
         except (CgroupError, OSError):
             gone = False
         if gone:
-            self._set(receipt, TargetState.KILLED, closed_at_ms=now)
-        elif state is TargetState.KILL_REQUESTED and (
+            self._set(receipt, S.KILLED, closed_at_ms=now)
+        elif state is S.KILL_REQUESTED and (
             not same_boot or now - t.get("kill_at_ms", now) >= self._confirm
         ):
-            self._set(receipt, TargetState.KILL_UNCONFIRMED)
+            self._set(receipt, S.KILL_UNCONFIRMED)

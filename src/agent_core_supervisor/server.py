@@ -47,9 +47,14 @@ class SupervisorServer:
                 view = self._ds.register(
                     Registration.model_validate_json(json.dumps(data.get("body")))
                 )
-            elif kind in ("confirm_start", "started", "release"):
+            elif kind in ("confirm_start", "release"):
                 receipt = ReceiptId(str(data.get("receipt_id")))
                 view = getattr(self._ds, kind)(receipt)
+            elif kind == "started":
+                pid = data.get("pid")
+                if type(pid) is not int or pid < 1:
+                    return self._answer(rid, ok=False, refusal=DsRefusal.MALFORMED.value)
+                view = self._ds.started(ReceiptId(str(data.get("receipt_id"))), pid)
             else:
                 return self._answer(rid, ok=False, refusal=DsRefusal.MALFORMED.value)
         except DsRefusedError as exc:

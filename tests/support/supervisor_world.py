@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_core.types.sandbox import SandboxState
-from agent_core_broker.fake import FakeSandbox
+from agent_core_broker.fake import FakeSandbox, container_id_of, fake_pid
 from agent_core_supervisor.supervisor import Supervisor
 
 DS_KEY = b"synthetic deadline supervisor key, test only"
@@ -25,10 +25,12 @@ class SandboxCgroups:
     extra: dict[str, bool] = field(default_factory=dict)  # target -> populated (not a sandbox)
     kills: list[str] = field(default_factory=list)
     reason: str | None = None
+    foreign_pid: bool = False  # the container's process is in another cgroup
 
     def _container(self, target: str) -> Any:
         for receipt, container in self.sandbox.containers.items():
-            if f"agentcore-{receipt}" == target:
+            cid = container_id_of(receipt)
+            if target in (cid, f"docker-{cid}.scope"):
                 return container
         return None
 
@@ -57,11 +59,22 @@ class SandboxCgroups:
 
     def targets(self) -> tuple[str, ...]:
         running = [
-            f"agentcore-{r}"
+            f"docker-{container_id_of(r)}.scope"
             for r, c in self.sandbox.containers.items()
             if c.state is SandboxState.RUNNING
         ]
         return tuple(sorted({*running, *self.extra}))
+
+    def contains(self, target: str, pid: int) -> bool | None:
+        for receipt in self.sandbox.containers:
+            cid = container_id_of(receipt)
+            if pid == fake_pid(receipt):
+                if not self.exists(f"docker-{cid}.scope"):
+                    return None  # the process is gone (finished)
+                if self.foreign_pid:
+                    return False
+                return target in (cid, f"docker-{cid}.scope")
+        return False
 
 
 class MemoryRecord:
@@ -88,10 +101,15 @@ def memory_supervisor(cgroups: Any, **kw: Any) -> Supervisor:
     )
 
 
-def supervisor(directory: Path, cgroups: Any, **kw: Any) -> Supervisor:
+def supervisor(directory: Path, cgroups: Any, *, init: bool = True, **kw: Any) -> Supervisor:
+    """``init``: create the record first when there is none (the explicit
+    initialisation, DS-01); ``init=False`` opens only."""
     directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "deadline-supervisor.log"
+    if init and not path.exists():
+        Supervisor.initialize(path, DS_KEY)
     return Supervisor.open(
-        record_path=directory / "deadline-supervisor.log",
+        record_path=path,
         key=DS_KEY,
         cgroups=cgroups,
         instance_id=kw.pop("instance_id", "ds-test"),

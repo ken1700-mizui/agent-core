@@ -51,6 +51,9 @@ def fake_ref(name: str) -> str:
     return program_ref(name)
 
 
+_DS_SEQ = __import__("itertools").count()
+
+
 def make_broker(
     directory: Path,
     *,
@@ -77,7 +80,10 @@ def make_broker(
         cgroups = dsw.SandboxCgroups(fake)
         extra = {} if boot is None else {"boot": boot}
         supervisor = (
-            dsw.supervisor(directory / "ds", cgroups, **extra)
+            # one supervisor per broker made (a test that makes a second broker in
+            # the same directory is about P2's record; the supervisor's own
+            # restart is tested in test_sr01_deadline_supervisor.py)
+            dsw.supervisor(directory / f"ds-{next(_DS_SEQ)}", cgroups, **extra)
             if supervisor == "fake"
             else dsw.memory_supervisor(cgroups, **extra)
         )

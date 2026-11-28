@@ -18,3 +18,16 @@
 2. `cgroup.kill` の動作（カーネル 5.14 以上）と、`cgroup.events` の `populated 0` での確認。
 3. userns-remap のコンテナの cgroup の所有者と、`agentcore-ds` が `cgroup.kill` を書けるか。
 4. DS が委任の部分木の外に書けないこと（`ProtectSystem=strict`、`ReadWritePaths=`）。
+
+## D21（DS-05）の確認の結果
+
+`Delegate=yes` は、DS の service 自身の cgroup の部分木を渡すだけである。別の slice（`agentcore-sandbox.slice`）の所有権は得られない。また、Docker が作るコンテナの cgroup は root が所有する。
+
+そのため、このテンプレートの組み合わせ（独立の slice と、委任の根の直下のコンテナの cgroup）は **A1 を満たさない見込みが高い**。
+
+案：
+- DS の service の委任の部分木の中に、DS が登録ごとの親の cgroup を作る。
+- コンテナは `HostConfig.CgroupParent` でその下に作らせる。
+- DS は親の `cgroup.kill` を書く。
+
+詳細は `docs/design/phase-2/DEADLINE_SUPERVISOR_DESIGN.md` の 12.1。**E-5 で確かめるまで、テンプレートは確定しない。**

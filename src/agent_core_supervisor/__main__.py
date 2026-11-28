@@ -50,6 +50,9 @@ def _key(path: Path) -> bytes:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent_core_supervisor")
     commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init")  # DS-01: the only way a record is created
+    init.add_argument("--record", type=Path, required=True)
+    init.add_argument("--key-file", type=Path, required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--socket", type=Path, required=True)
     serve.add_argument("--record", type=Path, required=True)
@@ -57,7 +60,12 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--cgroup-root", type=Path, required=True)
     serve.add_argument("--p2-uid", type=int, required=True)
     serve.add_argument("--tick-s", type=float, default=1.0)
+    serve.add_argument("--cgroup-layout", choices=("systemd", "cgroupfs"), default="systemd")
     args = parser.parse_args(argv)
+    if args.command == "init":
+        Supervisor.initialize(args.record, _key(args.key_file))
+        print("record created", flush=True)
+        return 0
     cgroups = CgroupV2(args.cgroup_root)
     for reason in (systemd_unavailable(), cgroups.unavailable()):
         if reason is not None:
@@ -65,7 +73,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     key = _key(args.key_file)
     instance = f"ds-{os.getpid()}-{time.time_ns()}"
-    ds = Supervisor.open(record_path=args.record, key=key, cgroups=cgroups, instance_id=instance)
+    ds = Supervisor.open(
+        record_path=args.record,
+        key=key,
+        cgroups=cgroups,
+        instance_id=instance,
+        layout=args.cgroup_layout,
+    )
     server = SupervisorServer(ds, key=key, p2_uid=args.p2_uid)
 
     def enforce() -> None:

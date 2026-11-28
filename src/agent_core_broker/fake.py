@@ -52,6 +52,17 @@ FAKE_PROGRAMS = {
 }
 
 
+def container_id_of(receipt_id: ReceiptId) -> str:
+    """A fake container ID: 64 hex digits, unique per Receipt."""
+    import hashlib
+
+    return hashlib.sha256(f"fake-container/{receipt_id}".encode()).hexdigest()
+
+
+def fake_pid(receipt_id: ReceiptId) -> int:
+    return 10_000 + int(container_id_of(receipt_id)[:6], 16)
+
+
 def program_ref(name: str) -> str:
     return sha256_digest(f"agent-core/fake-program/{name}".encode())
 
@@ -78,9 +89,25 @@ class FakeSandbox:
     def outputs_of(self, receipt_id: ReceiptId) -> tuple[OutputFile, ...]:
         return self.outputs.get(receipt_id, ())
 
-    def target_of(self, receipt_id: ReceiptId) -> str:
-        """The cgroup name the Deadline Supervisor registers for this start."""
-        return f"agentcore-{receipt_id}"
+    created: dict[ReceiptId, tuple[str, str]] = field(default_factory=dict)  # receipt -> (cid, ref)
+
+    # DS-04: create, then start, so the container is registered in between.
+    def create(self, receipt_id: ReceiptId, ref: str, deadline_ms: int) -> str:
+        del deadline_ms
+        cid = container_id_of(receipt_id)
+        self.created[receipt_id] = (cid, ref)
+        return cid
+
+    def start_created(self, receipt_id: ReceiptId) -> Containment:
+        _, ref = self.created.pop(receipt_id)
+        return self.start(receipt_id, ref, 0)
+
+    def discard(self, receipt_id: ReceiptId) -> None:
+        self.created.pop(receipt_id, None)
+
+    def pid_of(self, receipt_id: ReceiptId) -> int | None:
+        container = self.containers.get(receipt_id)
+        return None if container is None else fake_pid(receipt_id)
 
     def knows_program(self, ref: str) -> bool:
         if self.refuse_next_program:
