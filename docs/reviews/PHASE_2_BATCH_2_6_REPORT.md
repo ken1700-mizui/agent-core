@@ -137,8 +137,22 @@ HEAD `4d08f0a` で実行した（このコミットは文書だけ）。
 
 ## 11. 全試験の結果
 
-（実行中。結果は次のコミットで記録する。）
+| 区分 | 結果 | 未実行（成功に数えない） |
+|---|---|---|
+| 8種類の検査（秘密の走査、lock、sync、ruff、format、mypy、import-linter（10 の契約）、pytest） | すべて成功。pytest 2760 passed | sandbox 50、simulation 34、e5 16 は選ばれない |
+| A：nobody の clone、特権なし（`-m 'not privileged'`） | 2754 passed | 特権の6、sandbox 50、simulation 34、e5 16 |
+| B：root、`-m privileged` | 6 passed | — |
+| C：root、`-m sandbox`（実際の Docker） | 50 passed | — |
+| D：`-m simulation` | 34 passed | — |
+| E：`unshare -n`、既定 | 2760 passed | 同上 |
+| F：`unshare -n`、`-m sandbox` | 50 passed | — |
+| G：全体の1回目（`sandbox or simulation or e5 or privileged or not privileged`） | 2844 passed | **e5 16（E5_NOT_RUN。理由：`AGENTCORE_E5=1` がない、cgroup v2 でない、systemd が PID 1 でない、強制の AppArmor・SELinux がない）** |
+| H：全体の2回目（同じ） | 2844 passed | 同上 |
+| I：Journal v3・v4 | 103 passed | — |
+| J：予算と Recovery | 115 passed | — |
+
+失敗は0件。全体 2860 件のうち、この環境で実行したのは 2844 件。**e5 の 16 件は実行していない**（未実行で、成功ではない）。Fake と cgroup v1 の上での成功は、実環境の安全の根拠にしない。
 
 ## 12. 最新の HEAD
 
-（次のコミットで記録する。）
+品質の検査の対象は `4d08f0a`（最後の製品のコードと試験の変更）。この報告のコミットは文書だけ。最新の HEAD は報告の後の push で確かめる（最終の報告に書く）。
