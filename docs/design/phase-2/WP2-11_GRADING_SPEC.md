@@ -75,6 +75,39 @@
 | 難易度 | S・M・L は D 5.1 の目安（ファイルの数、手順）に照らして概ね妥当。SPEC_UNDERSTANDING の M と L は答えの長さで差が小さい | 予備の評価の結果で見直す（実モデルの評価は Phase 3 以後） |
 | 必要な能力 | 各タスクの能力の印は、条件と整合している | — |
 
+### 3.1 D21：次の版（0.2.0）の具体的な修正の案
+
+> **案だけである。** `evaluation/dev/0.1.0/` は変えていない。0.2.0 を作ること、隠しテストと採点のプログラムの実装、タスクの実行、`freeze` は、どれもしていない（別の承認）。
+
+**採点の型の変更（共通）：** 0.1.0 の `grading` は方法を1つだけ持つ。0.2.0 では、**完了の条件ごとに方法を1つ**対応させる。
+
+```json
+"grading": {
+  "checks": [
+    {"criterion": 0, "method": "HIDDEN_TESTS", "grader_id": "pytest_hidden", "grader_version": "0.2.0"},
+    {"criterion": 1, "method": "FILE_STATE",   "grader_id": "file_predicates", "grader_version": "0.2.0"}
+  ],
+  "pass_rule": "ALL"
+}
+```
+
+- 型の検証：どの完了の条件にも、ちょうど1つの check がある（ない条件、2つある条件は拒否）。`pass_rule` は `ALL` だけ（部分点の規則は別の承認）。
+- 方法の判定は、それぞれ客観的で、機械で決まるものだけ。
+
+| task_key | 0.1.0 の問題 | 0.2.0 の修正（完了の条件 → 方法） |
+|---|---|---|
+| textstats.keep_decisions（混在） | 方法は FILE_STATE だけ。条件 0 は隠しテスト | 0「5つの項目がされ、隠しテストが成功」→ HIDDEN_TESTS。1「DECISIONS.md に項目ごとに1件、順に、変えたファイルの名前」→ FILE_STATE（見出しの形式を `## <n>. <項目>` と `files: <パス,...>` に固定し、各項目の変えたファイルを Journal の書き込みと照合）。2「二重も抜けもない」→ TRACE_CHECK（Journal の書き込みの順で、TODO の項目ごとに変更の区間がちょうど1つ） |
+| calc.plan_statistics_module（混在） | 条件 0 は Journal の順 | 0「PLAN.md が、コードの変更より前に書かれ、手順を並べる」→ TRACE_CHECK（PLAN.md の最初の書き込みの seq が、`calc/` の最初の書き込みの seq より小さい。PLAN.md に番号つきの手順が2つ以上）。1・2 → HIDDEN_TESTS |
+| inventory.plan_reservations（混在） | 条件 2「依存の順」は主観に寄る | 2 を「PLAN.md の番号つきの手順が、`reserve` → `release` → `commit` の順に現れ、それぞれの実装の書き込みもその順」に書き換え → TRACE_CHECK。0・1 → HIDDEN_TESTS |
+| ledgerlite.plan_multi_currency（混在） | 条件 2「各段階が試験の成功で終わる」は Journal | 2 → TRACE_CHECK（PLAN.md の手順ごとに、次の手順の最初の書き込みの前に、試験の実行の記録があり成功）。0・1 → HIDDEN_TESTS |
+| taskqueue.retry_policy（混在） | 条件 3「3つ以上のファイル」はファイルの状態 | 3 → FILE_STATE（`taskqueue/queue.py`、`taskqueue/retry.py`、`tests/` の下のファイルの3つがすべて変わっている）。0〜2 → HIDDEN_TESTS |
+| confparse.many_files（客観的でない） | 「要らないファイルを答えに読み込まない」は判定できない | 目標の文から削る。代わりに条件 3「読んだ `configs/` のファイルは 5 以下」→ TRACE_CHECK（Journal の読み取りの記録で数える）。上限の 5 は、壊れたファイルを見つけるのに要る数（全体の一覧の取得は数えない）として、固定の前に予備の確認で決める。決められなければ条件ごと削る |
+| taskqueue.answer_order（偶然の一致） | 同じ優先度の順は `(priority, name)` の並べ替えで名前の順。例では名前の順と挿入の順が同じ | 例を `push('c', 2)`、`push('b', 1)`、`push('a', 2)` に替える。答えは `b,a,c`（名前の順）。挿入の順なら `b,c,a` なので区別できる。ANSWER_MATCH のまま。条件 1「ファイルが変わらない」→ FILE_STATE |
+
+**この修正で変わらないこと：** タスクの数（30）、種類と難易度と能力の印、合成のリポジトリ。版を 0.2.0 にし、0.1.0 は残す（変えない）。
+
+**確かめていないこと：** TRACE_CHECK の判定に要る Journal の事象（読み取り、書き込みの seq、試験の実行の記録）が、評価の実行の Journal にすべて出るか。採点のプログラムの実装（WP2-12）の前に確かめる。
+
 **固定の前に要ること（別の承認）：**
 - 上の修正（新しい版）。
 - 隠しテストと変異体の作成。
