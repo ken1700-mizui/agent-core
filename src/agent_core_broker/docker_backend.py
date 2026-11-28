@@ -307,7 +307,7 @@ class DockerSandbox:
             problems.append("Mounts")
         return problems
 
-    def start(
+    def create(
         self,
         receipt_id: ReceiptId,
         ref: str,
@@ -315,7 +315,9 @@ class DockerSandbox:
         *,
         input_dir: Path | None = None,
         overrides: dict[str, Any] | None = None,
-    ) -> Containment:
+    ) -> str:
+        """DS-04: create the container (not started), verified against the
+        profile; returns its ID (64 hex digits) for the Deadline Supervisor."""
         if not self.knows_program(ref):
             raise DockerError("not an allowed program")
         script = DIAGNOSTIC_PROGRAMS[_BY_REF[ref]]
@@ -343,12 +345,49 @@ class DockerSandbox:
         cid = str(created["Id"])
         inspected = self.api.call("GET", f"/containers/{cid}/json")
         problems = self._verify(inspected, input_dir)
+        labels = (inspected.get("Config") or {}).get("Labels") or {}
+        if labels.get("agent_core.receipt_id") != str(receipt_id):
+            problems.append("Labels")  # the container is bound to this Receipt
         if problems:
             self.api.call("DELETE", f"/containers/{cid}?force=true&v=true", ok=(204, 404))
             raise DockerError("the container differs from the profile: " + ",".join(problems))
         self._ids[receipt_id] = cid
+        return cid
+
+    def start_created(self, receipt_id: ReceiptId) -> Containment:
+        cid = self._ids[receipt_id]
         self.api.call("POST", f"/containers/{cid}/start", ok=(204, 304))
         return Containment.CONTAINED
+
+    def discard(self, receipt_id: ReceiptId) -> None:
+        """A created container that was never started (its registration failed)."""
+        cid = self._ids.pop(receipt_id, None)
+        if cid is not None:
+            self.api.call("DELETE", f"/containers/{cid}?force=true&v=true", ok=(204, 404))
+
+    def pid_of(self, receipt_id: ReceiptId) -> int | None:
+        """The container's init process as the kernel numbers it (for the
+        supervisor's /proc membership check); None when it does not run."""
+        cid = self._container(receipt_id)
+        if cid is None:
+            return None
+        state = (self.api.call("GET", f"/containers/{cid}/json").get("State")) or {}
+        pid = state.get("Pid")
+        return pid if isinstance(pid, int) and pid > 0 and state.get("Running") else None
+
+    def start(
+        self,
+        receipt_id: ReceiptId,
+        ref: str,
+        deadline_ms: int,
+        *,
+        input_dir: Path | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> Containment:
+        """Create and start at once: only without a supervisor, for the dev
+        environment's fixed diagnostics (D17)."""
+        self.create(receipt_id, ref, deadline_ms, input_dir=input_dir, overrides=overrides)
+        return self.start_created(receipt_id)
 
     def _container(self, receipt_id: ReceiptId) -> str | None:
         cid = self._ids.get(receipt_id)
