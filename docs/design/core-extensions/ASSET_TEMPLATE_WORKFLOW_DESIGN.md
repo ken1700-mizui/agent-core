@@ -5,7 +5,7 @@
 > - この3つは **本体（core）の正式な機能**である。Service Harness ではない。
 > - 配布、販売、marketplace は**本体の完成の後の候補**で、本体の完成の条件には入れない。
 > - Phase 2・3 の範囲は広げない。実装は Phase 4〜8（6章）。
-> - 不変条件の接頭辞は `AW.`。**AW.N1〜N7 は D22 で受け入れられた。** 11章の `AW.N8〜N12` は D22 の追加の要求からの案（PROPOSED）。
+> - 不変条件の接頭辞は `AW.`。**AW.N1〜N7 は D22 で受け入れられた。** 11章の `AW.N8〜N12` は、**基本の方針を D24 で受け入れた**（モデルに依らない、資産ごとの評価、限った無人の実行の承認、承認の失効と取り消し）。文言の確定は実装の Phase で。既存の安全の設計との整合は 12章。
 
 ## 0. 前提と、確かめていないこと
 
@@ -270,3 +270,15 @@ Performance Gate：資産、Template、Workflow を使った作業と使わな�
 **受入の条件に加える（7章）：** Phase 5 の Technical Gate に「モデルを替えても資産の版が変わらない」「共通の資産にモデルの名前がない」。Phase 7B の Safety Gate に「`StandingApproval` の期限・予算・範囲の強制」「失効と取り消しの後の新しい実行の拒否（Schedule を含む）」。
 
 **WP への影響：** `StandingApproval` は Phase 4 の Schedule（WP4-T2）と Phase 7B の WP7-W5 に含める。`ModelProfile` と接続口の束縛は WP5-A1・A2 と WP6-T3 に含める。WP の数（21）は変えない（暫定の計画）。
+
+## 12. D24：AW.N8〜N12 と既存の安全の設計との整合の確認
+
+| 不変条件 | 既存の設計との関係 | 食い違い |
+|---|---|---|
+| `AW.N8` モデルに依らない資産、`ModelProfile` | Model Gateway の Adapter（E の1章）、Context Engine の IR（B1）。モデルの名前は Gateway の側にだけある | なし |
+| `AW.N9` 交換できる接続口 | Tool Registry（WP-07：登録の情報と `artifact_hash` の照合）。接続口の束縛を変える時も、Registry の固定と照合を通る。束縛の変更で権限は広がらない（C1 の4章） | なし。ただし、束縛の変更は Registry の新しい登録の版として扱う（無断の差し替えをしない）ことを実装の時に固定する |
+| `AW.N10` 依存の明示の更新 | 評価の事前登録（D の9.2）。依存を上げた時の再評価は、新しい事前登録として扱う | なし |
+| `AW.N11` `StandingApproval` | ExactApproval（E の38章）、ScopedApproval・SpendApproval（未実装の設計）、予算の予約と台帳（E の34章）。`StandingApproval` は ScopedApproval の一種として、範囲・期限・上限を台帳と Policy が強制する。実 API の費用は D1・D5 の Run ごとの承認が別に要る（`StandingApproval` は D5 を代わりにしない） | **注意**：Phase 3B 以後の実 API の課金は、D5 の Run ごとの承認を必ず通す。`StandingApproval` の予算の上限は、D5 の月の上限を超えない |
+| `AW.N12` 失効と取り消しでの拒否 | 既存の失効（WP-09：上限を下げた時の失効、停止が承認より優先）、Permit の消費の時の検査 | なし |
+
+製品の実装はしていない。
