@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-11-28（D28：E-5 の試験の不具合の修正。以前：D27）
+> 文書の状態：**DRAFT**　最終更新：2026-11-28（D29：E-5 の3回目の1回の実行（run 46190511330）の結果。以前：D28）
 >
 > この文書は、**進捗の正本**である（CP-6）。次のセッションでは、まずこの文書を読む。
 > - 予定の正本は `docs/design/phase-0/ROADMAP.md`。
@@ -11,8 +11,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：D28 で、E-5 の2回目（run `46186806052`）の6件の試験の不具合を修正した（審査待ち）。** 記録：`docs/reviews/D28_E5_TEST_FIXES.md`。<br>- DS の再起動の4件：probe を A1 の手順（reserve → register → confirm）に合わせ、異常終了（主プロセスの SIGKILL と unit の停止の区別）、停止の間の status の失敗と新しい実行の拒否、新しいインスタンス、記録からの期限の復元（新しいインスタンスの EXPIRED_UNSEEN の時刻）を別々に判定<br>- 独立の停止：KILLED を上限つきで待ち、期限の条件は記録の時刻で判定（待つ時間と混同しない）<br>- 自然な終了：`/proc` の競合を記録し、Docker の最後の状態・DS の記録・P2 の動き方で判定（確認できなければ結果不明）<br>- 判定は `tests/support/e5_judge.py`。回帰の試験 43 件を追加（計 3 039 件）。固定の 39 件、合格の基準、期限の条件、製品のコード、CI の設定は変えていない<br>- 修正の後の E-5 の試験は**未実行**（GitHub Actions は実行していない）。新しい製品の不具合は見つかっていない<br><br>前回の判定（D27）のまま：E-5 の全体 失敗（33/39）、A1 FEASIBLE、Supervisor 付きの Docker と独立の停止 NOT_ACHIEVED。**DS と P-5 の安全の条件は未達成のまま。** SG-1 の合格ではない。Phase 2 の正式な完了ではない |
-| 次の作業 | オーナーの判断を待つ：`docs/reviews/D28_E5_TEST_FIXES.md` の11章（E-5 の3回目の1回の実行の承認の案）。そのほか：dev タスク 0.2.0、E-6（SG-1）の担当と環境 |
+| 今の段階 | **Phase 2：E-5 の3回目を1回実行した（D29、run `46190511330`、審査待ち）。** 記録：`docs/reviews/E5_RUN_46190511330.md`。結果：<br>- E-5 の全体：**成功**（固定の 39 件のうち 39 成功、失敗・未実行・skip 0。CI の判定と一致）<br>- A1：**FEASIBLE**（8/8）。Supervisor 付きの Docker：**ACHIEVED**（6/6）。独立の停止：**ACHIEVED**（要求は登録の 5 583 ms 後、確認は要求の 1 001 ms 後、ExitCode 137、5.58 秒）<br>- 再起動と期限の復元：達成（主プロセスの SIGKILL、停止中の status と予約の拒否、新しいインスタンス、新しいインスタンスが期限の 245 ms 後に記録を閉じた）。自然な終了：達成（`natural-exit`）<br>- publishable：真、evidence_complete：真。`ds_restart.json` と `natural_exit.json` は別に確かめた。ハッシュはすべて一致<br>- checks：成功（2 910 件）。D28 の通常の試験の時間切れは再発せず。課金：billable 0 ms、成果物 20 453 バイト<br>- 未確認：主プロセスだけの異常終了の後に残ったコンテナを systemd が止めるか。異常終了の試験の `stopped_by` の文言が journal の事実（unit 全体への kill の要求）と一致しない（記録だけ）<br><br>**E-5 の成功は SG-1 の合格ではない。** 再実行はしていない。Phase 2 の正式な完了ではない |
+| 次の作業 | オーナーの判断を待つ：`docs/reviews/E5_RUN_46190511330.md` の13・14章（未確認の扱い、E-6（SG-1）の担当と環境、WP2 の審査）。そのほか：dev タスク 0.2.0 |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
@@ -111,6 +111,7 @@
 | **D24：A1 の正式な実装と E-5 の残りの修正** | 実装と試験（`7b96680`〜`6d72983`、審査待ち）。記録は `DEADLINE_SUPERVISOR_DESIGN.md` の13章、`E5_E6_EXECUTION_PLAN.md` の6章 | 所属の判定（16）、A1 の契約（14）、Docker の CgroupParent（3、sandbox）、配置と MAC（7）、判定と CI の定義（31）。この環境の全試験は成功 | cgroup v2・systemd・MAC の下での A1 の製品の動作、独立の停止、DS の再起動の扱い（次の E-5） |
 | **D27：E-5 の2回目** | run `46186806052`（1回）。記録は `docs/reviews/E5_RUN_46186806052.md` | A1 FEASIBLE、配置と所属の判定（NOT_A_MEMBER は再発せず）、MAC と閉じ込め、OS の分離、P2 の停止とコンテナの中の時間切れの区別、DS の異常終了の後の停止（systemd）、既存の試験の再実行 10、証拠の完全さ | 独立の停止（試験の不具合）、自然な終了（同）、DS の再起動の4件（probe の不具合で未確認） |
 | **D28：E-5 の試験の不具合の修正** | 試験・probe・証拠の収集の修正（審査待ち）。記録は `docs/reviews/D28_E5_TEST_FIXES.md` | 判定の関数（`e5_judge.py`）と回帰の試験 43 件（手元で成功）。固定の 39 件と基準は変えていない | 修正の後の E-5 の 39 件（未実行。3回目の実行の承認が要る） |
+| **D29：E-5 の3回目** | run `46190511330`（1回）。記録は `docs/reviews/E5_RUN_46190511330.md` | 39/39 成功。A1 FEASIBLE、Supervisor 付きの Docker と独立の停止 ACHIEVED、再起動と期限の復元、自然な終了、証拠の完全さ | 主プロセスだけの異常終了の後のコンテナの停止（未観測）。E-6（SG-1） |
 
 ## 3. オーナーの方針（2026-11-26）
 
