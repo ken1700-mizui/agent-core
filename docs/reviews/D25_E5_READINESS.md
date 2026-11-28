@@ -42,7 +42,23 @@
 
 ## 5. 品質の検査
 
-（実行中。結果は次のコミットで記録する。対象 `ab55444`。）
+対象は `ab55444`（最後の試験と台本の変更。その後のコミットは文書だけ。8種類の検査は文書の後の HEAD でも同じ結果）。失敗は0件。
+
+| 区分 | 結果 | 未実行（成功に数えない） |
+|---|---|---|
+| 8種類の検査（秘密の走査、lock、sync、ruff、format、mypy、import-linter（10 の契約）、pytest） | すべて成功。pytest 2850 passed | sandbox 56、simulation 34、e5 39 |
+| A：nobody の clone、特権なし | 2844 passed | 特権の6、sandbox 56、simulation 34、e5 39 |
+| B：root、特権の試験 | 6 passed | — |
+| C：root、sandbox | 56 passed | — |
+| D：simulation | 34 passed | — |
+| E：`unshare -n`、既定 | 2850 passed | 同上 |
+| F：`unshare -n`、sandbox | 56 passed | — |
+| G：全体の1回目 | 2940 passed | **e5 39（E5_NOT_RUN：適合しない環境）** |
+| H：全体の2回目 | 2940 passed | 同上 |
+| I：Journal v3・v4 の互換 | 103 passed | — |
+| J：予算と Recovery | 115 passed | — |
+
+**未実行：** e5 の 39 件。適合する実環境で一度も実行していない試験を含む（A1 の製品の経路と独立の停止の6件など）。
 
 ## 6. E-5 の2回目の実行の承認の案
 
