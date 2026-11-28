@@ -37,6 +37,7 @@ markers = [
     "privileged(reason): the setup needs a privilege only root has; runs only as root",
     "sandbox: needs the environment of E-1/E-2 (Docker daemon, P1/P2 OS users, root). Deselected unless -m names it; fails as SANDBOX_NOT_RUN when its environment is missing",
     "simulation: the D 16.1 statistical simulation (2,000 runs per scenario; minutes). Deselected unless -m names it",
+    "e5: E-5 checks on a conforming host (cgroup v2, systemd, enforcing MAC, Docker, AGENTCORE_E5=1). Deselected and reported as E5_NOT_RUN otherwise",
 ]
 filterwarnings = ["error"]
 

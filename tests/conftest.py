@@ -103,14 +103,22 @@ SANDBOX_USERS = ("agentcore-p1", "agentcore-p2")
 # Separate categories (deselected unless ``-m`` names them, so the existing CI
 # command is unchanged; never counted as passed when not run): ``sandbox``
 # (D17, needs E-1/E-2) and ``simulation`` (WP2-07, D 16.1: long).
-SEPARATE_CATEGORIES = ("sandbox", "simulation")
+SEPARATE_CATEGORIES = ("sandbox", "simulation", "e5")
 
 
 def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
     expression = config.getoption("-m") or ""
     for category in SEPARATE_CATEGORIES:
-        if category in expression:
+        if category in expression and category != "e5":
             continue
+        if category == "e5" and category in expression:
+            # E-5 (D21): named, but run only on a conforming, opted-in host.
+            from support import e5_env
+
+            reasons = e5_env.problems()
+            if not reasons:
+                continue
+            config._e5_reasons = reasons
         selected: list[Any] = []
         deselected: list[Any] = []
         for item in items:
@@ -126,9 +134,14 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: Any)
     for category in SEPARATE_CATEGORIES:
         count = getattr(config, f"_{category}_not_run", 0)
         if count:
+            why = getattr(config, f"_{category}_reasons", None)
             terminalreporter.write_line(
                 f"{category.upper()}_NOT_RUN: {count} {category} tests were not run"
-                f" (run them with -m {category})"
+                + (
+                    f" (not a conforming host: {'; '.join(why)})"
+                    if why
+                    else f" (run them with -m {category})"
+                )
             )
 
 
