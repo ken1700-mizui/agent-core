@@ -69,7 +69,8 @@ def _block_network(monkeypatch: pytest.MonkeyPatch, request: Any) -> None:
     monkeypatch.setattr(socket.socket, "__init__", _guarded_socket_init)
     for method in _REFUSED_SOCKET_METHODS:
         monkeypatch.setattr(socket.socket, method, _refuse)
-    if request.node.get_closest_marker("sandbox") is not None:
+    if any(request.node.get_closest_marker(m) is not None for m in ("sandbox", "e5")):
+        # e5 (D22): the conforming-host checks drive the same Docker daemon
         monkeypatch.setattr(socket.socket, "connect", _docker_socket_only)
     for function in _REFUSED_MODULE_FUNCTIONS:
         monkeypatch.setattr(socket, function, _refuse)
