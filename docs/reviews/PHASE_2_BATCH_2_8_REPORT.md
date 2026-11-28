@@ -81,7 +81,23 @@
 
 ## 7. 品質の検査
 
-（実行中。結果は次のコミットで記録する。対象 `6d72983`。）
+対象は `6d72983`（最後の製品のコードと試験の変更。その後のコミットは文書だけ。8種類の検査は文書の後の HEAD でも同じ結果）。失敗は0件。
+
+| 区分 | 結果 | 未実行（成功に数えない） |
+|---|---|---|
+| 8種類の検査（秘密の走査、lock、sync、ruff、format、mypy、import-linter（10 の契約）、pytest） | すべて成功。pytest 2841 passed | sandbox 56、simulation 34、e5 39 は選ばれない |
+| A：nobody の clone、特権なし | 2835 passed | 特権の6、sandbox 56、simulation 34、e5 39 |
+| B：root、特権の試験 | 6 passed | — |
+| C：root、sandbox（実際の Docker、Supervisor なしの開発のモードと、CgroupParent の読み返し） | 56 passed | — |
+| D：simulation | 34 passed | — |
+| E：`unshare -n`（ネットワークの遮断）、既定 | 2841 passed | 同上 |
+| F：`unshare -n`、sandbox | 56 passed | — |
+| G：全体の1回目 | 2931 passed | **e5 39（E5_NOT_RUN。理由：`AGENTCORE_E5=1` がない、cgroup v2 でない、systemd が PID 1 でない、強制の AppArmor・SELinux がない）** |
+| H：全体の2回目 | 2931 passed | 同上 |
+| I：Journal v3・v4 の互換 | 103 passed | — |
+| J：予算と Recovery | 115 passed | — |
+
+**未実行の試験：** e5 の 39 件（A1 の実現の可否 8、A1 の製品の経路と独立の停止 6、DS の再起動 4、ホスト・コンテナ・OS・閉じ込め 11、root の cgroup 1、既存の試験の再実行 10。前回の run の後に加えた試験は、適合する実環境で一度も実行していない）。この環境の成功は、Fake の cgroup、一時の directory、cgroup v1 の Docker の上の結果で、**A1 の製品の動作、独立の停止、DS の再起動の扱いの合格ではない**。
 
 ## 8. 次の E-5 の再実行の承認の案
 
