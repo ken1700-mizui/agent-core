@@ -85,7 +85,7 @@
 
 ---
 
-## 0.3 資産の管理、Template Engine、Workflow Engine（D21。DRAFT）
+## 0.3 資産の管理、Template Engine、Workflow Engine（D21、D22。PROVISIONAL）
 
 設計は `docs/design/core-extensions/ASSET_TEMPLATE_WORKFLOW_DESIGN.md`。**本体の正式な機能**で、Service Harness ではない。配布、販売、marketplace は本体の完成の後の候補。
 
@@ -101,7 +101,8 @@
 |---|---|
 | 設計の不変条件（案） | `AW.N1〜N7`（設計の 5.5）。読む、計画する、公開することは権限を与えない。操作はどれも既存の Runtime の経路。AI の提案だけで外部への書き込みと課金は始まらない。輸入した資産は承認まで実行しない |
 | 加える WP（案） | 21（Phase 4：3、5：5、6：4、7：6、8：3）。設計の8章 |
-| 予定への影響 | Phase 0〜3 にはない。Phase 7 が最も大きく増える（7A・7B に分けるかは Phase 6 の完了の時に決める） |
+| 予定への影響 | Phase 0〜3 にはない。Phase 7 が最も大きく増える。**7A（Orchestration）と 7B（Workflow Engine）に分けることを基本の方針とする（D22）** |
+| 状態 | 基本設計は D22 で受け入れた（PROVISIONAL）。AW.N1〜N7 を受け入れた。21 の WP は暫定の計画。追加の要求（モデルの変更の後の再利用、`ModelProfile`、交換できる接続口、資産ごとの評価、`StandingApproval`、失効と取り消しでの拒否、n8n の完全な互換は必須でない）は設計の 11章 |
 
 ## Phase 0：基本の設計、E1〜E4 の統合
 
