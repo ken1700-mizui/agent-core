@@ -17,8 +17,11 @@ Commands:
   ``agentcore-p2``: the product's A1 path through P2's real Broker (D24).
 - ``ds-status``: run as ``agentcore-p2``: the supervisor's status, or why it
   cannot be reached.
-- ``ds-register-unseen``: run as ``agentcore-p2``: registers and confirms a
-  target that never starts (stays watched), prints it.
+- ``ds-register-unseen <deadline_ms>``: run as ``agentcore-p2``: the product's
+  A1 path (D28) -- reserves the parent, registers and confirms a target that
+  never starts (stays watched until its deadline), prints it.
+- ``ds-reserve-new``: run as ``agentcore-p2``: new work (a reservation) while
+  the supervisor may be down: ``refused`` (why) or ``reserved``.
 - ``ds-register-again <receipt> <attempt> <container>``: the same registration
   again: a supervisor that restored its record refuses it as DUPLICATE.
 """
@@ -179,17 +182,45 @@ def ds_status() -> dict[str, Any]:
     return {"instance_id": found.instance_id, "health": found.health.value, "active": found.active}
 
 
-def ds_register_unseen() -> dict[str, Any]:
+def ds_register_unseen(deadline_ms: int) -> dict[str, Any]:
+    """D28: the product's A1 path as P2 runs it -- reserve, register, confirm --
+    for a container that never starts (its deadline must survive a restart)."""
+    from agent_core.types.ids import ReceiptId
+
     client = _client()
-    reg = _registration(secrets.token_hex(32), 3_600_000)
-    client.register(reg)
+    receipt = _new(ReceiptId)
+    reserved = client.reserve(receipt)
+    reg = _registration(secrets.token_hex(32), deadline_ms, receipt=str(receipt))
+    registered = client.register(reg)
     view = client.confirm_start(reg.receipt_id)
     return {
         "receipt": str(reg.receipt_id),
         "attempt": str(reg.attempt_id),
         "container": reg.container_id,
+        "target": reserved.target,
+        "cgroup_parent": reserved.cgroup_parent,
+        "reserved_receipt": str(reserved.receipt_id),
+        "registered_state": registered.state.value,
+        "deadline_ms": reg.deadline_ms,
+        "grace_ms": reg.grace_ms,
         "state": view.state.value,
     }
+
+
+def ds_reserve_new() -> dict[str, Any]:
+    """D28: new work (a reservation, the first step of every start) while the
+    supervisor may be down; told apart from a failing status call."""
+    from agent_core.types.ids import ReceiptId
+    from agent_core_supervisor.client import DsUnavailableError
+    from agent_core_supervisor.supervisor import DsRefusedError
+
+    try:
+        reserved = _client().reserve(_new(ReceiptId))
+    except DsUnavailableError as exc:
+        return {"refused": "unavailable", "detail": str(exc)}
+    except DsRefusedError as exc:
+        return {"refused": exc.code.value}
+    return {"reserved": reserved.target}
 
 
 def ds_register_again(receipt: str, attempt: str, container: str) -> dict[str, Any]:
@@ -200,6 +231,15 @@ def ds_register_again(receipt: str, attempt: str, container: str) -> dict[str, A
     except DsRefusedError as exc:
         return {"refused": exc.code.value}
     return {"refused": None}
+
+
+def read_proc_cgroup(pid: int) -> tuple[str | None, bool]:
+    """D28: a short program may be gone before its /proc entry is read; that is
+    recorded as gone (never by itself a natural exit: Docker's state decides)."""
+    try:
+        return Path(f"/proc/{pid}/cgroup").read_text().strip(), False
+    except (FileNotFoundError, ProcessLookupError):
+        return None, True
 
 
 class _Monotonic:
@@ -259,13 +299,15 @@ def p2_broker(
     cid = backend._container(start.receipt_id)
     pid = backend.pid_of(start.receipt_id)
     inspected = backend.api.call("GET", f"/containers/{cid}/json") if cid else {}
+    proc_cgroup, gone = (None, False) if pid is None else read_proc_cgroup(pid)
     found: dict[str, Any] = {
         "receipt": str(start.receipt_id),
         "container": cid,
         "pid": pid,
         "status": started.status.value,
         "cgroup_parent": (inspected.get("HostConfig") or {}).get("CgroupParent"),
-        "proc_cgroup": None if pid is None else Path(f"/proc/{pid}/cgroup").read_text().strip(),
+        "proc_cgroup": proc_cgroup,
+        "process_gone_before_read": gone,
         "p2_mode": mode,
         "started_monotonic_s": time.monotonic(),
     }
@@ -290,7 +332,9 @@ def main(argv: list[str]) -> int:
     elif command == "ds-status":
         found = ds_status()
     elif command == "ds-register-unseen":
-        found = ds_register_unseen()
+        found = ds_register_unseen(int(argv[1]))
+    elif command == "ds-reserve-new":
+        found = ds_reserve_new()
     elif command == "ds-register-again":
         found = ds_register_again(argv[1], argv[2], argv[3])
     else:

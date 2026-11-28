@@ -30,6 +30,7 @@ The A1 feasibility checks as the supervisor's own OS user are in
 
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import subprocess
@@ -46,6 +47,7 @@ from support import builders as b
 from support import docker_world as dw
 from support import e5_env
 from support import e5_host as h
+from support import e5_judge as j
 
 pytestmark = pytest.mark.e5
 REPO = Path(__file__).resolve().parents[2]
@@ -213,66 +215,161 @@ def test_root_cgroup_kill_and_populated_work_on_this_kernel_not_a1_evidence() ->
 
 
 _RESTART: dict[str, Any] = {}  # the service is killed once per session
+UNSEEN_DEADLINE_MS = 8_000  # its deadline (+ margin 1 s) comes before its start window (10 s)
+
+
+def _record_lines() -> list[str]:
+    return Path(h.env("DS_RECORD")).read_text().splitlines()
+
+
+def _last_seq() -> int:
+    lines = _record_lines()
+    return int(json.loads(lines[-1])["seq"]) if lines else -1
+
+
+def _journal_since(unit: str, since: float) -> list[str]:
+    done = subprocess.run(
+        [
+            "journalctl",
+            "-u",
+            unit,
+            "--no-hostname",
+            "--no-pager",
+            "-o",
+            "cat",
+            f"--since=@{since:.0f}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return done.stdout.splitlines()
 
 
 def _restart_supervisor() -> dict[str, Any]:
-    """SIGKILL the supervisor once; the facts of its restart, checked by the
-    four tests below (shared so the service is killed only once)."""
+    """SIGKILL the supervisor's MAIN process once (D28) and collect the facts
+    of its restart; ``e5_judge.judge_restart`` judges each from its own
+    evidence and the four tests below assert them (shared: one kill only).
+
+    The unseen registration goes through the product's A1 path (reserve,
+    register, confirm). Its restored deadline is shown by the record: the NEW
+    instance closes it (EXPIRED_UNSEEN, seq after the kill) at its registered
+    deadline -- a DUPLICATE refusal alone is not that evidence."""
+    if "error" in _RESTART:
+        pytest.fail(f"the restart facts could not be collected: {_RESTART['error']}")
     if _RESTART:
         return _RESTART
+    try:
+        _RESTART.update(_collect_restart())
+    except Exception as exc:
+        _RESTART["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    return _RESTART
+
+
+def _collect_restart() -> dict[str, Any]:
     unit = h.env("DS_UNIT")
+    shown = ("MainPID", "NRestarts", "InvocationID")
     before = h.probe_json(h.P2, "ds-status")
-    unseen = h.probe_json(h.P2, "ds-register-unseen")
-    shown = h.systemctl_show(unit, "MainPID", "NRestarts")
-    subprocess.run(["systemctl", "kill", "--signal=KILL", unit], check=True)
-    down = h.probe_json(h.P2, "ds-status")  # within RestartSec (E-5: 3 s)
+    unseen = h.probe_json(h.P2, "ds-register-unseen", str(UNSEEN_DEADLINE_MS))
+    shown_before = h.systemctl_show(unit, *shown)
+    seq_before_kill = _last_seq()
+    since = time.time() - 1
+    killed_at = time.monotonic()
+    # the main process only: systemd's own reaction (restart) is what is observed
+    subprocess.run(["systemctl", "kill", "--kill-whom=main", "--signal=KILL", unit], check=True)
+    down_status = h.probe_json(h.P2, "ds-status")  # within RestartSec (E-5: 3 s)
+    down_status_s = time.monotonic() - killed_at
+    down_new_work = h.probe_json(h.P2, "ds-reserve-new")
+    down_new_work_s = time.monotonic() - killed_at
     after: dict[str, Any] = {}
     for _ in range(100):
         after = h.probe_json(h.P2, "ds-status")
         if "instance_id" in after:
             break
         time.sleep(0.2)
+    shown_after = h.systemctl_show(unit, *shown, "ExecMainCode", "Result")
     again = h.probe_json(
         h.P2, "ds-register-again", unseen["receipt"], unseen["attempt"], unseen["container"]
     )
+    # a bounded wait for the record (NOT the deadline condition, judged from
+    # the record's own times): the deadline + margin + 3 ticks + 5 s
+    wait_s = (UNSEEN_DEADLINE_MS + j.DS_MARGIN_MS + 3 * j.DS_TICK_MS) / 1000 + 5
+    record_lines: list[str] = []
+    end = time.monotonic() + wait_s
+    while True:
+        record_lines = _record_lines()
+        later = [
+            e
+            for e in j.receipt_events(record_lines, unseen["receipt"])
+            if e["_seq"] > seq_before_kill and e.get("state") == "EXPIRED_UNSEEN"
+        ]
+        if later or time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    journal: list[str] = []
+    for _ in range(25):  # the journal may lag behind systemd
+        journal = _journal_since(unit, since)
+        if any(j.MAIN_KILLED in line for line in journal):
+            break
+        time.sleep(0.2)
     facts = {
         "before": before,
         "unseen": unseen,
-        "shown_before": shown,
-        "shown_after": h.systemctl_show(unit, "MainPID", "NRestarts", "ExecMainCode", "Result"),
-        "down": down,
+        "seq_before_kill": seq_before_kill,
+        "shown_before": shown_before,
+        "shown_after": shown_after,
+        "down_status": down_status,
+        "down_status_after_kill_s": down_status_s,
+        "down_new_work": down_new_work,
+        "down_new_work_after_kill_s": down_new_work_s,
         "after": after,
         "again": again,
+        "journal": journal,
+        "record_lines": record_lines,
     }
-    _RESTART.update(facts)
-    return _RESTART
+    verdict = j.judge_restart(facts)
+    events = j.receipt_events(record_lines, unseen["receipt"])
+    (h.workdir("evidence") / "ds_restart.json").write_text(
+        json.dumps(
+            {
+                **{k: v for k, v in facts.items() if k not in ("record_lines", "journal")},
+                "events": events,
+                "journal_unit_lines": [line for line in journal if unit.split(".")[0] in line],
+                "verdict": verdict,
+            },
+            indent=2,
+            default=str,
+        )
+    )
+    return {**facts, "verdict": verdict}
 
 
 def test_ds_service_abnormal_exit_is_observed() -> None:
-    facts = _restart_supervisor()
-    before, after = facts["shown_before"], facts["shown_after"]
-    assert int(after["NRestarts"]) == int(before["NRestarts"]) + 1
-    assert after["MainPID"] != before["MainPID"]
+    verdict = _restart_supervisor()["verdict"]
+    assert verdict["stop_kind"] == "main process killed (SIGKILL)", verdict
+    assert verdict["abnormal_exit"], verdict  # + NRestarts + 1, a new MainPID and invocation
 
 
 def test_ds_service_refuses_new_work_while_down() -> None:
-    down = _restart_supervisor()["down"]
-    assert "unavailable" in down, down  # P2 cannot register: nothing starts
+    verdict = _restart_supervisor()["verdict"]
+    assert verdict["status_unavailable_while_down"], verdict  # the status call fails
+    assert verdict["new_work_refused_while_down"], verdict  # and a reservation is refused
 
 
 def test_ds_service_starts_a_new_instance() -> None:
-    facts = _restart_supervisor()
-    before, after = facts["before"], facts["after"]
-    assert after.get("health") == "OK", after
-    assert after["instance_id"] != before["instance_id"]
+    verdict = _restart_supervisor()["verdict"]
+    assert verdict["new_instance"], verdict
 
 
 def test_ds_service_restores_the_existing_deadlines() -> None:
-    facts = _restart_supervisor()
-    after, unseen, again = facts["after"], facts["unseen"], facts["again"]
-    assert unseen["state"] == "CONFIRMED"
-    assert again["refused"] == "DUPLICATE"  # the restored record still holds it
-    assert int(after["active"]) >= 1
+    verdict = _restart_supervisor()["verdict"]
+    assert verdict["reservation_exists"], verdict
+    assert verdict["receipt_and_attempt"], verdict
+    assert verdict["registered_and_confirmed"], verdict
+    assert verdict["deadline_restored"], verdict  # closed by the new instance at its deadline
+    assert verdict["duplicate_refused"], verdict  # and still held (not the proof by itself)
 
 
 # ---------------------------------------------------------------- the real supervisor and Docker

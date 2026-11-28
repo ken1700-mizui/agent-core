@@ -106,7 +106,8 @@ ev_collect supervisor-cgroup-controllers.txt cgroup_controllers
 ev_collect supervisor-record-events.jsonl record_events
 ev_copy a1-ready.json /var/lib/agentcore-e5/a1/ready.json
 ev_copy a1-result.json /var/lib/agentcore-e5/a1/result.json
-for name in placement independent_stop natural_exit in_container_timeout p2_stop supervisor_crash; do
+for name in placement independent_stop natural_exit in_container_timeout p2_stop supervisor_crash \
+  ds_restart; do
   ev_copy "$name.json" "/var/lib/agentcore-e5/evidence/$name.json"
 done
 ev_collect containers-left.tsv containers_left

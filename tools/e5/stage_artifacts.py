@@ -134,6 +134,10 @@ VALIDATORS: dict[str, Callable[[bytes], bool]] = {
     "evidence/placement.json": _json_with("receipt", "proc_cgroup"),
     "evidence/independent_stop.json": _json_with("deadline_check", "events"),
     "evidence/supervisor_crash.json": _json_with("stopped_by", "final_state"),
+    # D28: the judged evidence of the fixed tests (format only: whether it meets
+    # the safety conditions is the verdict inside it, judged by the tests)
+    "evidence/natural_exit.json": _json_with("verdict", "state"),
+    "evidence/ds_restart.json": _json_with("verdict", "events"),
 }
 
 

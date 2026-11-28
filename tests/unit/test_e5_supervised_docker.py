@@ -34,6 +34,7 @@ import pytest
 from agent_core.types.supervisor import parent_name
 from support import docker_world as dw
 from support import e5_host as h
+from support import e5_judge as j
 
 pytestmark = pytest.mark.e5
 IN_CONTAINER_MARGIN_S = 5.0  # docker_backend.SUPERVISOR_MARGIN_MS
@@ -49,6 +50,20 @@ def _events(receipt: str) -> list[dict[str, Any]]:
         if event.get("receipt_id") == receipt:
             out.append(event)
     return out
+
+
+def _record_lines() -> list[str]:
+    return Path(h.env("DS_RECORD")).read_text().splitlines()
+
+
+def _p2_gone() -> bool:
+    """No process of P2's user is left (P2 exited after the start)."""
+    done = subprocess.run(
+        ["pgrep", "-u", h.P2], capture_output=True, text=True, timeout=10, check=False
+    )
+    if done.returncode not in (0, 1):
+        raise AssertionError(f"pgrep failed: {done.returncode}")
+    return done.returncode == 1
 
 
 def _states(receipt: str) -> list[str]:
@@ -110,57 +125,67 @@ def test_supervised_docker_the_container_runs_under_its_reserved_parent() -> Non
 
 
 def test_supervised_docker_the_supervisor_stops_it_alone_p1_and_p2_gone() -> None:
-    """P-5 items 3, 8, H, A: a program ignoring SIGTERM, nobody but the supervisor."""
+    """P-5 items 3, 8, H, A: a program ignoring SIGTERM, nobody but the supervisor.
+
+    D28: after Docker shows the stop, the record is read until it holds the
+    confirmation (KILLED after KILL_REQUESTED) or KILL_UNCONFIRMED, for at most
+    a bounded wait. That wait is not the deadline condition: the request and
+    the confirmation are judged from the record's own times against the
+    existing conditions (``e5_judge.judge_independent_stop``)."""
     dw.remove_managed_containers()
     deadline_ms, grace_ms = 3_000, 1_000
     found = _p2("diag.ignore_term", deadline_ms, grace_ms, "exit")  # P2 exits after the start
     state = _wait_stopped(found["container"], 15)
-    events = _events(found["receipt"])
-    states = _states(found["receipt"])
-    ran = _seconds(state["FinishedAt"]) - _seconds(state["StartedAt"])
-    register = next((e for e in events if e["kind"] == "register"), {})
-    requested = next((e for e in events if e.get("state") == "KILL_REQUESTED"), {})
-    killed = next((e for e in events if e.get("state") == "KILLED"), {})
-    due = deadline_ms + grace_ms + DS_MARGIN_MS
-    # D25: both the request AND the confirmation are checked against the
-    # existing deadline conditions (the request at the deadline within ticks,
-    # the confirmation within confirm_ms of the request), and reported.
-    request_after = requested.get("kill_at_ms", -1) - register.get("at_boot_ms", 0)
-    confirm_after = killed.get("closed_at_ms", -1) - requested.get("kill_at_ms", 0)
-    check = {
-        "due_ms": due,
-        "request_after_registration_ms": request_after if requested else None,
-        "request_within_deadline_window": bool(requested)
-        and due <= request_after <= due + 3 * DS_TICK_MS,
-        "confirmation_after_request_ms": confirm_after if killed and requested else None,
-        "confirmation_within_confirm_ms": bool(killed and requested)
-        and 0 <= confirm_after <= DS_CONFIRM_MS,
-        "ran_s": ran,
-        "before_in_container_timeout": ran < deadline_ms / 1000 + IN_CONTAINER_MARGIN_S,
-    }
+    wait_s = (j.DS_CONFIRM_MS + 3 * j.DS_TICK_MS) / 1000 + 5
+    outcome, events = j.wait_for_confirmation(_record_lines, found["receipt"], limit_s=wait_s)
+    p2_gone = _p2_gone()
+    verdict = j.judge_independent_stop(
+        events,
+        state,
+        deadline_ms=deadline_ms,
+        grace_ms=grace_ms,
+        wait_outcome=outcome,
+        p2_gone=p2_gone,
+    )
     _evidence(
         "independent_stop",
-        {"probe": found, "state": state, "events": events, "deadline_check": check},
+        {
+            "probe": found,
+            "state": state,
+            "events": events,
+            "wait_for_record_s": wait_s,
+            "deadline_check": verdict,
+        },
     )
     assert not state["Running"], "the container still runs"
-    assert "KILL_REQUESTED" in states, states  # the supervisor's own request
-    assert states.index("KILLED") > states.index("KILL_REQUESTED")  # then its confirmation
-    assert check["request_within_deadline_window"], check
-    assert check["confirmation_within_confirm_ms"], check  # confirmed, not only requested
-    assert "KILL_UNCONFIRMED" not in states
-    assert ran < deadline_ms / 1000 + IN_CONTAINER_MARGIN_S  # before the in-container timeout
-    assert state["ExitCode"] == 137  # SIGKILL
+    assert outcome == "confirmed", verdict  # read until confirmed (or the wait ran out)
+    assert verdict["same_receipt_registered"], verdict
+    assert verdict["request_within_deadline_window"], verdict
+    assert verdict["confirmation_within_confirm_ms"], verdict  # confirmed, not only requested
+    assert verdict["no_kill_unconfirmed"], verdict
+    assert verdict["p2_gone"], verdict
+    assert verdict["docker_stopped"], verdict  # SIGKILL (137)
+    assert verdict["before_in_container_timeout"], verdict
+    assert verdict["docker_matches_supervisor"], verdict
+    assert verdict["passed"], verdict
     dw.remove_managed_containers()
 
 
 def test_supervised_docker_a_natural_exit_is_not_a_stop() -> None:
+    """D28: decided by Docker's final state with the supervisor's record and
+    P2's mode (``e5_judge.judge_natural_exit``); a missing /proc entry alone
+    decides nothing, and an unknown final state is not a pass."""
     dw.remove_managed_containers()
     found = _p2("diag.exit0", 10_000, 1_000, "exit")
     state = _wait_stopped(found["container"], 10)
-    time.sleep(2)
-    _evidence("natural_exit", {"probe": found, "state": state, "states": _states(found["receipt"])})
-    assert state["ExitCode"] == 0
-    assert "KILL_REQUESTED" not in _states(found["receipt"])
+    time.sleep(2)  # past a supervisor tick: a stop request would be recorded by now
+    events = j.receipt_events(_record_lines(), found["receipt"])
+    verdict = j.judge_natural_exit(found, state, events)
+    _evidence(
+        "natural_exit",
+        {"probe": found, "state": state, "events": events, "verdict": verdict},
+    )
+    assert verdict["outcome"] == "natural-exit", verdict
     dw.remove_managed_containers()
 
 
