@@ -44,13 +44,27 @@ def _setup(tmp_path: Path) -> tuple[object, object]:
 # ---------------------------------------------------------------- self-diagnosis
 
 
-def test_self_diagnosis_has_nine_checks_and_no_mac_here(tmp_path: Path) -> None:
-    diagnosis = dw.sandbox(tmp_path).self_diagnose()
+def test_self_diagnosis_has_nine_checks_and_untrusted_code_needs_mac_and_confinement(
+    tmp_path: Path,
+) -> None:
+    """E5-R05 (D24): no assumption about this host's MAC. Without a MAC the
+    only failing check is ``mac`` and untrusted code is refused; with a MAC,
+    untrusted code is still refused until a real container's confinement has
+    been verified (and nothing here runs untrusted code)."""
+    backend = dw.sandbox(tmp_path)
+    diagnosis = backend.diagnosis
+    assert diagnosis is not None
     assert len(diagnosis.checks) == 9
     failing = {k for k, v in diagnosis.checks.items() if not v}
-    assert failing <= {"mac"}  # this environment: no AppArmor or SELinux
-    assert diagnosis.fixed_programs_allowed is (failing <= {"mac"})
-    assert not diagnosis.untrusted_allowed  # never offered without a MAC
+    assert failing <= {"mac"}
+    assert diagnosis.fixed_programs_allowed
+    assert not diagnosis.untrusted_allowed  # not verified yet, MAC or not
+    verified, why = backend.verify_confinement()
+    if failing:  # no MAC (this development environment)
+        assert (verified, why) == (False, "no enforcing MAC on the host")
+        assert not diagnosis.untrusted_allowed
+    else:  # a MAC host (E-5): allowed only if the real container was confined
+        assert diagnosis.untrusted_allowed is verified, why
 
 
 def test_a_failed_self_diagnosis_refuses_every_start(tmp_path: Path) -> None:

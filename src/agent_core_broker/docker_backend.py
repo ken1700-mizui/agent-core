@@ -31,6 +31,7 @@ deadline (wall clock from the label) of the others.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -41,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from agent_core.types.ids import ReceiptId
+from agent_core.types.ids import ReceiptId, SiteId
 from agent_core.types.sandbox import Containment, SandboxState
 from agent_core.types.sandbox_io import InputBundle, OutputFile
 from agent_core.types.values import sha256_digest
@@ -51,6 +52,7 @@ from agent_core_broker.bundle import outputs_from_log
 from agent_core_broker.docker_api import DockerAPI, DockerError
 
 LABEL = "agent_core.managed"
+_SITE = SiteId("dev01")  # the diagnostic container's own Receipt (never a real one)
 INPUT_LABEL = "agent_core.input"  # the staged input's directory name (D22)
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_INPUT_FILES = 64
@@ -183,8 +185,15 @@ _BY_REF = {program_ref(name): name for name in DIAGNOSTIC_PROGRAMS}
 
 @dataclass
 class Diagnosis:
+    """The nine checks, and (E5-R05, D24) whether a real container of the
+    profile was seen confined by an enforced MAC profile. The host's MAC being
+    on (check ``mac``) is not enough: untrusted code needs both, and nothing
+    in this backend runs untrusted code anyway (``untrusted_allowed`` is only
+    reported)."""
+
     checks: dict[str, bool]
     details: dict[str, str]
+    confinement_verified: bool = False
 
     @property
     def fixed_programs_allowed(self) -> bool:
@@ -192,7 +201,7 @@ class Diagnosis:
 
     @property
     def untrusted_allowed(self) -> bool:
-        return all(self.checks.values())
+        return all(self.checks.values()) and self.confinement_verified
 
 
 def _parse_time(text: str) -> float | None:
@@ -264,6 +273,31 @@ class DockerSandbox:
         details["cgroup_version"] = str(info.get("CgroupVersion"))
         self.diagnosis = Diagnosis(checks, details)
         return self.diagnosis
+
+    def verify_confinement(self) -> tuple[bool, str]:
+        """Start a fixed diagnostic container and read its init process's MAC
+        label from /proc. Verified only for AppArmor ``docker-default (enforce)``
+        or an SELinux ``container_t`` label; anything else, or a label that
+        cannot be read, is not verified. Sets ``diagnosis.confinement_verified``."""
+        import secrets
+
+        if self.diagnosis is None or not self.diagnosis.checks.get("mac"):
+            return False, "no enforcing MAC on the host"
+        receipt = ReceiptId.compose(_SITE, int(time.time() * 1000), secrets.randbits(80))
+        try:
+            self.start(receipt, program_ref("diag.sleep"), 10_000)
+            pid = self.pid_of(receipt)
+            if pid is None:
+                return False, "the diagnostic container did not run"
+            label = Path(f"/proc/{pid}/attr/current").read_text().strip()
+        except (OSError, DockerError) as exc:
+            return False, f"cannot read the container's MAC label: {exc}"
+        finally:
+            with contextlib.suppress(DockerError, OSError):
+                self.reap(receipt)
+        verified = label == "docker-default (enforce)" or ":container_t:" in label
+        self.diagnosis.confinement_verified = verified
+        return verified, label
 
     @property
     def ready(self) -> bool:

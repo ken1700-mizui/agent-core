@@ -15,6 +15,7 @@ from typing import Any
 
 from support import broker_world as bw
 from support import docker_world as dw
+from support import os_layout
 
 REPO = Path(__file__).resolve().parents[2]
 CHILD = REPO / "tests" / "support" / "broker_child.py"
@@ -40,6 +41,9 @@ def _as(user: str) -> list[str]:
 
 @contextmanager
 def _world() -> Iterator[dict[str, Path]]:
+    missing = os_layout.problems()  # E5-R04: never assume the dev host's layout
+    if missing:
+        raise AssertionError("the E-2 OS layout is not prepared: " + "; ".join(missing))
     tag = uuid.uuid4().hex[:8]
     p2 = Path(f"/var/lib/agentcore-p2/t-{tag}")
     p1 = Path(f"/var/lib/agentcore-p1/t-{tag}")

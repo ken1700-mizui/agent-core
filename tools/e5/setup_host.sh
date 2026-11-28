@@ -13,18 +13,20 @@
 #   2. Records the host facts (cgroup, PID 1, AppArmor, kernel, Docker).
 #   3. Creates the users agentcore-p1, agentcore-p2, agentcore-ds (system
 #      users, no login, no home). Only agentcore-p2 joins the docker group;
-#      agentcore-p2 joins the agentcore-ds group to reach the supervisor socket.
+#      agentcore-p2 joins the agentcore-ds group to reach the supervisor socket;
+#      agentcore-p1 and agentcore-p2 (not the supervisor) join agentcore-ipc, and
+#      the E-2 layout of the OS-user tests is applied (support.os_layout, E5-R04).
 #   4. Copies the checkout (with its locked .venv) to /opt/agent-core, owned by
 #      root and read-only for others, and adds a .pth so the supervisor (run with
 #      python -I) imports the project from /opt/agent-core/src.
-#   5. Writes /etc/docker/daemon.json (the approved E-1 settings, plus the
-#      cgroupfs driver and the default cgroup parent /agentcore-sandboxes: the
-#      E-5 hypothesis of DS-05), restarts Docker, pulls the fixed image by digest
-#      and checks its ID.
+#   5. Writes /etc/docker/daemon.json from deploy/deadline-supervisor (the
+#      approved E-1 settings with the cgroupfs driver: A1, D24), restarts Docker,
+#      pulls the fixed image by digest and checks its ID.
 #   6. Generates the supervisor key in the runner (never printed, never kept),
-#      installs the supervisor unit from deploy/deadline-supervisor (A1: user
-#      agentcore-ds, no capabilities, Delegate=yes; RestartSec=3 for E-5's
-#      restart checks), initialises its record and starts it.
+#      installs the supervisor unit from deploy/deadline-supervisor (A1 in the
+#      product: user agentcore-ds, no capabilities, Delegate=yes, its own cgroup,
+#      --cgroup-layout a1-parent; RestartSec=3 for E-5's restart checks),
+#      initialises its record and starts it.
 # It does not use any secret, does not reach any host other than the package
 # mirrors and Docker Hub (the image by digest), and does not run untrusted code.
 set -euo pipefail
@@ -47,7 +49,6 @@ mkdir -p "$OUT"
 IMAGE_DIGEST="busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 IMAGE_ID="sha256:30ecbe1509090b38ef3260f3609d64d8261230464eaa4d235901db496e9647fb"
 OPT=/opt/agent-core
-SANDBOXES=/sys/fs/cgroup/agentcore-sandboxes
 UNIT=agentcore-deadline-supervisor.service
 
 # ---------------------------------------------------------------- 2. host facts
@@ -66,8 +67,11 @@ UNIT=agentcore-deadline-supervisor.service
 for user in agentcore-p1 agentcore-p2 agentcore-ds; do
   id "$user" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$user"
 done
+getent group agentcore-ipc >/dev/null || groupadd --system agentcore-ipc
 usermod -aG docker agentcore-p2
 usermod -aG agentcore-ds agentcore-p2
+usermod -aG agentcore-ipc agentcore-p1
+usermod -aG agentcore-ipc agentcore-p2
 id agentcore-p1 agentcore-p2 agentcore-ds | tee "$OUT/users.txt"
 
 # ---------------------------------------------------------------- 4. the code, read-only
@@ -79,27 +83,19 @@ SITE="$("$OPT/.venv/bin/python" -I -c 'import sysconfig; print(sysconfig.get_pat
 echo "$OPT/src" > "$SITE/agentcore_e5_src.pth"
 "$OPT/.venv/bin/python" -I -c 'import agent_core_supervisor, agent_core_broker' \
   || fail "the copied environment cannot import the project"
-install -d -m 0755 /var/lib/agentcore-e5
+install -d -m 0755 /var/lib/agentcore-e5 /var/lib/agentcore-e5/evidence
+# E5-R04: the OS-user tests' layout, defined once in tests/support/os_layout.py
+(cd "$OPT/tests" && GITHUB_ACTIONS=true "$OPT/.venv/bin/python" -m support.os_layout apply) \
+  | tee "$OUT/os-layout.txt"
 
 # ---------------------------------------------------------------- 5. Docker
-cat > /etc/docker/daemon.json <<'JSON'
-{
-  "userns-remap": "default",
-  "no-new-privileges": true,
-  "icc": false,
-  "live-restore": false,
-  "log-driver": "json-file",
-  "log-opts": {"max-size": "1m", "max-file": "1"},
-  "exec-opts": ["native.cgroupdriver=cgroupfs"],
-  "cgroup-parent": "/agentcore-sandboxes"
-}
-JSON
+install -m 0644 "$OPT/deploy/deadline-supervisor/daemon.json.example" /etc/docker/daemon.json
+grep -q '"native.cgroupdriver=cgroupfs"' /etc/docker/daemon.json || fail "daemon.json template"
 systemctl restart docker
 for _ in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
 docker pull --quiet "$IMAGE_DIGEST"
 GOT_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE_DIGEST")"
 [[ "$GOT_ID" == "$IMAGE_ID" ]] || fail "image ID $GOT_ID is not $IMAGE_ID"
-mkdir -p "$SANDBOXES"
 docker info --format 'docker (after): {{.ServerVersion}} cgroup v{{.CgroupVersion}} driver {{.CgroupDriver}} {{json .SecurityOptions}}' \
   | tee "$OUT/docker-after.txt"
 
@@ -119,12 +115,11 @@ P2_UID="$(id -u agentcore-p2)"
 sed \
   -e "s#/opt/agent-core/.venv/bin/python#$OPT/.venv/bin/python#" \
   -e "s#AGENTCORE_P2_UID#$P2_UID#" \
-  -e "s#--cgroup-root /sys/fs/cgroup/agentcore.slice/agentcore-sandbox.slice#--cgroup-root $SANDBOXES --cgroup-layout cgroupfs#" \
-  -e "s#ReadWritePaths=/var/lib/agentcore-ds /run/agentcore-ds /sys/fs/cgroup/agentcore.slice/agentcore-sandbox.slice#ReadWritePaths=/var/lib/agentcore-ds /run/agentcore-ds $SANDBOXES#" \
   -e "s#^RestartSec=1#RestartSec=3#" \
   "$OPT/deploy/deadline-supervisor/agentcore-deadline-supervisor.service" \
   > "/etc/systemd/system/$UNIT"
-grep -q -- "--cgroup-layout cgroupfs" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
+grep -q -- "--cgroup-layout a1-parent" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
+grep -q -- "--p2-uid $P2_UID" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
 grep -q "^RestartSec=3" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
 cp "/etc/systemd/system/$UNIT" "$OUT/$UNIT"
 setpriv --reuid=agentcore-ds --regid=agentcore-ds --init-groups \
@@ -136,4 +131,4 @@ for _ in $(seq 30); do [[ -S /run/agentcore-ds/ds.sock ]] && break; sleep 1; don
 systemctl --no-pager status "$UNIT" | tee "$OUT/supervisor-status.txt" || true
 systemctl is-active --quiet "$UNIT" || fail "the supervisor unit is not active"
 [[ -S /run/agentcore-ds/ds.sock ]] || fail "the supervisor socket is missing"
-log "done: users, read-only code, Docker (cgroupfs), supervisor $UNIT"
+log "done: users, OS layout, read-only code, Docker (cgroupfs), supervisor $UNIT (a1-parent)"
