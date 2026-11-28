@@ -230,3 +230,21 @@ DS の利用者だけが読み書きできるディレクトリ（0700）に置�
 | A | P2 の外からの期限の停止が P1 の監視なしで働く | 1、2（DS の SIGKILL と再起動） | e5：同上と `test_ds_service_*` |
 
 独立の停止の判定（e5）は、4つを区別する：自然な終了（DS の記録に KILL_REQUESTED がなく、終了の code 0）、コンテナの中の時間切れ（DS の記録に KILL_REQUESTED がない、`timeout` の後の時刻）、P2 の停止（P2 はいない：probe は開始の後に終わる）、**DS の独立の停止**（DS の記録に、その Receipt の KILL_REQUESTED（`kill_at_ms`）と KILLED（`closed_at_ms`）があり、コンテナの実行の時間がコンテナの中の時間切れより短い）。最後にコンテナが止まっていることだけでは合格にしない。
+
+## 14. D31：予約の段階の停止の管理（D30-01 の修正）
+
+> 状態：**DRAFT**（実装と開発の環境の試験だけ。修正の後の E-5 は未実行。Codex による再審査の対象）
+
+| 規則 | 内容 |
+|---|---|
+| 停止の要求 | 予約の親（登録の前）にプロセスがある、または populated を読めない場合、`cgroup.kill` を書き、`reserve_state` の KILL_REQUESTED（`kill_at_ms`、`written`）を記録する。**書けたことは停止の確認ではない** |
+| 停止の確認 | 読み取りに成功し、プロセスがないことが分かった時だけ KILLED（`closed_at_ms`） |
+| 停止の未確認 | 要求から `confirm_ms`（2 000、変えない）を過ぎても、プロセスが残る、読めない、または boot が変わった場合は KILL_UNCONFIRMED（`unconfirmed_at_ms`）。health は UNCONFIRMED_STOP。新しい reserve・register・confirm_start は拒否。`status.unconfirmed` に数える |
+| 未確認の解消の条件 | **読み取りに成功し、その親にプロセスがないと分かった時だけ**（KILLED）。再起動、エラーが消えたこと、cgroup の名前の変化では解消しない。要求の時刻は動かさない（期限の再設定・延長なし） |
+| 記録 | `reserve_state` の事象を永続の記録に書く。再起動で復元する。古い記録（この事象がない）はそのまま復元できる。未知の予約への事象など、再生できない記録は信頼しない（FAIL_SAFE） |
+| 再起動の直後 | 開く時に、復元した対象と予約の状態を読む（読むだけ）。すべて読めて、許されない所にプロセスがない時だけ、すぐに新しい作業を受ける。そうでなければ、すべての読み取りが成功した監視の周期が完了するまで受けない（UNAVAILABLE） |
+| 記録の書き込みの失敗 | 新しい作業を拒否する（FAIL_SAFE）。すでに持つ予約と期限の監視は記憶から続ける |
+| 停止の後の扱い | プロセスがあった親は登録しない（STATE_MISMATCH）。監視は続け（再び現れれば新しい要求）、開始の窓の後に空なら取り除く（`unreserve`） |
+| 空の親の削除の失敗 | 片付けの待ち（`cleanup_pending`）だけ。停止の未確認ではない（health は OK のまま） |
+
+回帰の試験：`tests/unit/test_d30_01_reservation_kill.py`（14 件）。既存の契約の試験（`test_sr01_deadline_supervisor.py`、`test_e5_r03_a1_parent.py`）は変えずに成功。
