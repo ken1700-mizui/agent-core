@@ -8,8 +8,11 @@ Docker's), that a process is a member of the target cgroup."""
 from __future__ import annotations
 
 import os
+import posixpath
 import re
+import signal
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -40,33 +43,94 @@ class CgroupPort(Protocol):
         ...
 
 
-def _mount_of(path: Path) -> tuple[str, str]:
-    """(mount point, filesystem type) of the mount holding ``path``."""
-    real = os.path.realpath(path)
-    best, fstype = "", ""
-    try:
-        with open("/proc/self/mountinfo", encoding="utf-8") as f:
-            for line in f:
-                left, _, right = line.partition(" - ")
-                point = left.split()[4]
-                inside = real == point or real.startswith(point.rstrip("/") + "/")
-                if inside and len(point) > len(best):
-                    best, fstype = point, right.split()[0]
-    except (OSError, IndexError):
-        return "", ""
-    return best, fstype
+@dataclass(frozen=True)
+class MountEntry:
+    mount_point: str
+    root: str  # the path inside the mounted filesystem that this mount exposes
+    fstype: str
+
+
+def _unescape(field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def parse_mountinfo(text: str) -> list[MountEntry]:
+    """``/proc/self/mountinfo`` entries; ValueError for a malformed line."""
+    entries = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        left, sep, right = line.partition(" - ")
+        fields, tail = left.split(), right.split()
+        if not sep or len(fields) < 6 or not tail:
+            raise ValueError("malformed mountinfo line")
+        entries.append(MountEntry(_unescape(fields[4]), _unescape(fields[3]), tail[0]))
+    return entries
+
+
+def _read_mountinfo() -> str:
+    return Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+
+
+def _covering(path: str, mounts: list[MountEntry]) -> MountEntry | None:
+    best: MountEntry | None = None
+    for entry in mounts:  # a later mount at the same point hides the earlier one
+        point = entry.mount_point
+        inside = path == point or path.startswith(point.rstrip("/") + "/")
+        if inside and (best is None or len(point) >= len(best.mount_point)):
+            best = entry
+    return best
+
+
+def cgroup2_location(path: Path, mounts: list[MountEntry]) -> str | None:
+    """The cgroup v2 hierarchy path of ``path`` (as /proc/<pid>/cgroup names
+    cgroups): the covering mount's ``root`` field plus the path below its mount
+    point. None when the covering mount is not cgroup2 or there is none (E5-R02)."""
+    real = posixpath.normpath(str(path))
+    entry = _covering(real, mounts)
+    if entry is None or entry.fstype != "cgroup2":
+        return None
+    below = real[len(entry.mount_point) :].lstrip("/") if entry.mount_point != "/" else real
+    return posixpath.normpath(posixpath.join(entry.root, below.lstrip("/")))
 
 
 def mounted_cgroup2(path: Path) -> bool:
     """Whether ``path`` lies on a cgroup2 mount (from /proc/self/mountinfo)."""
-    return _mount_of(path)[1] == "cgroup2"
+    try:
+        mounts = parse_mountinfo(_read_mountinfo())
+    except (OSError, ValueError):
+        return False
+    return cgroup2_location(Path(os.path.realpath(path)), mounts) is not None
+
+
+def read_pinned(pid: int, read: Callable[[], str]) -> str | None:
+    """``read()`` about ``pid``, valid only if the same process is still alive
+    afterwards: the process is pinned with a pidfd first, and checked after the
+    read (a pid that died and was reused in between is reported gone, None)."""
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return None  # gone (or not pinnable): never attached
+    try:
+        try:
+            text = read()
+        except OSError:
+            return None
+        try:
+            signal.pidfd_send_signal(fd, 0)
+        except ProcessLookupError:
+            return None
+        except PermissionError:
+            pass  # alive, owned by another user (a container's process)
+        return text
+    finally:
+        os.close(fd)
 
 
 def cgroup_of_pid(pid: int, proc: Path = Path("/proc")) -> str | None:
-    """The process's cgroup v2 path (the "0::" line), or None."""
-    try:
-        text = (proc / str(pid) / "cgroup").read_text()
-    except OSError:
+    """The process's cgroup v2 path (the "0::" line), or None (gone)."""
+    text = read_pinned(pid, lambda: (proc / str(pid) / "cgroup").read_text())
+    if text is None:
         return None
     for line in text.splitlines():
         if line.startswith("0::"):
@@ -84,12 +148,12 @@ class CgroupV2:
         *,
         is_cgroup2: Callable[[Path], bool] = mounted_cgroup2,
         cgroup_of: Callable[[int], str | None] = cgroup_of_pid,
-        mount_point: Callable[[Path], str] = lambda p: _mount_of(p)[0],
+        mountinfo: Callable[[], str] = _read_mountinfo,
     ) -> None:
         self._root = root
         self._is_cgroup2 = is_cgroup2
         self._cgroup_of = cgroup_of
-        self._mount_point = mount_point
+        self._mountinfo = mountinfo
 
     def unavailable(self) -> str | None:
         try:
@@ -155,12 +219,28 @@ class CgroupV2:
                     found.append(name)
         return tuple(found)
 
+    def location(self) -> str | None:
+        """The delegated root's cgroup v2 hierarchy path, or None (unknown)."""
+        try:
+            mounts = parse_mountinfo(self._mountinfo())
+        except (OSError, ValueError):
+            return None
+        return cgroup2_location(Path(os.path.realpath(self._root)), mounts)
+
     def contains(self, target: str, pid: int) -> bool | None:
-        """The kernel's cgroup of ``pid`` is exactly ``<root>/<target>``
-        (None: the process is gone, e.g. it already finished)."""
-        expected = os.path.realpath(self._dir(target))
+        """True: the kernel's cgroup of ``pid`` is ``<root>/<target>`` or below
+        it (A1: Docker's container cgroup under the registration's parent).
+        None: the process is gone. False: anything else, including when the
+        location cannot be established (E5-R02: never a wrong "yes")."""
+        self._dir(target)  # a valid target name only
+        location = self.location()
+        if location is None:
+            return False
         found = self._cgroup_of(pid)
         if found is None:
             return None
-        mount = self._mount_point(self._root)
-        return bool(mount) and os.path.normpath(mount + "/" + found.lstrip("/")) == expected
+        if not found.startswith("/") or "/.." in found or "//" in found:
+            return False  # outside the reader's cgroup namespace or malformed
+        expected = posixpath.join(location, target)
+        normal = posixpath.normpath(found)
+        return normal == expected or normal.startswith(expected + "/")

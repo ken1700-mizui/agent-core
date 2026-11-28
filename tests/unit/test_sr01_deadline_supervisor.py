@@ -556,7 +556,8 @@ def test_cgroup_v2_files_and_membership(tmp_path: Path) -> None:
         root.root,
         is_cgroup2=lambda _: True,
         cgroup_of=membership.get,
-        mount_point=lambda _: str(tmp_path),
+        # E5-R02: the location comes from mountinfo (root field and mount point)
+        mountinfo=lambda: f"30 1 0:26 / {tmp_path} rw - cgroup2 cgroup2 rw\n",
     )
     root.make(a, populated=True)
     root.make(c, populated=False)
