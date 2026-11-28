@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-11-28（D24：Batch 2.8：A1 の正式な実装と E-5 の残りの修正（E5-R01〜R06）。以前：D23 の E-5 の1回の実行）
+> 文書の状態：**DRAFT**　最終更新：2026-11-28（D25：E-5 の再実行の前の最終の確認：成果物の公開の前の検査、判定の条件の補足、機能の選別の方針。以前：D24 の Batch 2.8）
 >
 > この文書は、**進捗の正本**である（CP-6）。次のセッションでは、まずこの文書を読む。
 > - 予定の正本は `docs/design/phase-0/ROADMAP.md`。
@@ -11,8 +11,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：Batch 2.8 の承認の範囲を完了（D24、審査待ち）。** D23 の E-5 の判定（オーナー）：A1 の実現の可否 FEASIBLE、E-5 の全体 FAIL、Supervisor 付きの Docker NOT_ACHIEVED、SG-1 未達成。GitHub の success の表示は正式な合格ではない。<br>- E5-R01：CI の判定が終了の状態を失わない（試験で確かめた）<br>- E5-R02：cgroup の所属の判定を mountinfo の root の欄から（確かめられなければ拒否）<br>- E5-R03：**A1 の正式な製品の実装**（登録ごとの親、`CgroupParent`、親の単位の期限、cgroupfs の driver、テンプレート）<br>- E5-R04：試験の環境の配置を1か所で定義<br>- E5-R05：信頼しないコードには MAC と実際のコンテナの閉じ込めの確認の両方が要る<br>- E5-R06：次の E-5 の証拠の収集<br>- P-5 と独立の停止の e5 試験（4つの終わり方を区別）。e5 は 39 件<br><br>**この環境には cgroup v2、systemd、MAC がないので、A1 の製品の動作、DS と P-5 の安全の条件は未達成（E-5 で未実行）。** SG-1 の合格ではない。GitHub Actions は実行していない。Phase 2 の正式な完了ではない |
-| 次の作業 | オーナーの判断を待つ：次の E-5 の1回の実行の承認（文案は `docs/reviews/PHASE_2_BATCH_2_8_REPORT.md` の8章、`E5_E6_EXECUTION_PLAN.md` の6章）。そのほか：dev タスク 0.2.0、E-6（SG-1）の担当と環境 |
+| 今の段階 | **Phase 2：D25 の範囲を完了（審査待ち）。** Batch 2.8 は CONDITIONAL_PASS（A1 の製品の実装と開発の環境の品質の検査を受入）。<br>- 成果物：検査の済んでいない成果物、秘密に似た内容、検査の失敗のどれでも公開しない。検査済みだけを写して upload。足りない証拠はジョブを失敗にする<br>- E-5 の判定：独立の停止の停止の確認の時刻も確かめる。Supervisor の異常終了の後の停止の原因を区別して記録（足りなければ未確認）。39 件の一覧は不変<br>- 長期の機能の選別の方針（`FEATURE_SELECTION_POLICY.md`。方針だけ）<br><br>**A1 の製品の動作、Supervisor 付きの Docker、独立の停止、DS と P-5 の安全の条件は未達成（E-5 で未実行）。** SG-1 の合格ではない。GitHub Actions は実行していない。Phase 2 の正式な完了ではない |
+| 次の作業 | オーナーの判断を待つ：E-5 の2回目の1回の実行の承認（文案は `docs/reviews/D25_E5_READINESS.md`）。そのほか：dev タスク 0.2.0、E-6（SG-1）の担当と環境 |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |

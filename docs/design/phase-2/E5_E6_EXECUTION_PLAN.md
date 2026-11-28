@@ -310,3 +310,23 @@ D21 の 16 件との対応：名前を確認内容に合わせて変え、分け
 - SHA（workflow、対象、checkout）が違えば、何もせず止まる。
 - 手順の失敗はその場で止まる。判定が成功でなければジョブは失敗で終わる（E5-R01）。
 - 失敗しても再実行しない。結果を記録して報告し、止まる。
+
+## 7. D25：E-5 の再実行の前の最終の修正（実行は別の承認）
+
+### 7.1 成果物の公開の前の検査
+
+| 段階 | 内容 |
+|---|---|
+| 書く場所 | 試験、判定、証拠は `$RUNNER_TEMP/e5-raw` に書く。**この directory は upload しない** |
+| 検査と写し | `tools/e5/stage_artifacts.py`（`if: always()`）：許可した種類（txt、json、jsonl、tsv、xml、log、service、`pytest-exit-code`）の通常のファイル（link や特殊なファイルは拒否）、5 MiB まで、UTF-8 で NUL なし、`tools/secret_scan.py` の規則に当たらない、DS と P2 の鍵の file の内容を含まない、を確かめたものだけを `$RUNNER_TEMP/e5-publish` に写す。許可しない種類は写さず `left_out` に名指す |
+| 公開しない場合 | 秘密に似た内容、鍵の内容、走査できないファイル、link、検査の処理そのものの失敗。どれでも `e5-publish` を消し、0 でない終了の状態で終わる。所見はファイルと規則の名前だけで、内容は出さない |
+| upload | `if: always() && steps.stage.outcome == 'success'` で `e5-publish` だけ |
+| 足りない証拠 | `manifest.json` の `missing` に名指す。最後の手順（`--check-complete`、`if: always()`）が、manifest がない時と足りない時にジョブを失敗にする。`collect_evidence.sh` は項目ごとに `collected` か `missing` を `collection-status.tsv` に書く |
+
+試験：`tests/unit/test_e5_d25_artifacts.py`（9）。実際の秘密は使わない（秘密に似た文字列は実行の時に組み立て、鍵は一時の偽の file）。
+
+### 7.2 判定の条件の補足（39 件の一覧は変えない）
+
+- **独立の停止：** 停止の要求（KILL_REQUESTED の `kill_at_ms`）が期限（期限 ＋ 猶予 ＋ 余裕）の後 3 tick 以内であることに加え、**停止の確認（KILLED の `closed_at_ms`）が要求から `confirm_ms`（2 秒）以内**であることを確かめ、`independent_stop.json` の `deadline_check` に記録する。KILL_UNCONFIRMED があれば失敗。
+- **Supervisor の異常終了の後の停止の原因：** `supervisor_crash.json` の `stopped_by` に、証拠から判断した原因を記録する：`restarted supervisor`（異常終了の後の記録に、その Receipt の KILL_REQUESTED がある）、`systemd (KillMode=control-group ...)`（DS の停止の記録がなく、異常終了から 2 秒以内に終わった）、`in-container timeout`（DS の停止の記録がなく、実行の時間がコンテナの中の時間切れと 1.5 秒以内で一致）、どれでもなければ `unconfirmed`（推測しない）。この区別は報告で、試験の合否は「期限を越えて動かない」と「DS が戻る」のまま。
+- **E-5 の成功は SG-1 の合格ではない。**
