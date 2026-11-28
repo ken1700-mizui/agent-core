@@ -152,6 +152,8 @@ class ParentCgroups:
     fail_remove: int = 0
     kills: list[str] = field(default_factory=list)
     reason: str | None = None
+    fail_kill: set[str] = field(default_factory=set)  # D30-01: cgroup.kill cannot be written
+    fail_populated: set[str] = field(default_factory=set)  # D30-01: populated cannot be read
 
     LOCATION = "/system.slice/agentcore-deadline-supervisor.service/sandboxes"
 
@@ -186,10 +188,14 @@ class ParentCgroups:
         return tuple(sorted(self.parents.get(target, set())))
 
     def populated(self, target: str) -> bool:
+        if target in self.fail_populated:
+            raise CgroupError("cgroup.events cannot be read")
         return any(c.state is SandboxState.RUNNING for _, c in self._in(target))
 
     def kill(self, target: str) -> None:
         self.kills.append(target)
+        if target in self.fail_kill:
+            raise CgroupError("cgroup.kill cannot be written")
         if target in self.resist:
             return
         for _, container in self._in(target):

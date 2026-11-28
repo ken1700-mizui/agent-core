@@ -40,6 +40,27 @@ removed after the start window (any process in it is killed first). Parents
 are removed after release; a failed removal is counted (``cleanup_pending``)
 and retried every tick.
 
+Reserved parents (D30-01, D31): a process in a reserved parent (before its
+registration) is stopped like a registered target's: the kill is recorded as a
+request (``reserve_state`` KILL_REQUESTED with ``kill_at_ms`` and whether
+``cgroup.kill`` was written -- a written kill is never a confirmation); it is
+KILLED only when a successful read shows no process; still populated, or not
+readable, ``confirm_ms`` after the request (or after a boot change) it is
+KILL_UNCONFIRMED: health UNCONFIRMED_STOP and new work (reserve, register,
+confirm_start) refused. KILL_UNCONFIRMED ends ONLY by such a successful read
+showing no process (then KILLED); a restart, a cleared error or a renamed
+cgroup never ends it, and no request time is ever moved. A parent that held a
+process is never registered; it is watched and removed after its start window
+like any other. An EMPTY parent whose removal fails is clean-up only
+(``cleanup_pending``), not an unconfirmed stop.
+
+Start-up (D30-01): when it opens, an instance reads the state of every
+restored target and reservation (read only). It accepts new work at once only
+if every read succeeded and nothing runs where it may not; otherwise it
+accepts nothing until an enforcement cycle has completed with every cgroup read
+successful. A record that does not replay (an event for an
+unknown target or reservation) is untrusted: FAIL_SAFE.
+
 Scope: normally only registered targets are touched. In FAIL_SAFE, every
 sandbox-named cgroup directly under the delegated root (which holds Agent Core
 sandboxes only). Nothing outside the delegated root, ever.
@@ -115,11 +136,22 @@ class Supervisor:
         self._targets: dict[str, dict[str, Any]] = {}
         self._reserved: dict[str, dict[str, Any]] = {}  # A1: reserved, not yet registered
         self._cleanup: dict[str, str] = {}  # A1: parent -> why its removal failed
+        self._checked = False  # D30-01: a complete enforcement cycle has run
+        self._cycle_errors = 0
         if record is not None:
-            for event in record.entries:
-                self._apply(event)
-        else:
+            try:
+                for event in record.entries:
+                    self._apply(event)
+            except (KeyError, TypeError, ValueError) as exc:
+                self._targets.clear()
+                self._reserved.clear()
+                self._record = None
+                record.close()
+                self.record_error = f"the record does not replay: {type(exc).__name__}"
+        if self._record is None:
             self._fail_safe_kill()
+        else:
+            self._checked = self._startup_check()  # before anything can be served
 
     @staticmethod
     def initialize(record_path: Path, key: bytes) -> None:
@@ -174,6 +206,11 @@ class Supervisor:
             self._reserved[event["receipt_id"]] = dict(event)
         elif event["kind"] == "unreserve":
             self._reserved.pop(event["receipt_id"], None)
+        elif event["kind"] == "reserve_state":  # D30-01
+            self._reserved[event["receipt_id"]].update(
+                kill_state=S(event["state"]).value,
+                **{k: v for k, v in event.items() if k.endswith("_ms") or k == "written"},
+            )
         elif event["kind"] == "register":
             self._reserved.pop(event["receipt_id"], None)
             self._targets[event["receipt_id"]] = dict(event, state=S.REGISTERED.value)
@@ -223,7 +260,14 @@ class Supervisor:
             return DsHealth.UNAVAILABLE, "no boot clock"
         if any(t["state"] == S.KILL_UNCONFIRMED.value for t in self._targets.values()):
             return DsHealth.UNCONFIRMED_STOP, "a kill is not confirmed"
+        if self._reserved_unconfirmed():
+            return DsHealth.UNCONFIRMED_STOP, "a kill in a reserved parent is not confirmed"
+        if not self._checked:
+            return DsHealth.UNAVAILABLE, "the first complete check has not run"
         return DsHealth.OK, None
+
+    def _reserved_unconfirmed(self) -> int:
+        return sum(r.get("kill_state") == S.KILL_UNCONFIRMED.value for r in self._reserved.values())
 
     def _require_ok(self) -> tuple[str, int]:
         health, reason = self._health()
@@ -256,7 +300,8 @@ class Supervisor:
                 health=health,
                 reason=reason,
                 active=len(active),
-                unconfirmed=sum(t["state"] == S.KILL_UNCONFIRMED.value for t in active),
+                unconfirmed=sum(t["state"] == S.KILL_UNCONFIRMED.value for t in active)
+                + self._reserved_unconfirmed(),
                 cleanup_pending=len(self._cleanup),
             )
 
@@ -314,6 +359,11 @@ class Supervisor:
                 reserved = self._reserved.get(receipt)
                 if reserved is None or reserved["boot_id"] != boot_id:
                     raise DsRefusedError(DsRefusal.STATE_MISMATCH, "no reservation for it")
+                if reserved.get("kill_state") is not None:  # D30-01
+                    raise DsRefusedError(
+                        DsRefusal.STATE_MISMATCH,
+                        "the parent held a process before its registration",
+                    )
                 target = reserved["target"]
                 try:
                     empty = self._parent_empty(target)
@@ -441,6 +491,7 @@ class Supervisor:
             if self._record is None:
                 self._fail_safe_kill()
                 return
+            self._cycle_errors = 0
             boot = self._boot_now()
             for receipt, t in list(self._targets.items()):
                 self._enforce(receipt, t, S(t["state"]), boot)
@@ -451,27 +502,79 @@ class Supervisor:
                 for t in self._targets.values():
                     if t["state"] in (S.RELEASED.value, S.KILLED.value):
                         self._remove_parent(t["target"])
+            if boot is not None and self._cycle_errors == 0 and self._cgroups.unavailable() is None:
+                self._checked = True  # D30-01: every read of a complete cycle succeeded
+
+    def _startup_check(self) -> bool:
+        """D30-01: True only when the restored state is known and needs nothing:
+        every read succeeds, no reserved parent holds a process, and no target
+        runs where it may not. Reads only; enforcement is the tick's."""
+        if self._cgroups.unavailable() is not None:
+            return False
+        boot = self._boot_now()
+        if boot is None:
+            return False
+        try:
+            for r in self._reserved.values():
+                if r.get("kill_state") not in (None, S.KILLED.value):
+                    return False
+                if self._cgroups.exists(r["target"]) and self._cgroups.populated(r["target"]):
+                    return False
+            for t in self._targets.values():
+                state = S(t["state"])
+                exists = self._cgroups.exists(t["target"])
+                if self._a1 and exists and not self._cgroups.owned(t["target"]):  # type: ignore[attr-defined]
+                    return False
+                expired = boot[0] != t["boot_id"] or boot[1] >= t["deadline_boot_ms"]
+                running = exists and self._cgroups.populated(t["target"])
+                if running and (state not in _RUN_ALLOWED or expired):
+                    return False
+                if state in _KILLING:
+                    return False
+        except (CgroupError, OSError):
+            return False
+        return True
 
     def _enforce_reservations(self, boot: tuple[str, int] | None) -> None:
-        """A reserved parent may hold nothing before its registration: any
-        process there is killed; after the start window it is removed."""
+        """A reserved parent may hold nothing before its registration (D30-01):
+        any process there is killed, the request recorded and confirmed by a
+        read that shows it empty, else KILL_UNCONFIRMED after ``confirm_ms``.
+        Only an empty parent is removed after the start window."""
+        now = boot[1] if boot is not None else 0
         for receipt, r in list(self._reserved.items()):
             target = r["target"]
+            same_boot = boot is not None and boot[0] == r["boot_id"]
+            state = r.get("kill_state")
             try:
                 populated = self._cgroups.exists(target) and self._cgroups.populated(target)
             except (CgroupError, OSError):
-                populated = True
+                self._cycle_errors += 1
+                populated = True  # cannot tell: treated as running
             if populated:
                 try:
                     self._cgroups.kill(target)
-                except (CgroupError, OSError) as exc:
-                    self._cleanup[target] = f"kill failed: {exc}"
+                    written = True
+                except (CgroupError, OSError):
+                    written = False
+                if state in (None, S.KILLED.value):
+                    self._set_reserved(receipt, S.KILL_REQUESTED, kill_at_ms=now, written=written)
+                elif state == S.KILL_REQUESTED.value and (
+                    not same_boot or now - r.get("kill_at_ms", now) >= self._confirm
+                ):
+                    self._set_reserved(receipt, S.KILL_UNCONFIRMED, unconfirmed_at_ms=now)
                 continue
-            same_boot = boot is not None and boot[0] == r["boot_id"]
+            if state in (S.KILL_REQUESTED.value, S.KILL_UNCONFIRMED.value):
+                self._set_reserved(receipt, S.KILLED, closed_at_ms=now)  # a read shows it empty
             if not same_boot or (boot is not None and boot[1] > r["start_by_boot_ms"]):
                 self._remove_parent(target)
                 if not self._cgroups.exists(target):
                     self._write({"kind": "unreserve", "receipt_id": receipt}, durable=False)
+
+    def _set_reserved(self, receipt: str, state: TargetState, **extra: Any) -> None:
+        self._write(
+            {"kind": "reserve_state", "receipt_id": receipt, "state": state.value, **extra},
+            durable=False,  # a failed write breaks the record (no new work); enforcement goes on
+        )
 
     def _enforce(
         self, receipt: str, t: dict[str, Any], state: TargetState, boot: tuple[str, int] | None
@@ -485,6 +588,7 @@ class Supervisor:
                     t["target"]
                 )
             except (CgroupError, OSError):
+                self._cycle_errors += 1
                 foreign = True
             if foreign:  # not the supervisor's own: it cannot be enforced
                 self._set(receipt, S.KILL_UNCONFIRMED, foreign_at_ms=now)
@@ -492,6 +596,7 @@ class Supervisor:
         try:
             populated = self._cgroups.exists(t["target"]) and self._cgroups.populated(t["target"])
         except (CgroupError, OSError):
+            self._cycle_errors += 1
             populated = True  # cannot tell: treated as running
         allowed = state in _RUN_ALLOWED and not expired
         if not populated:
@@ -517,6 +622,7 @@ class Supervisor:
         try:
             gone = not self._cgroups.populated(t["target"])
         except (CgroupError, OSError):
+            self._cycle_errors += 1
             gone = False
         if gone:
             self._set(receipt, S.KILLED, closed_at_ms=now)
