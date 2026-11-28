@@ -157,7 +157,9 @@ jobs:
           [[ "$RUNNING_WORKFLOW_SHA" == "$AGENTCORE_E5_WORKFLOW_SHA" ]] \
             || { echo "the running workflow is $RUNNING_WORKFLOW_SHA, not the approved one"; exit 1; }
           echo "approved target ${AGENTCORE_E5_SHA}, workflow ${RUNNING_WORKFLOW_SHA}" | tee -a "${GITHUB_STEP_SUMMARY}"
-          echo "AGENTCORE_E5_OUT=${RUNNER_TEMP}/e5-results" >> "${GITHUB_ENV}"
+          # D25: everything is written to e5-raw (never uploaded); only checked
+          # files are staged into e5-publish, which alone is uploaded.
+          echo "AGENTCORE_E5_OUT=${RUNNER_TEMP}/e5-raw" >> "${GITHUB_ENV}"
 
       - name: Check out the approved commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -234,11 +236,32 @@ jobs:
           cat "$AGENTCORE_E5_OUT/verdict.txt"
           exit "$rc"
 
-      - name: Keep the results
+      - name: Stage the checked diagnostics (nothing unchecked is published)
+        id: stage
         if: always()
+        run: |
+          sudo python3 -I tools/e5/stage_artifacts.py \
+            --raw "$AGENTCORE_E5_OUT" --publish "${RUNNER_TEMP}/e5-publish" \
+            --secret-file /etc/agentcore-ds/ds.key --secret-file /etc/agentcore-p2/ds.key \
+            --required e5.xml --required pytest.log --required pytest-exit-code \
+            --required verdict.json --required evidence/runner.txt \
+            --required evidence/supervisor-unit.txt --required evidence/supervisor-process.txt \
+            --required evidence/supervisor-cgroup-tree.tsv \
+            --required evidence/supervisor-record-events.jsonl \
+            --required evidence/a1-ready.json --required evidence/a1-result.json \
+            --required evidence/placement.json --required evidence/independent_stop.json \
+            --required evidence/supervisor_crash.json --required evidence/collection-status.tsv
+          sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/e5-publish"
+
+      - name: Keep the checked results (only after a successful staging)
+        if: always() && steps.stage.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e5-results
-          path: ${{ runner.temp }}/e5-results
+          path: ${{ runner.temp }}/e5-publish
           if-no-files-found: error
           retention-days: 14
+
+      - name: Fail when evidence is missing (never counted as success)
+        if: always()
+        run: python3 -I tools/e5/stage_artifacts.py --check-complete "${RUNNER_TEMP}/e5-publish"

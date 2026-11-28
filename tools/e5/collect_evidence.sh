@@ -2,9 +2,13 @@
 # E-5 (E5-R06, D24): collect the evidence of an E-5 run into OUT/evidence.
 #
 # Runs only inside the sandbox-e5 job (refuses elsewhere), as root, after the
-# tests, also when they failed. Collects an allow-list only: no key, no
-# credential, no secret, no host name or address. The supervisor's record is
-# copied as its events only (the per-line MAC fields are dropped).
+# tests, also when they failed, into the RAW results directory (never uploaded;
+# D25: tools/e5/stage_artifacts.py scans everything and publishes only checked
+# files). Collects an allow-list only: no key, no credential, no secret, no host
+# name or address. The supervisor's record is copied as its events only (the
+# per-line MAC fields are dropped). Every item's outcome is written to
+# evidence/collection-status.tsv: an item that could not be collected is named
+# there (and its absence fails the job's completeness check).
 set -uo pipefail
 
 fail() { printf '[collect_evidence] REFUSED: %s\n' "$*" >&2; exit 1; }
@@ -16,6 +20,10 @@ EV="$OUT/evidence"
 UNIT=agentcore-deadline-supervisor.service
 OPT=/opt/agent-core
 mkdir -p "$EV"
+STATUS="$EV/collection-status.tsv"
+: > "$STATUS"
+note() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "$STATUS"; }
+have() { if [[ -s "$EV/$1" ]]; then note "$1" collected; else note "$1" missing "${2:-empty or not produced}"; fi; }
 
 {
   echo "kernel: $(uname -srm)"
@@ -66,12 +74,17 @@ done
 if [[ -d /var/lib/agentcore-e5/evidence ]]; then
   find /var/lib/agentcore-e5/evidence -maxdepth 1 -type f -name '*.json' -exec cp {} "$EV/" \;
 fi
-docker ps -a --filter label=agent_core.managed=true \
-  --format '{{.ID}}\t{{.Status}}\t{{.Labels}}' > "$EV/containers-left.tsv" 2>&1
+{
+  printf 'id\tstatus\tlabels\n'
+  docker ps -a --filter label=agent_core.managed=true --format '{{.ID}}\t{{.Status}}\t{{.Labels}}'
+} > "$EV/containers-left.tsv" 2>&1
 
-# Never: keys or credentials (checked, not trusted to the allow-list alone).
-if grep -rlE 'BEGIN [A-Z ]*PRIVATE KEY|ghp_[0-9A-Za-z]{20,}' "$EV" >/dev/null 2>&1; then
-  fail "secret-like content in the evidence: not kept"
-fi
+for item in runner.txt supervisor-unit.txt supervisor-process.txt supervisor-cgroup.txt \
+  supervisor-journal.txt supervisor-cgroup-tree.tsv supervisor-cgroup-controllers.txt \
+  supervisor-record-events.jsonl a1-ready.json a1-result.json placement.json \
+  independent_stop.json natural_exit.json in_container_timeout.json p2_stop.json \
+  supervisor_crash.json containers-left.tsv; do
+  have "$item"
+done
 chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "$OUT" 2>/dev/null || true
 echo "[collect_evidence] $(find "$EV" -type f | wc -l) files"

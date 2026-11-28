@@ -38,6 +38,8 @@ from support import e5_host as h
 pytestmark = pytest.mark.e5
 IN_CONTAINER_MARGIN_S = 5.0  # docker_backend.SUPERVISOR_MARGIN_MS
 DS_MARGIN_MS = 1_000  # Supervisor(margin_ms=1_000), the service's default
+DS_CONFIRM_MS = 2_000  # Supervisor(confirm_ms=2_000): a kill not confirmed by then is UNCONFIRMED
+DS_TICK_MS = 1_000  # the service's --tick-s default
 
 
 def _events(receipt: str) -> list[dict[str, Any]]:
@@ -115,17 +117,37 @@ def test_supervised_docker_the_supervisor_stops_it_alone_p1_and_p2_gone() -> Non
     state = _wait_stopped(found["container"], 15)
     events = _events(found["receipt"])
     states = _states(found["receipt"])
-    _evidence("independent_stop", {"probe": found, "state": state, "events": events})
+    ran = _seconds(state["FinishedAt"]) - _seconds(state["StartedAt"])
+    register = next((e for e in events if e["kind"] == "register"), {})
+    requested = next((e for e in events if e.get("state") == "KILL_REQUESTED"), {})
+    killed = next((e for e in events if e.get("state") == "KILLED"), {})
+    due = deadline_ms + grace_ms + DS_MARGIN_MS
+    # D25: both the request AND the confirmation are checked against the
+    # existing deadline conditions (the request at the deadline within ticks,
+    # the confirmation within confirm_ms of the request), and reported.
+    request_after = requested.get("kill_at_ms", -1) - register.get("at_boot_ms", 0)
+    confirm_after = killed.get("closed_at_ms", -1) - requested.get("kill_at_ms", 0)
+    check = {
+        "due_ms": due,
+        "request_after_registration_ms": request_after if requested else None,
+        "request_within_deadline_window": bool(requested)
+        and due <= request_after <= due + 3 * DS_TICK_MS,
+        "confirmation_after_request_ms": confirm_after if killed and requested else None,
+        "confirmation_within_confirm_ms": bool(killed and requested)
+        and 0 <= confirm_after <= DS_CONFIRM_MS,
+        "ran_s": ran,
+        "before_in_container_timeout": ran < deadline_ms / 1000 + IN_CONTAINER_MARGIN_S,
+    }
+    _evidence(
+        "independent_stop",
+        {"probe": found, "state": state, "events": events, "deadline_check": check},
+    )
     assert not state["Running"], "the container still runs"
     assert "KILL_REQUESTED" in states, states  # the supervisor's own request
     assert states.index("KILLED") > states.index("KILL_REQUESTED")  # then its confirmation
-    register = next(e for e in events if e["kind"] == "register")
-    requested = next(e for e in events if e.get("state") == "KILL_REQUESTED")
-    killed = next(e for e in events if e.get("state") == "KILLED")
-    due = deadline_ms + grace_ms + DS_MARGIN_MS
-    assert due <= requested["kill_at_ms"] - register["at_boot_ms"] <= due + 3_000
-    assert killed["closed_at_ms"] >= requested["kill_at_ms"]
-    ran = _seconds(state["FinishedAt"]) - _seconds(state["StartedAt"])
+    assert check["request_within_deadline_window"], check
+    assert check["confirmation_within_confirm_ms"], check  # confirmed, not only requested
+    assert "KILL_UNCONFIRMED" not in states
     assert ran < deadline_ms / 1000 + IN_CONTAINER_MARGIN_S  # before the in-container timeout
     assert state["ExitCode"] == 137  # SIGKILL
     dw.remove_managed_containers()
@@ -176,6 +198,8 @@ def test_supervised_docker_a_supervisor_crash_never_leaves_it_unsupervised() -> 
     found = _p2("diag.ignore_term", deadline_ms, grace_ms, "exit")
     parent = Path(f"/sys/fs/cgroup{_unit_cgroup()}/sandboxes/{parent_name(found['receipt'])}")
     unit = h.env("DS_UNIT")
+    seq_before = _last_seq()
+    crashed_at = time.time()
     subprocess.run(["systemctl", "kill", "--signal=KILL", unit], check=True)
     time.sleep(1)
     right_after = {
@@ -204,6 +228,8 @@ def test_supervised_docker_a_supervisor_crash_never_leaves_it_unsupervised() -> 
             "after_restart": after_restart,
             "final_state": state,
             "states": states,
+            # D25: who ended it; "unconfirmed" when the evidence does not tell
+            "stopped_by": _who_stopped_it(found, state, crashed_at, seq_before, deadline_ms),
         },
     )
     assert not state["Running"], "the container outlived its deadline"
@@ -212,3 +238,40 @@ def test_supervised_docker_a_supervisor_crash_never_leaves_it_unsupervised() -> 
     final = h.probe_json(h.P2, "ds-status")
     assert final.get("health") in ("OK", "UNCONFIRMED_STOP"), final
     dw.remove_managed_containers()
+
+
+def _last_seq() -> int:
+    lines = Path(h.env("DS_RECORD")).read_text().splitlines()
+    return int(json.loads(lines[-1])["seq"]) if lines else -1
+
+
+def _who_stopped_it(
+    found: dict[str, Any],
+    state: dict[str, Any],
+    crashed_at: float,
+    seq_before: int,
+    deadline_ms: int,
+) -> str:
+    """D25: systemd, the in-container timeout or the restarted supervisor, from
+    the evidence; "unconfirmed" when it does not tell them apart (never a guess)."""
+    if state.get("Running"):
+        return "not stopped"
+    finished = _seconds(state["FinishedAt"])
+    ran = finished - _seconds(state["StartedAt"])
+    later = [
+        json.loads(line).get("event") or {}
+        for line in Path(h.env("DS_RECORD")).read_text().splitlines()
+        if int(json.loads(line)["seq"]) > seq_before
+    ]
+    kill_after_restart = any(
+        e.get("receipt_id") == found["receipt"] and e.get("state") == "KILL_REQUESTED"
+        for e in later
+    )
+    if kill_after_restart and finished > crashed_at + 1:
+        return "restarted supervisor"
+    if not kill_after_restart and crashed_at <= finished <= crashed_at + 2:
+        return "systemd (KillMode=control-group at the supervisor's crash)"
+    in_container = deadline_ms / 1000 + IN_CONTAINER_MARGIN_S
+    if not kill_after_restart and abs(ran - in_container) <= 1.5:
+        return "in-container timeout"
+    return "unconfirmed"
