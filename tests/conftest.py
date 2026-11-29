@@ -104,10 +104,9 @@ SANDBOX_USERS = ("agentcore-p1", "agentcore-p2")
 # Separate categories (deselected unless ``-m`` names them, so the existing CI
 # command is unchanged; never counted as passed when not run): ``sandbox``
 # (D17, needs E-1/E-2) and ``simulation`` (WP2-07, D 16.1: long).
-# ``e5_candidate`` (D31): E-5 checks prepared for approval but not in the fixed
-# E-5 list; run only when named, on a conforming host, never by ``-m e5``.
-SEPARATE_CATEGORIES = ("sandbox", "simulation", "e5", "e5_candidate")
-_CONFORMING_HOST = ("e5", "e5_candidate")
+# (D32: the two D31 ``e5_candidate`` tests are in ``e5`` now; that category is gone.)
+SEPARATE_CATEGORIES = ("sandbox", "simulation", "e5")
+_CONFORMING_HOST = ("e5",)
 
 
 def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:

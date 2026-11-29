@@ -1,7 +1,7 @@
-"""D30-05 (D31): the supervisor's crash with a running container, as two
-separate cases. CANDIDATES for the fixed E-5 list (``e5_candidate``): not run
-by ``-m e5`` and not in ``tools/e5/expected_e5_tests.txt`` until the owner
-approves the change of that list (proposal: ``docs/reviews/D31_D30_FIXES.md``).
+"""D30-05 (D31, D32): the supervisor's crash with a running container, as two
+separate cases. Prepared as candidates in D31; in the fixed E-5 list since D32
+(41 tests, ``tools/e5/expected_e5_tests.txt``), counted in the supervised
+Docker verdict (``test_supervised_docker_*``).
 
 A. ``systemctl kill --kill-whom=main --signal=KILL``: the supervisor's MAIN
    process alone exits abnormally; whatever then stops the container is
@@ -38,7 +38,7 @@ from support import docker_world as dw
 from support import e5_host as h
 from support import e5_judge as j
 
-pytestmark = pytest.mark.e5_candidate
+pytestmark = pytest.mark.e5
 DEADLINE_MS, GRACE_MS = 12_000, 1_000
 SHOWN = ("MainPID", "InvocationID", "NRestarts", "ExecMainStartTimestampMonotonic")
 
@@ -188,7 +188,7 @@ def _crash(mode: str) -> dict[str, Any]:
     return verdict
 
 
-def test_e5_candidate_the_supervisors_main_process_alone_crashes_with_a_running_container() -> None:
+def test_supervised_docker_the_main_process_alone_crashes_with_a_running_container() -> None:
     verdict = _crash("main")
     assert verdict["kill_was_main_only"], verdict
     assert verdict["status_unavailable_while_down"], verdict
@@ -200,7 +200,7 @@ def test_e5_candidate_the_supervisors_main_process_alone_crashes_with_a_running_
     assert verdict["passed"], verdict
 
 
-def test_e5_candidate_an_explicit_kill_of_the_whole_unit_with_a_running_container() -> None:
+def test_supervised_docker_an_explicit_kill_of_the_whole_unit_with_a_running_container() -> None:
     verdict = _crash("unit")
     assert verdict["kill_was_unit_wide"], verdict
     assert verdict["cause"] == "explicit unit-wide kill request", verdict

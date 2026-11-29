@@ -289,6 +289,42 @@ def journal_facts(lines: list[str]) -> dict[str, Any]:
     return found
 
 
+def stop_signatures(
+    *, cgroup_killed: bool, client_signalled: bool, restarted_supervisor: bool
+) -> list[str]:
+    """The evidence of who stopped a container at the supervisor's crash; the
+    cause is known only when exactly one is present (D30-05, D32)."""
+    found = []
+    if cgroup_killed:
+        found.append("systemd control-group kill")
+    if client_signalled:
+        found.append("explicit unit-wide kill request")
+    if restarted_supervisor:
+        found.append("restarted supervisor")
+    return found
+
+
+def crash_stop_cause(
+    journal: list[str], container_pid: int | None, later_events: list[dict[str, Any]]
+) -> str:
+    """D32: the cause for the D29 crash test (a unit-wide ``systemctl kill``)
+    from the journal and the record only -- never from the closeness of times;
+    ``unconfirmed`` unless exactly one signature is present."""
+    j = journal_facts(journal)
+    pids = {
+        "client": {x["pid"] for x in j["client_signalled"]},
+        "cgroup": {x["pid"] for x in j["cgroup_killed"]},
+    }
+    requested = [e for e in later_events if e.get("state") == "KILL_REQUESTED"]
+    killed = [e for e in later_events if e.get("state") == "KILLED"]
+    found = stop_signatures(
+        cgroup_killed=container_pid in pids["cgroup"],
+        client_signalled=container_pid in pids["client"],
+        restarted_supervisor=bool(requested and killed),
+    )
+    return found[0] if len(found) == 1 else "unconfirmed"
+
+
 def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
     """D30-05: who stopped the container when the supervisor crashed, from the
     evidence only (never from the closeness of times alone). ``facts``:
@@ -328,13 +364,11 @@ def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
     by_new_instance = (
         requested is not None and new_start is not None and requested["kill_at_ms"] >= new_start
     )
-    signatures = []
-    if container_cgroup_killed:
-        signatures.append("systemd control-group kill")
-    if container_signalled:
-        signatures.append("explicit unit-wide kill request")
-    if by_new_instance and killed is not None:
-        signatures.append("restarted supervisor")
+    signatures = stop_signatures(
+        cgroup_killed=container_cgroup_killed,
+        client_signalled=container_signalled,
+        restarted_supervisor=by_new_instance and killed is not None,
+    )
     cause = signatures[0] if len(signatures) == 1 else "unknown"
     docker = facts["docker"]
     deadline = facts["deadline_boot_ms"]

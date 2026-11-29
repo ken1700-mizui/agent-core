@@ -253,8 +253,8 @@ def test_supervised_docker_a_supervisor_crash_never_leaves_it_unsupervised() -> 
             "after_restart": after_restart,
             "final_state": state,
             "states": states,
-            # D25: who ended it; "unconfirmed" when the evidence does not tell
-            "stopped_by": _who_stopped_it(found, state, crashed_at, seq_before, deadline_ms),
+            # D25, D32: who ended it, from evidence only; "unconfirmed" when it does not tell
+            "stopped_by": _who_stopped_it(found, crashed_at, seq_before),
         },
     )
     assert not state["Running"], "the container outlived its deadline"
@@ -270,33 +270,29 @@ def _last_seq() -> int:
     return int(json.loads(lines[-1])["seq"]) if lines else -1
 
 
-def _who_stopped_it(
-    found: dict[str, Any],
-    state: dict[str, Any],
-    crashed_at: float,
-    seq_before: int,
-    deadline_ms: int,
-) -> str:
-    """D25: systemd, the in-container timeout or the restarted supervisor, from
-    the evidence; "unconfirmed" when it does not tell them apart (never a guess)."""
-    if state.get("Running"):
-        return "not stopped"
-    finished = _seconds(state["FinishedAt"])
-    ran = finished - _seconds(state["StartedAt"])
+def _who_stopped_it(found: dict[str, Any], crashed_at: float, seq_before: int) -> str:
+    """D32: who ended it, from evidence only (the journal's signals and the
+    record), never from the closeness of times; "unconfirmed" when the evidence
+    does not tell (``e5_judge.crash_stop_cause``). This test kills the WHOLE
+    unit: it is never evidence for a crash of the main process alone (that is
+    ``test_e5_supervisor_crash_cases.py``)."""
+    journal = subprocess.run(
+        [
+            "journalctl",
+            "-u",
+            h.env("DS_UNIT"),
+            "--no-hostname",
+            "--no-pager",
+            "-o",
+            "short-monotonic",
+            f"--since=@{crashed_at - 1:.0f}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout.splitlines()
     later = [
-        json.loads(line).get("event") or {}
-        for line in Path(h.env("DS_RECORD")).read_text().splitlines()
-        if int(json.loads(line)["seq"]) > seq_before
+        e for e in j.receipt_events(_record_lines(), found["receipt"]) if e["_seq"] > seq_before
     ]
-    kill_after_restart = any(
-        e.get("receipt_id") == found["receipt"] and e.get("state") == "KILL_REQUESTED"
-        for e in later
-    )
-    if kill_after_restart and finished > crashed_at + 1:
-        return "restarted supervisor"
-    if not kill_after_restart and crashed_at <= finished <= crashed_at + 2:
-        return "systemd (KillMode=control-group at the supervisor's crash)"
-    in_container = deadline_ms / 1000 + IN_CONTAINER_MARGIN_S
-    if not kill_after_restart and abs(ran - in_container) <= 1.5:
-        return "in-container timeout"
-    return "unconfirmed"
+    return j.crash_stop_cause(journal, found.get("pid"), later)

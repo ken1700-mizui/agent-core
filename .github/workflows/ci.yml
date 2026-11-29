@@ -253,7 +253,10 @@ jobs:
             --required evidence/supervisor-record-events.jsonl \
             --required evidence/a1-ready.json --required evidence/a1-result.json \
             --required evidence/placement.json --required evidence/independent_stop.json \
-            --required evidence/supervisor_crash.json --required evidence/collection-status.tsv
+            --required evidence/supervisor_crash.json --required evidence/collection-status.tsv \
+            --required evidence/ds_restart.json --required evidence/natural_exit.json \
+            --required evidence/supervisor_crash_main.json \
+            --required evidence/supervisor_crash_unit.json
           sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/e5-publish"
 
       - name: Keep the checked results (only after a successful staging)

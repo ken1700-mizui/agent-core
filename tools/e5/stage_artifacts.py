@@ -138,6 +138,13 @@ VALIDATORS: dict[str, Callable[[bytes], bool]] = {
     # the safety conditions is the verdict inside it, judged by the tests)
     "evidence/natural_exit.json": _json_with("verdict", "state"),
     "evidence/ds_restart.json": _json_with("verdict", "events"),
+    # D32: the two crash cases (main process only; the whole unit)
+    "evidence/supervisor_crash_main.json": _json_with(
+        "verdict", "journal_unit_lines", "clocks_at_kill"
+    ),
+    "evidence/supervisor_crash_unit.json": _json_with(
+        "verdict", "journal_unit_lines", "clocks_at_kill"
+    ),
 }
 
 

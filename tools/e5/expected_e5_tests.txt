@@ -1,4 +1,4 @@
-# E-5 (D22, D24): every e5 test that must run and pass. Fixed before the run;
+# E-5 (D22, D24, D32: 39 + 2 = 41): every e5 test that must run and pass. Fixed before the run;
 # tools/e5/check_results.py fails the job if any is missing, failed or skipped.
 # Regenerate only with a reviewed change (test_e5_result_checker checks it).
 tests/unit/test_e5_a1_feasibility.py::test_a1_docker_places_the_container_under_the_supervisor_subtree
@@ -40,3 +40,5 @@ tests/unit/test_e5_supervised_docker.py::test_supervised_docker_p2_stops_it_at_i
 tests/unit/test_e5_supervised_docker.py::test_supervised_docker_the_container_runs_under_its_reserved_parent
 tests/unit/test_e5_supervised_docker.py::test_supervised_docker_the_in_container_timeout_is_told_apart
 tests/unit/test_e5_supervised_docker.py::test_supervised_docker_the_supervisor_stops_it_alone_p1_and_p2_gone
+tests/unit/test_e5_supervisor_crash_cases.py::test_supervised_docker_an_explicit_kill_of_the_whole_unit_with_a_running_container
+tests/unit/test_e5_supervisor_crash_cases.py::test_supervised_docker_the_main_process_alone_crashes_with_a_running_container
