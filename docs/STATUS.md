@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-11-29（D36：停止の主体の証明と証拠の収集の改善（D35-R01）。以前：D35）
+> 文書の状態：**DRAFT**　最終更新：2026-11-29（D37：停止の主体の証拠の最終確認。以前：D36）
 >
 > この文書は、**進捗の正本**である（CP-6）。次のセッションでは、まずこの文書を読む。
 > - 予定の正本は `docs/design/phase-0/ROADMAP.md`。
@@ -11,8 +11,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：D36 で D35-R01（試験 A の停止の主体が unknown）の証拠の収集を改善した（審査待ち）。** 記録：`docs/reviews/D36_D35_R01_STOP_SENDER.md`。<br>- E-5 の正式な結果は FAIL（40/41、run `46272039292`）のまま。停止の主体の証明は合格の条件に残す。D34 の製品の設定は維持<br>- カーネルの `signal_generate` の tracepoint を、E-5 の試験だけが専用の tracefs のインスタンスで短く観測し、コンテナの init への SIGKILL の送り手を証拠に加える（DS に新しい権限なし、生の trace は公開しない）<br>- 有効な RestartUSec・WatchdogUSec・FinalKillSignal も証拠に加え、必須にした<br>- 試験：3 216 → 3 246（+30）。8 種類の検査は成功<br>- **GitHub の標準の runner で tracefs が使えるかは未確認。** 使えなければ試験 A は unknown で不合格<br><br>E-5 の 41 件は未実行。D30 の原文、Codex の E-6 の案、388 件の一覧は未受領・未照合。SG-1 の合格ではない。Phase 2 の正式な完了ではない |
-| 次の作業 | オーナーの判断を待つ：`D36_D35_R01_STOP_SENDER.md` の11章（E-5 の5回目の承認の案）と12章（Codex の再審査） |
+| 今の段階 | **Phase 2：D37 で停止の主体の証拠（D36）の信頼性を確かめ、直した（審査待ち）。** 記録：`docs/reviews/D37_STOP_SENDER_EVIDENCE.md`。<br>- 取りこぼしは完全性が示された時だけ 0 とする（見出し、全 CPU の統計の全項目、件数の一致）<br>- 送り手は実際の識別（TID・comm）で比べ、TID の再利用を確かめる。最初の SIGKILL は `res` 0 だけから決める<br>- trace と Receipt・コンテナ・PID・cgroup の対応、試験 A の systemd の送信が主プロセスの終了の後であること、新しい DS の記録との照合を強制する<br>- 後処理はどの経路でも行う。残ったインスタンスは正常な完了としない<br>- カーネル（mainline）と systemd v255 の実装を静的に確かめた。runner の版の挙動は未確認<br><br>E-5 の 41 件は未実行。GitHub の標準の runner での tracefs の利用の可否は、次回の E-5 で確かめる。D30 の原文、Codex の E-6 の案、388 件の一覧は未受領・未照合。SG-1 の合格ではない。Phase 2 の正式な完了ではない |
+| 次の作業 | オーナーの判断を待つ：`D37_STOP_SENDER_EVIDENCE.md` の10章（E-5 の5回目の承認の案）と8章（実環境の確認事項） |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
@@ -118,6 +118,7 @@
 | **D34：異常終了の時の停止の保証（D33-R01）** | unit の停止の設定（`bbeb26b`、審査待ち）。記録は `docs/reviews/D34_D33_R01_FIX.md` | 設定の静的な検査、E-5 の準備の確認、記録の SIGKILL の試験（7件） | 実際の systemd の環境の動き、journal の記録の有無、E-5 の 41 件 |
 | **D35：E-5 の4回目** | run `46272039292`（1回）。記録は `docs/reviews/E5_RUN_46272039292.md` | 40/41 成功。A1 FEASIBLE、独立の停止 ACHIEVED、再起動と期限の復元、自然な終了、unit 全体の停止（B）、証拠の完全さ | 主プロセスだけの異常終了（A：停止の主体を証明できず不合格）、D33-R01 の判定上の解消、有効な RestartSec・WatchdogSec |
 | **D36：停止の主体の証拠（D35-R01）** | 試験の側の観測と証拠（`55a0f65`、審査待ち）。記録は `docs/reviews/D36_D35_R01_STOP_SENDER.md` | 送り手の判定と回帰の試験（30件）、有効な設定の 7 項目の収集 | runner での tracefs の利用の可否、E-5 の 41 件 |
+| **D37：停止の主体の証拠の最終確認** | 完全性・識別・再利用・対応・後処理の修正と回帰の試験（審査待ち）。記録は `docs/reviews/D37_STOP_SENDER_EVIDENCE.md` | 回帰の試験 73 件、8 種類の検査 | runner での tracefs の利用の可否と挙動、E-5 の 41 件 |
 
 ## 3. オーナーの方針（2026-11-26）
 
