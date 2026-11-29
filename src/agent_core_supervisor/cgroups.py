@@ -25,6 +25,22 @@ class CgroupError(OSError):
     pass
 
 
+# D39-R02: one read of one cgroup directory, told apart in full. ``absent``
+# (no such path), ``empty`` and ``populated`` (``cgroup.events`` read through
+# the SAME open directory, so the answer belongs to the inode ``ino``), or
+# ``unreadable`` (any failure, including a change between opening and reading:
+# never a confirmation).
+ABSENT, EMPTY, POPULATED, UNREADABLE = "absent", "empty", "populated", "unreadable"
+
+
+@dataclass(frozen=True)
+class Observation:
+    status: str
+    ino: int | None = None  # the cgroup's identity (its kernfs inode)
+    owned: bool | None = None  # owned by this process's user
+    error: str | None = None
+
+
 class CgroupPort(Protocol):
     def unavailable(self) -> str | None:
         """None when usable; otherwise why not (then nothing may start)."""
@@ -40,6 +56,20 @@ class CgroupPort(Protocol):
 
     def contains(self, target: str, pid: int, child: str | None = None) -> bool | None:
         """True: a member; False: alive in another cgroup; None: the process is gone."""
+        ...
+
+    def observe(self, target: str) -> Observation:
+        """D39-R02: the target's state from ONE read (see ``Observation``)."""
+        ...
+
+    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+        """D39-R02: (pid, start time) of every process in the target and below
+        it; CgroupError when any part cannot be read (never a partial list)."""
+        ...
+
+    def start_of(self, pid: int) -> int | None:
+        """D39-R02: the start time (clock ticks since boot) of the process now
+        holding ``pid``; None when there is none; CgroupError when unreadable."""
         ...
 
 
@@ -162,6 +192,33 @@ def prepare_a1_subtree(
     return sandboxes
 
 
+def _raise(exc: OSError) -> None:
+    raise exc  # os.walk would otherwise skip what it cannot read
+
+
+def starttime_from_stat(stat: str) -> int | None:
+    """Field 22 of a ``/proc/<pid>/stat`` line; None when not in that form."""
+    try:
+        value = stat[stat.rindex(")") + 2 :].split()[19]
+    except (ValueError, IndexError):
+        return None
+    return int(value) if value.isdigit() else None
+
+
+def process_start(pid: int, proc: Path = Path("/proc")) -> int | None:
+    """The start time of the process holding ``pid`` now; None: no process."""
+    try:
+        text = (proc / str(pid) / "stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except (OSError, UnicodeError) as exc:
+        raise CgroupError(f"cannot read the start of {pid}: {exc}") from exc
+    start = starttime_from_stat(text)
+    if start is None:
+        raise CgroupError(f"the stat of {pid} is not readable")
+    return start
+
+
 def cgroup_of_pid(pid: int, proc: Path = Path("/proc")) -> str | None:
     """The process's cgroup v2 path (the "0::" line), or None (gone)."""
     text = read_pinned(pid, lambda: (proc / str(pid) / "cgroup").read_text())
@@ -185,12 +242,14 @@ class CgroupV2:
         cgroup_of: Callable[[int], str | None] = cgroup_of_pid,
         mountinfo: Callable[[], str] = _read_mountinfo,
         make_cgroup: Callable[[Path], Path] = _plain_mkdir,
+        start_of: Callable[[int], int | None] = process_start,
     ) -> None:
         self._root = root
         self._is_cgroup2 = is_cgroup2
         self._cgroup_of = cgroup_of
         self._mountinfo = mountinfo
         self._make_cgroup = make_cgroup
+        self._start_of = start_of
 
     def unavailable(self) -> str | None:
         try:
@@ -234,6 +293,57 @@ class CgroupV2:
             if key == "populated":
                 return value.strip() != "0"
         raise CgroupError("cgroup.events has no populated line")
+
+    def observe(self, target: str) -> Observation:
+        """D39-R02: open the directory (no links), take its identity, and read
+        ``cgroup.events`` relative to that open directory. A path that goes
+        away after it is opened fails the read (kernfs): ``unreadable``."""
+        try:
+            path = self._dir(target)
+        except CgroupError as exc:
+            return Observation(UNREADABLE, error=str(exc))
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return Observation(ABSENT)
+        except OSError as exc:
+            return Observation(UNREADABLE, error=f"{type(exc).__name__}: {exc}")
+        try:
+            st = os.fstat(fd)
+            events = os.open("cgroup.events", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                text = os.read(events, 4096).decode()
+            finally:
+                os.close(events)
+        except (OSError, UnicodeError) as exc:
+            return Observation(UNREADABLE, error=f"{type(exc).__name__}: {exc}")
+        finally:
+            os.close(fd)
+        owned = st.st_uid == os.geteuid()
+        for line in text.splitlines():
+            key, _, value = line.partition(" ")
+            if key == "populated" and value.strip() in ("0", "1"):
+                status = POPULATED if value.strip() == "1" else EMPTY
+                return Observation(status, ino=st.st_ino, owned=owned)
+        return Observation(UNREADABLE, ino=st.st_ino, owned=owned, error="no populated line")
+
+    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+        found: set[tuple[int, int]] = set()
+        top = self._dir(target)
+        try:
+            for directory, subdirs, _files in os.walk(top, onerror=_raise, followlinks=False):
+                subdirs[:] = [d for d in subdirs if not os.path.islink(Path(directory, d))]
+                text = Path(directory, "cgroup.procs").read_text()
+                for word in text.split():
+                    start = self._start_of(int(word))
+                    if start is not None:  # None: it exited between the two reads
+                        found.add((int(word), start))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise CgroupError(f"cannot read the members of {target}: {exc}") from exc
+        return tuple(sorted(found))
+
+    def start_of(self, pid: int) -> int | None:
+        return self._start_of(pid)
 
     def kill(self, target: str) -> None:
         if not self.exists(target):

@@ -3,7 +3,13 @@ fake cgroup port. ``SandboxCgroups`` sees FakeSandbox's running containers as
 populated cgroups and kills them as ``cgroup.kill`` would (even programs that
 ignore signals), except targets marked ``resist`` (to test unconfirmed kills).
 ``DirCgroups`` emulates the cgroup v2 files in a temporary directory for the
-real ``CgroupV2`` port (with its cgroup2 check replaced)."""
+real ``CgroupV2`` port (with its cgroup2 check replaced).
+
+D39-R02: both fakes answer ``observe`` (one read: absent, empty, populated or
+unreadable, with the cgroup's identity), ``members`` (the processes in it) and
+``start_of`` (a process's start time). A fake process's start time is 1 while
+it runs; ``moved`` containers left their cgroup alive (its path is gone, the
+process is not); ``recreate`` makes another cgroup of the same name."""
 
 from __future__ import annotations
 
@@ -13,7 +19,14 @@ from typing import Any
 
 from agent_core.types.sandbox import SandboxState
 from agent_core_broker.fake import FakeSandbox, container_id_of, fake_pid
-from agent_core_supervisor.cgroups import CgroupError
+from agent_core_supervisor.cgroups import (
+    ABSENT,
+    EMPTY,
+    POPULATED,
+    UNREADABLE,
+    CgroupError,
+    Observation,
+)
 from agent_core_supervisor.supervisor import Supervisor
 
 DS_KEY = b"synthetic deadline supervisor key, test only"
@@ -27,6 +40,7 @@ class SandboxCgroups:
     kills: list[str] = field(default_factory=list)
     reason: str | None = None
     foreign_pid: bool = False  # the container's process is in another cgroup
+    unreadable: set[str] = field(default_factory=set)  # D39-R02: observe fails
 
     def _container(self, target: str) -> Any:
         for receipt, container in self.sandbox.containers.items():
@@ -57,6 +71,27 @@ class SandboxCgroups:
         c = self._container(target)
         if c is not None and c.state is SandboxState.RUNNING:
             c.state = SandboxState.STOPPED
+
+    def observe(self, target: str) -> Observation:
+        if target in self.unreadable:
+            return Observation(UNREADABLE, error="unreadable")
+        if not self.exists(target):
+            return Observation(ABSENT)
+        ino = sum(target.encode()) + 1  # one identity per name (Docker never reuses an id)
+        return Observation(POPULATED if self.populated(target) else EMPTY, ino=ino, owned=True)
+
+    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+        c = self._container(target)
+        if c is None or c.state is not SandboxState.RUNNING:
+            return ()
+        receipt = next(r for r, x in self.sandbox.containers.items() if x is c)
+        return ((fake_pid(receipt), 1),)
+
+    def start_of(self, pid: int) -> int | None:
+        for receipt, c in self.sandbox.containers.items():
+            if fake_pid(receipt) == pid and c.state is SandboxState.RUNNING:
+                return 1
+        return None
 
     def targets(self) -> tuple[str, ...]:
         running = [
@@ -130,6 +165,7 @@ class DirCgroups:
         d.mkdir()
         (d / "cgroup.events").write_text(f"populated {int(populated)}\nfrozen 0\n")
         (d / "cgroup.kill").write_text("")
+        (d / "cgroup.procs").write_text("")
         return d
 
     def killed(self, target: str) -> bool:
@@ -154,6 +190,11 @@ class ParentCgroups:
     reason: str | None = None
     fail_kill: set[str] = field(default_factory=set)  # D30-01: cgroup.kill cannot be written
     fail_populated: set[str] = field(default_factory=set)  # D30-01: populated cannot be read
+    inos: dict[str, int] = field(default_factory=dict)  # D39-R02: each cgroup's identity
+    moved: set[str] = field(default_factory=set)  # receipts whose process left its cgroup alive
+    fail_members: set[str] = field(default_factory=set)
+    fail_start: bool = False
+    next_ino: int = 1000
 
     LOCATION = "/system.slice/agentcore-deadline-supervisor.service/sandboxes"
 
@@ -177,6 +218,52 @@ class ParentCgroups:
         if target in self.parents:
             raise CgroupError("exists")
         self.parents[target] = set()
+        self.next_ino += 1
+        self.inos[target] = self.next_ino
+
+    def recreate(self, target: str) -> None:
+        """D39-R02: another cgroup of the same name (a new identity)."""
+        self.parents[target] = set()
+        self.next_ino += 1
+        self.inos[target] = self.next_ino
+
+    def vanish(self, target: str, *, alive: bool) -> None:
+        """D39-R02: the path is gone; ``alive``: its processes were moved out
+        (still running elsewhere), else they ended."""
+        for receipt, container in self._in(target):
+            if container.state is SandboxState.RUNNING:
+                if alive:
+                    self.moved.add(receipt)
+                else:
+                    container.state = SandboxState.STOPPED
+        self.parents.pop(target, None)
+
+    def observe(self, target: str) -> Observation:
+        if target in self.fail_populated:
+            return Observation(UNREADABLE, error="cgroup.events cannot be read")
+        if target not in self.parents:
+            return Observation(ABSENT)
+        status = POPULATED if self.populated(target) else EMPTY
+        return Observation(status, ino=self.inos.get(target), owned=target not in self.foreign)
+
+    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+        if target in self.fail_members:
+            raise CgroupError("cgroup.procs cannot be read")
+        return tuple(
+            sorted(
+                (fake_pid(r), 1)
+                for r, c in self._in(target)
+                if c.state is SandboxState.RUNNING and r not in self.moved
+            )
+        )
+
+    def start_of(self, pid: int) -> int | None:
+        if self.fail_start:
+            raise CgroupError("/proc cannot be read")
+        for receipt, c in self.sandbox.containers.items():
+            if fake_pid(receipt) == pid and c.state is SandboxState.RUNNING:
+                return 1
+        return None
 
     def owned(self, target: str) -> bool:
         return target not in self.foreign
@@ -190,7 +277,11 @@ class ParentCgroups:
     def populated(self, target: str) -> bool:
         if target in self.fail_populated:
             raise CgroupError("cgroup.events cannot be read")
-        return any(c.state is SandboxState.RUNNING for _, c in self._in(target))
+        if target not in self.parents:
+            return False
+        return any(
+            c.state is SandboxState.RUNNING and r not in self.moved for r, c in self._in(target)
+        )
 
     def kill(self, target: str) -> None:
         self.kills.append(target)
@@ -198,8 +289,10 @@ class ParentCgroups:
             raise CgroupError("cgroup.kill cannot be written")
         if target in self.resist:
             return
-        for _, container in self._in(target):
-            if container.state is SandboxState.RUNNING:
+        if target not in self.parents:
+            return  # nothing to write to (a moved process is out of reach)
+        for receipt, container in self._in(target):
+            if container.state is SandboxState.RUNNING and receipt not in self.moved:
                 container.state = SandboxState.STOPPED
 
     def remove(self, target: str) -> None:

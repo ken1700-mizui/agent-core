@@ -293,6 +293,9 @@ def _crash_case(mode: str, tracers: list[signal_trace.SignalTrace]) -> dict[str,
     evidence = {
         **{k: v for k, v in facts.items() if k not in ("journal", "signal_trace")},
         "signal_trace": signal_trace.public(trace),  # parsed events of the traced PIDs only
+        # D39-R01: the counts and CPU numbers the completeness is judged on
+        # (recomputable with e5_signal_trace.judge_completeness)
+        "trace_completeness": signal_trace.completeness_public(trace),
         "right_after": right_after,
         "clocks_at_kill": clocks,
         "clock_note": "record: CLOCK_BOOTTIME ms; systemd start and journal: CLOCK_MONOTONIC; "

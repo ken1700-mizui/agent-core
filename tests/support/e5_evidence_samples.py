@@ -57,6 +57,17 @@ CRASH_CASE: dict[str, Any] = {
         "cleaned_up": True,
         "events": [],
     },
+    "trace_completeness": {
+        "facts_recorded": False,
+        "complete": False,
+        "lost": None,
+        "problems": ["no completeness facts were recorded"],
+        "cpus": None,
+        "header": None,
+        "per_cpu": [],
+        "events_parsed": None,
+        "events_by_cpu": [],
+    },
     "trace_ids": {
         "receipt": "rcp_1",
         "container_id": "c" * 64,

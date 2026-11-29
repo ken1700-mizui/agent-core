@@ -42,10 +42,12 @@ from __future__ import annotations
 import re
 import secrets
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 TRACEFS = Path("/sys/kernel/tracing")
+CPU_ROOT = Path("/sys/devices/system/cpu")
 PROC = Path("/proc")
 SIGKILL = 9
 SI_USER, SI_TKILL = 0, -6
@@ -153,8 +155,10 @@ class SignalTrace:
     removes it again when arming fails); ``finish`` stops it, reads it, and
     removes it (always)."""
 
-    def __init__(self, root: Path = TRACEFS) -> None:
+    def __init__(self, root: Path = TRACEFS, cpu_root: Path = CPU_ROOT) -> None:
         self.root = root
+        self.cpu_root = cpu_root
+        self.online_before: frozenset[int] | None = None  # D39-R01
         self.name = f"agentcore-e5-{secrets.token_hex(4)}"
         self.dir = root / "instances" / self.name
         self.created = False
@@ -181,6 +185,7 @@ class SignalTrace:
         except OSError as exc:
             raise TraceUnavailableError(f"create: {type(exc).__name__}: {exc}") from exc
         self.created = True
+        self.online_before = self._online()  # D39-R01: the CPUs at the start
         try:
             self._write("buffer_size_kb", str(BUFFER_KB))
             self._write("trace_clock", "mono")
@@ -224,10 +229,15 @@ class SignalTrace:
         if failed is None:
             try:
                 text = (self.dir / "trace").read_text()
-                stats = [
-                    (cpu / "stats").read_text()
-                    for cpu in sorted((self.dir / "per_cpu").glob("cpu*"))
-                ]
+                stats: list[tuple[int | None, str]] = []
+                for cpu in sorted((self.dir / "per_cpu").iterdir()):
+                    number = re.fullmatch(r"cpu(\d+)", cpu.name)
+                    stats.append(
+                        (
+                            None if number is None else int(number.group(1)),
+                            (cpu / "stats").read_text(),
+                        )
+                    )
             except (OSError, UnicodeError) as exc:
                 failed = f"read: {type(exc).__name__}"
         if failed is not None:
@@ -240,9 +250,29 @@ class SignalTrace:
                 "events": [],
                 "problems": [failed],
             }
-        found = parse(text, stats)
+        found = parse(text, stats, self._cpus())
         found["started"] = True
         return found
+
+    def _online(self) -> frozenset[int] | None:
+        try:
+            return cpu_list((self.cpu_root / "online").read_text())
+        except (OSError, UnicodeError):
+            return None
+
+    def _cpus(self) -> CpuSets | None:
+        """D39-R01: the CPUs at the end, the traced ones and the possible ones
+        (None when any cannot be read: then completeness is not shown)."""
+        after = self._online()
+        try:
+            traced = cpu_mask((self.dir / "tracing_cpumask").read_text())
+            possible = cpu_list((self.cpu_root / "possible").read_text())
+        except (OSError, UnicodeError):
+            return None
+        before = self.online_before
+        if before is None or after is None or traced is None or possible is None:
+            return None
+        return CpuSets(before, after, traced, possible)
 
     def remove(self) -> bool:
         """Disable the events and remove the instance; True when it is gone.
@@ -293,40 +323,80 @@ def _stats_block(block: str) -> dict[str, int] | None:
     return values
 
 
-def parse(text: str, stats: list[str]) -> dict[str, Any]:
-    """The events of the trace and how many were lost. ``lost`` is an integer
-    only when the record's completeness is SHOWN: the header's counts, every
-    online CPU's statistics with every loss counter, and the number of events
-    all agree. Anything missing, malformed or contradictory is a problem, and
-    then ``lost`` is None (never 0)."""
-    problems: list[str] = []
+@dataclass(frozen=True)
+class CpuSets:
+    """D39-R01: the CPUs of the observation. ``online_before`` and
+    ``online_after`` (``/sys/devices/system/cpu/online`` at its start and its
+    end), ``traced`` (the instance's ``tracing_cpumask``) and ``possible``
+    (``/sys/devices/system/cpu/possible``)."""
+
+    online_before: frozenset[int]
+    online_after: frozenset[int]
+    traced: frozenset[int]
+    possible: frozenset[int]
+
+
+def cpu_list(text: str) -> frozenset[int] | None:
+    """A kernel CPU list ("0-3,5"); None when it is not one."""
+    found: set[int] = set()
+    for part in text.strip().split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        if m is None:
+            return None
+        low, high = int(m.group(1)), int(m.group(2) or m.group(1))
+        if high < low:
+            return None
+        found.update(range(low, high + 1))
+    return frozenset(found)
+
+
+def cpu_mask(text: str) -> frozenset[int] | None:
+    """A kernel CPU mask in hex, 32-bit words split by commas ("ff,ffffffff")."""
+    words = text.strip().split(",")
+    if not all(re.fullmatch(r"[0-9a-fA-F]{1,8}", w) for w in words):
+        return None
+    value = int("".join(w.rjust(8, "0") for w in words), 16)
+    return frozenset(i for i in range(value.bit_length()) if value >> i & 1)
+
+
+def parse(
+    text: str,
+    stats: Sequence[tuple[int | None, str]] | Sequence[str],
+    cpus: CpuSets | None = None,
+) -> dict[str, Any]:
+    """The events of the trace, and the FACTS its completeness is judged on
+    (``completeness``; D39-R01), judged by ``judge_completeness`` -- the same
+    function a reviewer runs on the published facts. ``stats``: each per-CPU
+    ``stats`` file with its CPU number (``per_cpu/cpu<N>``); a block without
+    its number cannot be matched to a CPU and leaves completeness unshown."""
+    line_problems: list[str] = []
     events: list[dict[str, Any]] = []
     parsed = True
     for line in text.splitlines():
         if line.startswith("#") or not line.strip():
             continue
         if _LOST_MARK.search(line):
-            problems.append("the trace marks lost events")
+            line_problems.append("the trace marks lost events")
             continue
         m = _LINE.match(line)
         if m is None:
             parsed = False
-            problems.append("a line is not a trace event")
+            line_problems.append("a line is not a trace event")
             break
         name = m.group("event")
         if name not in REQUIRED_FIELDS:
-            problems.append(f"an unexpected event: {name}")
+            line_problems.append(f"an unexpected event: {name}")
             continue
         fields = dict(_FIELD.findall(m.group("rest")))
         missing = [k for k in REQUIRED_FIELDS[name] if k not in fields]
         if missing:
             parsed = False
-            problems.append(f"{name} without {missing}")
+            line_problems.append(f"{name} without {missing}")
             break
         bad = [k for k in _INTS if k in fields and not _INT.fullmatch(fields[k])]
         if bad:
             parsed = False
-            problems.append(f"{name} with a non-numeric {bad}")
+            line_problems.append(f"{name} with a non-numeric {bad}")
             break
         event: dict[str, Any] = {
             "event": name,
@@ -340,42 +410,143 @@ def parse(text: str, stats: list[str]) -> dict[str, Any]:
                 event[key] = int(fields[key])
         event["comm"] = fields["comm"]
         events.append(event)
-    lost: int | None = None
     header = _ENTRIES.findall(text)
-    blocks = [_stats_block(b) for b in stats]
-    if len(header) != 1:
-        problems.append("no single entries header")
-    elif not blocks:
-        problems.append("no per-CPU statistics")
-    elif any(b is None for b in blocks):
-        problems.append("per-CPU statistics without every counter")
-    else:
-        in_buffer, written, online = (int(x) for x in header[0])
-        counted = [b for b in blocks if b is not None]
-        overrun = sum(b["overrun"] for b in counted)
-        if len(counted) < online:
-            problems.append("fewer per-CPU statistics than online CPUs")
-        if written < in_buffer:
-            problems.append("more entries in the buffer than written")
-        elif written - in_buffer != overrun:
-            problems.append("entries written disagree with the overruns")
-        if sum(b["entries"] for b in counted) != in_buffer:
-            problems.append("per-CPU entries disagree with the buffer")
-        if parsed and len(events) != in_buffer:
-            problems.append("the events disagree with the entries in the buffer")
-        lost = max(written - in_buffer, overrun) + sum(
-            b[k] for b in counted for k in LOSS_COUNTERS if k != "overrun"
+    numbered = all(isinstance(s, tuple) for s in stats)
+    per_cpu: list[dict[str, Any]] = []
+    for item in stats:
+        cpu, block = item if isinstance(item, tuple) else (None, item)
+        values = _stats_block(block)
+        per_cpu.append(
+            {
+                "cpu": cpu,
+                **{k.replace(" ", "_"): (None if values is None else values[k]) for k in STAT_KEYS},
+            }
         )
-        if lost == 0 and problems:
-            lost = None  # completeness not shown
+    by_cpu: dict[int, int] = {}
+    for e in events:
+        by_cpu[e["cpu"]] = by_cpu.get(e["cpu"], 0) + 1
+    facts: dict[str, Any] = {
+        "cpus": None
+        if cpus is None
+        else {
+            "online_before": sorted(cpus.online_before),
+            "online_after": sorted(cpus.online_after),
+            "traced": sorted(cpus.traced),
+            "possible": sorted(cpus.possible),
+        },
+        "header": None
+        if len(header) != 1
+        else dict(
+            zip(("in_buffer", "written", "online"), (int(x) for x in header[0]), strict=True)
+        ),
+        "headers_found": len(header),
+        "stats_numbered": numbered,
+        "per_cpu": per_cpu,
+        "events_parsed": len(events) if parsed else None,
+        "events_by_cpu": [{"cpu": c, "events": n} for c, n in sorted(by_cpu.items())],
+        "line_problems": line_problems,
+    }
+    judged = judge_completeness(facts)
     return {
         "available": True,
         "read": True,
         "parsed": parsed,
         "events": events if parsed else [],
-        "lost": lost,
-        "problems": problems,
+        "lost": judged["lost"],
+        "problems": judged["problems"],
+        "completeness": {**facts, **judged},
     }
+
+
+def judge_completeness(facts: dict[str, Any]) -> dict[str, Any]:
+    """D39-R01: whether the record is complete, from the published facts only
+    (pure: an independent reviewer recomputes it from the evidence). ``lost``
+    is an integer only when every count is present; it is None (never 0) when
+    anything is missing or contradictory. ``complete`` only with no problem
+    and ``lost`` 0.
+
+    The CPUs: the online set must not change during the observation; every
+    online CPU must be traced and have its statistics, under its own number,
+    once; no statistics for a CPU that is not possible; each CPU's ``entries``
+    must equal the events parsed on that CPU; every event on an online, traced
+    CPU; the header's online count equal to the online set."""
+    problems = list(facts.get("line_problems") or [])
+    cpus, header, per_cpu = facts.get("cpus"), facts.get("header"), facts.get("per_cpu") or []
+    events_parsed = facts.get("events_parsed")
+    by_events = {r["cpu"]: r["events"] for r in facts.get("events_by_cpu") or []}
+    if facts.get("headers_found") != 1 or header is None:
+        problems.append("no single entries header")
+    if not per_cpu:
+        problems.append("no per-CPU statistics")
+    elif any(r.get(k.replace(" ", "_")) is None for r in per_cpu for k in STAT_KEYS):
+        problems.append("per-CPU statistics without every counter")
+    if not facts.get("stats_numbered") or any(r.get("cpu") is None for r in per_cpu):
+        problems.append("per-CPU statistics without their CPU numbers")
+    numbers = [r["cpu"] for r in per_cpu if r.get("cpu") is not None]
+    if len(numbers) != len(set(numbers)):
+        problems.append("statistics for one CPU more than once")
+    if cpus is None:
+        problems.append("the observed CPU set is not known")
+    else:
+        before, after = set(cpus["online_before"]), set(cpus["online_after"])
+        traced, possible = set(cpus["traced"]), set(cpus["possible"])
+        if not before or before != after:
+            problems.append("the online CPUs changed during the observation")
+        required = before | after
+        if not required <= traced:
+            problems.append("an online CPU is not traced")
+        if not required <= set(numbers):
+            problems.append("an online CPU has no statistics")
+        if not set(numbers) <= possible:
+            problems.append("statistics for a CPU that is not possible")
+        if not set(by_events) <= (required & traced):
+            problems.append("an event on a CPU that is not online and traced")
+        if header is not None and header["online"] != len(before):
+            problems.append("the header's online CPUs disagree with the online set")
+    lost: int | None = None
+    counted = [r for r in per_cpu if all(r.get(k.replace(" ", "_")) is not None for k in STAT_KEYS)]
+    if header is not None and per_cpu and len(counted) == len(per_cpu):
+        in_buffer, written = header["in_buffer"], header["written"]
+        overrun = sum(r["overrun"] for r in counted)
+        if len(counted) < header["online"]:
+            problems.append("fewer per-CPU statistics than online CPUs")
+        if written < in_buffer:
+            problems.append("more entries in the buffer than written")
+        elif written - in_buffer != overrun:
+            problems.append("entries written disagree with the overruns")
+        if sum(r["entries"] for r in counted) != in_buffer:
+            problems.append("per-CPU entries disagree with the buffer")
+        if events_parsed is not None and events_parsed != in_buffer:
+            problems.append("the events disagree with the entries in the buffer")
+        if events_parsed is not None and any(
+            r.get("cpu") is not None and r["entries"] != by_events.get(r["cpu"], 0) for r in counted
+        ):
+            problems.append("a CPU's entries disagree with its events")
+        lost = max(written - in_buffer, overrun) + sum(
+            r[k.replace(" ", "_")] for r in counted for k in LOSS_COUNTERS if k != "overrun"
+        )
+        if lost == 0 and problems:
+            lost = None  # completeness not shown
+    return {"lost": lost, "problems": problems, "complete": lost == 0 and not problems}
+
+
+def completeness_public(trace: dict[str, Any] | None) -> dict[str, Any]:
+    """D39-R01: the facts and the verdict, for the evidence (counts and CPU
+    numbers only: no raw trace, nothing else about the host)."""
+    found = (trace or {}).get("completeness")
+    if not isinstance(found, dict):
+        return {
+            "facts_recorded": False,
+            "complete": False,
+            "lost": None,
+            "problems": ["no completeness facts were recorded"],
+            "cpus": None,
+            "header": None,
+            "per_cpu": [],
+            "events_parsed": None,
+            "events_by_cpu": [],
+        }
+    return {"facts_recorded": True, **found}
 
 
 def _unusable(reason: str, problems: Sequence[str] = ()) -> dict[str, Any]:

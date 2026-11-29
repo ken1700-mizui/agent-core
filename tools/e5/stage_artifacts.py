@@ -206,6 +206,18 @@ CRASH_CASE: dict[str, Spec] = {
         "cleaned_up": bool,
         "events": [dict],
     },
+    # D39-R01: the facts the record's completeness is judged on (recomputable)
+    "trace_completeness": {
+        "facts_recorded": bool,
+        "complete": bool,
+        "lost": (int, NONE),
+        "problems": [str],
+        "cpus": (dict, NONE),
+        "header": (dict, NONE),
+        "per_cpu": [dict],
+        "events_parsed": (int, NONE),
+        "events_by_cpu": [dict],
+    },
     "trace_ids": {  # D37: bound to the Receipt, container and PID judged
         "receipt": str,
         "container_id": str,

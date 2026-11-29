@@ -32,6 +32,7 @@ import pytest
 
 from support import e5_judge as j
 from support import e5_signal_trace as st
+from support import e5_trace_samples as ts
 
 CPID, MAIN, NEW_MAIN, NEW_THREAD = 7211, 7152, 7267, 7268
 PARENT = "/system.slice/agentcore-deadline-supervisor.service/sandboxes/r-bd32"
@@ -122,7 +123,9 @@ def _trace(
     lines: list[str], *, header: str | None = None, stats: list[str] | None = None
 ) -> dict[str, Any]:
     text = (_header(len(lines)) if header is None else header) + "\n".join(lines) + "\n"
-    found = st.parse(text, [_stats(len(lines)), _stats(0)] if stats is None else stats)
+    # D39-R01: numbered stats and the CPU sets (positional blocks: CPUs 0, 1, ...)
+    blocks = ts.stats_for(lines) if stats is None else ts.numbered(stats)
+    found = st.parse(text, blocks, ts.CPUS)
     found["cleaned_up"] = True
     return found
 
@@ -487,14 +490,18 @@ class FakeTrace(st.SignalTrace):
             raise OSError("EINVAL")
         super()._write(rel, value)
 
+    def __init__(self, root: Path) -> None:
+        super().__init__(root, ts.write_cpu_files(root.parent / "cpu"))
+
     def _create_instance(self) -> None:
         self.dir.mkdir()
         for event in st.EVENTS:
             (self.dir / "events" / event).mkdir(parents=True)
-        for cpu, entries in (("cpu0", len(self.lines)), ("cpu1", 0)):
-            (self.dir / "per_cpu" / cpu).mkdir(parents=True)
+        for cpu, entries in ts.entries_by_cpu(self.lines).items():  # D39-R01: numbered
+            (self.dir / "per_cpu" / f"cpu{cpu}").mkdir(parents=True)
             if not self.no_stats:
-                (self.dir / "per_cpu" / cpu / "stats").write_text(_stats(entries))
+                (self.dir / "per_cpu" / f"cpu{cpu}" / "stats").write_text(_stats(entries))
+        (self.dir / "tracing_cpumask").write_text("3\n")
         text = _header(len(self.lines)) + "\n".join(self.lines) + "\n"
         if self.bad_bytes:
             (self.dir / "trace").write_bytes(b"\xff\xfe" + text.encode())
@@ -581,7 +588,7 @@ def test_7_a_parse_failure_removes_the_instance_and_is_raised(
     tracer = FakeTrace(_root(tmp_path))
     tracer.start(signal_targets=[CPID], process=CPID)
 
-    def broken(text: str, stats: list[str]) -> dict[str, Any]:
+    def broken(text: str, stats: list[Any], cpus: Any = None) -> dict[str, Any]:
         raise RuntimeError("parser bug")
 
     monkeypatch.setattr(st, "parse", broken)

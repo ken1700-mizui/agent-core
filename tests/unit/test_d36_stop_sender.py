@@ -23,6 +23,7 @@ import pytest
 
 from support import e5_judge as j
 from support import e5_signal_trace as st
+from support import e5_trace_samples as ts
 
 CPID, MAIN, NEW_DS_THREAD = 7211, 7152, 7268
 PARENT = "/system.slice/agentcore-deadline-supervisor.service/sandboxes/r-bd32"
@@ -100,7 +101,7 @@ def _trace(*lines: str, written: int | None = None, **loss: int) -> dict[str, An
     """A complete record (header, both online CPUs' statistics) unless told."""
     n = len(lines)
     text = HEADER.format(n=n, w=n if written is None else written) + "\n".join(lines) + "\n"
-    found = st.parse(text, [_stats(n), _stats(0, **loss)])
+    found = st.parse(text, ts.stats_for(lines, **loss), ts.CPUS)  # D39-R01: numbered
     found["cleaned_up"] = True
     return found
 
@@ -354,13 +355,18 @@ class FakeTrace(st.SignalTrace):
     )
     fail_remove = False
 
+    def __init__(self, root: Path) -> None:
+        super().__init__(root, ts.write_cpu_files(root.parent / "cpu"))
+
     def _create_instance(self) -> None:
         self.dir.mkdir()
         for event in st.EVENTS:
             (self.dir / "events" / event).mkdir(parents=True)
-        for cpu, entries in (("cpu0", 3), ("cpu1", 0)):  # both online CPUs (#P:2)
-            (self.dir / "per_cpu" / cpu).mkdir(parents=True)
-            (self.dir / "per_cpu" / cpu / "stats").write_text(_stats(entries))
+        lines = self.trace_text.splitlines()
+        for cpu, entries in ts.entries_by_cpu(lines).items():  # both online CPUs (#P:2)
+            (self.dir / "per_cpu" / f"cpu{cpu}").mkdir(parents=True)
+            (self.dir / "per_cpu" / f"cpu{cpu}" / "stats").write_text(_stats(entries))
+        (self.dir / "tracing_cpumask").write_text("3\n")  # D39-R01: CPUs 0 and 1
         (self.dir / "trace").write_text(self.trace_text)
 
     def _remove_instance(self) -> None:

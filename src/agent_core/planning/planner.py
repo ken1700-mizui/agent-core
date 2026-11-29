@@ -22,6 +22,15 @@ changed after it was verified): they must be done again. After a revision the
 new final verification depends on the new steps, so an earlier verification
 never stands for new work; done steps and the order are kept, never rewritten.
 A failure of a step a revision dropped stays in the history only.
+
+D39-R03 (D40): an unresolved failure is judged before completion. A step that
+failed after it had been done is no longer current (its artifact may have
+changed), so neither is anything that depends on it, and the plan is never
+DONE on an earlier verification: it needs the step done again and its
+dependents -- the final verification above all -- done again after it. The
+failures are kept in order (``failures``) and never rewritten. A revision's
+budget counts every step that is not current: new ones, failed ones and stale
+ones that must be done again.
 """
 
 from __future__ import annotations
@@ -172,22 +181,43 @@ def simple_plan(*, task_ref: Digest, criteria: tuple[Digest, ...]) -> Plan:
 @dataclass(frozen=True)
 class Progress:
     """What happened to the plan's steps (recorded by the runtime's Steps).
-    ``order`` is every completion in the order it happened (a step may repeat)."""
+    ``order`` is every completion in the order it happened (a step may repeat);
+    ``failures`` every failure, as (step, number of completions before it).
+    ``failed_keys`` are the unresolved ones: failed, not done again since."""
 
     done_keys: frozenset[str] = frozenset()
     failed_keys: frozenset[str] = frozenset()
     order: tuple[str, ...] = ()
+    failures: tuple[tuple[str, int], ...] = ()
 
     def done(self, key: str) -> Progress:
-        return Progress(self.done_keys | {key}, self.failed_keys - {key}, (*self.order, key))
+        return Progress(
+            self.done_keys | {key}, self.failed_keys - {key}, (*self.order, key), self.failures
+        )
 
     def failed(self, key: str) -> Progress:
-        return Progress(self.done_keys, self.failed_keys | {key}, self.order)
+        return Progress(
+            self.done_keys,
+            self.failed_keys | {key},
+            self.order,
+            (*self.failures, (key, len(self.order))),
+        )
 
     def check_against(self, plan: Plan) -> None:
         deps = {s.key: set(s.depends_on) for s in plan.steps}
         if set(self.order) != self.done_keys:
             raise PlanRejectedError("the progress has no completion order for its done steps")
+        if not self.failed_keys <= {key for key, _ in self.failures}:
+            raise PlanRejectedError("the progress has no record of a failure")
+        for key, at in self.failures:
+            if not 0 <= at <= len(self.order):
+                raise PlanRejectedError("a failure is out of the completion order")
+            if key in deps and not deps[key] <= set(self.order[:at]):
+                raise PlanRejectedError("a step failed that was not ready")
+        for key in self.failed_keys:  # unresolved: no completion after its last failure
+            last_failure = max(at for k, at in self.failures if k == key)
+            if key in self.order[last_failure:]:
+                raise PlanRejectedError("a failure resolved by a later completion is still open")
         for key in self.done_keys:
             if key not in deps:
                 raise PlanRejectedError("progress names a step outside the plan")
@@ -214,6 +244,8 @@ def _current(plan: Plan, progress: Progress) -> set[str]:
             raise PlanRejectedError("the plan has a cycle")
         for key in free:
             pending.remove(key)
+            if key in progress.failed_keys:
+                continue  # D39-R03: failed since its last completion: not current
             if key in last and all(d in current and last[d] < last[key] for d in deps[key]):
                 current.add(key)
     return current
@@ -229,10 +261,10 @@ def ready(plan: Plan, progress: Progress) -> tuple[str, ...]:
 
 def status(plan: Plan, progress: Progress, *, revisions_left: int) -> PlanStatus:
     progress.check_against(plan)  # D30-03: never judged on inconsistent progress
+    if progress.failed_keys & set(plan.keys()):  # D39-R03: before any DONE
+        return PlanStatus.NEEDS_REVISION if revisions_left > 0 else PlanStatus.STOPPED
     if _current(plan, progress) == set(plan.keys()):
         return PlanStatus.DONE
-    if progress.failed_keys & set(plan.keys()):
-        return PlanStatus.NEEDS_REVISION if revisions_left > 0 else PlanStatus.STOPPED
     return PlanStatus.RUNNING
 
 
@@ -258,7 +290,10 @@ def revise(
     for key in progress.done_keys:
         if new.get(key) != old.get(key):
             raise PlanRejectedError("a revision cannot change or drop a done step")
-    pending = [k for k in new if k not in progress.done_keys]
+    # D39-R03: every step to be done (again): new, failed, or stale after a
+    # prerequisite done again -- never only the steps that were never done
+    current = _current(proposal, progress)
+    pending = [k for k in new if k not in current]
     if len(pending) * limits.step_cost_xtu > remaining_budget_xtu:
         raise PlanLimitError("the revision needs more than the remaining budget")
     return proposal
