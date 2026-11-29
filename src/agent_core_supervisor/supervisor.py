@@ -125,6 +125,7 @@ from agent_core_supervisor.cgroups import (
     UNREADABLE,
     CgroupError,
     CgroupPort,
+    Observation,
 )
 from agent_core_supervisor.record import SupervisorRecord, SupervisorRecordError
 
@@ -159,6 +160,7 @@ class Supervisor:
         start_window_ms: int = 10_000,
         margin_ms: int = 1_000,
         confirm_ms: int = 2_000,
+        invocation: str | None = None,
     ) -> None:
         if layout != "a1-parent":
             target_name("0" * 64, layout)  # an unknown layout is refused at once
@@ -172,6 +174,9 @@ class Supervisor:
         self._start_window = start_window_ms
         self._margin = margin_ms
         self._confirm = confirm_ms
+        # D41: systemd's id of this start of the unit ($INVOCATION_ID); a new
+        # one only after the unit was stopped (its whole cgroup killed)
+        self._invocation = invocation
         self._lock = threading.Lock()
         self._targets: dict[str, dict[str, Any]] = {}
         self._reserved: dict[str, dict[str, Any]] = {}  # A1: reserved, not yet registered
@@ -254,9 +259,11 @@ class Supervisor:
         elif event["kind"] == "register":
             self._reserved.pop(event["receipt_id"], None)
             self._targets[event["receipt_id"]] = dict(event, state=S.REGISTERED.value)
-        elif event["kind"] == "members":  # D39-R02: processes seen while stopping
+        elif event["kind"] == "members":  # D39-R02: processes seen in it
             entry = (self._reserved if event["reserved"] else self._targets)[event["receipt_id"]]
             entry.setdefault("members", []).extend([int(p), int(s)] for p, s in event["members"])
+            if event.get("inits"):  # D41: a PID namespace's init among them
+                entry["init_recorded"] = True
         else:
             t = self._targets[event["receipt_id"]]
             t.update(
@@ -266,6 +273,7 @@ class Supervisor:
             if "init" in event:  # D39-R02: the init process's identity (start report)
                 pid, start = event["init"]
                 t.setdefault("members", []).append([int(pid), int(start)])
+                t["init_recorded"] = True
 
     def _write(self, event: dict[str, Any], *, durable: bool) -> None:
         """Apply in memory always (enforcement never loses what it holds); for
@@ -392,6 +400,7 @@ class Supervisor:
                     "receipt_id": receipt,
                     "target": target,
                     "cg_ino": made.ino,
+                    **({"invocation": self._invocation} if self._invocation else {}),
                     "boot_id": boot_id,
                     "at_boot_ms": now,
                     "start_by_boot_ms": now + self._start_window,
@@ -409,34 +418,61 @@ class Supervisor:
         )
 
     def _look(self, target: str, ino: int | None) -> str:
+        return self._see(target, ino)[0]
+
+    def _see(self, target: str, ino: int | None) -> tuple[str, Observation]:
         """D39-R02: one observation, checked against the recorded identity."""
         obs = self._cgroups.observe(target)
-        if obs.status in (ABSENT, UNREADABLE):
-            return obs.status
-        if self._a1 and obs.owned is not True:
-            return FOREIGN
-        if ino is not None and obs.ino != ino:
-            return REPLACED
-        return obs.status
+        if obs.status == ABSENT:
+            return ABSENT, obs
+        if self._a1 and obs.owned is False:
+            return FOREIGN, obs
+        if ino is not None and obs.ino is not None and obs.ino != ino:
+            return REPLACED, obs
+        return obs.status, obs
 
-    @staticmethod
-    def _may_have_run(state: TargetState) -> bool:
-        """D39-R02: a state in which a process is known to have been in the
-        target (its start reported, or its stop requested). CONFIRMED (a start
-        not reported) is not one: its process is unknown, and a start that
-        comes late finds no parent of the supervisor's (Docker's recreated one
-        is ``foreign``: KILL_UNCONFIRMED)."""
+    def _may_have_run(self, state: TargetState) -> bool:
+        """D39-R02, D41: a state in which a process may be or have been in the
+        target. A1: from CONFIRMED (a start may be under way, its report not
+        yet in), since the parent exists from the reservation on and only its
+        removal by someone else makes it absent. The systemd layout: from
+        ATTACHED (its scope exists only once Docker started it, so CONFIRMED
+        and absent is its normal state before the start)."""
+        if self._a1:
+            return state in (S.CONFIRMED, S.ATTACHED, *_KILLING)
         return state in (S.ATTACHED, *_KILLING)
 
-    def _ended(self, entry: dict[str, Any], boot: tuple[str, int] | None) -> bool | None:
-        """D39-R02: True only with evidence that every process that may have
-        been in the cgroup has ended (a new boot, or each recorded identity
-        gone); False when one is still alive; None when it cannot be told."""
+    def _ended(
+        self, entry: dict[str, Any], boot: tuple[str, int] | None, *, absent: bool = False
+    ) -> bool | None:
+        """D39-R02, D41: True only with evidence that EVERY process that may
+        have been in the cgroup has ended; False when a recorded one is alive;
+        None when it cannot be told.
+
+        1. A new boot: no process of the old boot is left.
+        2. A recorded process still alive (same pid, same start time): not ended,
+           whatever else holds.
+        3. ``absent`` and the unit's stop in between: the cgroup was recorded
+           by an EARLIER invocation of the unit, this invocation never saw it,
+           and no loss of it was recorded before. A new invocation starts only
+           after the unit was stopped, and the stop (KillMode=control-group)
+           killed every process of its cgroup -- the delegated subtree
+           included (D34, D38) -- before systemd removed it.
+        4. Every recorded process ended, and among them a PID namespace's
+           init (the container's, from the start report, or found in a list
+           of its processes: ``NSpid`` ending in 1): the kernel ends every
+           process of that namespace with its init (``zap_pid_ns_processes``),
+           the children never recorded included. A list without an init
+           proves only that the listed processes ended: not enough.
+
+        The rest rests on A1 (``DEADLINE_SUPERVISOR_DESIGN.md`` 18): a cgroup
+        is removed only when empty; a process leaves it only by its end or by a
+        move that needs write access to a common ancestor's ``cgroup.procs``
+        -- the container has none (enforced), root and this user make none
+        (trusted, not enforced)."""
         if boot is not None and boot[0] != entry["boot_id"]:
-            return True  # without a boot clock only the recorded processes can show it
+            return True
         members = entry.get("members") or []
-        if not members:
-            return None
         for pid, start in members:
             try:
                 now_start = self._cgroups.start_of(pid)
@@ -445,22 +481,70 @@ class Supervisor:
                 return None
             if now_start == start:
                 return False
+        if (
+            absent
+            and self._invocation is not None
+            and entry.get("invocation") not in (None, self._invocation)
+            and not entry.get("_seen_here")
+            and "lost_at_ms" not in entry
+            and "foreign_at_ms" not in entry
+        ):
+            return True
+        if members and entry.get("init_recorded"):
+            return True
+        return None
+
+    def _kill(self, entry: dict[str, Any], obs: Observation) -> bool:
+        """D41: ``cgroup.kill`` only of the cgroup that was observed and is
+        the recorded one (its identity; A1: owned) -- never by name alone."""
+        ino = entry.get("cg_ino")
+        if ino is None and (obs.owned is True or not self._a1):
+            ino = obs.ino  # no identity recorded (an old record): the one just observed
+        if ino is None:
+            return False
+        try:
+            self._cgroups.kill_checked(entry["target"], int(ino))
+        except (CgroupError, OSError):
+            return False
         return True
 
-    def _note_members(self, receipt: str, entry: dict[str, Any], *, reserved: bool) -> None:
-        """D39-R02: keep the identity of every process seen while it is stopped."""
+    def _note_members(
+        self, receipt: str, entry: dict[str, Any], obs: Observation, *, reserved: bool
+    ) -> None:
+        """D39-R02: keep the identity of every process seen in it (a complete
+        list, or none). D41: and which of them is PID 1 of its own PID
+        namespace (a container's init): only its end ends what was never seen."""
+        ino = entry.get("cg_ino")
+        if ino is None and (obs.owned is True or not self._a1):
+            ino = obs.ino
+        if ino is None:
+            return  # D41: no identity, no list (it would be of a name, not of a cgroup)
         try:
-            found = self._cgroups.members(entry["target"])
+            found = self._cgroups.members(entry["target"], int(ino))
         except (CgroupError, OSError):
             self._cycle_errors += 1
             return
         known = {(p, s) for p, s in entry.get("members") or []}
         new = [[p, s] for p, s in found if (p, s) not in known]
-        if new:
-            self._write(
-                {"kind": "members", "receipt_id": receipt, "reserved": reserved, "members": new},
-                durable=False,
-            )
+        if not new:
+            return
+        inits = []
+        for pid, start in new:
+            try:
+                if self._cgroups.pid_ns_init(pid) is True:
+                    inits.append([pid, start])
+            except (CgroupError, OSError):
+                self._cycle_errors += 1
+        self._write(
+            {
+                "kind": "members",
+                "receipt_id": receipt,
+                "reserved": reserved,
+                "members": new,
+                **({"inits": inits} if inits else {}),
+            },
+            durable=False,
+        )
 
     def _ino_of(self, target: str) -> int | None:
         for entry in (*self._targets.values(), *self._reserved.values()):
@@ -514,6 +598,7 @@ class Supervisor:
                     "start_by_boot_ms": now + self._start_window,
                     "deadline_boot_ms": now + reg.deadline_ms + reg.grace_ms + self._margin,
                     **identity,
+                    **({"invocation": self._invocation} if self._invocation else {}),
                 },
                 durable=True,
             )
@@ -598,7 +683,7 @@ class Supervisor:
                 if (
                     seen == ABSENT
                     and self._may_have_run(state)
-                    and self._ended(t, self._boot_now()) is not True
+                    and self._ended(t, self._boot_now(), absent=True) is not True
                 ):
                     raise DsRefusedError(DsRefusal.STILL_RUNNING, "its end is not shown")
                 self._set(str(receipt), S.RELEASED)
@@ -612,10 +697,12 @@ class Supervisor:
         the supervisor's own cgroup (its recorded identity) is removed; one
         that replaced it is left alone (and stays counted)."""
         try:
-            seen = self._look(target, self._ino_of(target))
-            if seen == EMPTY:
-                self._cgroups.remove(target)  # type: ignore[attr-defined]
-                seen = self._look(target, self._ino_of(target))
+            recorded = self._ino_of(target)
+            seen, obs = self._see(target, recorded)
+            ino = recorded if recorded is not None else (obs.ino if obs.owned else None)
+            if seen == EMPTY and ino is not None:  # D41: only the identified one
+                self._cgroups.remove_checked(target, ino)
+                seen = self._look(target, recorded)
             if seen == ABSENT:
                 self._cleanup.pop(target, None)
             elif seen in (FOREIGN, REPLACED):
@@ -676,7 +763,10 @@ class Supervisor:
             for r in self._reserved.values():
                 if r.get("kill_state") not in (None, S.KILLED.value):
                     return False
-                if self._look(r["target"], r.get("cg_ino")) in (POPULATED, UNREADABLE):
+                seen = self._look(r["target"], r.get("cg_ino"))
+                if seen != ABSENT:
+                    r["_seen_here"] = True
+                if seen in (POPULATED, UNREADABLE):
                     return False
             for t in self._targets.values():
                 state = S(t["state"])
@@ -689,9 +779,11 @@ class Supervisor:
                 if (
                     seen == ABSENT
                     and self._may_have_run(state)
-                    and self._ended(t, boot) is not True
+                    and self._ended(t, boot, absent=True) is not True
                 ):
                     return False  # D39-R02: gone, its end not shown
+                if seen != ABSENT:
+                    t["_seen_here"] = True
         except (CgroupError, OSError):
             return False
         return True
@@ -710,10 +802,10 @@ class Supervisor:
             same_boot = boot is not None and boot[0] == r["boot_id"]
             state = r.get("kill_state")
             stopping = state in (S.KILL_REQUESTED.value, S.KILL_UNCONFIRMED.value)
-            seen = self._look_counted(target, r.get("cg_ino"))
+            seen, obs = self._see_counted(target, r)
             if seen in (ABSENT, FOREIGN, REPLACED):
                 if stopping:
-                    if self._ended(r, boot) is True:
+                    if self._ended(r, boot, absent=seen == ABSENT) is True:
                         self._set_reserved(
                             receipt, S.KILLED, closed_at_ms=now, confirmed_by="ended"
                         )
@@ -721,7 +813,11 @@ class Supervisor:
                         now - r.get("kill_at_ms", now) >= self._confirm
                     ):
                         self._set_reserved(
-                            receipt, S.KILL_UNCONFIRMED, unconfirmed_at_ms=now, identity=seen
+                            receipt,
+                            S.KILL_UNCONFIRMED,
+                            unconfirmed_at_ms=now,
+                            lost_at_ms=now,
+                            identity=seen,
                         )
                     continue  # unknown: kept, refused, never removed
                 if seen != ABSENT:  # not its own any more: never touched, watched to its window
@@ -730,12 +826,8 @@ class Supervisor:
                     continue
             elif seen in (POPULATED, UNREADABLE):  # unreadable: cannot tell, treated as running
                 if seen == POPULATED:
-                    self._note_members(receipt, r, reserved=True)
-                try:
-                    self._cgroups.kill(target)
-                    written = True
-                except (CgroupError, OSError):
-                    written = False
+                    self._note_members(receipt, r, obs, reserved=True)
+                written = self._kill(r, obs)  # D41: identity-bound, never by name alone
                 if state in (None, S.KILLED.value):
                     self._set_reserved(receipt, S.KILL_REQUESTED, kill_at_ms=now, written=written)
                 elif state == S.KILL_REQUESTED.value and (
@@ -756,6 +848,14 @@ class Supervisor:
             self._cycle_errors += 1
         return seen
 
+    def _see_counted(self, target: str, entry: dict[str, Any]) -> tuple[str, Observation]:
+        seen, obs = self._see(target, entry.get("cg_ino"))
+        if seen == UNREADABLE:
+            self._cycle_errors += 1
+        if seen != ABSENT:
+            entry["_seen_here"] = True  # D41: this invocation saw it
+        return seen, obs
+
     def _set_reserved(self, receipt: str, state: TargetState, **extra: Any) -> None:
         self._write(
             {"kind": "reserve_state", "receipt_id": receipt, "state": state.value, **extra},
@@ -768,17 +868,17 @@ class Supervisor:
         same_boot = boot is not None and boot[0] == t["boot_id"]
         now = boot[1] if boot is not None else 0
         expired = not same_boot or now >= t["deadline_boot_ms"]
-        seen = self._look_counted(t["target"], t.get("cg_ino"))
+        seen, obs = self._see_counted(t["target"], t)
         if seen in (FOREIGN, REPLACED):
             # not the supervisor's own (e.g. recreated by root after a restart):
             # it cannot be enforced, and a read of it never confirms anything
             if state is not S.KILL_UNCONFIRMED:
                 self._set(receipt, S.KILL_UNCONFIRMED, foreign_at_ms=now, identity=seen)
-            elif self._ended(t, boot) is True:
+            elif self._ended(t, boot) is True:  # never the unit's stop: it may be new
                 self._set(receipt, S.KILLED, closed_at_ms=now, confirmed_by="ended")
             return
         if seen == ABSENT and self._may_have_run(state):
-            ended = self._ended(t, boot)
+            ended = self._ended(t, boot, absent=True)
             if ended is not True:  # D39-R02: gone, and its end not shown
                 if (
                     state is S.KILL_REQUESTED
@@ -791,7 +891,9 @@ class Supervisor:
                         receipt,
                         S.KILL_UNCONFIRMED,
                         lost_at_ms=now,
-                        identity="alive-elsewhere" if ended is False else "lost",
+                        identity="alive-elsewhere"
+                        if ended is False
+                        else ("start-unknown" if state is S.CONFIRMED else "lost"),
                     )
                 return
         populated = seen in (POPULATED, UNREADABLE)  # unreadable: treated as running
@@ -807,21 +909,20 @@ class Supervisor:
                 self._set(receipt, S.EXPIRED_UNSEEN, closed_at_ms=now)  # still watched
             return
         if allowed:
+            if state is S.CONFIRMED and seen == POPULATED and not t.get("init_recorded"):
+                # D41: running, its start not yet reported: keep who runs in it
+                self._note_members(receipt, t, obs, reserved=False)
             return  # running within its deadline (CONFIRMED: the start is being reported)
         # A process where none may run: past the deadline, unconfirmed, late,
         # after a kill or a release. Kill it, then confirm.
         if seen == POPULATED:
-            self._note_members(receipt, t, reserved=False)
-        try:
-            self._cgroups.kill(t["target"])
-            written = True
-        except (CgroupError, OSError):
-            written = False
+            self._note_members(receipt, t, obs, reserved=False)
+        written = self._kill(t, obs)  # D41: identity-bound, never by name alone
         if state not in _KILLING:
             self._set(receipt, S.KILL_REQUESTED, kill_at_ms=now, written=written)
             return
         after = self._look_counted(t["target"], t.get("cg_ino"))
-        if after == EMPTY or (after == ABSENT and self._ended(t, boot) is True):
+        if after == EMPTY or (after == ABSENT and self._ended(t, boot, absent=True) is True):
             self._set(receipt, S.KILLED, closed_at_ms=now)
         elif state is S.KILL_REQUESTED and (
             not same_boot or now - t.get("kill_at_ms", now) >= self._confirm

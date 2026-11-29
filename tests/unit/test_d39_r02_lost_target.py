@@ -424,8 +424,10 @@ def test_7_a_stop_in_progress_is_never_ended_by_a_release(tmp_path: Path) -> Non
 
 
 def test_7_a_start_not_reported_keeps_the_earlier_rule(tmp_path: Path) -> None:
-    """CONFIRMED (no start report): nothing is known to have run; a start that
-    comes late finds Docker's recreated, foreign parent (``test_e5_r03``)."""
+    """D41 (section 3) replaces D40's rule here: CONFIRMED, no start report,
+    and the parent vanishes while this instance runs -- whether it ran is not
+    known, so it is never taken as "not run": KILL_UNCONFIRMED, new work
+    refused. (The name is kept; ``test_d41_*`` has the other cases.)"""
     ds, cg, sandbox, _boot = _world(tmp_path)
     receipt = b.new_id(ReceiptId)
     reserved = ds.reserve(receipt)
@@ -434,8 +436,8 @@ def test_7_a_start_not_reported_keeps_the_earlier_rule(tmp_path: Path) -> None:
     ds.confirm_start(receipt)
     cg.parents.pop(parent_name(receipt))
     ds.tick()
-    assert ds.view(receipt).state is S.CONFIRMED
-    assert ds.status().health is DsHealth.OK
+    assert ds.view(receipt).state is S.KILL_UNCONFIRMED
+    assert ds.status().health is DsHealth.UNCONFIRMED_STOP
 
 
 # ---------------------------------------------------------------- 8. holds and results

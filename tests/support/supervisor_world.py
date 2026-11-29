@@ -9,10 +9,16 @@ D39-R02: both fakes answer ``observe`` (one read: absent, empty, populated or
 unreadable, with the cgroup's identity), ``members`` (the processes in it) and
 ``start_of`` (a process's start time). A fake process's start time is 1 while
 it runs; ``moved`` containers left their cgroup alive (its path is gone, the
-process is not); ``recreate`` makes another cgroup of the same name."""
+process is not); ``recreate`` makes another cgroup of the same name.
+
+D41: ``kill_checked`` and ``remove_checked`` act only on the cgroup of the
+given identity (``swap`` replaces a cgroup right between the check and the
+act); ``pid_ns_init`` tells a container's init; ``extra`` holds other
+processes in a parent (not namespace inits), ``outside`` the ones moved out."""
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -80,7 +86,9 @@ class SandboxCgroups:
         ino = sum(target.encode()) + 1  # one identity per name (Docker never reuses an id)
         return Observation(POPULATED if self.populated(target) else EMPTY, ino=ino, owned=True)
 
-    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+    def members(self, target: str, ino: int | None = None) -> tuple[tuple[int, int], ...]:
+        if ino is not None and self.observe(target).ino != ino:
+            raise CgroupError(f"{target} is not the cgroup it was")
         c = self._container(target)
         if c is None or c.state is not SandboxState.RUNNING:
             return ()
@@ -92,6 +100,15 @@ class SandboxCgroups:
             if fake_pid(receipt) == pid and c.state is SandboxState.RUNNING:
                 return 1
         return None
+
+    def pid_ns_init(self, pid: int) -> bool | None:
+        return any(fake_pid(r) == pid for r in self.sandbox.containers)
+
+    def kill_checked(self, target: str, ino: int) -> None:
+        seen = self.observe(target)
+        if seen.ino != ino:
+            raise CgroupError(f"{target} is not the cgroup it was")
+        self.kill(target)
 
     def targets(self) -> tuple[str, ...]:
         running = [
@@ -139,7 +156,9 @@ def memory_supervisor(cgroups: Any, **kw: Any) -> Supervisor:
 
 def supervisor(directory: Path, cgroups: Any, *, init: bool = True, **kw: Any) -> Supervisor:
     """``init``: create the record first when there is none (the explicit
-    initialisation, DS-01); ``init=False`` opens only."""
+    initialisation, DS-01); ``init=False`` opens only. D41: each instance is a
+    new start of the unit (its own ``invocation``, as systemd's INVOCATION_ID)."""
+    kw.setdefault("invocation", f"inv-{secrets.token_hex(4)}")
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "deadline-supervisor.log"
     if init and not path.exists():
@@ -195,6 +214,11 @@ class ParentCgroups:
     fail_members: set[str] = field(default_factory=set)
     fail_start: bool = False
     next_ino: int = 1000
+    swap: set[str] = field(default_factory=set)  # D41: replaced between check and act
+    extra: dict[str, set[int]] = field(default_factory=dict)  # D41: other processes in it
+    outside: set[int] = field(default_factory=set)  # D41: moved out, still alive
+    checked_kills: list[tuple[str, int]] = field(default_factory=list)
+    removed: list[tuple[str, int]] = field(default_factory=list)
 
     LOCATION = "/system.slice/agentcore-deadline-supervisor.service/sandboxes"
 
@@ -236,6 +260,9 @@ class ParentCgroups:
                     self.moved.add(receipt)
                 else:
                     container.state = SandboxState.STOPPED
+        if alive:
+            self.outside |= self.extra.get(target, set())
+        self.extra.pop(target, None)
         self.parents.pop(target, None)
 
     def observe(self, target: str) -> Observation:
@@ -246,16 +273,18 @@ class ParentCgroups:
         status = POPULATED if self.populated(target) else EMPTY
         return Observation(status, ino=self.inos.get(target), owned=target not in self.foreign)
 
-    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+    def members(self, target: str, ino: int | None = None) -> tuple[tuple[int, int], ...]:
         if target in self.fail_members:
             raise CgroupError("cgroup.procs cannot be read")
-        return tuple(
-            sorted(
-                (fake_pid(r), 1)
-                for r, c in self._in(target)
-                if c.state is SandboxState.RUNNING and r not in self.moved
-            )
-        )
+        if ino is not None and self.inos.get(target) != ino:
+            raise CgroupError(f"{target} is not the cgroup it was")
+        found = {
+            (fake_pid(r), 1)
+            for r, c in self._in(target)
+            if c.state is SandboxState.RUNNING and r not in self.moved
+        }
+        found |= {(pid, 1) for pid in self.extra.get(target, set())}
+        return tuple(sorted(found))
 
     def start_of(self, pid: int) -> int | None:
         if self.fail_start:
@@ -263,7 +292,34 @@ class ParentCgroups:
         for receipt, c in self.sandbox.containers.items():
             if fake_pid(receipt) == pid and c.state is SandboxState.RUNNING:
                 return 1
+        if pid in self.outside or any(pid in s for s in self.extra.values()):
+            return 1
         return None
+
+    def pid_ns_init(self, pid: int) -> bool | None:
+        return any(fake_pid(r) == pid for r in self.sandbox.containers)
+
+    def _swapped(self, target: str) -> None:
+        if target in self.swap:  # another cgroup of the same name, made right now
+            self.swap.discard(target)
+            self.extra.pop(target, None)
+            self.recreate(target)
+
+    def kill_checked(self, target: str, ino: int) -> None:
+        self._swapped(target)
+        if target not in self.parents or self.inos.get(target) != ino or target in self.foreign:
+            raise CgroupError(f"{target} is not the cgroup it was")
+        self.checked_kills.append((target, ino))
+        self.kill(target)
+
+    def remove_checked(self, target: str, ino: int) -> None:
+        self._swapped(target)
+        if target not in self.parents or self.inos.get(target) != ino or target in self.foreign:
+            raise CgroupError(f"{target} is not the cgroup it was")
+        if self.populated(target):
+            raise CgroupError("busy")
+        self.removed.append((target, ino))
+        self.remove(target)
 
     def owned(self, target: str) -> bool:
         return target not in self.foreign
@@ -279,7 +335,7 @@ class ParentCgroups:
             raise CgroupError("cgroup.events cannot be read")
         if target not in self.parents:
             return False
-        return any(
+        return bool(self.extra.get(target)) or any(
             c.state is SandboxState.RUNNING and r not in self.moved for r, c in self._in(target)
         )
 
@@ -291,6 +347,7 @@ class ParentCgroups:
             return
         if target not in self.parents:
             return  # nothing to write to (a moved process is out of reach)
+        self.extra.pop(target, None)
         for receipt, container in self._in(target):
             if container.state is SandboxState.RUNNING and receipt not in self.moved:
                 container.state = SandboxState.STOPPED

@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"refused: {found}", file=sys.stderr, flush=True)
             return 2
         root = found
-    cgroups = CgroupV2(root)
+    cgroups = CgroupV2(root, require_owner=args.cgroup_layout == "a1-parent")
     for reason in (systemd_unavailable(), cgroups.unavailable()):
         if reason is not None:
             print(f"refused: {reason}", file=sys.stderr, flush=True)
@@ -121,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
         cgroups=cgroups,
         instance_id=instance,
         layout=args.cgroup_layout,
+        # D41: systemd's id of this start of the unit (a new one after every stop)
+        invocation=os.environ.get("INVOCATION_ID") or None,
     )
     server = SupervisorServer(ds, key=key, p2_uid=args.p2_uid)
 

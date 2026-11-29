@@ -62,14 +62,31 @@ class CgroupPort(Protocol):
         """D39-R02: the target's state from ONE read (see ``Observation``)."""
         ...
 
-    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+    def members(self, target: str, ino: int | None = None) -> tuple[tuple[int, int], ...]:
         """D39-R02: (pid, start time) of every process in the target and below
-        it; CgroupError when any part cannot be read (never a partial list)."""
+        it; CgroupError when any part cannot be read (never a partial list).
+        D41: ``ino`` -- read through the open directory of that cgroup only."""
         ...
 
     def start_of(self, pid: int) -> int | None:
         """D39-R02: the start time (clock ticks since boot) of the process now
         holding ``pid``; None when there is none; CgroupError when unreadable."""
+        ...
+
+    def pid_ns_init(self, pid: int) -> bool | None:
+        """D41: whether ``pid`` is PID 1 of its own PID namespace (the last
+        ``NSpid`` of ``/proc/<pid>/status``); None when it cannot be told."""
+        ...
+
+    def kill_checked(self, target: str, ino: int) -> None:
+        """D41: ``cgroup.kill`` of the cgroup whose identity is ``ino`` (and,
+        A1, owned by this user) -- opened once, checked, written through that
+        open directory; CgroupError (nothing written) when it is another one."""
+        ...
+
+    def remove_checked(self, target: str, ino: int) -> None:
+        """D41: remove the EMPTY cgroup ``ino`` (and its empty children),
+        checked through open directories; CgroupError when it is another one."""
         ...
 
 
@@ -219,6 +236,20 @@ def process_start(pid: int, proc: Path = Path("/proc")) -> int | None:
     return start
 
 
+def process_is_ns_init(pid: int, proc: Path = Path("/proc")) -> bool | None:
+    """D41: PID 1 of its innermost PID namespace (``NSpid:`` in
+    ``/proc/<pid>/status``, Linux 4.1+); None when gone or not readable."""
+    try:
+        text = (proc / str(pid) / "status").read_text()
+    except (OSError, UnicodeError):
+        return None
+    for line in text.splitlines():
+        if line.startswith("NSpid:"):
+            values = line.split()[1:]
+            return bool(values) and values[-1] == "1"
+    return None
+
+
 def cgroup_of_pid(pid: int, proc: Path = Path("/proc")) -> str | None:
     """The process's cgroup v2 path (the "0::" line), or None (gone)."""
     text = read_pinned(pid, lambda: (proc / str(pid) / "cgroup").read_text())
@@ -243,6 +274,8 @@ class CgroupV2:
         mountinfo: Callable[[], str] = _read_mountinfo,
         make_cgroup: Callable[[Path], Path] = _plain_mkdir,
         start_of: Callable[[int], int | None] = process_start,
+        ns_init: Callable[[int], bool | None] = process_is_ns_init,
+        require_owner: bool = True,
     ) -> None:
         self._root = root
         self._is_cgroup2 = is_cgroup2
@@ -250,6 +283,10 @@ class CgroupV2:
         self._mountinfo = mountinfo
         self._make_cgroup = make_cgroup
         self._start_of = start_of
+        self._ns_init = ns_init
+        # D41: A1's parents are this user's own; the systemd layout's scopes
+        # are made by Docker (their identity is still checked)
+        self._require_owner = require_owner
 
     def unavailable(self) -> str | None:
         try:
@@ -309,17 +346,24 @@ class CgroupV2:
         except OSError as exc:
             return Observation(UNREADABLE, error=f"{type(exc).__name__}: {exc}")
         try:
-            st = os.fstat(fd)
-            events = os.open("cgroup.events", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
             try:
-                text = os.read(events, 4096).decode()
-            finally:
-                os.close(events)
-        except (OSError, UnicodeError) as exc:
-            return Observation(UNREADABLE, error=f"{type(exc).__name__}: {exc}")
+                st = os.fstat(fd)
+            except OSError as exc:
+                return Observation(UNREADABLE, error=f"{type(exc).__name__}: {exc}")
+            owned = st.st_uid == os.geteuid()
+            try:
+                events = os.open("cgroup.events", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    text = os.read(events, 4096).decode()
+                finally:
+                    os.close(events)
+            except (OSError, UnicodeError) as exc:
+                # D41: its identity is known, its state is not
+                return Observation(
+                    UNREADABLE, ino=st.st_ino, owned=owned, error=f"{type(exc).__name__}: {exc}"
+                )
         finally:
             os.close(fd)
-        owned = st.st_uid == os.geteuid()
         for line in text.splitlines():
             key, _, value = line.partition(" ")
             if key == "populated" and value.strip() in ("0", "1"):
@@ -327,23 +371,111 @@ class CgroupV2:
                 return Observation(status, ino=st.st_ino, owned=owned)
         return Observation(UNREADABLE, ino=st.st_ino, owned=owned, error="no populated line")
 
-    def members(self, target: str) -> tuple[tuple[int, int], ...]:
+    def members(self, target: str, ino: int | None = None) -> tuple[tuple[int, int], ...]:
         found: set[tuple[int, int]] = set()
-        top = self._dir(target)
+        if ino is None:
+            top = os.open(self._dir(target), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        else:
+            top = self._open_checked(target, ino)  # D41: that cgroup, not its name
         try:
-            for directory, subdirs, _files in os.walk(top, onerror=_raise, followlinks=False):
-                subdirs[:] = [d for d in subdirs if not os.path.islink(Path(directory, d))]
-                text = Path(directory, "cgroup.procs").read_text()
-                for word in text.split():
+            for _d, _subdirs, _files, fd in os.fwalk(
+                ".", dir_fd=top, onerror=_raise, follow_symlinks=False
+            ):
+                procs = os.open("cgroup.procs", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    text = b""
+                    while chunk := os.read(procs, 65536):
+                        text += chunk
+                finally:
+                    os.close(procs)
+                for word in text.decode().split():
                     start = self._start_of(int(word))
                     if start is not None:  # None: it exited between the two reads
                         found.add((int(word), start))
         except (OSError, ValueError, UnicodeError) as exc:
             raise CgroupError(f"cannot read the members of {target}: {exc}") from exc
+        finally:
+            os.close(top)
         return tuple(sorted(found))
 
     def start_of(self, pid: int) -> int | None:
         return self._start_of(pid)
+
+    def pid_ns_init(self, pid: int) -> bool | None:
+        return self._ns_init(pid)
+
+    def _open_checked(self, target: str, ino: int, *, dir_fd: int | None = None) -> int:
+        """D41: the target's directory, opened (no links), when it is the
+        cgroup ``ino`` owned by this user; CgroupError otherwise."""
+        name = target if dir_fd is not None else self._dir(target)
+        if dir_fd is not None:
+            self._dir(target)  # a valid target name only
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            raise CgroupError(f"{target} cannot be opened: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            raise CgroupError(f"{target} cannot be identified: {exc}") from exc
+        if st.st_ino != ino or (self._require_owner and st.st_uid != os.geteuid()):
+            os.close(fd)
+            raise CgroupError(f"{target} is not the cgroup it was (identity or owner)")
+        return fd
+
+    def kill_checked(self, target: str, ino: int) -> None:
+        fd = self._open_checked(target, ino)
+        try:
+            kill = os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                if os.write(kill, b"1") != 1:
+                    raise CgroupError("cgroup.kill was not written")
+            finally:
+                os.close(kill)
+        except CgroupError:
+            raise
+        except OSError as exc:
+            raise CgroupError(f"cgroup.kill of {target} was not written: {exc}") from exc
+        finally:
+            os.close(fd)
+
+    def remove_checked(
+        self,
+        target: str,
+        ino: int,
+        *,
+        rmdir: Callable[..., None] = os.rmdir,
+    ) -> None:
+        """The children are removed through the checked directory; the target
+        itself by its name in the root, right after its identity is checked
+        again. The kernel removes a cgroup only when it is empty, and cgroup v2
+        has no rename: what a remaining race can remove is an EMPTY cgroup
+        made in this root (by root or this user) in between."""
+        import stat
+
+        try:
+            root = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise CgroupError(f"the delegated root cannot be opened: {exc}") from exc
+        try:
+            fd = self._open_checked(target, ino, dir_fd=root)
+            try:
+                for entry in os.scandir(fd):
+                    if entry.is_dir(follow_symlinks=False):
+                        rmdir(entry.name, dir_fd=fd)
+            finally:
+                os.close(fd)
+            st = os.stat(target, dir_fd=root, follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or st.st_ino != ino:
+                raise CgroupError(f"{target} is not the cgroup it was")
+            rmdir(target, dir_fd=root)
+        except CgroupError:
+            raise
+        except OSError as exc:
+            raise CgroupError(f"cannot remove {target}: {exc}") from exc
+        finally:
+            os.close(root)
 
     def kill(self, target: str) -> None:
         if not self.exists(target):
