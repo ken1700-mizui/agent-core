@@ -190,7 +190,12 @@ CRASH_CASE: dict[str, Spec] = {
         "passed": bool,
         "failed_checks": [str],
         "cause": str,
-        "stop_sender": {"status": str, "kind": (str, NONE), "reason": (str, NONE)},  # D36
+        "stop_sender": {  # D36; D37: the problems that made it unusable
+            "status": str,
+            "kind": (str, NONE),
+            "reason": (str, NONE),
+            "problems": [str],
+        },
     },
     # D36: the kernel signal observation (parsed events of the traced PIDs only)
     "signal_trace": {
@@ -201,7 +206,16 @@ CRASH_CASE: dict[str, Spec] = {
         "cleaned_up": bool,
         "events": [dict],
     },
-    "trace_ids": {"container_pid": int, "systemd_tids": [int], "old_ds_tids": [int]},
+    "trace_ids": {  # D37: bound to the Receipt, container and PID judged
+        "receipt": str,
+        "container_id": str,
+        "container_pid": int,
+        "container_init_threads": [dict],
+        "systemd_tids": [int],
+        "old_ds_main": int,
+        "old_ds_tids": [int],
+        "new_ds_threads": [dict],
+    },
     "events": [dict],
     "journal_unit_lines": [str],
     "clocks_at_kill": {"monotonic_ns": int, "boottime_ns": int, "realtime_ns": int},

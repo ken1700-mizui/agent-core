@@ -73,6 +73,20 @@ def _tids(pid: int) -> list[int]:
         return []
 
 
+def _comm(pid: int, tid: int) -> str | None:
+    try:
+        return Path(f"/proc/{pid}/task/{tid}/comm").read_text().strip()
+    except OSError:
+        return None
+
+
+def _proc_cgroup(pid: int) -> str | None:
+    try:
+        return Path(f"/proc/{pid}/cgroup").read_text().strip()
+    except OSError:
+        return None
+
+
 def _cgroup_tids(path: Path) -> list[int]:
     try:
         return sorted(int(t) for t in (path / "cgroup.threads").read_text().split())
@@ -137,8 +151,7 @@ def _crash(mode: str) -> dict[str, Any]:
     try:
         return _crash_case(mode, tracers)
     finally:
-        for tracer in tracers:
-            tracer.finish()
+        signal_trace.finish_all(tracers)  # D37: an instance left behind is an error
 
 
 def _crash_case(mode: str, tracers: list[signal_trace.SignalTrace]) -> dict[str, Any]:
@@ -161,26 +174,41 @@ def _crash_case(mode: str, tracers: list[signal_trace.SignalTrace]) -> dict[str,
     # D36 (D35-R01): who sends the SIGKILL, from the kernel's signal tracepoint
     # (a dedicated, filtered, short-lived tracefs instance; removed below)
     old_main = int(shown_before["MainPID"])
+    # D37: the init's own threads, each a traced target
+    init_tids = _tids(pid)
+    init_threads: list[dict[str, Any]] = [{"tid": t, "comm": _comm(pid, t)} for t in init_tids]
     trace_ids: dict[str, Any] = {
+        "receipt": receipt,  # D37: bound to the Receipt, container and PID judged
+        "container_id": cid,
         "container_pid": pid,
         "container_comm": Path(f"/proc/{pid}/comm").read_text().strip(),
         "container_starttime": signal_trace.proc_starttime(pid),
+        "container_init_threads": init_threads,
         "systemd_tids": [1],
+        "old_ds_main": old_main,
         "old_ds_tids": _tids(old_main),
         "container_tids": _cgroup_tids(Path(f"/sys/fs/cgroup{found['cgroup_parent']}/{cid}")),
         "docker_comms": list(DOCKER_COMMS),
+        "clk_tck": os.sysconf("SC_CLK_TCK"),
     }
     tracer: signal_trace.SignalTrace | None = signal_trace.SignalTrace()
     trace: dict[str, Any] | None
     try:
         assert tracer is not None
-        tracer.start(signal_targets=[pid, old_main], process=pid)
+        tracer.start(
+            signal_targets=[*init_tids, old_main],
+            process=pid,
+            watched=[*init_tids, *trace_ids["old_ds_tids"]],
+        )
         tracers.append(tracer)
         trace = None  # read after the stop
     except signal_trace.TraceUnavailableError as exc:
-        tracer, trace = None, {"available": False, "reason": str(exc)}
+        tracer, trace = None, exc.record()  # D37: a failed start keeps its cleanup
     trace_ids["starttime_at_start"] = signal_trace.proc_starttime(pid)
+    trace_ids["container_cgroup"] = _proc_cgroup(pid)
     clocks = _clocks()
+    trace_ids["crash_mono_ns"] = clocks["monotonic_ns"]
+    trace_ids["boot_minus_mono_ns"] = clocks["boottime_ns"] - clocks["monotonic_ns"]
     whom = "--kill-whom=main" if mode == "main" else "--kill-whom=all"
     subprocess.run(["systemctl", "kill", whom, "--signal=KILL", unit], check=True)
     down_status = h.probe_json(h.P2, "ds-status")
@@ -211,7 +239,8 @@ def _crash_case(mode: str, tracers: list[signal_trace.SignalTrace]) -> dict[str,
     while time.clock_gettime_ns(time.CLOCK_BOOTTIME) / 1e6 < window_end_ms:
         time.sleep(0.5)
     events = j.receipt_events(_record_lines(), receipt)
-    trace_ids["new_ds_tids"] = _tids(int(shown_after["MainPID"]))
+    trace_ids["new_ds_main"] = int(shown_after["MainPID"])
+    trace_ids["new_ds_threads"] = signal_trace.thread_starttimes(trace_ids["new_ds_main"])
     if tracer is not None:
         trace = tracer.finish()
     journal = subprocess.run(

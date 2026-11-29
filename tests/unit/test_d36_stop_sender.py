@@ -25,18 +25,47 @@ from support import e5_judge as j
 from support import e5_signal_trace as st
 
 CPID, MAIN, NEW_DS_THREAD = 7211, 7152, 7268
+PARENT = "/system.slice/agentcore-deadline-supervisor.service/sandboxes/r-bd32"
+CID = "5" * 64
+# D37: the identities the test measures, bound to the Receipt, container and
+# PID judged; the new instance's threads with their start (100 ticks/s, the
+# record's CLOCK_BOOTTIME equal to the trace's CLOCK_MONOTONIC here)
 IDS: dict[str, Any] = {
+    "receipt": "rcp_d35",
+    "container_id": CID,
+    "container_cgroup": f"0::{PARENT}/{CID}",
     "container_pid": CPID,
     "container_comm": "docker-init",
     "container_starttime": 13_300,
     "starttime_at_start": 13_300,
+    "container_init_threads": [{"tid": CPID, "comm": "docker-init"}],
     "systemd_tids": [1],
+    "old_ds_main": MAIN,
     "old_ds_tids": [MAIN, 7153],
-    "new_ds_tids": [7267, NEW_DS_THREAD],
+    "new_ds_main": 7267,
+    "new_ds_threads": [
+        {"tid": 7267, "start_ticks": 13_656},
+        {"tid": NEW_DS_THREAD, "start_ticks": 13_657},
+    ],
     "container_tids": [CPID, 7220, 7221],
     "docker_comms": ["runc", "containerd-shim-runc-v2", "dockerd"],
+    "clk_tck": 100,
+    "boot_minus_mono_ns": 0,
+    "crash_mono_ns": 133_468_000_000,
 }
 HEADER = "# tracer: nop\n#\n# entries-in-buffer/entries-written: {n}/{w}   #P:2\n#\n"
+
+
+def _stats(entries: int, **loss: int) -> str:
+    """One CPU's ``stats`` file as tracing_stats_read writes it."""
+    counters = {"overrun": 0, "commit overrun": 0, "dropped events": 0, "read events": 0}
+    counters.update({k.replace("_", " "): v for k, v in loss.items()})
+    return (
+        f"entries: {entries}\noverrun: {counters['overrun']}\n"
+        f"commit overrun: {counters['commit overrun']}\nbytes: 0\n"
+        "oldest event ts:   133.000000\nnow ts:   150.000000\n"
+        f"dropped events: {counters['dropped events']}\nread events: {counters['read events']}\n"
+    )
 
 
 def _sig(
@@ -56,30 +85,30 @@ def _sig(
     )
 
 
-def _exit(ts: float = 133.4720) -> str:
+def _exit(ts: float = 133.4720, pid: int = CPID, comm: str = "docker-init") -> str:
     return (
-        f"   docker-init-{CPID}    [000] .....   {ts:.6f}: sched_process_exit: "
-        f"comm=docker-init pid={CPID} prio=120"
+        f"   {comm}-{pid}    [000] .....   {ts:.6f}: sched_process_exit: "
+        f"comm={comm} pid={pid} prio=120"
     )
 
 
 MAIN_KILL = _sig("systemd", 1, MAIN, comm="python", ts=133.4686)
+MAIN_EXIT = _exit(133.4700, MAIN, "python")  # the old main process ends first
 
 
-def _trace(*lines: str, written: int | None = None, stats: tuple[str, ...] = ()) -> dict[str, Any]:
+def _trace(*lines: str, written: int | None = None, **loss: int) -> dict[str, Any]:
+    """A complete record (header, both online CPUs' statistics) unless told."""
     n = len(lines)
     text = HEADER.format(n=n, w=n if written is None else written) + "\n".join(lines) + "\n"
-    found = st.parse(text, list(stats))
+    found = st.parse(text, [_stats(n), _stats(0, **loss)])
     found["cleaned_up"] = True
     return found
 
 
-SYSTEMD_KILL = _trace(MAIN_KILL, _sig("systemd", 1, CPID), _exit())
+SYSTEMD_KILL = _trace(MAIN_KILL, MAIN_EXIT, _sig("systemd", 1, CPID), _exit())
 
 # ---------------------------------------------------------------- the D35 case A, as facts
 
-PARENT = "/system.slice/agentcore-deadline-supervisor.service/sandboxes/r-bd32"
-CID = "5" * 64
 D35_JOURNAL = [
     "[  133.468597] systemd[1]: agentcore-deadline-supervisor.service: Sent signal SIGKILL to "
     "main process 7152 (python) on client request.",
@@ -263,8 +292,8 @@ def test_9_an_unavailable_observation_leaves_case_a_unknown() -> None:
     "trace",
     [
         _trace(MAIN_KILL, _sig("systemd", 1, CPID), _exit(), written=5),  # 3 of 5 kept
-        _trace(MAIN_KILL, _sig("systemd", 1, CPID), _exit(), stats=("overrun: 2\n",)),
-        _trace(MAIN_KILL, _sig("systemd", 1, CPID), _exit(), stats=("dropped events: 1\n",)),
+        _trace(MAIN_KILL, _sig("systemd", 1, CPID), _exit(), overrun=2),
+        _trace(MAIN_KILL, _sig("systemd", 1, CPID), _exit(), dropped_events=1),
     ],
 )
 def test_10_lost_events_make_it_unusable(trace: dict[str, Any]) -> None:
@@ -329,8 +358,9 @@ class FakeTrace(st.SignalTrace):
         self.dir.mkdir()
         for event in st.EVENTS:
             (self.dir / "events" / event).mkdir(parents=True)
-        (self.dir / "per_cpu" / "cpu0").mkdir(parents=True)
-        (self.dir / "per_cpu" / "cpu0" / "stats").write_text("overrun: 0\ndropped events: 0\n")
+        for cpu, entries in (("cpu0", 3), ("cpu1", 0)):  # both online CPUs (#P:2)
+            (self.dir / "per_cpu" / cpu).mkdir(parents=True)
+            (self.dir / "per_cpu" / cpu / "stats").write_text(_stats(entries))
         (self.dir / "trace").write_text(self.trace_text)
 
     def _remove_instance(self) -> None:

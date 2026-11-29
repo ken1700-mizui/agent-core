@@ -352,6 +352,63 @@ CRASH_CHECKS = {
 }
 
 
+def _traced_cause(
+    sender: dict[str, Any],
+    facts: dict[str, Any],
+    *,
+    container_signalled: bool,
+    requested: dict[str, Any] | None,
+    killed: dict[str, Any] | None,
+) -> tuple[dict[str, Any], str | None]:
+    """D37: what the trace's sender adds to the signatures, after checking
+    that the traced process IS the Receipt's container and that the sender
+    agrees with the other evidence. Any disagreement makes it unusable."""
+    if sender["status"] != "ok":
+        return sender, None
+
+    def unusable(reason: str) -> tuple[dict[str, Any], None]:
+        return {"status": "unusable", "kind": None, "reason": reason, "problems": []}, None
+
+    ids = facts.get("trace_ids") or {}
+    probe = facts.get("probe") or {}
+    before_cg = facts.get("cgroup_before") or {}
+    if not (
+        ids.get("receipt") is not None
+        and ids.get("receipt") == probe.get("receipt")
+        and ids.get("container_id") is not None
+        and ids.get("container_id") == probe.get("container")
+        and ids.get("container_pid") == facts.get("container_pid") == probe.get("pid")
+        and ids.get("container_cgroup") is not None
+        and ids.get("container_cgroup") == before_cg.get("container_process_cgroup")
+        and ids.get("old_ds_main") == facts.get("old_main_pid")
+    ):
+        return unusable("the traced process is not the Receipt's container")
+    kind = sender["kind"]
+    if kind == "systemd":
+        if container_signalled:
+            return sender, "explicit unit-wide kill request"
+        # without a request naming the container, systemd's kill of it is the
+        # kill of what remains once the main process has ENDED: it must come
+        # after that end (an order of events, not a closeness of times)
+        ended = sender.get("old_main_exit_ts")
+        if ended is None or not sender["ts"] > ended:
+            return unusable("systemd's SIGKILL is not after the main process ended")
+        return sender, "systemd control-group kill"
+    if kind == "new-supervisor":
+        shown_after = facts.get("shown_after") or {}
+        at = sender.get("boot_ms")
+        if (
+            requested is None
+            or killed is None
+            or at is None
+            or str(ids.get("new_ds_main")) != str(shown_after.get("MainPID"))
+            or not requested["kill_at_ms"] - 1 <= at <= killed["closed_at_ms"] + 1
+        ):
+            return unusable("the new supervisor's SIGKILL does not match its record")
+        return sender, "restarted supervisor"
+    return sender, f"not an accepted cause: {kind}"
+
+
 def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
     """D30-05, D33: the supervisor's crash with a running container. Every
     check in ``CRASH_CHECKS[mode]`` must hold; anything not shown by evidence
@@ -408,18 +465,15 @@ def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
     # evidence; it never replaces any: an unusable observation, a sender that
     # is not an accepted cause, or a disagreement with the journal or the
     # record makes the cause unknown.
-    sender = signal_trace.sender_of(facts.get("signal_trace"), facts.get("trace_ids") or {})
-    if sender["status"] == "ok":
-        if sender["kind"] == "systemd":
-            signatures.append(
-                "explicit unit-wide kill request"
-                if container_signalled
-                else "systemd control-group kill"
-            )
-        elif sender["kind"] == "new-supervisor":
-            signatures.append("restarted supervisor")
-        else:
-            signatures.append(f"not an accepted cause: {sender['kind']}")
+    sender, traced = _traced_cause(
+        signal_trace.sender_of(facts.get("signal_trace"), facts.get("trace_ids") or {}),
+        facts,
+        container_signalled=container_signalled,
+        requested=requested if by_new_instance else None,
+        killed=killed,
+    )
+    if traced is not None:
+        signatures.append(traced)
     distinct = sorted(set(signatures))
     accepted = len(distinct) == 1 and distinct[0] in ACCEPTED_CAUSES
     cause = distinct[0] if accepted and sender["status"] != "unusable" else "unknown"
