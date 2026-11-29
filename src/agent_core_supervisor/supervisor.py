@@ -46,8 +46,12 @@ request (``reserve_state`` KILL_REQUESTED with ``kill_at_ms`` and whether
 ``cgroup.kill`` was written -- a written kill is never a confirmation); it is
 KILLED only when a successful read shows no process; still populated, or not
 readable, ``confirm_ms`` after the request (or after a boot change) it is
-KILL_UNCONFIRMED: health UNCONFIRMED_STOP and new work (reserve, register,
-confirm_start) refused. KILL_UNCONFIRMED ends ONLY by such a successful read
+KILL_UNCONFIRMED. From the first cycle that requests the stop (KILL_REQUESTED,
+whether the kill was written or not, or the parent could not be read) until it
+is confirmed, health is UNCONFIRMED_STOP and new work (reserve, register,
+confirm_start) is refused (D32: ``confirm_ms`` is the confirmation deadline,
+never a time in which new work is allowed; the same holds for a registered
+target's KILL_REQUESTED). KILL_UNCONFIRMED ends ONLY by such a successful read
 showing no process (then KILLED); a restart, a cleared error or a renamed
 cgroup never ends it, and no request time is ever moved. A parent that held a
 process is never registered; it is watched and removed after its start window
@@ -262,6 +266,16 @@ class Supervisor:
             return DsHealth.UNCONFIRMED_STOP, "a kill is not confirmed"
         if self._reserved_unconfirmed():
             return DsHealth.UNCONFIRMED_STOP, "a kill in a reserved parent is not confirmed"
+        # D32: a stop requested and not yet confirmed refuses new work from the
+        # first cycle that found it; confirm_ms is the confirmation deadline,
+        # never a time in which new work is allowed.
+        if any(t["state"] == S.KILL_REQUESTED.value for t in self._targets.values()):
+            return DsHealth.UNCONFIRMED_STOP, "a kill is requested and not yet confirmed"
+        if any(r.get("kill_state") == S.KILL_REQUESTED.value for r in self._reserved.values()):
+            return (
+                DsHealth.UNCONFIRMED_STOP,
+                "a kill in a reserved parent is requested and not yet confirmed",
+            )
         if not self._checked:
             return DsHealth.UNAVAILABLE, "the first complete check has not run"
         return DsHealth.OK, None

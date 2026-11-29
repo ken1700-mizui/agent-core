@@ -13,8 +13,9 @@ The rules checked here (``supervisor.py``):
   kill is a request, never a confirmation;
 - it is KILLED only when a successful read shows no process; still populated
   ``confirm_ms`` after the request (or unreadable, or the boot changed) is
-  KILL_UNCONFIRMED: health UNCONFIRMED_STOP, ``reserve``, ``register`` and
-  ``confirm_start`` refused;
+  KILL_UNCONFIRMED; from the request on (D32: not only after ``confirm_ms``)
+  health is UNCONFIRMED_STOP and ``reserve``, ``register`` and
+  ``confirm_start`` are refused (``test_d32_stop_window.py``);
 - KILL_UNCONFIRMED ends only by that successful read (KILLED), never by a
   restart, a cleared error or a renamed cgroup; ``kill_at_ms`` is never moved;
 - the states are in the record and restored by a restart; a new instance runs
@@ -119,7 +120,8 @@ def test_1_a_kill_that_cannot_be_written_becomes_unconfirmed(tmp_path: Path) -> 
     ds.tick()
     first = _reserve_states(ds, receipt)
     assert [(e["state"], e["written"]) for e in first] == [("KILL_REQUESTED", False)]
-    assert ds.status().health is DsHealth.OK  # within confirm_ms: a request is pending
+    # D32: refused from the first cycle on; confirm_ms is no window for new work
+    assert ds.status().health is DsHealth.UNCONFIRMED_STOP
     boot.ms += CONFIRM_MS
     ds.tick()
     assert _reserve_states(ds, receipt)[-1]["state"] == "KILL_UNCONFIRMED"
