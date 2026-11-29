@@ -5,7 +5,7 @@
 
 | ファイル | 内容 |
 |---|---|
-| `agentcore-deadline-supervisor.service` | DS の service。利用者は `agentcore-ds`（root でない）。能力なし、`NoNewPrivileges`、`Delegate=yes`、`KillMode=control-group`、`Restart=always`、`WatchdogSec=`。`--cgroup-root` は**この unit 自身の cgroup**、`--cgroup-layout a1-parent` |
+| `agentcore-deadline-supervisor.service` | DS の service。利用者は `agentcore-ds`（root でない）。能力なし、`NoNewPrivileges`、`Delegate=yes`、`KillMode=control-group`、`KillSignal=SIGKILL`・`TimeoutStopSec=2s`（D34：異常終了と停止の時、残るプロセスを直ちに止める。2 秒は DS の停止の確認の時間 `confirm_ms`）、`Restart=always`、`WatchdogSec=`。`--cgroup-root` は**この unit 自身の cgroup**、`--cgroup-layout a1-parent` |
 | `daemon.json.example` | dockerd の例。**cgroupfs の driver**（systemd の driver では `CgroupParent` は slice でなければならず、service の委任の部分木に置けない）。userns-remap、no-new-privileges、ログの上限。`cgroup-parent` の既定は使わない（コンテナごとに `HostConfig.CgroupParent`） |
 
 **A1 の配置（E5-R03、D24。E-5 の run 46166454491 で実現の可否を確かめた方式）：**

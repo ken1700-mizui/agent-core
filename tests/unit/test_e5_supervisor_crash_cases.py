@@ -15,7 +15,9 @@ and InvocationID, the old and new instance, the parent cgroup (exists, owner,
 membership, populated) before and right after, the refusals while it is down,
 the record's stop request and confirmation, the journal, and the clocks (the
 record's CLOCK_BOOTTIME ms, systemd's and the journal's CLOCK_MONOTONIC,
-Docker's UTC times; their offsets measured at the kill). The cause is decided
+Docker's UTC times; their offsets measured at the kill), and the unit's stop
+settings as systemd reports them (D34: KillSignal=SIGKILL, TimeoutStopSec=2s
+with KillMode=control-group). The cause is decided
 by ``e5_judge.judge_crash`` (never by the closeness of times alone; unknown
 when it cannot be told). The product's deadline conditions are unchanged.
 """
@@ -41,6 +43,14 @@ from support import e5_judge as j
 pytestmark = pytest.mark.e5
 DEADLINE_MS, GRACE_MS = 12_000, 1_000
 SHOWN = ("MainPID", "InvocationID", "NRestarts", "ExecMainStartTimestampMonotonic")
+# D34 (D33-R01): the stop settings systemd actually uses for the unit
+STOP_SETTINGS = ("KillMode", "KillSignal", "TimeoutStopUSec", "SendSIGKILL")
+APPROVED_STOP = {
+    "KillMode": "control-group",
+    "KillSignal": "9",
+    "TimeoutStopUSec": "2s",
+    "SendSIGKILL": "yes",
+}
 
 
 def _p2(program: str) -> dict[str, Any]:
@@ -101,6 +111,7 @@ def _crash(mode: str) -> dict[str, Any]:
     receipt, cid, pid = found["receipt"], found["container"], found["pid"]
     parent = _parent(receipt)
     before = h.probe_json(h.P2, "ds-status")
+    stop_settings = h.systemctl_show(unit, *STOP_SETTINGS)
     shown_before = h.systemctl_show(unit, *SHOWN)
     seq_before = max(json.loads(line)["seq"] for line in _record_lines())
     registered = next(
@@ -185,7 +196,7 @@ def _crash(mode: str) -> dict[str, Any]:
         "shown_before": shown_before,
         "shown_after": shown_after,
     }
-    verdict = j.judge_crash(facts)
+    verdict = {**j.judge_crash(facts), "unit_stop_settings": stop_settings}
     evidence = {
         **{k: v for k, v in facts.items() if k != "journal"},
         "right_after": right_after,
@@ -204,6 +215,7 @@ def _crash(mode: str) -> dict[str, Any]:
 def test_supervised_docker_the_main_process_alone_crashes_with_a_running_container() -> None:
     """D33: every check of ``e5_judge.CRASH_CHECKS["main"]`` must hold."""
     verdict = _crash("main")
+    assert verdict["unit_stop_settings"] == APPROVED_STOP, verdict  # D34: as approved, in effect
     assert verdict["kill_was_main_only"], verdict
     assert verdict["cause"] != "unknown", verdict  # the cause is shown by evidence
     assert verdict["failed_checks"] == [], verdict
@@ -213,6 +225,7 @@ def test_supervised_docker_the_main_process_alone_crashes_with_a_running_contain
 def test_supervised_docker_an_explicit_kill_of_the_whole_unit_with_a_running_container() -> None:
     """D33: every check of ``e5_judge.CRASH_CHECKS["unit"]`` must hold."""
     verdict = _crash("unit")
+    assert verdict["unit_stop_settings"] == APPROVED_STOP, verdict  # D34: as approved, in effect
     assert verdict["kill_was_unit_wide"], verdict
     assert verdict["cause"] == "explicit unit-wide kill request", verdict
     assert verdict["failed_checks"] == [], verdict

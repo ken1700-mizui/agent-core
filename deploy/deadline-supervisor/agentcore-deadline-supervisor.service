@@ -25,6 +25,19 @@ Delegate=yes
 # On a stop or a crash systemd kills every process left in the unit's cgroup,
 # containers under the delegated parents included (E-5 records what happens).
 KillMode=control-group
+# D34 (D33-R01): with that kill, never ask first. The default SIGTERM is
+# ignored by a program that ignores SIGTERM, ends the in-container timeout
+# helper instead, and the restart then waits up to the default 90 s for the
+# cgroup to empty while no supervisor runs. SIGKILL stops what is left at once
+# (the supervisor itself has no SIGTERM handler: its record is crash-safe, a
+# partial last line is cut on open). TimeoutStopSec bounds the wait for an
+# unkillable remainder to the supervisor's own kill confirmation time
+# (confirm_ms, 2 000 ms): after it systemd gives up and restarts the unit, and
+# the restarted supervisor enforces the restored deadlines on what is still
+# there (a kill it cannot confirm is KILL_UNCONFIRMED; until a kill is
+# confirmed new work is refused).
+KillSignal=SIGKILL
+TimeoutStopSec=2s
 NotifyAccess=main
 # No capabilities and no new privileges (A1; A2 is not approved).
 CapabilityBoundingSet=

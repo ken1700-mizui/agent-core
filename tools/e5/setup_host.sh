@@ -137,6 +137,10 @@ sed \
 grep -q -- "--cgroup-layout a1-parent" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
 grep -q -- "--p2-uid $P2_UID" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
 grep -q "^RestartSec=3" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
+# D34: the approved stop settings reach the runner unchanged
+for line in "KillMode=control-group" "KillSignal=SIGKILL" "TimeoutStopSec=2s"; do
+  grep -qx "$line" "/etc/systemd/system/$UNIT" || fail "the unit template did not match"
+done
 cp "/etc/systemd/system/$UNIT" "$OUT/$UNIT"
 setpriv --reuid=agentcore-ds --regid=agentcore-ds --init-groups \
   "$OPT/.venv/bin/python" -I -m agent_core_supervisor init \
