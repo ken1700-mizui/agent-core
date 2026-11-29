@@ -265,3 +265,31 @@ DS の利用者だけが読み書きできるディレクトリ（0700）に置�
 変更の理由：停止の要求の後、確認の前の 2 000 ms の間に新しい作業を受けると、停止できていないプロセスがある間に新しい実行が始まりうる（D32 のオーナーの判定）。
 
 期待値を変えた既存の試験：`test_d30_01_reservation_kill.py::test_1_a_kill_that_cannot_be_written_becomes_unconfirmed`。最初の周期の後の health を、OK から UNCONFIRMED_STOP に変えた（D32 で承認）。ほかの既存の試験は変えずに成功した。回帰の試験は `tests/unit/test_d32_stop_window.py`（7 件）。
+
+## 15. D34：異常終了の時の停止の保証（D33-R01）
+
+> 状態：**DRAFT**（設定の変更と静的な試験だけ。実際の systemd の環境の動きは未確認。E-5 で確かめる）
+
+| 項目 | D33 まで | D34 |
+|---|---|---|
+| `KillMode` | `control-group` | 変えない |
+| `KillSignal` | 既定（SIGTERM） | **`SIGKILL`** |
+| `TimeoutStopSec` | 既定（多くの環境で 90 秒） | **`2s`**（DS の停止の確認の時間 `confirm_ms` の 2 000 ms と同じ） |
+| `SendSIGKILL`、`FinalKillSignal` | 既定（yes、SIGKILL） | 変えない（明示の設定なし） |
+
+**想定される動き（systemd の文書の既定の動きからの推定。実環境は未確認）：**
+
+- **主プロセスの異常終了：** systemd は unit を止める段階で、cgroup に残るすべてのプロセス（委任の親の下のコンテナを含む）に、直ちに SIGKILL を送ります。cgroup が空になれば、`RestartSec` の後に再起動します。
+  - 空にならない場合（止められないプロセス）は、最大 2 秒で FinalKillSignal を送ります。さらに最大 2 秒の後に止めることを諦め、再起動します。
+  - 再起動した DS は、残るものに復元した期限を適用します。止めたことを確かめられなければ KILL_UNCONFIRMED にし、確認までは新しい作業を拒否します（D32）。
+- **unit 全体への明示の停止の要求（`systemctl kill --kill-whom=all`）：** 変わりません（要求された信号が送られる）。
+- **通常の停止（`systemctl stop`）と再起動：** DS とコンテナは、SIGTERM の代わりに SIGKILL で止まります。DS には SIGTERM の処理がないため、以前から終了の処理はありませんでした。省かれる処理はありません。実行中のコンテナは、停止の時に直ちに止まります（監督のないコンテナを残さない）。
+- **Watchdog：** 主プロセスへの信号（`WatchdogSignal`、既定は SIGABRT）は変わりません。その後の残るプロセスの停止は SIGKILL です。`TimeoutAbortSec` の既定は `TimeoutStopSec` なので、2 秒で打ち切ります。
+- **永続の記録：** 書き込みの途中の SIGKILL でも、確認済みの行は失われません。途中の行は開く時に切り、頭の 1 行の遅れは進めます（DS-01・02。D34 で、実際の SIGKILL の試験を加えた）。開けない記録は FAIL_SAFE のままです。
+- **委任の領域の外：** `KillMode=control-group` は、この unit の cgroup の中だけが対象です。Docker の daemon と containerd-shim は別の cgroup にあり、対象になりません。
+
+**D33 の判定との関係（矛盾の可能性。判定は変えていない）：**
+
+- systemd は、主プロセスの終了の後の最初の停止の信号を、ログに残さないことがあります。版により、`KillSignal` で送る最初の停止を「記録する価値のある停止」としない場合があるためです。
+- その場合、journal に「Killing process … with signal SIGKILL」が出ず、試験 A の停止の原因は unknown になり、失敗します。
+- 実環境で確かめるまで判定は変えません。D34 の報告書（`docs/reviews/D34_D33_R01_FIX.md`）に、根拠と修正の案を示しました。
