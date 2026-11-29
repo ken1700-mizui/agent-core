@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-11-29（D34：Supervisor の異常終了の時の停止の保証の修正（D33-R01）。以前：D33）
+> 文書の状態：**DRAFT**　最終更新：2026-11-29（D35：E-5 の4回目の1回の実行（run 46272039292）の結果。以前：D34）
 >
 > この文書は、**進捗の正本**である（CP-6）。次のセッションでは、まずこの文書を読む。
 > - 予定の正本は `docs/design/phase-0/ROADMAP.md`。
@@ -11,8 +11,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：D34 で D33-R01（主プロセスだけの異常終了で期限が守られない可能性）を修正した（審査待ち）。** 記録：`docs/reviews/D34_D33_R01_FIX.md`。<br>- DS の unit に `KillSignal=SIGKILL` と `TimeoutStopSec=2s`（DS の `confirm_ms` と同じ）。`KillMode=control-group` と権限の分離は維持<br>- E-5 の準備は設定のない unit を拒否し、証拠と異常終了の試験は有効な停止の設定を記録・確認<br>- 試験：3 209 → 3 216（+7。静的な検査と、記録を書くプロセスの実際の SIGKILL）<br>- **実際の systemd の環境の動きは未確認。** systemd が最初の SIGKILL を journal に記録しない場合、D33 の判定では試験 A の原因が unknown になる可能性（判定は変えていない。修正の案を報告）<br><br>E-5 の 41 件は未実行。D30 の原文、Codex の E-6 の案、388 件の一覧は未受領・未照合。SG-1 の合格ではない。Phase 2 の正式な完了ではない |
-| 次の作業 | オーナーの判断を待つ：`D34_D33_R01_FIX.md` の8章（D33 の判定との矛盾の可能性）と12章（E-5 の4回目の承認の案） |
+| 今の段階 | **Phase 2：E-5 の4回目を1回実行した（D35、run `46272039292`、審査待ち）。** 記録：`docs/reviews/E5_RUN_46272039292.md`。結果：<br>- E-5 の全体：**失敗**（固定の 41 件のうち 40 成功、1 失敗：主プロセスだけの異常終了の試験 A）<br>- A1：FEASIBLE（8/8）。独立の停止：ACHIEVED（要求は登録の 5 996 ms 後、確認は 1 004 ms 後）。再起動と期限の復元：達成。自然な終了：達成。unit 全体の停止（B）：合格<br>- Supervisor 付きの Docker：NOT_ACHIEVED（7/8）。D33-R01 の解消の確認：**未達成**（固定の判定）<br>- A の事実：コンテナは主プロセスの終了の約 3 ms 後に SIGKILL（137）で止まり、監督のない時間は約 3.3 秒、元の期限は新しいインスタンスが 680 ms 後に強制。ただし systemd は最初の停止を journal に記録せず、停止の主体を証明できない（原因 unknown）ため不合格（区分2）<br>- 有効な設定：KillMode=control-group、KillSignal=9、TimeoutStopUSec=2s、SendSIGKILL=yes。RestartSec・WatchdogSec の有効な値は証拠の対象外（未確認）<br>- publishable：真、evidence_complete：真（19 項目、型の検査を含む）。billable 0 ms、成果物 26 839 バイト<br><br>再実行はしていない。判定の条件は変えていない。SG-1 の合格ではない。Phase 2 の正式な完了ではない |
+| 次の作業 | オーナーの判断を待つ：`E5_RUN_46272039292.md` の13章（A の不合格の扱い、有効な RestartSec・WatchdogSec の証拠）と14章（Codex の再審査） |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
@@ -116,6 +116,7 @@
 | **D32：残る条件と E-5 の拡張の準備** | 修正（`1bec442`、`2084a91`、審査待ち）。記録は `docs/reviews/D32_D31_RESIDUAL_AND_E5_41.md` | 停止の確認の期間の受付の拒否（7件）、41件の一覧と 19 項目の必須の証拠（18件）、開発の環境の全試験 | 修正の後の E-5（41件）、Codex の再審査、D30 の原文との照合 |
 | **D33：E-5 の実行の前の最終の確認** | 判定と証拠の型の強化（`6ae2a84`、審査待ち）。記録は `docs/reviews/D33_E5_FINAL_CHECK.md` | 異常終了の判定の強制（44件）、証拠 19 項目の型（51件）、8 種類の検査 | 実環境の 41 件、主プロセスだけの異常終了の製品の不具合の候補 |
 | **D34：異常終了の時の停止の保証（D33-R01）** | unit の停止の設定（`bbeb26b`、審査待ち）。記録は `docs/reviews/D34_D33_R01_FIX.md` | 設定の静的な検査、E-5 の準備の確認、記録の SIGKILL の試験（7件） | 実際の systemd の環境の動き、journal の記録の有無、E-5 の 41 件 |
+| **D35：E-5 の4回目** | run `46272039292`（1回）。記録は `docs/reviews/E5_RUN_46272039292.md` | 40/41 成功。A1 FEASIBLE、独立の停止 ACHIEVED、再起動と期限の復元、自然な終了、unit 全体の停止（B）、証拠の完全さ | 主プロセスだけの異常終了（A：停止の主体を証明できず不合格）、D33-R01 の判定上の解消、有効な RestartSec・WatchdogSec |
 
 ## 3. オーナーの方針（2026-11-26）
 
