@@ -248,3 +248,20 @@ DS の利用者だけが読み書きできるディレクトリ（0700）に置�
 | 空の親の削除の失敗 | 片付けの待ち（`cleanup_pending`）だけ。停止の未確認ではない（health は OK のまま） |
 
 回帰の試験：`tests/unit/test_d30_01_reservation_kill.py`（14 件）。既存の契約の試験（`test_sr01_deadline_supervisor.py`、`test_e5_r03_a1_parent.py`）は変えずに成功。
+
+### 14.1 D32：停止の確認の期間の受付（D30-01 の残る条件）
+
+> 状態：**DRAFT**（実装と開発の環境の試験だけ。修正の後の E-5 は未実行）
+
+| 項目 | D31（変更の前） | D32（変更の後） |
+|---|---|---|
+| 予約の親の KILL_REQUESTED（kill の失敗、kill は書けたがプロセスが残る、populated を読めない） | health OK。新しい作業を受け付けた（`confirm_ms` の 2 000 ms の間） | health UNCONFIRMED_STOP。最初の周期から、新しい reserve・register・confirm_start を拒否 |
+| 登録済みの対象の KILL_REQUESTED（期限の停止の要求の後、確認の前） | health OK | 同じく UNCONFIRMED_STOP で拒否（整合） |
+| KILL_UNCONFIRMED | UNCONFIRMED_STOP で拒否 | 変えない（状態の区別を保つ。`status.unconfirmed` は KILL_UNCONFIRMED だけを数える） |
+| `confirm_ms`（2 000 ms） | 停止の確認の期限。その間は受付も許していた | 停止の確認の期限だけ。受付の猶予ではない |
+| 拒否の解除 | KILL_UNCONFIRMED の解消（確認）の時 | 停止の確認（KILLED：読み取りに成功し、プロセスがない）の時だけ。再起動や正常な周期だけでは解除しない |
+| 空の親の削除待ち | `cleanup_pending`、受付は続ける | 変えない |
+
+変更の理由：停止の要求の後、確認の前の 2 000 ms の間に新しい作業を受けると、停止できていないプロセスがある間に新しい実行が始まりうる（D32 のオーナーの判定）。
+
+期待値を変えた既存の試験：`test_d30_01_reservation_kill.py::test_1_a_kill_that_cannot_be_written_becomes_unconfirmed`。最初の周期の後の health を、OK から UNCONFIRMED_STOP に変えた（D32 で承認）。ほかの既存の試験は変えずに成功した。回帰の試験は `tests/unit/test_d32_stop_window.py`（7 件）。
