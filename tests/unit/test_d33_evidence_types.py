@@ -26,7 +26,11 @@ TEXT_GOOD: dict[str, str] = {
     "pytest-exit-code": "0\n",
     "evidence/collection-status.tsv": "runner.txt\tcollected\t-\n",
     "evidence/runner.txt": "kernel: L\ncgroup fs: cgroup2fs\npid 1: systemd\ndocker: 28\n",
-    "evidence/supervisor-unit.txt": "MainPID=6964\nUser=agentcore-ds\n",
+    "evidence/supervisor-unit.txt": (
+        "MainPID=6964\nUser=agentcore-ds\nKillMode=control-group\nKillSignal=9\n"
+        "TimeoutStopUSec=2s\nSendSIGKILL=yes\nFinalKillSignal=9\nRestartUSec=3s\n"
+        "WatchdogUSec=5s\n"
+    ),
     "evidence/supervisor-process.txt": "Uid:\t995\t995\t995\t995\nCapEff:\t0000000000000000\n",
     "evidence/supervisor-cgroup-tree.tsv": "\t995:984\t755\nsandboxes\t995:984\t755\n",
     "evidence/supervisor-record-events.jsonl": '{"seq": 1, "event": {"kind": "reserve"}}\n',

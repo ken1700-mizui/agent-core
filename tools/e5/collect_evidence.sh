@@ -42,7 +42,8 @@ unit_show() {
   systemctl show "$UNIT" -p MainPID -p User -p Group -p NRestarts -p ExecMainCode \
     -p ExecMainStatus -p Result -p ControlGroup -p Delegate -p KillMode \
     -p NoNewPrivileges -p CapabilityBoundingSet -p AmbientCapabilities \
-    -p KillSignal -p TimeoutStopUSec -p SendSIGKILL
+    -p KillSignal -p TimeoutStopUSec -p SendSIGKILL \
+    -p FinalKillSignal -p RestartUSec -p WatchdogUSec
 }
 main_pid() {
   local pid

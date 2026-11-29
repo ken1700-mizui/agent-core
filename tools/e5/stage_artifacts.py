@@ -131,9 +131,24 @@ def _lines_valued(*prefixes: str) -> Callable[[bytes], bool]:
     return check
 
 
+UNIT_STOP_RESTART = (  # D34, D36: the stop and restart settings systemd uses
+    "KillMode",
+    "KillSignal",
+    "TimeoutStopUSec",
+    "SendSIGKILL",
+    "FinalKillSignal",
+    "RestartUSec",
+    "WatchdogUSec",
+)
+
+
 def _unit_show(data: bytes) -> bool:
     shown = dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
-    return shown.get("MainPID", "").isdigit() and bool(shown.get("User", "").strip())
+    return (
+        shown.get("MainPID", "").isdigit()
+        and bool(shown.get("User", "").strip())
+        and all(shown.get(key, "").strip() for key in UNIT_STOP_RESTART)
+    )
 
 
 def _process_status(data: bytes) -> bool:
@@ -171,7 +186,22 @@ def _pytest_log(data: bytes) -> bool:
 
 
 CRASH_CASE: dict[str, Spec] = {
-    "verdict": {"passed": bool, "failed_checks": [str], "cause": str},
+    "verdict": {
+        "passed": bool,
+        "failed_checks": [str],
+        "cause": str,
+        "stop_sender": {"status": str, "kind": (str, NONE), "reason": (str, NONE)},  # D36
+    },
+    # D36: the kernel signal observation (parsed events of the traced PIDs only)
+    "signal_trace": {
+        "available": bool,
+        "read": bool,
+        "parsed": bool,
+        "lost": (int, NONE),
+        "cleaned_up": bool,
+        "events": [dict],
+    },
+    "trace_ids": {"container_pid": int, "systemd_tids": [int], "old_ds_tids": [int]},
     "events": [dict],
     "journal_unit_lines": [str],
     "clocks_at_kill": {"monotonic_ns": int, "boottime_ns": int, "realtime_ns": int},

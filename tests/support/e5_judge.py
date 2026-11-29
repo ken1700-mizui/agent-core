@@ -18,6 +18,8 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from support import e5_signal_trace as signal_trace
+
 DS_MARGIN_MS = 1_000  # Supervisor(margin_ms=1_000), the service's default
 DS_CONFIRM_MS = 2_000  # Supervisor(confirm_ms=2_000)
 DS_TICK_MS = 1_000  # the service's --tick-s default
@@ -325,6 +327,11 @@ def crash_stop_cause(
     return found[0] if len(found) == 1 else "unconfirmed"
 
 
+ACCEPTED_CAUSES = (
+    "systemd control-group kill",
+    "explicit unit-wide kill request",
+    "restarted supervisor",
+)
 CRASH_CHECKS_COMMON = (
     "ran_before_the_crash",
     "receipt_container_pid_cgroup_correspond",
@@ -396,7 +403,26 @@ def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
         client_signalled=container_signalled,
         restarted_supervisor=by_new_instance and killed is not None,
     )
-    cause = signatures[0] if len(signatures) == 1 else "unknown"
+    # D36 (D35-R01): the kernel's signal tracepoint names the sender of the
+    # SIGKILL to the container's init (e5_signal_trace.sender_of). It adds
+    # evidence; it never replaces any: an unusable observation, a sender that
+    # is not an accepted cause, or a disagreement with the journal or the
+    # record makes the cause unknown.
+    sender = signal_trace.sender_of(facts.get("signal_trace"), facts.get("trace_ids") or {})
+    if sender["status"] == "ok":
+        if sender["kind"] == "systemd":
+            signatures.append(
+                "explicit unit-wide kill request"
+                if container_signalled
+                else "systemd control-group kill"
+            )
+        elif sender["kind"] == "new-supervisor":
+            signatures.append("restarted supervisor")
+        else:
+            signatures.append(f"not an accepted cause: {sender['kind']}")
+    distinct = sorted(set(signatures))
+    accepted = len(distinct) == 1 and distinct[0] in ACCEPTED_CAUSES
+    cause = distinct[0] if accepted and sender["status"] != "unusable" else "unknown"
     docker = facts.get("docker") or {}
     deadline = None if register is None else register.get("deadline_boot_ms")
     finished = facts.get("finished_boot_ms")
@@ -423,6 +449,7 @@ def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
     verdict: dict[str, Any] = {
         "cause": cause,
         "signatures": signatures,
+        "stop_sender": sender,
         "kill_was_main_only": main_only,
         "kill_was_unit_wide": bool(others_signalled) and bool(j["main_signalled"]),
         "cause_known": cause != "unknown",

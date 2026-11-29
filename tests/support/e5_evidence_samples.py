@@ -38,7 +38,21 @@ DS_RESTART: dict[str, Any] = {
     "seq_before_kill": 0,
 }
 CRASH_CASE: dict[str, Any] = {
-    "verdict": {"passed": False, "failed_checks": ["cause_known"], "cause": "unknown"},
+    "verdict": {
+        "passed": False,
+        "failed_checks": ["cause_known"],
+        "cause": "unknown",
+        "stop_sender": {"status": "unavailable", "kind": None, "reason": "no observation"},
+    },
+    "signal_trace": {
+        "available": False,
+        "read": False,
+        "parsed": False,
+        "lost": None,
+        "cleaned_up": True,
+        "events": [],
+    },
+    "trace_ids": {"container_pid": 7, "systemd_tids": [1], "old_ds_tids": [8]},
     "events": [],
     "journal_unit_lines": [],
     "clocks_at_kill": {"monotonic_ns": 1, "boottime_ns": 2, "realtime_ns": 3},

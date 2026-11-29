@@ -39,18 +39,45 @@ from agent_core.types.supervisor import parent_name
 from support import docker_world as dw
 from support import e5_host as h
 from support import e5_judge as j
+from support import e5_signal_trace as signal_trace
 
 pytestmark = pytest.mark.e5
 DEADLINE_MS, GRACE_MS = 12_000, 1_000
 SHOWN = ("MainPID", "InvocationID", "NRestarts", "ExecMainStartTimestampMonotonic")
 # D34 (D33-R01): the stop settings systemd actually uses for the unit
-STOP_SETTINGS = ("KillMode", "KillSignal", "TimeoutStopUSec", "SendSIGKILL")
+STOP_SETTINGS = (
+    "KillMode",
+    "KillSignal",
+    "TimeoutStopUSec",
+    "SendSIGKILL",
+    "FinalKillSignal",  # D36
+    "RestartUSec",  # D36: E-5's 3 s (the product template has 1 s)
+    "WatchdogUSec",  # D36
+)
 APPROVED_STOP = {
     "KillMode": "control-group",
     "KillSignal": "9",
     "TimeoutStopUSec": "2s",
     "SendSIGKILL": "yes",
+    "FinalKillSignal": "9",
+    "RestartUSec": "3s",
+    "WatchdogUSec": "5s",
 }
+DOCKER_COMMS = ("runc", "containerd-shim", "containerd-shim-runc-v2", "containerd", "dockerd")
+
+
+def _tids(pid: int) -> list[int]:
+    try:
+        return sorted(int(t) for t in os.listdir(f"/proc/{pid}/task"))
+    except OSError:
+        return []
+
+
+def _cgroup_tids(path: Path) -> list[int]:
+    try:
+        return sorted(int(t) for t in (path / "cgroup.threads").read_text().split())
+    except OSError:
+        return []
 
 
 def _p2(program: str) -> dict[str, Any]:
@@ -105,6 +132,16 @@ def _utc_ms(text: str) -> float:
 
 
 def _crash(mode: str) -> dict[str, Any]:
+    """The case, with the observation always removed (even on a failure)."""
+    tracers: list[signal_trace.SignalTrace] = []
+    try:
+        return _crash_case(mode, tracers)
+    finally:
+        for tracer in tracers:
+            tracer.finish()
+
+
+def _crash_case(mode: str, tracers: list[signal_trace.SignalTrace]) -> dict[str, Any]:
     dw.remove_managed_containers()
     unit = h.env("DS_UNIT")
     found = _p2("diag.ignore_term")  # runs until stopped; P2 is gone after the start
@@ -121,6 +158,28 @@ def _crash(mode: str) -> dict[str, Any]:
     cgroup_before = _cgroup(parent, pid)
     docker_before = _docker_state(cid)
     running_before = bool(docker_before.get("Running"))
+    # D36 (D35-R01): who sends the SIGKILL, from the kernel's signal tracepoint
+    # (a dedicated, filtered, short-lived tracefs instance; removed below)
+    old_main = int(shown_before["MainPID"])
+    trace_ids: dict[str, Any] = {
+        "container_pid": pid,
+        "container_comm": Path(f"/proc/{pid}/comm").read_text().strip(),
+        "container_starttime": signal_trace.proc_starttime(pid),
+        "systemd_tids": [1],
+        "old_ds_tids": _tids(old_main),
+        "container_tids": _cgroup_tids(Path(f"/sys/fs/cgroup{found['cgroup_parent']}/{cid}")),
+        "docker_comms": list(DOCKER_COMMS),
+    }
+    tracer: signal_trace.SignalTrace | None = signal_trace.SignalTrace()
+    trace: dict[str, Any] | None
+    try:
+        assert tracer is not None
+        tracer.start(signal_targets=[pid, old_main], process=pid)
+        tracers.append(tracer)
+        trace = None  # read after the stop
+    except signal_trace.TraceUnavailableError as exc:
+        tracer, trace = None, {"available": False, "reason": str(exc)}
+    trace_ids["starttime_at_start"] = signal_trace.proc_starttime(pid)
     clocks = _clocks()
     whom = "--kill-whom=main" if mode == "main" else "--kill-whom=all"
     subprocess.run(["systemctl", "kill", whom, "--signal=KILL", unit], check=True)
@@ -152,6 +211,9 @@ def _crash(mode: str) -> dict[str, Any]:
     while time.clock_gettime_ns(time.CLOCK_BOOTTIME) / 1e6 < window_end_ms:
         time.sleep(0.5)
     events = j.receipt_events(_record_lines(), receipt)
+    trace_ids["new_ds_tids"] = _tids(int(shown_after["MainPID"]))
+    if tracer is not None:
+        trace = tracer.finish()
     journal = subprocess.run(
         [
             "journalctl",
@@ -191,6 +253,8 @@ def _crash(mode: str) -> dict[str, Any]:
         "finished_boot_ms": None if not finished else _utc_ms(finished) + boot_minus_real_ms,
         "down_status": down_status,
         "down_new_work": down_new_work,
+        "signal_trace": trace,
+        "trace_ids": trace_ids,
         "before": before,
         "after": after,
         "shown_before": shown_before,
@@ -198,7 +262,8 @@ def _crash(mode: str) -> dict[str, Any]:
     }
     verdict = {**j.judge_crash(facts), "unit_stop_settings": stop_settings}
     evidence = {
-        **{k: v for k, v in facts.items() if k != "journal"},
+        **{k: v for k, v in facts.items() if k not in ("journal", "signal_trace")},
+        "signal_trace": signal_trace.public(trace),  # parsed events of the traced PIDs only
         "right_after": right_after,
         "clocks_at_kill": clocks,
         "clock_note": "record: CLOCK_BOOTTIME ms; systemd start and journal: CLOCK_MONOTONIC; "
