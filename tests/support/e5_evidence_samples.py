@@ -1,0 +1,53 @@
+"""D33: minimal, well-formed samples of the required E-5 evidence (the types
+``tools/e5/stage_artifacts.py`` requires). Well-formed is not "meets the
+safety conditions": the verdicts here are failures on purpose, so tests can
+show that completeness and passing are judged apart."""
+
+from __future__ import annotations
+
+from typing import Any
+
+VERDICT_JSON: dict[str, Any] = {
+    "success": True,
+    "problem_codes": [],
+    "expected": 41,
+    "ran": 41,
+    "passed": 41,
+    "failed": [],
+    "skipped": [],
+    "not_run": [],
+    "pytest_exit": 0,
+    "a1": "FEASIBLE",
+    "supervised_docker": "ACHIEVED",
+    "independent_stop": "ACHIEVED",
+}
+INDEPENDENT_STOP: dict[str, Any] = {
+    "deadline_check": {
+        "passed": False,
+        "wait_outcome": "not-confirmed-within-wait",
+        "request_after_registration_ms": None,
+        "confirmation_after_request_ms": None,
+    },
+    "events": [],
+    "state": {},
+}
+NATURAL_EXIT: dict[str, Any] = {"verdict": {"outcome": "unknown"}, "state": {}, "events": []}
+DS_RESTART: dict[str, Any] = {
+    "verdict": {"deadline_restored": False, "abnormal_exit": False, "stop_kind": "unconfirmed"},
+    "events": [],
+    "seq_before_kill": 0,
+}
+CRASH_CASE: dict[str, Any] = {
+    "verdict": {"passed": False, "failed_checks": ["cause_known"], "cause": "unknown"},
+    "events": [],
+    "journal_unit_lines": [],
+    "clocks_at_kill": {"monotonic_ns": 1, "boottime_ns": 2, "realtime_ns": 3},
+    "cgroup_before": {},
+    "cgroup_after": None,
+}
+JUDGED: dict[str, dict[str, Any]] = {
+    "evidence/ds_restart.json": DS_RESTART,
+    "evidence/natural_exit.json": NATURAL_EXIT,
+    "evidence/supervisor_crash_main.json": CRASH_CASE,
+    "evidence/supervisor_crash_unit.json": CRASH_CASE,
+}

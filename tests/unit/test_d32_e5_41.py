@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from e5 import check_results as cr
+from support import e5_evidence_samples as samples
 from support import e5_judge as j
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -145,17 +146,8 @@ def _stage(tmp_path: Path, contents: dict[str, object]) -> dict[str, object]:
     return manifest
 
 
-GOOD: dict[str, object] = {
-    "verdict": {"passed": False},  # a failing verdict: complete, but not a pass
-    "events": [],
-    "state": {},
-    "journal_unit_lines": [],
-    "clocks_at_kill": {},
-}
-
-
 def test_complete_evidence_is_told_apart_from_a_met_safety_condition(tmp_path: Path) -> None:
-    manifest = _stage(tmp_path, dict.fromkeys(NEW_EVIDENCE, GOOD))
+    manifest = _stage(tmp_path, dict(samples.JUDGED))
     assert manifest["evidence_complete"] is True
     assert manifest["invalid"] == []
 
@@ -164,12 +156,12 @@ def test_complete_evidence_is_told_apart_from_a_met_safety_condition(tmp_path: P
 def test_a_missing_or_malformed_required_item_makes_the_evidence_incomplete(
     tmp_path: Path, item: str
 ) -> None:
-    contents: dict[str, object] = dict.fromkeys(NEW_EVIDENCE, GOOD)
+    contents: dict[str, object] = dict(samples.JUDGED)
     contents[item] = {"events": []}  # no verdict
     manifest = _stage(tmp_path, contents)
     assert manifest["evidence_complete"] is False
     assert manifest["invalid"] == [{"item": item, "reason": "invalid-format-or-content"}]
-    missing: dict[str, object] = dict.fromkeys(NEW_EVIDENCE, GOOD)
+    missing: dict[str, object] = dict(samples.JUDGED)
     del missing[item]
     second = tmp_path / "second"
     second.mkdir()

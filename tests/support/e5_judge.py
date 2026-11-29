@@ -325,32 +325,59 @@ def crash_stop_cause(
     return found[0] if len(found) == 1 else "unconfirmed"
 
 
+CRASH_CHECKS_COMMON = (
+    "ran_before_the_crash",
+    "receipt_container_pid_cgroup_correspond",
+    "cause_known",
+    "exit_code_matches_the_cause",
+    "cgroup_known_after_the_stop",
+    "status_unavailable_while_down",
+    "new_work_refused_while_down",
+    "new_instance",
+    "deadline_kept",
+    "deadline_enforced_after_the_restart",
+    "supervisor_stop_within_its_conditions",
+    "container_within_its_deadline",
+)
+CRASH_CHECKS = {
+    "main": (*CRASH_CHECKS_COMMON, "kill_was_main_only"),
+    "unit": (*CRASH_CHECKS_COMMON, "kill_was_unit_wide", "cause_is_the_unit_wide_request"),
+}
+
+
 def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
-    """D30-05: who stopped the container when the supervisor crashed, from the
-    evidence only (never from the closeness of times alone). ``facts``:
+    """D30-05, D33: the supervisor's crash with a running container. Every
+    check in ``CRASH_CHECKS[mode]`` must hold; anything not shown by evidence
+    (a missing fact, an unknown cause) fails. ``facts``:
 
     - ``mode``: ``main`` (the main process only) or ``unit`` (the whole unit);
     - ``journal``: the unit's lines since the kill (short-monotonic);
-    - ``old_main_pid``, ``container_pid`` (Docker's ``State.Pid``);
-    - ``events``: the Receipt's record events (``receipt_events``) and
-      ``seq_before_kill``; ``deadline_boot_ms`` from its registration;
-    - ``new_instance_start_boot_ms``: the new main process's start on the
-      boot clock (systemd's monotonic start plus the measured offset);
-    - ``docker``: the container's final state, ``finished_boot_ms`` (Docker's
-      FinishedAt on the boot clock, by the measured offset);
+    - ``old_main_pid``; ``container_pid`` (Docker's ``State.Pid``);
+    - ``probe``: P2's start (receipt, container, pid, cgroup_parent);
+    - ``running_before``, ``docker_before`` (Running, Pid), ``cgroup_before``
+      and ``cgroup_after`` (exists, owner_uid, populated,
+      container_process_cgroup), ``ds_uid``;
+    - ``events``: the Receipt's record events and ``seq_before_kill``;
+      ``deadline_before_ms``: its ``deadline_boot_ms`` read before the kill;
+    - ``new_instance_start_boot_ms``: the new main process's start (boot ms);
+    - ``docker``: the container's final state; ``finished_boot_ms``;
     - ``down_status``, ``down_new_work``, ``before``, ``after``,
       ``shown_before``, ``shown_after`` as for ``judge_restart``.
 
-    The cause is one of: ``systemd control-group kill``, ``explicit unit-wide
-    kill request``, ``restarted supervisor``, or ``unknown`` (no signature, or
-    more than one)."""
+    The cause is one of ``systemd control-group kill``, ``explicit unit-wide
+    kill request``, ``restarted supervisor`` (each from the journal or the
+    record, never from the closeness of times), or ``unknown`` (none, or more
+    than one); unknown never passes."""
     j = journal_facts(facts["journal"])
     old_main, cpid = facts["old_main_pid"], facts.get("container_pid")
+    probe = facts.get("probe") or {}
     others_signalled = [x for x in j["client_signalled"] if x["pid"] != old_main]
     main_only = bool(j["main_signalled"]) and not others_signalled
     container_signalled = cpid is not None and any(x["pid"] == cpid for x in j["client_signalled"])
     container_cgroup_killed = cpid is not None and any(x["pid"] == cpid for x in j["cgroup_killed"])
-    later = [e for e in facts["events"] if e["_seq"] > facts["seq_before_kill"]]
+    events = facts["events"]
+    register = next((e for e in events if e.get("kind") == "register"), None)
+    later = [e for e in events if e["_seq"] > facts["seq_before_kill"]]
     requested = next((e for e in later if e.get("state") == "KILL_REQUESTED"), None)
     killed = next(
         (
@@ -370,19 +397,65 @@ def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
         restarted_supervisor=by_new_instance and killed is not None,
     )
     cause = signatures[0] if len(signatures) == 1 else "unknown"
-    docker = facts["docker"]
-    deadline = facts["deadline_boot_ms"]
+    docker = facts.get("docker") or {}
+    deadline = None if register is None else register.get("deadline_boot_ms")
     finished = facts.get("finished_boot_ms")
     stopped = docker.get("Running") is False and finished is not None
-    within_deadline = stopped and finished <= deadline + 3 * DS_TICK_MS + DS_CONFIRM_MS
+    window_end = None if deadline is None else deadline + 3 * DS_TICK_MS
+    # the restored deadline, shown by the NEW instance's own closure at it
+    closure = next(
+        (
+            e
+            for e in later
+            if e.get("state") in ("EXPIRED_UNSEEN", "KILL_REQUESTED")
+            and new_start is not None
+            and e.get("closed_at_ms", e.get("kill_at_ms", -1)) >= new_start
+        ),
+        None,
+    )
+    closure_at = None if closure is None else closure.get("closed_at_ms", closure.get("kill_at_ms"))
+    before_cg, after_cg = facts.get("cgroup_before") or {}, facts.get("cgroup_after")
+    docker_before = facts.get("docker_before") or {}
+    target = None if register is None else register.get("target")
+    parent = probe.get("cgroup_parent")
+    container = probe.get("container")
     before, after = facts["shown_before"], facts["shown_after"]
     verdict: dict[str, Any] = {
         "cause": cause,
         "signatures": signatures,
         "kill_was_main_only": main_only,
-        "kill_was_unit_wide": bool(others_signalled),
+        "kill_was_unit_wide": bool(others_signalled) and bool(j["main_signalled"]),
+        "cause_known": cause != "unknown",
+        "cause_is_the_unit_wide_request": cause == "explicit unit-wide kill request",
+        "ran_before_the_crash": facts.get("running_before") is True
+        and docker_before.get("Running") is True
+        and before_cg.get("exists") is True
+        and before_cg.get("populated") is True,
+        "receipt_container_pid_cgroup_correspond": register is not None
+        and container is not None
+        and register.get("container_id") == container
+        and register.get("receipt_id") == probe.get("receipt")
+        and bool(target)
+        and isinstance(parent, str)
+        and parent.endswith("/" + str(target))
+        and cpid is not None
+        and probe.get("pid") == cpid
+        and docker_before.get("Pid") == cpid
+        and before_cg.get("container_process_cgroup") == f"0::{parent}/{container}"
+        and facts.get("ds_uid") is not None
+        and before_cg.get("owner_uid") == facts.get("ds_uid"),
+        "exit_code_matches_the_cause": cause != "unknown"
+        and docker.get("ExitCode") == 137  # every known cause is a SIGKILL
+        and docker.get("OOMKilled") is not True,
+        "cgroup_known_after_the_stop": isinstance(after_cg, dict)
+        and (
+            after_cg.get("exists") is False
+            or (after_cg.get("exists") is True and after_cg.get("populated") is False)
+        ),
         "container_stopped": stopped,
-        "container_within_its_deadline": within_deadline,
+        "container_within_its_deadline": stopped
+        and window_end is not None
+        and finished <= window_end + DS_CONFIRM_MS,
         "status_unavailable_while_down": "unavailable" in facts["down_status"],
         "new_work_refused_while_down": "refused" in facts["down_new_work"]
         and "reserved" not in facts["down_new_work"],
@@ -391,30 +464,38 @@ def judge_crash(facts: dict[str, Any]) -> dict[str, Any]:
         and after.get("MainPID") != before.get("MainPID")
         and after.get("InvocationID") != before.get("InvocationID")
         and int(after.get("NRestarts", 0)) == int(before.get("NRestarts", 0)) + 1,
-        "deadline_kept": not any(
-            e.get("kind") == "register" and e["_seq"] > facts["seq_before_kill"]
-            for e in facts["events"]
+        "deadline_kept": register is not None
+        and deadline is not None
+        and deadline == facts.get("deadline_before_ms")
+        and not any(
+            e.get("kind") == "register" and e["_seq"] > facts["seq_before_kill"] for e in events
+        ),
+        "deadline_enforced_after_the_restart": closure_at is not None
+        and deadline is not None
+        and window_end is not None
+        and deadline <= closure_at <= window_end,
+        "supervisor_stop_within_its_conditions": not any(
+            e.get("state") == "KILL_UNCONFIRMED" for e in later
+        )
+        and (
+            cause != "restarted supervisor"
+            or (
+                requested is not None
+                and killed is not None
+                and deadline is not None
+                and window_end is not None
+                and deadline <= requested["kill_at_ms"] <= window_end
+                and 0 <= killed["closed_at_ms"] - requested["kill_at_ms"] <= DS_CONFIRM_MS
+            )
         ),
         "left_over_at_restart": [x["pid"] for x in j["left_over"]],
         "stop_request_after_crash": None if requested is None else requested["kill_at_ms"],
         "stop_confirmed_after_crash": None if killed is None else killed["closed_at_ms"],
+        "restored_closure_ms_after_deadline": None
+        if closure_at is None or deadline is None
+        else closure_at - deadline,
     }
-    if facts["mode"] == "main":
-        verdict["passed"] = (
-            main_only
-            and cause != "unknown"
-            and within_deadline
-            and verdict["status_unavailable_while_down"]
-            and verdict["new_work_refused_while_down"]
-            and verdict["new_instance"]
-            and verdict["deadline_kept"]
-        )
-    else:
-        verdict["passed"] = (
-            bool(others_signalled)
-            and cause == "explicit unit-wide kill request"
-            and within_deadline
-            and verdict["new_instance"]
-            and verdict["deadline_kept"]
-        )
+    checks = CRASH_CHECKS.get(facts["mode"], ())
+    verdict["failed_checks"] = [k for k in checks if verdict.get(k) is not True]
+    verdict["passed"] = bool(checks) and not verdict["failed_checks"]
     return verdict

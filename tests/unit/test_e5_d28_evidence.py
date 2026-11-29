@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from support import e5_evidence_samples as samples
+
 ROOT = Path(__file__).resolve().parents[2]
 STAGE = ROOT / "tools" / "e5" / "stage_artifacts.py"
 COLLECT = ROOT / "tools" / "e5" / "collect_evidence.sh"
@@ -48,11 +50,8 @@ def test_the_restart_and_natural_exit_evidence_is_collected() -> None:
 
 
 def test_judged_evidence_is_complete_even_when_its_verdict_is_a_failure(tmp_path: Path) -> None:
-    failing = {"verdict": {"deadline_restored": False}, "events": [], "state": {}}
-    manifest = _stage(
-        tmp_path,
-        {"evidence/ds_restart.json": failing, "evidence/natural_exit.json": failing},
-    )
+    # D33: well-formed (typed) samples whose verdicts are failures
+    manifest = _stage(tmp_path, {n: samples.JUDGED[n] for n in NAMES})
     # collected and well formed: complete; that it FAILS is the test's verdict
     assert manifest["evidence_complete"] is True
     assert manifest["invalid"] == []
@@ -60,8 +59,7 @@ def test_judged_evidence_is_complete_even_when_its_verdict_is_a_failure(tmp_path
 
 @pytest.mark.parametrize("name", NAMES)
 def test_evidence_without_its_verdict_is_invalid(tmp_path: Path, name: str) -> None:
-    good: dict[str, object] = {"verdict": {}, "events": [], "state": {}}
-    contents: dict[str, object] = {n: good for n in NAMES}
+    contents: dict[str, object] = {n: samples.JUDGED[n] for n in NAMES}
     contents[name] = {"events": []}  # no verdict: not the judged evidence
     manifest = _stage(tmp_path, contents)
     assert manifest["invalid"] == [{"item": name, "reason": "invalid-format-or-content"}]

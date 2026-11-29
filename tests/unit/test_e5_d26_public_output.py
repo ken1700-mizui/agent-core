@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+from support import e5_evidence_samples as samples
+
 ROOT = Path(__file__).resolve().parents[2]
 CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 JOB = CI[CI.index("\n  sandbox-e5:\n") :]
@@ -231,9 +233,9 @@ def _raw(tmp_path: Path) -> Path:
     ev.mkdir(parents=True)
     (raw / "e5.xml").write_text('<testsuites><testcase classname="a" name="b"/></testsuites>')
     (raw / "pytest-exit-code").write_text("0\n")
-    (raw / "verdict.json").write_text(json.dumps({"success": True, "problem_codes": []}))
+    (raw / "verdict.json").write_text(json.dumps(samples.VERDICT_JSON))  # D33: typed
     (ev / "runner.txt").write_text("kernel: L\ncgroup fs: cgroup2fs\npid 1: systemd\ndocker: 28\n")
-    (ev / "independent_stop.json").write_text(json.dumps({"deadline_check": {}, "events": []}))
+    (ev / "independent_stop.json").write_text(json.dumps(samples.INDEPENDENT_STOP))
     (ev / "collection-status.tsv").write_text(
         "runner.txt\tcollected\t-\nindependent_stop.json\tcollected\t-\n"
     )

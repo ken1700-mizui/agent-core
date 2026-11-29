@@ -103,8 +103,13 @@ def _crash(mode: str) -> dict[str, Any]:
     before = h.probe_json(h.P2, "ds-status")
     shown_before = h.systemctl_show(unit, *SHOWN)
     seq_before = max(json.loads(line)["seq"] for line in _record_lines())
+    registered = next(
+        e for e in j.receipt_events(_record_lines(), receipt) if e.get("kind") == "register"
+    )
+    deadline_before = registered["deadline_boot_ms"]  # D33: read before the kill
     cgroup_before = _cgroup(parent, pid)
-    running_before = bool(_docker_state(cid).get("Running"))
+    docker_before = _docker_state(cid)
+    running_before = bool(docker_before.get("Running"))
     clocks = _clocks()
     whom = "--kill-whom=main" if mode == "main" else "--kill-whom=all"
     subprocess.run(["systemctl", "kill", whom, "--signal=KILL", unit], check=True)
@@ -128,9 +133,14 @@ def _crash(mode: str) -> dict[str, Any]:
     while state.get("Running") and time.monotonic() < end:
         time.sleep(0.2)
         state = _docker_state(cid)
-    time.sleep(2 * j.DS_TICK_MS / 1000)  # the supervisor's confirmation, if it stopped it
+    cgroup_after = _cgroup(parent, pid)  # D33: the cgroup's state after the stop
+    # D33: wait (bounded) past the deadline window, so the NEW instance's own
+    # closure at the original deadline is in the record (not only "no new
+    # registration"); a wait for the record, not the deadline condition.
+    window_end_ms = deadline_before + 3 * j.DS_TICK_MS + j.DS_CONFIRM_MS + 1_000
+    while time.clock_gettime_ns(time.CLOCK_BOOTTIME) / 1e6 < window_end_ms:
+        time.sleep(0.5)
     events = j.receipt_events(_record_lines(), receipt)
-    register = next(e for e in events if e.get("kind") == "register")
     journal = subprocess.run(
         [
             "journalctl",
@@ -156,9 +166,15 @@ def _crash(mode: str) -> dict[str, Any]:
         "journal": journal,
         "old_main_pid": int(shown_before["MainPID"]),
         "container_pid": pid,
+        "probe": found,
+        "running_before": running_before,
+        "docker_before": {"Running": docker_before.get("Running"), "Pid": docker_before.get("Pid")},
+        "cgroup_before": cgroup_before,
+        "cgroup_after": cgroup_after,
+        "ds_uid": pwd.getpwnam(h.DS).pw_uid,
         "events": events,
         "seq_before_kill": seq_before,
-        "deadline_boot_ms": register["deadline_boot_ms"],
+        "deadline_before_ms": deadline_before,
         "new_instance_start_boot_ms": start_us / 1000 + boot_minus_mono_ms if start_us else None,
         "docker": state,
         "finished_boot_ms": None if not finished else _utc_ms(finished) + boot_minus_real_ms,
@@ -172,9 +188,6 @@ def _crash(mode: str) -> dict[str, Any]:
     verdict = j.judge_crash(facts)
     evidence = {
         **{k: v for k, v in facts.items() if k != "journal"},
-        "probe": found,
-        "running_before": running_before,
-        "cgroup_before": cgroup_before,
         "right_after": right_after,
         "clocks_at_kill": clocks,
         "clock_note": "record: CLOCK_BOOTTIME ms; systemd start and journal: CLOCK_MONOTONIC; "
@@ -189,22 +202,18 @@ def _crash(mode: str) -> dict[str, Any]:
 
 
 def test_supervised_docker_the_main_process_alone_crashes_with_a_running_container() -> None:
+    """D33: every check of ``e5_judge.CRASH_CHECKS["main"]`` must hold."""
     verdict = _crash("main")
     assert verdict["kill_was_main_only"], verdict
-    assert verdict["status_unavailable_while_down"], verdict
-    assert verdict["new_work_refused_while_down"], verdict
-    assert verdict["new_instance"], verdict
-    assert verdict["deadline_kept"], verdict
-    assert verdict["container_within_its_deadline"], verdict
     assert verdict["cause"] != "unknown", verdict  # the cause is shown by evidence
+    assert verdict["failed_checks"] == [], verdict
     assert verdict["passed"], verdict
 
 
 def test_supervised_docker_an_explicit_kill_of_the_whole_unit_with_a_running_container() -> None:
+    """D33: every check of ``e5_judge.CRASH_CHECKS["unit"]`` must hold."""
     verdict = _crash("unit")
     assert verdict["kill_was_unit_wide"], verdict
     assert verdict["cause"] == "explicit unit-wide kill request", verdict
-    assert verdict["new_instance"], verdict
-    assert verdict["deadline_kept"], verdict
-    assert verdict["container_within_its_deadline"], verdict
+    assert verdict["failed_checks"] == [], verdict
     assert verdict["passed"], verdict

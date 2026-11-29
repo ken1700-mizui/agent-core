@@ -48,6 +48,7 @@ import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tools/ (secret_scan)
 
@@ -68,43 +69,6 @@ class StagingRefusedError(Exception):
 # ---------------------------------------------------------------- validators (format and content)
 
 
-def _json_with(*keys: str) -> Callable[[bytes], bool]:
-    def check(data: bytes) -> bool:
-        doc = json.loads(data)
-        return isinstance(doc, dict) and all(k in doc for k in keys)
-
-    return check
-
-
-def _lines_with(*prefixes: str) -> Callable[[bytes], bool]:
-    def check(data: bytes) -> bool:
-        lines = data.decode().splitlines()
-        return all(any(line.startswith(p) for line in lines) for p in prefixes)
-
-    return check
-
-
-def _tsv(fields: int) -> Callable[[bytes], bool]:
-    def check(data: bytes) -> bool:
-        rows = [r for r in data.decode().splitlines() if r]
-        return bool(rows) and all(len(r.split("\t")) == fields for r in rows)
-
-    return check
-
-
-def _jsonl_with(*keys: str) -> Callable[[bytes], bool]:
-    def check(data: bytes) -> bool:
-        rows = [json.loads(r) for r in data.decode().splitlines() if r.strip()]
-        return bool(rows) and all(isinstance(r, dict) and all(k in r for k in keys) for r in rows)
-
-    return check
-
-
-def _junit(data: bytes) -> bool:
-    root = ET.fromstring(data)  # noqa: S314
-    return any(True for _ in root.iter("testcase"))
-
-
 def _non_empty(data: bytes) -> bool:
     return bool(data.strip())
 
@@ -118,33 +82,168 @@ def _status(data: bytes) -> bool:
     return bool(rows) and all(len(r) == 3 and r[1] in ("collected", "failed") for r in rows)
 
 
+# ---------------------------------------------------------------- D33: typed content
+
+# A type spec: a Python type, a tuple of them (``NONE`` for null), a nested
+# dict spec (an object with those keys and types), or ``[spec]`` (a list whose
+# items all match). ``bool`` is never accepted where ``int`` is asked.
+NONE = type(None)
+Spec = Any
+
+
+def _matches(value: Any, spec: Spec) -> bool:
+    if isinstance(spec, dict):
+        return isinstance(value, dict) and all(
+            k in value and _matches(value[k], v) for k, v in spec.items()
+        )
+    if isinstance(spec, list):
+        return isinstance(value, list) and all(_matches(item, spec[0]) for item in value)
+    kinds = spec if isinstance(spec, tuple) else (spec,)
+    if isinstance(value, bool):
+        return bool in kinds
+    return isinstance(value, kinds)
+
+
+def _json_typed(spec: dict[str, Spec]) -> Callable[[bytes], bool]:
+    def check(data: bytes) -> bool:
+        return _matches(json.loads(data), spec)
+
+    return check
+
+
+def _jsonl_typed(spec: dict[str, Spec]) -> Callable[[bytes], bool]:
+    def check(data: bytes) -> bool:
+        rows = [json.loads(r) for r in data.decode().splitlines() if r.strip()]
+        return bool(rows) and all(_matches(r, spec) for r in rows)
+
+    return check
+
+
+def _lines_valued(*prefixes: str) -> Callable[[bytes], bool]:
+    """Each prefix starts a line with a value after it."""
+
+    def check(data: bytes) -> bool:
+        lines = data.decode().splitlines()
+        return all(
+            any(line.startswith(p) and line[len(p) :].strip() for line in lines) for p in prefixes
+        )
+
+    return check
+
+
+def _unit_show(data: bytes) -> bool:
+    shown = dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
+    return shown.get("MainPID", "").isdigit() and bool(shown.get("User", "").strip())
+
+
+def _process_status(data: bytes) -> bool:
+    fields = {
+        k: v.split() for k, _, v in (line.partition(":") for line in data.decode().splitlines())
+    }
+    uids, cap = fields.get("Uid", []), fields.get("CapEff", [])
+    return (
+        len(uids) == 4
+        and all(u.isdigit() for u in uids)
+        and len(cap) == 1
+        and re.fullmatch(r"[0-9a-f]{16}", cap[0]) is not None
+    )
+
+
+def _cgroup_tree(data: bytes) -> bool:
+    rows = [r.split("\t") for r in data.decode().splitlines() if r]
+    return bool(rows) and all(
+        len(r) == 3
+        and re.fullmatch(r"\d+:\d+", r[1]) is not None
+        and re.fullmatch(r"[0-7]{3,4}", r[2]) is not None
+        for r in rows
+    )
+
+
+def _junit_typed(data: bytes) -> bool:
+    root = ET.fromstring(data)  # noqa: S314
+    cases = list(root.iter("testcase"))
+    return bool(cases) and all(c.get("classname") and c.get("name") for c in cases)
+
+
+def _pytest_log(data: bytes) -> bool:
+    """A pytest summary line ("== N passed ... in 1.23s ==") is present."""
+    return re.search(r"^=+ .* in [0-9.]+s.* =+$", data.decode(), re.MULTILINE) is not None
+
+
+CRASH_CASE: dict[str, Spec] = {
+    "verdict": {"passed": bool, "failed_checks": [str], "cause": str},
+    "events": [dict],
+    "journal_unit_lines": [str],
+    "clocks_at_kill": {"monotonic_ns": int, "boottime_ns": int, "realtime_ns": int},
+    "cgroup_before": dict,
+    "cgroup_after": (dict, NONE),
+}
+
 VALIDATORS: dict[str, Callable[[bytes], bool]] = {
-    "e5.xml": _junit,
-    "pytest.log": _non_empty,
+    "e5.xml": _junit_typed,
+    "pytest.log": _pytest_log,
     "pytest-exit-code": _int,
-    "verdict.json": _json_with("success", "problem_codes"),
+    "verdict.json": _json_typed(
+        {
+            "success": bool,
+            "problem_codes": [str],
+            "expected": int,
+            "ran": int,
+            "passed": int,
+            "failed": [str],
+            "skipped": [str],
+            "not_run": [str],
+            "pytest_exit": (int, NONE),
+            "a1": str,
+            "supervised_docker": str,
+            "independent_stop": str,
+        }
+    ),
     STATUS_FILE: _status,
-    "evidence/runner.txt": _lines_with("kernel: ", "cgroup fs: ", "pid 1: ", "docker: "),
-    "evidence/supervisor-unit.txt": _lines_with("MainPID=", "User="),
-    "evidence/supervisor-process.txt": _lines_with("Uid:", "CapEff:"),
-    "evidence/supervisor-cgroup-tree.tsv": _tsv(3),
-    "evidence/supervisor-record-events.jsonl": _jsonl_with("seq", "event"),
-    "evidence/a1-ready.json": _json_with("unit_cgroup", "outside"),
-    "evidence/a1-result.json": _json_with("parent_kill", "populated_after"),
-    "evidence/placement.json": _json_with("receipt", "proc_cgroup"),
-    "evidence/independent_stop.json": _json_with("deadline_check", "events"),
-    "evidence/supervisor_crash.json": _json_with("stopped_by", "final_state"),
-    # D28: the judged evidence of the fixed tests (format only: whether it meets
-    # the safety conditions is the verdict inside it, judged by the tests)
-    "evidence/natural_exit.json": _json_with("verdict", "state"),
-    "evidence/ds_restart.json": _json_with("verdict", "events"),
-    # D32: the two crash cases (main process only; the whole unit)
-    "evidence/supervisor_crash_main.json": _json_with(
-        "verdict", "journal_unit_lines", "clocks_at_kill"
+    "evidence/runner.txt": _lines_valued("kernel: ", "cgroup fs: ", "pid 1: ", "docker: "),
+    "evidence/supervisor-unit.txt": _unit_show,
+    "evidence/supervisor-process.txt": _process_status,
+    "evidence/supervisor-cgroup-tree.tsv": _cgroup_tree,
+    "evidence/supervisor-record-events.jsonl": _jsonl_typed({"seq": int, "event": dict}),
+    "evidence/a1-ready.json": _json_typed(
+        {"uid": int, "unit_cgroup": str, "parent": str, "outside": dict}
     ),
-    "evidence/supervisor_crash_unit.json": _json_with(
-        "verdict", "journal_unit_lines", "clocks_at_kill"
+    "evidence/a1-result.json": _json_typed(
+        {"parent_kill": str, "populated_before": bool, "populated_after": bool}
     ),
+    "evidence/placement.json": _json_typed(
+        {"receipt": str, "container": str, "pid": int, "cgroup_parent": str, "proc_cgroup": str}
+    ),
+    "evidence/independent_stop.json": _json_typed(
+        {
+            "deadline_check": {
+                "passed": bool,
+                "wait_outcome": str,
+                "request_after_registration_ms": (int, NONE),
+                "confirmation_after_request_ms": (int, NONE),
+            },
+            "events": [dict],
+            "state": dict,
+        }
+    ),
+    "evidence/supervisor_crash.json": _json_typed(
+        {"stopped_by": str, "final_state": dict, "states": [str]}
+    ),
+    # D28, D32, D33: the judged evidence of the fixed tests. These check the
+    # format and the types only: whether the evidence meets the safety
+    # conditions is the verdict inside it, judged by the tests.
+    "evidence/natural_exit.json": _json_typed(
+        {"verdict": {"outcome": str}, "state": dict, "events": [dict]}
+    ),
+    "evidence/ds_restart.json": _json_typed(
+        {
+            "verdict": {"deadline_restored": bool, "abnormal_exit": bool, "stop_kind": str},
+            "events": [dict],
+            "seq_before_kill": int,
+        }
+    ),
+    "evidence/supervisor_crash_main.json": _json_typed(CRASH_CASE),
+    "evidence/supervisor_crash_unit.json": _json_typed(CRASH_CASE),
 }
 
 
