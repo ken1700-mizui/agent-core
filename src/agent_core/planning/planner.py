@@ -218,6 +218,13 @@ class Progress:
             last_failure = max(at for k, at in self.failures if k == key)
             if key in self.order[last_failure:]:
                 raise PlanRejectedError("a failure resolved by a later completion is still open")
+        # D42-IR01: check both directions, including failures omitted from
+        # failed_keys. A completion at index `at` follows a failure recorded
+        # after `at` completions; repeated failures at that position remain
+        # separate history entries and are resolved by that same completion.
+        unresolved = {key for key, at in self.failures if key not in self.order[at:]}
+        if unresolved != self.failed_keys:
+            raise PlanRejectedError("unresolved failures disagree with failed_keys")
         for key in self.done_keys:
             if key not in deps:
                 raise PlanRejectedError("progress names a step outside the plan")

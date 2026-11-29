@@ -1,6 +1,8 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-11-29（D42：E-5 の6回目の実行（run 46296763971）の結果。以前：D41）
+> 文書の状態：**DRAFT**　最終更新：2026-11-30（D42独立再審査の指摘対応）
+>
+> D42指摘対応：指定Progressの受理・DONEを実行で再現し、履歴から求める未解消キーの一致検査を修正。検査結果と元ZIP未取得の詳細は `docs/reviews/D42_REVIEW_FIXES.md`。
 >
 > この文書は、**進捗の正本**である（CP-6）。次のセッションでは、まずこの文書を読む。
 > - 予定の正本は `docs/design/phase-0/ROADMAP.md`。
@@ -11,8 +13,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：E-5 の6回目（run `46296763971`、`893f4e6`）は 41/41 で合格した（審査待ち）。** 記録：`docs/reviews/E5_RUN_46296763971.md`。<br>- A1 は FEASIBLE（8/8）、Supervisor 付きの Docker は ACHIEVED（8/8）、独立の停止は ACHIEVED。A・B とも停止の主体は PID 1 の systemd と証明<br>- D39-R01：A・B の CPU の完全性を公開の事実から再計算し、判定と一致（CPU 0〜3、取りこぼし 0）<br>- D39-R02・D41：実環境で確認したのは、識別（inode）の記録と一致、記述子を通した停止と空の読み取りによる確認、非 root の DS の `/proc` と `NSpid` と子の `cgroup.procs` の読み取り、`INVOCATION_ID` の記録、正当な停止の後の復旧。消失・入れ替え・拒否の経路は未確認（E-6 の確認の事項）<br>- 証拠 19 項目は揃い、成果物 `15323849764` の digest と manifest の 35 件は一致。課金の対象の時間は 0 ms（実際の請求額は未確認）<br><br>D35 の結果（FAIL 40/41）と D38 の結果（旧 SHA の 41/41）は書き換えていない。D39 の資料 5 件は未受領・未照合。Codex の独立の検証は未了。SG-1 の合格ではない。Phase 2 の正式な完了ではない |
-| 次の作業 | オーナーの判断を待つ：`E5_RUN_46296763971.md` の結果の受入と、14章（Codex の独立の再審査） |
+| 今の段階 | **Phase 2：E-5 の6回目（run `46296763971`、`893f4e6`）は 41/41 で合格した（審査待ち）。** 記録：`docs/reviews/E5_RUN_46296763971.md`。<br>- A1 は FEASIBLE（8/8）、Supervisor 付きの Docker は ACHIEVED（8/8）、独立の停止は ACHIEVED。A・B とも停止の主体は PID 1 の systemd と証明<br>- D39-R01：A・B の CPU の完全性を公開の事実から再計算し、判定と一致（CPU 0〜3、取りこぼし 0）<br>- D39-R02・D41：実環境で確認したのは、識別（inode）の記録と一致、停止要求の書込み成功とKILLEDの記録（停止確認の経路は特定できない。D42-IR02で訂正）、非 root の DS の `/proc` と `NSpid` と子の `cgroup.procs` の読み取り、`INVOCATION_ID` の記録、正当な停止の後の復旧。消失・入れ替え・拒否の経路は未確認（E-6 の確認の事項）<br>- 証拠 19 項目は揃い、成果物 `15323849764` の digest と manifest の 35 件は一致。課金の対象の時間は 0 ms（実際の請求額は未確認）<br><br>D35 の結果（FAIL 40/41）と D38 の結果（旧 SHA の 41/41）は書き換えていない。D39 の資料 5 件は未受領・未照合。Codex の独立の検証は未了。SG-1 の合格ではない。Phase 2 の正式な完了ではない |
+| 次の作業 | D42-IR01の限定修正とIR02の報告訂正を再レビューする（`docs/reviews/D42_REVIEW_FIXES.md`）。元ZIP2件の独立照合は未完了。E-5再実行・E-6・SG-1・Phase 2正式完了は行わない |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
