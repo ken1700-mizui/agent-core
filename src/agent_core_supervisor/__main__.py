@@ -112,8 +112,17 @@ def main(argv: list[str] | None = None) -> int:
             layout=args.cgroup_layout,
             boot=system_boot_clock,
         )
-        print(json.dumps({"ready": report.ready, "reasons": list(report.reasons)}), flush=True)
-        return 0 if report.ready else 3
+        print(
+            json.dumps(
+                {
+                    "ready": report.ready,
+                    "snapshot_clear": report.clear,
+                    "reasons": list(report.reasons),
+                }
+            ),
+            flush=True,
+        )
+        return 0 if report.clear else 3  # a snapshot: never an authorization (D60-R01)
     if args.command == "init":
         Supervisor.initialize(args.record, _key(args.key_file))
         print("record created", flush=True)
@@ -144,8 +153,12 @@ def main(argv: list[str] | None = None) -> int:
         invocation=os.environ.get("INVOCATION_ID") or None,
     )
     if ds.record_id is not None:
-        # D59 (D57 4.4, option A): its own thread; a failure never stops enforcement
-        ds.attach_diagnostic(DiagnosticWriter(args.record, key, ds.record_id))
+        # D59 (D57 4.4, option A): its own thread; a failure never stops enforcement.
+        # D61 (D60-R02): not even a failure to start it.
+        try:
+            ds.attach_diagnostic(DiagnosticWriter(args.record, key, ds.record_id))
+        except Exception as exc:  # noqa: BLE001 -- evidence only (L2)
+            print(f"diagnostic record unavailable: {type(exc).__name__}", file=sys.stderr)
     server = SupervisorServer(ds, key=key, p2_uid=args.p2_uid)
 
     def enforce() -> None:

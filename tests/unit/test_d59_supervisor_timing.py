@@ -169,7 +169,7 @@ def test_the_request_records_the_actual_operation_times_in_order(tmp_path: Path)
     assert basis["obs"]["end_ns"] < kill["start_ns"] < kill["return_ns"]
     assert kill["written"] is True
     assert request["kill_at_ms"] == boot.ms  # L1's kill_at_ms keeps its meaning (cycle time)
-    assert basis["enforce_from_boot_ms"] == _register_event(ds, receipt)["deadline_boot_ms"]
+    assert basis["enforce_from_boot_ns"] == _register_event(ds, receipt)["deadline_boot_ns"]
 
 
 # ---------------------------------------------------------------- D58-03: priority
@@ -188,7 +188,13 @@ class OrderedRecord(dsw.MemoryRecord):
         super().append(event)
 
 
-def test_every_due_target_is_killed_before_any_record_of_the_cycle(tmp_path: Path) -> None:
+def test_each_due_target_has_its_members_and_intent_durable_before_its_kill(
+    tmp_path: Path,
+) -> None:
+    """D61 (D60-R04 corrects D59): D59 killed every due target before any
+    record; a crash then could lose a newly seen member. Now each target's
+    members and attempt intent are durable before ITS kill (slower, safer),
+    and every due target is still handled in the same cycle."""
     sandbox = FakeSandbox()
     cg = dsw.ParentCgroups(sandbox)
     boot = Boot()
@@ -208,7 +214,11 @@ def test_every_due_target_is_killed_before_any_record_of_the_cycle(tmp_path: Pat
     written_before = len(record.entries)
     ds.tick()
     assert len(cg.checked_kills) == 3
-    assert record.kills_before[written_before:][0] == 3  # the first write after all kills
+    new = list(
+        zip(record.entries[written_before:], record.kills_before[written_before:], strict=True)
+    )
+    intents = [kills for event, kills in new if "intent" in event]
+    assert intents == [0, 1, 2]  # each intent precedes its own kill
     assert all(ds.view(r).state is S.KILL_REQUESTED for r in receipts)
 
 

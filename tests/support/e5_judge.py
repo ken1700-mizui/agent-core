@@ -28,7 +28,7 @@ def ds_margin_ms(register: dict[str, Any] | None) -> int:
     """D57 6.5 (J3): the historical margin is part of a registration's stored
     deadline only in records written before D59; a registration of the new
     timing (``timing: 2``) has none, and is never judged by the old formula."""
-    if register is not None and register.get("timing") == TIMING_VERSION:
+    if register is not None and register.get("timing") in (TIMING_VERSION, 3):
         return 0
     return DS_MARGIN_MS
 

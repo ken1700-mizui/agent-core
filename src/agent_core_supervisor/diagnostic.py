@@ -35,6 +35,21 @@ and the seal reports nothing dropped, cut, exhausted or failed
 could not record its own failure leaves no seal, and that is incomplete too.
 A crash between an operation and its row leaves the row missing: the
 collection is then incomplete -- never evidence that someone else acted.
+
+D61 (D60-R02, R07, R08):
+- Every line and the head are checked for their STRUCTURE before any field
+  is used; anything malformed is a ``DiagnosticError`` (the writer then
+  fails, the verifier says incomplete) and never stops the supervisor.
+- A file whose last line is cut (no final newline) is never continued and
+  never complete.
+- A collection is bound, at its ``begin``, to a predetermined inventory of
+  REQUIRED observations (its digest); it is complete only when every
+  required observation is present between the begin and the seal. With no
+  inventory it is never complete; an empty inventory is complete only when
+  the caller says the scope is approved to be empty.
+- Rows are sized BEFORE they are queued; pending seals are bounded;
+  ``flush`` never waits past its timeout; ``close`` stops the writer and
+  closes the file under the writer's own lock, with a bounded wait.
 """
 
 from __future__ import annotations
@@ -47,7 +62,7 @@ import queue
 import secrets
 import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -58,6 +73,8 @@ _HEAD_DOMAIN = b"agent-core/deadline-supervisor-diagnostic-head/v1\x00"
 MAX_ROW_BYTES = 4_096
 MAX_QUEUE = 1_024
 MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_SEALS = 16
+_LINE_KEYS = {"seq", "prev", "row", "mac"}
 
 
 def diag_path(record_path: Path) -> Path:
@@ -81,6 +98,12 @@ def _hash(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def inventory_digest(required: Iterable[tuple[str, str]]) -> str:
+    """The digest a collection's ``begin`` carries for its required inventory."""
+    items = sorted({(str(kind), str(key)) for kind, key in required})
+    return _hash(json.dumps(items).encode())
+
+
 class DiagnosticError(Exception):
     pass
 
@@ -96,33 +119,38 @@ class DiagnosticWriter:
     max_row_bytes: int = MAX_ROW_BYTES
     max_queue: int = MAX_QUEUE
     max_file_bytes: int = MAX_FILE_BYTES
+    max_seals: int = MAX_SEALS
     start_thread: bool = True
     fsync: Callable[[int], None] = os.fsync
     submitted: int = 0
     written: int = 0
     dropped: int = 0
     oversize: int = 0
+    seal_overflow: int = 0
     exhausted: bool = False
     failed: str | None = None
     _queue: queue.Queue[Any] = field(init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _io: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _pending_overflow: int = 0
     _seals: list[tuple[str, int]] = field(default_factory=list, repr=False)
+    _stopping: threading.Event = field(default_factory=threading.Event, repr=False)
+    _closed: bool = False
     _thread: threading.Thread | None = None
     _fd: int = -1
     _size: int = 0
     _last: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.max_row_bytes < 256 or self.max_queue < 1:
+        if self.max_row_bytes < 256 or self.max_queue < 1 or self.max_seals < 1:
             raise ValueError("diagnostic bounds are too small")
         if self.max_file_bytes < 8 * self.max_row_bytes:
             raise ValueError("the diagnostic file must hold several rows")
         self._queue = queue.Queue(maxsize=self.max_queue)
         try:
             self._open()
-        except (OSError, ValueError, DiagnosticError) as exc:
-            self.failed = f"open: {type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 -- D60-R02: never stops the supervisor
+            self.failed = f"open: {type(exc).__name__}: {exc}"[:300]
         if self.start_thread:
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
@@ -130,12 +158,23 @@ class DiagnosticWriter:
     # ------------------------------------------------------------ submit (no I/O)
 
     def submit(self, kind: str, **fields: Any) -> int:
-        """Number the row and queue it; never blocks. A full queue counts it
-        as dropped (its number stays missing: the collection is incomplete)."""
+        """Number the row, size it, and queue it; never blocks. A row too large
+        is queued as an ``oversize`` marker; a full queue, a stopped or failed
+        writer counts it as dropped (its number stays missing)."""
         with self._lock:
             self.submitted += 1
             n = self.submitted
-            row = {"kind": kind, "n": n, **fields}
+            row: dict[str, Any] = {"kind": kind, "n": n, **fields}
+            try:
+                size = len(json.dumps(row, sort_keys=True).encode())
+            except (TypeError, ValueError):
+                size = self.max_row_bytes + 1
+            if size > self.max_row_bytes:
+                self.oversize += 1
+                row = {"kind": "oversize", "n": n, "of": str(kind)[:64], "bytes": size}
+            if self._closed or self.failed is not None:
+                self.dropped += 1
+                return n
             try:
                 self._queue.put_nowait(row)
             except queue.Full:
@@ -143,30 +182,60 @@ class DiagnosticWriter:
                 self._pending_overflow += 1
             return n
 
-    def begin(self, scope: str) -> int:
-        return self.submit("begin", scope=scope)
+    def begin(self, scope: str, required: Iterable[tuple[str, str]] | None = None) -> int:
+        """The start of collection ``scope``, bound to its required inventory."""
+        if required is None:
+            return self.submit("begin", scope=scope, inventory={"not_observed": "none_given"})
+        items = list(required)
+        return self.submit(
+            "begin", scope=scope, inventory=inventory_digest(items), required=len(set(items))
+        )
 
-    def seal(self, scope: str) -> None:
+    def seal(self, scope: str) -> bool:
         """The completion boundary of ``scope``: written after every row
-        submitted before it (by number), never dropped, never blocking -- it
-        is kept apart from the bounded queue."""
+        submitted before it; never blocking; at most ``max_seals`` pending
+        (beyond that it is counted and the collection stays incomplete)."""
         with self._lock:
+            if len(self._seals) >= self.max_seals or self._closed:
+                self.seal_overflow += 1
+                return False
             self._seals.append((scope, self.submitted))
+            return True
 
     def flush(self, timeout: float = 5.0) -> bool:
-        """For tests and orderly shutdown: True when everything queued was
-        handled (written, or counted as lost)."""
+        """True when everything queued was handled within ``timeout``."""
         if self._thread is None:
             self.run_pending()
             return True
         done = threading.Event()
-        self._queue.put(done)
+        try:
+            self._queue.put(done, timeout=timeout)
+        except queue.Full:
+            return False
         return done.wait(timeout)
 
-    def close(self) -> None:
-        if self._fd >= 0:
-            os.close(self._fd)
-            self._fd = -1
+    def close(self, timeout: float = 2.0) -> bool:
+        """Stop the writer and close the file; True when both happened within
+        ``timeout`` (else the writer is marked failed and the file is left to
+        the writer, never closed under it)."""
+        with self._lock:
+            self._closed = True
+        self._stopping.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            if self._thread.is_alive():
+                self.failed = self.failed or "close: the writer did not stop in time"
+                return False
+        if not self._io.acquire(timeout=timeout):
+            self.failed = self.failed or "close: the writer holds the file"
+            return False
+        try:
+            if self._fd >= 0:
+                os.close(self._fd)
+                self._fd = -1
+        finally:
+            self._io.release()
+        return True
 
     # ------------------------------------------------------------ the writer
 
@@ -181,17 +250,16 @@ class DiagnosticWriter:
             self._handle(item)
 
     def _run(self) -> None:
-        while True:
+        while not self._stopping.is_set():
             try:
                 item = self._queue.get(timeout=0.05)
             except queue.Empty:
                 self._write_seals(None)
                 continue
             self._handle(item)
+        self.run_pending()  # what was queued before the stop
 
     def _write_seals(self, before_n: int | None) -> None:
-        """Every seal whose rows (numbers up to its own) are all handled:
-        those before ``before_n``, or all when the queue is empty."""
         while True:
             with self._lock:
                 if not self._seals or (before_n is not None and self._seals[0][1] >= before_n):
@@ -202,6 +270,7 @@ class DiagnosticWriter:
                     "written": self.written,
                     "dropped": self.dropped,
                     "oversize": self.oversize,
+                    "seal_overflow": self.seal_overflow,
                     "exhausted": self.exhausted,
                 }
             self._write({"kind": "seal", "scope": scope, **counts}, reserved=True)
@@ -216,40 +285,39 @@ class DiagnosticWriter:
             overflow, self._pending_overflow = self._pending_overflow, 0
         if overflow:
             self._write({"kind": "overflow", "dropped": overflow}, reserved=True, counted=False)
-        raw = json.dumps(item, sort_keys=True).encode()
-        if len(raw) > self.max_row_bytes:
-            with self._lock:
-                self.oversize += 1
-            item = {"kind": "oversize", "n": item["n"], "of": item["kind"], "bytes": len(raw)}
         self._write(item)
 
     def _write(self, row: dict[str, Any], *, reserved: bool = False, counted: bool = True) -> None:
-        if self.failed is not None or self._last is None:
-            return  # nothing more is written; the missing rows make it incomplete
-        line: dict[str, Any] = {
-            "seq": self._last["seq"] + 1,
-            "prev": _hash(json.dumps(self._last, sort_keys=True).encode()),
-            "row": row,
-        }
-        line["mac"] = _line_mac(self.key, line)
-        data = json.dumps(line, sort_keys=True).encode() + b"\n"
-        room = self.max_file_bytes - (0 if reserved else 2 * self.max_row_bytes)
-        if self._size + len(data) > room:
-            if reserved or self.exhausted:
-                return
-            with self._lock:
+        with self._io:
+            if self.failed is not None or self._last is None or self._fd < 0:
+                return  # nothing more is written; the missing rows make it incomplete
+            line: dict[str, Any] = {
+                "seq": self._last["seq"] + 1,
+                "prev": _hash(json.dumps(self._last, sort_keys=True).encode()),
+                "row": row,
+            }
+            line["mac"] = _line_mac(self.key, line)
+            data = json.dumps(line, sort_keys=True).encode() + b"\n"
+            room = self.max_file_bytes - (0 if reserved else 2 * self.max_row_bytes)
+            if self._size + len(data) > room:
+                if reserved or self.exhausted:
+                    return
                 self.exhausted = True
+                exhausted = True
+            else:
+                exhausted = False
+                try:
+                    if os.write(self._fd, data) != len(data):
+                        raise OSError("a partial diagnostic write")
+                    self.fsync(self._fd)
+                    self._last = line
+                    self._size += len(data)
+                    self._write_head()
+                except OSError as exc:
+                    self.failed = f"write: {exc}"[:300]
+                    return
+        if exhausted:
             self._write({"kind": "exhausted", "at_n": row.get("n")}, reserved=True, counted=False)
-            return
-        try:
-            if os.write(self._fd, data) != len(data):
-                raise OSError("a partial diagnostic write")
-            self.fsync(self._fd)
-            self._last = line
-            self._size += len(data)
-            self._write_head()
-        except OSError as exc:
-            self.failed = f"write: {exc}"
             return
         if counted and "n" in row:
             with self._lock:
@@ -283,9 +351,12 @@ class DiagnosticWriter:
     def _open(self) -> None:
         path = diag_path(self.record_path)
         if path.exists() or path.is_symlink():
-            # an existing file is continued only when it verifies and is this
-            # record's; anything else is left alone and the writer fails
-            lines, _ = _load(self.record_path, self.key, require_head=True)
+            # continued only when it verifies, ends cleanly and is this record's
+            lines, head, partial = _load(self.record_path, self.key)
+            if partial:
+                raise DiagnosticError("the diagnostic file ends with a cut line")
+            if head is None:
+                raise DiagnosticError("the diagnostic head is missing or forged")
             if lines[0]["row"].get("record_id") != self.record_id:
                 raise DiagnosticError("the diagnostic file belongs to another record")
             self._fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
@@ -306,6 +377,7 @@ class DiagnosticWriter:
                     "max_row_bytes": self.max_row_bytes,
                     "max_queue": self.max_queue,
                     "max_file_bytes": self.max_file_bytes,
+                    "max_seals": self.max_seals,
                 },
             },
         }
@@ -339,11 +411,25 @@ def _read(path: Path) -> bytes:
         os.close(fd)
 
 
+def _well_formed(line: Any) -> bool:
+    return (
+        isinstance(line, dict)
+        and set(line) == _LINE_KEYS
+        and isinstance(line["seq"], int)
+        and isinstance(line["prev"], str)
+        and isinstance(line["mac"], str)
+        and isinstance(line["row"], dict)
+        and isinstance(line["row"].get("kind"), str)
+    )
+
+
 def _load(
-    record_path: Path, key: bytes, *, require_head: bool
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Every complete line, its chain and MACs checked; and the head (checked)."""
+    record_path: Path, key: bytes
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool]:
+    """Every complete line (structure, chain and MAC checked), the head (None
+    when missing, malformed or forged) and whether a cut last line follows."""
     data = _read(diag_path(record_path))
+    partial = bool(data) and not data.endswith(b"\n")
     lines: list[dict[str, Any]] = []
     prev = "0" * 64
     for n, raw in enumerate(data.split(b"\n")[:-1]):
@@ -351,25 +437,30 @@ def _load(
             line = json.loads(raw)
         except ValueError as exc:
             raise DiagnosticError(f"diagnostic line {n} does not parse") from exc
-        if not isinstance(line, dict) or line.get("seq") != n or line.get("prev") != prev:
+        if not _well_formed(line):
+            raise DiagnosticError(f"diagnostic line {n} is malformed")
+        if line["seq"] != n or line["prev"] != prev:
             raise DiagnosticError(f"diagnostic line {n} breaks the chain")
-        if not hmac.compare_digest(str(line.get("mac")), _line_mac(key, line)):
+        if not hmac.compare_digest(line["mac"], _line_mac(key, line)):
             raise DiagnosticError(f"diagnostic line {n} fails its MAC")
         lines.append(line)
         prev = _hash(json.dumps(line, sort_keys=True).encode())
-    if not lines or lines[0]["row"].get("kind") != "genesis":
+    if not lines or lines[0]["row"]["kind"] != "genesis":
         raise DiagnosticError("the diagnostic file has no genesis")
     head: dict[str, Any] | None = None
     try:
         doc = json.loads(_read(diag_head_path(record_path)))
-        mac = doc.pop("mac")
-        if hmac.compare_digest(str(mac), _mac(key, _HEAD_DOMAIN, doc)):
-            head = doc
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, DiagnosticError):
+        if (
+            isinstance(doc, dict)
+            and set(doc) == {"record_id", "seq", "hash", "mac"}
+            and isinstance(doc["mac"], str)
+        ):
+            mac = doc.pop("mac")
+            if hmac.compare_digest(mac, _mac(key, _HEAD_DOMAIN, doc)):
+                head = doc
+    except (OSError, ValueError, DiagnosticError):
         head = None
-    if require_head and head is None:
-        raise DiagnosticError("the diagnostic head is missing or forged")
-    return lines, head
+    return lines, head, partial
 
 
 @dataclass(frozen=True)
@@ -379,18 +470,46 @@ class DiagnosticVerdict:
     rows: tuple[dict[str, Any], ...]
 
 
+def _key_of(row: dict[str, Any]) -> tuple[str, str]:
+    return str(row.get("kind")), str(row.get("target", row.get("receipt_id", "")))
+
+
 def verify_diagnostic(
-    record_path: Path, key: bytes, record_id: str, scope: str
+    record_path: Path,
+    key: bytes,
+    record_id: str,
+    scope: str,
+    *,
+    required: Iterable[tuple[str, str]] | None = None,
+    approved_empty: bool = False,
 ) -> DiagnosticVerdict:
     """L3: the rows of collection ``scope`` and whether they are COMPLETE
-    (D58-05). Anything that cannot be proven is incomplete."""
+    (D58-05, D60-R07). ``required``: the predetermined inventory of
+    (kind, target) observations the collection must hold. Anything that
+    cannot be proven is incomplete; this never raises."""
+    try:
+        return _verify(record_path, key, record_id, scope, required, approved_empty)
+    except Exception as exc:  # noqa: BLE001 -- D60-R02: malformed evidence is incomplete
+        return DiagnosticVerdict(False, (f"unreadable: {type(exc).__name__}: {exc}"[:300],), ())
+
+
+def _verify(
+    record_path: Path,
+    key: bytes,
+    record_id: str,
+    scope: str,
+    required: Iterable[tuple[str, str]] | None,
+    approved_empty: bool,
+) -> DiagnosticVerdict:
     problems: list[str] = []
     try:
-        lines, head = _load(record_path, key, require_head=False)
+        lines, head, partial = _load(record_path, key)
     except (OSError, DiagnosticError) as exc:
         return DiagnosticVerdict(False, (f"unreadable: {exc}",), ())
     if lines[0]["row"].get("record_id") != record_id:
         return DiagnosticVerdict(False, ("bound to another main record",), ())
+    if partial:
+        problems.append("a cut line follows the last complete line")
     if head is None:
         problems.append("no valid head")
     elif head.get("record_id") != record_id:
@@ -406,22 +525,36 @@ def verify_diagnostic(
         problems.append("no single begin of the scope")
     if len(seals) != 1:
         problems.append("no single seal of the scope (collection not completed)")
+    if required is None:
+        problems.append("no required inventory: completeness cannot be shown")
     if problems:
         return DiagnosticVerdict(False, tuple(problems), tuple(rows))
+    assert required is not None  # noqa: S101 (checked above)
+    wanted = {(str(k), str(v)) for k, v in required}
     first, last = begins[0], seals[0]
     if last < first:
         return DiagnosticVerdict(False, ("the seal comes before the begin",), tuple(rows))
-    seal = rows[last]
-    n_from, n_to = rows[first]["n"], seal["submitted"]
+    begin, seal = rows[first], rows[last]
+    if begin.get("inventory") != inventory_digest(wanted):
+        problems.append("the collection was not bound to this required inventory")
+    if not wanted and not approved_empty:
+        problems.append("an empty inventory that is not approved to be empty")
+    n_from, n_to = begin.get("n"), seal.get("submitted")
     inside = rows[first : last + 1]
     numbers = [r["n"] for r in inside if "n" in r and r.get("kind") != "seal"]
-    if sorted(numbers) != list(range(n_from, n_to + 1)):
+    if not isinstance(n_from, int) or not isinstance(n_to, int):
+        problems.append("the begin or seal is malformed")
+    elif sorted(numbers) != list(range(n_from, n_to + 1)):
         problems.append("rows are missing or repeated between the begin and the seal")
-    for name in ("dropped", "oversize"):
+    for name in ("dropped", "oversize", "seal_overflow"):
         if seal.get(name):
             problems.append(f"{name}: {seal[name]}")
     if seal.get("exhausted"):
         problems.append("the diagnostic file was exhausted")
     if any(r.get("kind") in ("overflow", "oversize", "exhausted") for r in inside):
         problems.append("an overflow, oversize or exhausted row inside the scope")
+    present = {_key_of(r) for r in inside}
+    missing = sorted(wanted - present)
+    if missing:
+        problems.append(f"{len(missing)} required observation(s) missing")
     return DiagnosticVerdict(not problems, tuple(problems), tuple(inside))

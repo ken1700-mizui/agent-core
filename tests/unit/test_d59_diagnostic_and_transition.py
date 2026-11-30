@@ -47,8 +47,13 @@ def _writer(path: Path, record_id: str, **kw: Any) -> DiagnosticWriter:
     return DiagnosticWriter(path, KEY, record_id, start_thread=False, **kw)
 
 
+def _required(rows: int) -> set[tuple[str, str]]:
+    """D61 (D60-R07): every collection is bound to its required inventory."""
+    return {("removal", f"r-{i}") for i in range(rows)}
+
+
 def _collect(w: DiagnosticWriter, scope: str, rows: int) -> None:
-    w.begin(scope)
+    w.begin(scope, required=_required(rows))
     for i in range(rows):
         w.submit("removal", site="test", target=f"r-{i}")
     w.seal(scope)
@@ -62,7 +67,7 @@ def test_a_complete_collection_verifies(tmp_path: Path) -> None:
     path, record_id = _record(tmp_path)
     w = _writer(path, record_id)
     _collect(w, "s1", 3)
-    verdict = verify_diagnostic(path, KEY, record_id, "s1")
+    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=_required(3))
     assert verdict.complete, verdict.problems
     assert [r["kind"] for r in verdict.rows] == ["begin", "removal", "removal", "removal", "seal"]
     assert os.stat(diag_path(path)).st_mode & 0o777 == 0o600
@@ -123,13 +128,13 @@ def test_a_full_queue_counts_what_it_drops_and_the_collection_is_incomplete(
 ) -> None:
     path, record_id = _record(tmp_path)
     w = _writer(path, record_id, max_queue=2)
-    w.begin("s1")
+    w.begin("s1", required=_required(5))
     for i in range(5):
         w.submit("removal", target=f"r-{i}")
     assert w.dropped == 4  # the begin took one place, one row took the other
     w.seal("s1")
     w.run_pending()
-    verdict = verify_diagnostic(path, KEY, record_id, "s1")
+    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=_required(5))
     assert not verdict.complete
     assert any("dropped" in p for p in verdict.problems)
 
@@ -178,11 +183,12 @@ def test_a_failed_fsync_stops_the_writer_and_leaves_no_seal(tmp_path: Path) -> N
 def test_the_writer_thread_handles_rows_without_the_caller_waiting(tmp_path: Path) -> None:
     path, record_id = _record(tmp_path)
     w = DiagnosticWriter(path, KEY, record_id)  # its own thread
-    w.begin("s1")
+    w.begin("s1", required=_required(1))
     w.submit("removal", target="r-0")
     w.seal("s1")
     assert w.flush(5.0)
-    assert verify_diagnostic(path, KEY, record_id, "s1").complete
+    assert verify_diagnostic(path, KEY, record_id, "s1", required=_required(1)).complete
+    assert w.close(2.0)
 
 
 # ---------------------------------------------------------------- isolation from L1
@@ -264,13 +270,14 @@ def test_removals_go_to_the_diagnostic_record(tmp_path: Path) -> None:
     ds = dsw.supervisor(path.parent, cg, boot=boot, layout="a1-parent", init=False)
     w = _writer(path, record_id)
     ds.attach_diagnostic(w)
-    w.begin("s1")
     receipt = _attached(ds, sandbox)
+    required = {("removal", parent_name(receipt))}
+    w.begin("s1", required=required)
     sandbox.containers[receipt].state = type(sandbox.containers[receipt].state)("STOPPED")
     ds.release(receipt)
     w.seal("s1")
     w.run_pending()
-    verdict = verify_diagnostic(path, KEY, record_id, "s1")
+    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=required)
     assert verdict.complete, verdict.problems
     removal = next(r for r in verdict.rows if r.get("kind") == "removal")
     assert removal["site"] == "release"
@@ -340,7 +347,8 @@ def test_closed_historical_entries_and_empty_cgroups_are_ready(tmp_path: Path) -
     boot = Boot()
     _historical(path, boot, "RELEASED")
     report = check_transition(path, KEY, _cgroups(), layout="systemd", boot=boot)
-    assert report.ready, report.reasons
+    assert report.clear, report.reasons
+    assert not report.ready  # D61 (D60-R01): a snapshot never authorizes a switch
 
 
 def test_a_label_alone_is_not_enough_the_cgroups_are_read(tmp_path: Path) -> None:
@@ -363,7 +371,7 @@ def test_an_expired_unseen_entry_before_its_stored_deadline_is_still_open(
     cg: Any = _cgroups()
     assert not check_transition(path, KEY, cg, layout="systemd", boot=boot).ready
     boot.ms += 7_000  # its stored deadline: a late start could no longer run
-    assert check_transition(path, KEY, cg, layout="systemd", boot=boot).ready
+    assert check_transition(path, KEY, cg, layout="systemd", boot=boot).clear
 
 
 def test_a_partial_last_line_is_not_ready(tmp_path: Path) -> None:

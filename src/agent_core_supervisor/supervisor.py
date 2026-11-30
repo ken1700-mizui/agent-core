@@ -142,7 +142,8 @@ _CLOSED = (S.KILLED, S.RELEASED, S.EXPIRED_UNSEEN)
 # its original final termination bound is H = B + FINAL_BOUND_MS. A record
 # without ``timing`` keeps its stored ``deadline_boot_ms`` (B + the old margin):
 # it is never rewritten.
-TIMING_VERSION = 2
+TIMING_VERSION = 3  # D61 (D60-R05): B from the exact registration time (ns)
+D59_TIMING = 2  # D59's records: B from the registration time truncated to ms
 FINAL_BOUND_MS = 1_000
 _MAX_LISTED = 64  # supporting facts: at most this many processes listed
 
@@ -163,6 +164,12 @@ class _Dispatched:
     dispatch_ns: int
     members: tuple[list[list[int]], list[list[int]]] | None = None
     kill: dict[str, Any] | None = None
+
+
+def system_boot_clock_ns() -> tuple[str, int]:
+    """D61 (D60-R05): the boot clock without truncation (BOOTTIME ns)."""
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return boot_id, time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 
 def system_boot_clock() -> tuple[str, int]:
@@ -192,6 +199,7 @@ class Supervisor:
         stamp: Callable[[], int] = system_stamp_ns,
         mono: Callable[[], float] = time.monotonic,
         diagnostic: Any = None,
+        boot_ns: Callable[[], tuple[str, int]] | None = None,
     ) -> None:
         if layout != "a1-parent":
             target_name("0" * 64, layout)  # an unknown layout is refused at once
@@ -205,6 +213,11 @@ class Supervisor:
         self._start_window = start_window_ms
         self._confirm = confirm_ms
         self._stamp = stamp  # D58-01: actual operation times (BOOTTIME ns)
+        # D61 (D60-R05): the registration time with full precision. Without
+        # one, the boot clock's ms is exact by definition (test clocks).
+        if boot_ns is None and boot is system_boot_clock:
+            boot_ns = system_boot_clock_ns
+        self._boot_ns = boot_ns
         self._mono = mono
         self._diag = diagnostic  # D59: the diagnostic record (L2 only; never read back)
         self._wake = threading.Event()  # D59: a registration re-plans the next wake-up
@@ -301,10 +314,13 @@ class Supervisor:
         replay): it starts at the first KILL_REQUESTED, or at a KILL_UNCONFIRMED
         reached without one; ``index`` None: the event could not be recorded."""
         killing = (S.KILL_REQUESTED.value, S.KILL_UNCONFIRMED.value)
+        intent = entry.get("_first_intent")
         if after == S.KILL_REQUESTED.value and before != after:
-            entry["_episode"] = {"request_seq": index, "start_seq": index}
+            entry["_episode"] = {"request_seq": index, "start_seq": index, "intent": intent}
         elif after == S.KILL_UNCONFIRMED.value and before not in killing:
-            entry["_episode"] = {"request_seq": "none", "start_seq": index}
+            entry["_episode"] = {"request_seq": "none", "start_seq": index, "intent": intent}
+        if after not in killing:
+            entry.pop("_first_intent", None)  # a closed episode: the next starts afresh
 
     def _apply(self, event: dict[str, Any], index: int | None = None) -> None:
         if event["kind"] == "reserve":
@@ -327,6 +343,9 @@ class Supervisor:
             entry.setdefault("members", []).extend([int(p), int(s)] for p, s in event["members"])
             if event.get("inits"):  # D41: a PID namespace's init among them
                 entry["init_recorded"] = True
+            if "intent" in event and "_first_intent" not in entry:
+                # D61 (D60-R03): the first durable attempt intent of an episode
+                entry["_first_intent"] = {"seq": index, "ns": event["intent"].get("intent_ns")}
         else:
             t = self._targets[event["receipt_id"]]
             before = t.get("state")
@@ -671,9 +690,19 @@ class Supervisor:
             return {"request": {"not_applicable": "no_stop_request"}}
         start = episode["start_seq"]
         start_ref = start if start is not None else {"not_observed": "record_unavailable"}
+        intent = episode.get("intent")
+        first = (
+            {"first_intent_seq": intent["seq"], "first_intent_ns": intent["ns"]}
+            if intent is not None and intent.get("seq") is not None
+            else {"first_intent": {"not_observed": "no_durable_intent_recorded"}}
+        )
         if episode["request_seq"] == "none":
-            return {"request": {"not_applicable": "no_stop_request"}, "prior_state_seq": start_ref}
-        return {"request_seq": start_ref}
+            return {
+                "request": {"not_applicable": "no_stop_request"},
+                "prior_state_seq": start_ref,
+                **first,
+            }
+        return {"request_seq": start_ref, **first}
 
     def _timing_doc(self, entry: dict[str, Any]) -> dict[str, Any]:
         """B and H of a registration of the new timing (D57 6.2); the old ones
@@ -683,9 +712,11 @@ class Supervisor:
         if entry.get("timing") == TIMING_VERSION:
             return {
                 "timing": TIMING_VERSION,
-                "enforce_from_boot_ms": entry["deadline_boot_ms"],
-                "final_bound_boot_ms": entry.get("final_bound_boot_ms"),
+                "enforce_from_boot_ns": entry["deadline_boot_ns"],
+                "final_bound_boot_ns": entry["final_bound_boot_ns"],
             }
+        if entry.get("timing") == D59_TIMING:  # D61: never given a precision it lacks
+            return {"timing": {"not_applicable": "d59_ms_truncated_registration"}}
         return {"timing": {"not_applicable": "historical_timing"}}
 
     def _attempt_doc(self, receipt: str) -> dict[str, Any]:
@@ -806,6 +837,37 @@ class Supervisor:
                 self._cycle_errors += 1
         return new, inits
 
+    def _intent(
+        self,
+        receipt: str,
+        found: tuple[list[list[int]], list[list[int]]] | None,
+        *,
+        reserved: bool,
+        starts_episode: bool,
+    ) -> None:
+        """D61 (D60-R03, R04): BEFORE a kill, the members just seen are made
+        durable, and -- when the kill starts a shutdown episode -- the intent
+        to attempt it (a durable intent, not proof that the kill was made).
+        An existing event kind with an additive field: older readers replay
+        it unchanged. A crash after it and before the kill leaves the intent
+        as the episode's earliest reference (a conservative J2 start)."""
+        new, inits = found if found is not None else ([], [])
+        if not starts_episode:
+            if new:
+                self._record_members(receipt, (new, inits), reserved=reserved)
+            return
+        self._write(
+            {
+                "kind": "members",
+                "receipt_id": receipt,
+                "reserved": reserved,
+                "members": new,
+                **({"inits": inits} if inits else {}),
+                "intent": {"intent_ns": self._stamp(), "boot_id": (self._boot_now() or ("",))[0]},
+            },
+            durable=False,
+        )
+
     def _record_members(
         self, receipt: str, found: tuple[list[list[int]], list[list[int]]], *, reserved: bool
     ) -> None:
@@ -863,6 +925,8 @@ class Supervisor:
                     raise DsRefusedError(
                         DsRefusal.STATE_MISMATCH, "the target exists before its start"
                     )
+            at_ns = self._registration_ns(boot_id, now)
+            b_ns = at_ns + (reg.deadline_ms + reg.grace_ms) * 1_000_000
             self._write(
                 {
                     "kind": "register",
@@ -874,9 +938,14 @@ class Supervisor:
                     "boot_id": boot_id,
                     "at_boot_ms": now,
                     "start_by_boot_ms": now + self._start_window,
-                    # D59 (DL-1, option A): enforced from B, no positive margin
-                    "deadline_boot_ms": now + reg.deadline_ms + reg.grace_ms,
-                    "final_bound_boot_ms": now + reg.deadline_ms + reg.grace_ms + FINAL_BOUND_MS,
+                    # D59/D61 (DL-1, option A): enforced from the EXACT B, no
+                    # margin. The ms value is B rounded UP, so a cycle that
+                    # sees now_ms (rounded down) >= it is never before B.
+                    "at_boot_ns": at_ns,
+                    "deadline_boot_ns": b_ns,
+                    "final_bound_boot_ns": b_ns + FINAL_BOUND_MS * 1_000_000,
+                    "deadline_boot_ms": -(-b_ns // 1_000_000),
+                    "final_bound_boot_ms": -(-(b_ns + FINAL_BOUND_MS * 1_000_000) // 1_000_000),
                     "timing": TIMING_VERSION,
                     **identity,
                     **({"invocation": self._invocation} if self._invocation else {}),
@@ -1082,6 +1151,20 @@ class Supervisor:
                 found.append(receipt)
         return found
 
+    def _registration_ns(self, boot_id: str, now_ms: int) -> int:
+        """D61 (D60-R05): the registration time in ns. With the precise clock,
+        never earlier than the ms the rest of the registration uses; with no
+        precise clock, that ms is exact (test clocks only)."""
+        if self._boot_ns is None:
+            return now_ms * 1_000_000
+        try:
+            found_id, ns = self._boot_ns()
+        except (OSError, ValueError) as exc:
+            raise DsRefusedError(DsRefusal.UNAVAILABLE, "no precise boot clock") from exc
+        if found_id != boot_id:
+            raise DsRefusedError(DsRefusal.UNAVAILABLE, "the boot changed while registering")
+        return max(ns, now_ms * 1_000_000)
+
     def _refuse_while_draining(self, boot: tuple[str, int]) -> None:
         """D58-04: no new-timing work while the historical one may still run
         (no mixed-format operation; the stored deadlines are never rewritten)."""
@@ -1160,12 +1243,18 @@ class Supervisor:
         found: dict[str, _Dispatched] = {}
         for _, receipt in sorted(due):
             t = self._targets[receipt]
+            state = S(t["state"])
             dispatch = self._stamp()
             seen, obs, times = self._see_timed(t)
             item = _Dispatched(seen, obs, times, dispatch)
             if seen in (POPULATED, UNREADABLE):  # unreadable: treated as running
                 if seen == POPULATED:
                     item.members = self._read_members(t, obs)
+                # D61 (D60-R03, R04): durable before the kill (safer, slower)
+                self._intent(
+                    receipt, item.members, reserved=False, starts_episode=state not in _KILLING
+                )
+                item.members = None  # recorded
                 item.kill = self._kill_timed(receipt, t, obs, dispatch)
             found[receipt] = item
         return found
@@ -1291,8 +1380,10 @@ class Supervisor:
                         )
                     continue
             elif seen in (POPULATED, UNREADABLE):  # unreadable: cannot tell, treated as running
-                if seen == POPULATED:
-                    self._note_members(receipt, r, obs, reserved=True)
+                found = self._read_members(r, obs) if seen == POPULATED else None
+                self._intent(
+                    receipt, found, reserved=True, starts_episode=state in (None, S.KILLED.value)
+                )
                 # D41: identity-bound, never by name alone
                 kill = self._kill_timed(receipt, r, obs, self._stamp())
                 written = kill["written"]
@@ -1508,8 +1599,8 @@ class Supervisor:
                 self._record_members(receipt, dispatched.members, reserved=False)
             kill = dispatched.kill
         else:
-            if seen == POPULATED:
-                self._note_members(receipt, t, obs, reserved=False)
+            found = self._read_members(t, obs) if seen == POPULATED else None
+            self._intent(receipt, found, reserved=False, starts_episode=state not in _KILLING)
             kill = self._kill_timed(receipt, t, obs, dispatch_ns)  # D41: identity-bound
         written = kill["written"]
         if state not in _KILLING:

@@ -27,18 +27,25 @@ switch. Stored deadlines are never rewritten.
 
 from __future__ import annotations
 
+import os
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_core.types.supervisor import TargetState as S
 from agent_core_supervisor.cgroups import ABSENT, EMPTY, CgroupError, CgroupPort
 from agent_core_supervisor.record import (
     SupervisorRecord,
     SupervisorRecordBusyError,
     SupervisorRecordError,
+    acquire_lock,
 )
 from agent_core_supervisor.supervisor import Supervisor
+
+# A1 parents that a running supervisor would still remove (cleanup pending)
+_CLEANUP_STATES = (S.RELEASED, S.KILLED)
 
 
 class _ReadOnlyRecord:
@@ -54,9 +61,80 @@ class _ReadOnlyRecord:
 
 @dataclass(frozen=True)
 class TransitionReport:
+    """``ready``: the inspection found nothing open AND it ran under a lease
+    that still excludes every supervisor. A standalone check (whose exclusion
+    ends when it returns) is never ``ready``; its ``clear`` is a snapshot only."""
+
     ready: bool
     reasons: tuple[str, ...]
     open_entries: tuple[str, ...] = ()
+    clear: bool = False
+    lease_id: str | None = None
+
+
+@dataclass(frozen=True)
+class TransitionAuthorization:
+    lease_id: str
+    record_id: str
+
+
+class TransitionLease:
+    """D61 (D60-R01): exclusion established BEFORE the inspection and kept
+    until ``release``: while it is held no supervisor can open the record,
+    so no reserve, register or start can be admitted -- neither new nor in
+    flight (a supervisor admits work only with its record open). The switch
+    and its confirmation must happen while it is held; ``authorize`` is only
+    given while it is held and the inspection under it was clear."""
+
+    def __init__(self, record_path: Path, key: bytes) -> None:
+        self._path, self._key = record_path, key
+        self._fd: int | None = acquire_lock(record_path)  # raises when held
+        self.lease_id = secrets.token_hex(8)
+        self._last: TransitionReport | None = None
+        self._record_id: str | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def inspect(
+        self, cgroups: CgroupPort, *, layout: str, boot: Callable[[], tuple[str, int]]
+    ) -> TransitionReport:
+        if self._fd is None:
+            return TransitionReport(False, ("the lease was released: no exclusion",))
+        try:
+            record_id, entries, partial = SupervisorRecord.inspect_locked(self._path, self._key)
+        except (SupervisorRecordError, OSError, ValueError) as exc:
+            self._last = TransitionReport(False, (f"the record does not verify: {exc}",))
+            return self._last
+        self._record_id = record_id
+        report = _inspect(entries, partial, cgroups, layout=layout, boot=boot)
+        self._last = TransitionReport(
+            report.clear and self.held,
+            report.reasons,
+            report.open_entries,
+            clear=report.clear,
+            lease_id=self.lease_id,
+        )
+        return self._last
+
+    def authorize(self) -> TransitionAuthorization | None:
+        """The permission to switch, valid only while this lease is held."""
+        last = self._last
+        if not self.held or last is None or not last.ready or self._record_id is None:
+            return None
+        return TransitionAuthorization(self.lease_id, self._record_id)
+
+    def release(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def __enter__(self) -> TransitionLease:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
 
 
 def check_transition(
@@ -67,12 +145,33 @@ def check_transition(
     layout: str,
     boot: Callable[[], tuple[str, int]],
 ) -> TransitionReport:
+    """A standalone SNAPSHOT (the ``check-transition`` command): inspected
+    under a lease, but the lease ends when this returns, so it is never
+    ``ready`` -- a switch needs a ``TransitionLease`` held throughout."""
     try:
-        _, entries, partial = SupervisorRecord.inspect(record_path, key)
+        lease = TransitionLease(record_path, key)
     except SupervisorRecordBusyError:
         return TransitionReport(False, ("a supervisor holds the record: no exclusion",))
     except (SupervisorRecordError, OSError, ValueError) as exc:
-        return TransitionReport(False, (f"the record does not verify: {exc}",))
+        return TransitionReport(False, (f"the record cannot be locked: {exc}",))
+    with lease:
+        report = lease.inspect(cgroups, layout=layout, boot=boot)
+    return TransitionReport(
+        False,
+        (*report.reasons, "snapshot only: the exclusion ended when the check returned"),
+        report.open_entries,
+        clear=report.clear,
+    )
+
+
+def _inspect(
+    entries: list[dict[str, Any]],
+    partial: bool,
+    cgroups: CgroupPort,
+    *,
+    layout: str,
+    boot: Callable[[], tuple[str, int]],
+) -> TransitionReport:
     reasons: list[str] = []
     if partial:
         reasons.append("the record ends with an unacknowledged partial line")
@@ -102,9 +201,11 @@ def check_transition(
             seen = ds._look(target, entry.get("cg_ino"))
             if seen not in (ABSENT, EMPTY):
                 reasons.append(f"{receipt}: its cgroup reads {seen}")
+            elif seen == EMPTY and S(entry.get("state", S.RELEASED.value)) in _CLEANUP_STATES:
+                reasons.append(f"{receipt}: its parent cgroup is still to be removed")
         for target in cgroups.targets():
             if cgroups.populated(target):
                 reasons.append(f"sandbox cgroup {target} holds a process")
     except (CgroupError, OSError) as exc:
         reasons.append(f"a cgroup cannot be read: {type(exc).__name__}: {exc}")
-    return TransitionReport(not reasons, tuple(reasons), tuple(still))
+    return TransitionReport(False, tuple(reasons), tuple(still), clear=not reasons)

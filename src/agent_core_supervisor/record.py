@@ -64,6 +64,12 @@ def _sync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def acquire_lock(path: Path) -> int:
+    """D61 (D60-R01): the record lock for a holder other than a record (a
+    transition lease); ``SupervisorRecordBusyError`` when someone holds it."""
+    return _lock(path)
+
+
 def _lock(path: Path) -> int:
     fd = os.open(lock_path(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -199,6 +205,16 @@ class SupervisorRecord:
             return record.record_id, record.entries, record.repaired_partial_tail
         finally:
             os.close(lock)
+
+    @classmethod
+    def inspect_locked(cls, path: Path, key: bytes) -> tuple[str, list[dict[str, Any]], bool]:
+        """D61 (D60-R01): like ``inspect`` but for a caller that ALREADY holds
+        the record lock (a transition lease) and keeps it afterwards."""
+        if len(key) < 16:
+            raise ValueError("the record key is at least 16 bytes")
+        record = cls(path, key, -1, -1, [])
+        record._load(_read(path, "record"), _read(head_path(path), "head"))
+        return record.record_id, record.entries, record.repaired_partial_tail
 
     def _load(self, data: bytes, head_raw: bytes) -> None:
         if not data:
