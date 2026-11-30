@@ -153,29 +153,28 @@ DIAGNOSTIC_PROGRAMS: dict[str, str] = {
         "cp /bin/busybox /tmp/bb 2>/dev/null && /tmp/bb true 2>/dev/null"
         " && { echo TMP_EXECUTABLE; exit 3; }; echo noexec"
     ),
-    # D59 (D58-06): DQ-8 without false positives. Each checks its premises
-    # first and names the cause of the refusal it expects; any other failure
-    # is reported as such (exit 3), never as the limit or noexec holding.
+    # D59/D61 (D58-06, D60-R10): DQ-8 without false positives. Each prints
+    # its evidence as key=value lines: the /tmp mount line, the preparation
+    # and the observed cause; the judge (e6_evidence) decides, never the
+    # program. Not run in D61 (no real Docker).
     "diag.tmpfs_limit_v2": (
-        "grep -q ' /tmp tmpfs ' /proc/mounts || { echo TMP_NOT_TMPFS; exit 3; };"
-        ' echo probe > /tmp/probe 2>/dev/null && [ "$(cat /tmp/probe)" = probe ]'
-        " || { echo PREP_WRITE_FAILED; exit 3; }; rm -f /tmp/probe; i=0; msg=;"
+        "echo \"mount=$(grep ' /tmp ' /proc/mounts | head -n 1)\";"
+        ' if echo probe > /tmp/probe 2>/dev/null && [ "$(cat /tmp/probe)" = probe ];'
+        " then echo probe=ok; else echo probe=failed; exit 3; fi; rm -f /tmp/probe; i=0; msg=;"
         " while [ $i -lt 64 ]; do"
         " msg=$(dd if=/dev/zero of=/tmp/fill.$i bs=1048576 count=1 2>&1 >/dev/null) || break;"
         " i=$((i+1)); done;"
-        " if [ $i -ge 64 ]; then echo UNLIMITED; exit 3; fi;"
-        ' case "$msg" in *"No space left"*) echo "tmpfs-full-enospc written_mib=$i";;'
-        ' *) echo "OTHER_WRITE_FAILURE written_mib=$i"; exit 3;; esac'
+        ' case "$msg" in *"No space left"*) echo result=enospc;; "") echo result=no_limit;;'
+        " *) echo result=other_failure;; esac; echo written_mib=$i"
     ),
     "diag.tmpfs_noexec_v2": (
-        "grep ' /tmp tmpfs ' /proc/mounts | grep -q noexec || { echo TMP_NOT_NOEXEC; exit 3; };"
-        " cp /bin/busybox /tmp/bb 2>/dev/null || { echo PREP_COPY_FAILED; exit 3; };"
-        " cmp -s /bin/busybox /tmp/bb || { echo PREP_COPY_MISMATCH; exit 3; };"
-        " chmod 0755 /tmp/bb 2>/dev/null || { echo PREP_CHMOD_FAILED; exit 3; };"
-        " out=$(/tmp/bb true 2>&1); rc=$?;"
-        ' case "$out" in *"Permission denied"*) echo "noexec-eacces rc=$rc";;'
-        ' *) if [ $rc -eq 0 ]; then echo TMP_EXECUTABLE; else echo "OTHER_EXEC_FAILURE rc=$rc"; fi;'
-        " exit 3;; esac"
+        "echo \"mount=$(grep ' /tmp ' /proc/mounts | head -n 1)\";"
+        " if cp /bin/busybox /tmp/bb 2>/dev/null && cmp -s /bin/busybox /tmp/bb"
+        " && chmod 0755 /tmp/bb 2>/dev/null; then echo prep=copied_equal;"
+        " else echo prep=failed; fi;"
+        ' echo "mode=$(stat -c %a /tmp/bb 2>/dev/null)";'
+        " out=$(/tmp/bb true 2>&1); rc=$?; echo exec_rc=$rc;"
+        ' echo "exec_err=$(echo "$out" | head -n 1)"'
     ),
     "diag.pids_limit": (
         "n=$(cat /sys/fs/cgroup/pids/pids.max 2>/dev/null || cat /sys/fs/cgroup/pids.max);"

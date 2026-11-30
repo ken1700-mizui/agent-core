@@ -15,6 +15,7 @@ the selection conditions, the per-ID result, and the changes since.
 from __future__ import annotations
 
 import csv
+import hashlib
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass
@@ -82,12 +83,26 @@ def junit_results(path: Path) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class Evidence:
-    """One authentic run: what was executed and how it was selected."""
+    """One run's per-ID results, made only by ``authenticate`` (D60-R11: a
+    flag saying "authentic" is not authentication)."""
 
     commit: str
-    selection: str  # e.g. the -m expression and the user it ran as
+    selection: str  # the -m expression, the user and the environment it ran as
     results: dict[str, str]  # per collected node ID
-    authentic: bool  # established by its provenance (artifact digest, run metadata)
+    junit_sha256: str
+
+
+def authenticate(
+    junit: Path, *, commit: str, selection: str, approved_sha256: set[str]
+) -> Evidence | None:
+    """The run's JUnit file, accepted only when its digest is one the owner
+    approved for that commit and selection (its provenance -- the artifact
+    digest and run metadata -- established elsewhere, before approval)."""
+    data = junit.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest not in approved_sha256 or len(commit) != 40 or not selection:
+        return None
+    return Evidence(commit, selection, junit_results(junit), digest)
 
 
 @dataclass(frozen=True)
@@ -97,6 +112,19 @@ class Decision:
     reason: str
 
 
+def affects(path: str, test_file: str) -> bool:
+    """D60-R11: anything a test's collection or run can depend on --
+    product code, shared support and builders, any conftest, the pytest and
+    dependency configuration, workflows, tools -- affects it. Only another
+    test module or documentation does not."""
+    if path == test_file:
+        return True
+    if path.startswith("docs/") or path.endswith(".md"):
+        return False
+    name = path.rsplit("/", 1)[-1]
+    return not (path.startswith("tests/unit/test_") and name != "conftest.py")
+
+
 def decide(
     cases: list[Case],
     evidence: Evidence | None,
@@ -104,26 +132,22 @@ def decide(
     current_commit: str,
     changed_paths: set[str] | None,
 ) -> list[Decision]:
-    """``changed_paths``: the files changed from the evidence's commit to
-    ``current_commit`` (None: unknown -> every case TARGETED). Any change to
-    the test's own file or to product code is treated as affecting it, unless
-    a later review shows otherwise (not decided here)."""
+    """``changed_paths``: every file changed from the evidence's commit to
+    ``current_commit`` (None: unknown -> every case TARGETED)."""
     out: list[Decision] = []
     for case in cases:
         test_file = case.nodeid.split("::", 1)[0]
-        if evidence is None or not evidence.authentic:
-            out.append(Decision(case.nodeid, TARGETED, "no authentic per-ID evidence"))
-        elif not evidence.commit or not evidence.selection:
-            out.append(Decision(case.nodeid, TARGETED, "commit or selection not recorded"))
-        elif case.nodeid not in evidence.results:
+        result = None if evidence is None else evidence.results.get(case.nodeid)
+        if evidence is None:
+            out.append(Decision(case.nodeid, TARGETED, "no authenticated per-ID evidence"))
+        elif result is None:
             out.append(Decision(case.nodeid, TARGETED, "not among the collected node IDs"))
-        elif evidence.results[case.nodeid] != "passed":
-            out.append(Decision(case.nodeid, TARGETED, f"result {evidence.results[case.nodeid]}"))
+        elif result != "passed":
+            out.append(Decision(case.nodeid, TARGETED, f"result {result}"))
         elif evidence.commit != current_commit and changed_paths is None:
             out.append(Decision(case.nodeid, TARGETED, "changes since are unknown"))
-        elif evidence.commit != current_commit and (
-            test_file in (changed_paths or set())
-            or any(p.startswith("src/") for p in (changed_paths or set()))
+        elif evidence.commit != current_commit and any(
+            affects(p, test_file) for p in changed_paths or set()
         ):
             out.append(Decision(case.nodeid, TARGETED, "changed since the evidence"))
         else:

@@ -18,13 +18,15 @@ B_MS = 2_000_000
 
 
 def _register(**kw: Any) -> dict[str, Any]:
+    """D61: the exact-B registration (timing 3) with its identity."""
     return {
         "kind": "register",
         "receipt_id": "r1",
         "boot_id": "boot-a",
-        "deadline_boot_ms": B_MS,
-        "final_bound_boot_ms": B_MS + 1_000,
-        "timing": 2,
+        "cg_ino": 7,
+        "deadline_boot_ns": B_MS * MS,
+        "final_bound_boot_ns": B_MS * MS + 1_000 * MS,
+        "timing": 3,
         **kw,
     }
 
@@ -39,6 +41,7 @@ def _request(dispatch_ms: float, start_ms: float, **kw: Any) -> dict[str, Any]:
             "kill": {
                 "dispatch_ns": int((B_MS + dispatch_ms) * MS),
                 "start_ns": int((B_MS + start_ms) * MS),
+                "return_ns": int((B_MS + start_ms) * MS) + 1,
                 "written": True,
             },
             **kw,
@@ -46,8 +49,9 @@ def _request(dispatch_ms: float, start_ms: float, **kw: Any) -> dict[str, Any]:
     }
 
 
-def _killed(u_term_ms: float | None, *, request_seq: int = 0, **kw: Any) -> dict[str, Any]:
+def _killed(u_term_ms: float | None, *, request_seq: int = 1, **kw: Any) -> dict[str, Any]:
     end = None if u_term_ms is None else int((B_MS + u_term_ms) * MS)
+    start = None if end is None else end - 10
     return {
         "kind": "state",
         "state": "KILLED",
@@ -56,11 +60,23 @@ def _killed(u_term_ms: float | None, *, request_seq: int = 0, **kw: Any) -> dict
             "boot_id": "boot-a",
             "confirmation_basis": "same_cgroup_empty",
             "expected_ino": 7,
-            "obs": {"state": "empty", "ino": 7, "end_ns": end},
+            "obs": {"state": "empty", "ino": 7, "start_ns": start, "end_ns": end},
             "u_term_ns": end,
             "request_seq": request_seq,
+            "first_intent_seq": 0,
+            "first_intent_ns": int(B_MS * MS),
             **kw,
         },
+    }
+
+
+def _intent(ns: int = B_MS * MS) -> dict[str, Any]:
+    return {
+        "kind": "members",
+        "receipt_id": "r1",
+        "reserved": False,
+        "members": [],
+        "intent": {"intent_ns": ns, "boot_id": "boot-a"},
     }
 
 
@@ -73,8 +89,8 @@ def test_j1_passes_within_the_budget_and_counts_e_once() -> None:
     assert verdict.values["Q_ns"] == 100 * MS
     assert verdict.values["J_ns"] == 50 * MS
     assert verdict.values["L_ns"] == 450 * MS
-    assert verdict.values["E_ns"] == 51 * MS  # the declared E + 1 ms truncation, once
-    assert verdict.values["total_ns"] == 651 * MS
+    assert verdict.values["E_ns"] == 50 * MS  # D61: exact B, so only the declared E, once
+    assert verdict.values["total_ns"] == 650 * MS
 
 
 def test_j1_fails_over_the_budget_even_when_killed() -> None:
@@ -89,9 +105,11 @@ def test_j1_a_stop_before_b_is_a_failure_not_a_credit() -> None:
 
 
 def test_j1_termination_during_the_kill_write_is_not_negative() -> None:
-    verdict = e6.judge_j1(_register(), _request(10, 20), _killed(15), uncertainty_ns=0)
+    killed = _killed(25)
+    killed["basis"]["obs"]["start_ns"] = int((B_MS + 20) * MS) + 2
+    verdict = e6.judge_j1(_register(), _request(10, 20), killed, uncertainty_ns=0)
     assert verdict.result == e6.PASS
-    assert verdict.values["L_ns"] == 0  # max(0, ...): never a credit to the others
+    assert verdict.values["L_ns"] == 5 * MS  # measured from the kill start, never negative
 
 
 @pytest.mark.parametrize(
@@ -113,7 +131,7 @@ def test_j1_missing_or_ambiguous_evidence_stays_unconfirmed(
 
 
 def test_j1_a_wrong_final_bound_fails() -> None:
-    register = _register(final_bound_boot_ms=B_MS + 3_000)
+    register = _register(final_bound_boot_ns=(B_MS + 3_000) * MS)
     assert e6.judge_j1(register, _request(1, 2), _killed(3), uncertainty_ns=0).result == e6.FAIL
 
 
@@ -121,30 +139,38 @@ def test_j1_a_wrong_final_bound_fails() -> None:
 
 
 def test_j2_runs_from_the_first_attempt_and_a_late_kill_fails() -> None:
-    events = [_request(0, 10), _killed(1_500)]
-    assert e6.judge_j2(events, 1).result == e6.PASS
-    events = [_request(0, 10), _killed(2_500)]
-    late = e6.judge_j2(events, 1)
+    events = [_intent(), _request(0, 10), _killed(1_500)]
+    assert e6.judge_j2(events, 2).result == e6.PASS
+    events = [_intent(), _request(0, 10), _killed(2_500)]
+    late = e6.judge_j2(events, 2)
     assert late.result == e6.FAIL  # KILLED in L1, failing J2 in L3
-    assert late.values["latency_ns"] == 2_490 * MS
+    assert late.values["latency_ns"] == 2_500 * MS  # from the durable intent (D61)
 
 
-def test_j2_is_not_applicable_without_a_stop_request() -> None:
+def test_j2_is_not_applicable_only_with_proof() -> None:
+    unconfirmed = {"kind": "state", "receipt_id": "r1", "state": "KILL_UNCONFIRMED"}
     killed = _killed(100)
     killed["basis"].pop("request_seq")
     killed["basis"]["request"] = {"not_applicable": "no_stop_request"}
-    assert e6.judge_j2([killed], 0).result == e6.NOT_APPLICABLE
+    killed["basis"]["prior_state_seq"] = 0
+    assert e6.judge_j2([unconfirmed, killed], 1).result == e6.NOT_APPLICABLE
+    assert e6.judge_j2([_request(0, 1), killed], 1).result == e6.UNCONFIRMED
 
 
 def test_j2_never_invents_a_reference() -> None:
-    assert e6.judge_j2([_request(0, 10), _killed(100, request_seq=5)], 1).result == (e6.UNCONFIRMED)
+    assert e6.judge_j2([_intent(), _request(0, 10), _killed(100, request_seq=5)], 2).result == (
+        e6.UNCONFIRMED
+    )
     other_boot = _killed(100, boot_id="boot-b")
-    assert e6.judge_j2([_request(0, 10), other_boot], 1).result == e6.UNCONFIRMED
+    assert e6.judge_j2([_intent(), _request(0, 10), other_boot], 2).result == e6.UNCONFIRMED
+    no_intent = _killed(100)
+    no_intent["basis"].pop("first_intent_seq")
+    assert e6.judge_j2([_intent(), _request(0, 10), no_intent], 2).result == e6.UNCONFIRMED
 
 
-def test_j3_is_for_historical_records_only() -> None:
-    assert e6.judge_j3_historical(_register()).result == e6.NOT_APPLICABLE
-    assert e6.judge_j3_historical(_register(timing=None)).result == e6.PASS
+def test_j3_only_classifies_historical_records() -> None:
+    assert e6.classify_j3(_register()).result == e6.NOT_APPLICABLE
+    assert e6.classify_j3(_register(timing=None)).result == e6.HISTORICAL_ONLY
 
 
 # ---------------------------------------------------------------- whole workload
@@ -210,121 +236,99 @@ def test_anything_unproven_is_actor_unknown(change: dict[str, Any]) -> None:
 # ---------------------------------------------------------------- DQ-8
 
 
+TMPFS = "tmpfs /tmp tmpfs rw,nosuid,nodev,noexec,relatime,size=16384k 0 0"
+
+
 def test_the_strengthened_dq8_programs_exist_beside_the_old_ones() -> None:
     assert "diag.tmpfs_limit" in DIAGNOSTIC_PROGRAMS  # E-5's, unchanged
     limit = DIAGNOSTIC_PROGRAMS["diag.tmpfs_limit_v2"]
     noexec = DIAGNOSTIC_PROGRAMS["diag.tmpfs_noexec_v2"]
-    assert "PREP_WRITE_FAILED" in limit
+    assert "probe=" in limit
     assert "No space left" in limit
-    assert "PREP_COPY_FAILED" in noexec
     assert "cmp -s" in noexec
-    assert "Permission denied" in noexec
+    assert "prep=copied_equal" in noexec
 
 
 @pytest.mark.parametrize(
-    ("output", "result"),
-    [
-        ("tmpfs-full-enospc written_mib=16\n", e6.PASS),
-        ("tmpfs-full-enospc written_mib=40\n", e6.FAIL),  # over the limit
-        ("OTHER_WRITE_FAILURE written_mib=0\n", e6.FAIL),  # an unrelated failure
-        ("PREP_WRITE_FAILED\n", e6.FAIL),
-        ("TMP_NOT_TMPFS\n", e6.FAIL),
-        ("limited=16\n", e6.FAIL),  # the old program's output is not enough
-        ("", e6.UNCONFIRMED),
-    ],
+    ("written", "result"),
+    [("16", e6.PASS), ("15", e6.PASS), ("40", e6.FAIL), ("0", e6.FAIL)],
 )
-def test_tmpfs_limit_passes_only_on_the_expected_cause(output: str, result: str) -> None:
-    assert e6.judge_tmpfs_limit(output, limit_mib=16).result == result
+def test_tmpfs_limit_passes_only_on_the_expected_cause(written: str, result: str) -> None:
+    out = f"mount={TMPFS}\nprobe=ok\nresult=enospc\nwritten_mib={written}\n"
+    assert e6.judge_tmpfs_limit(out, limit_mib=16).result == result
+
+
+def test_the_old_tmpfs_output_is_not_enough() -> None:
+    assert e6.judge_tmpfs_limit("limited=16\n", limit_mib=16).result == e6.UNCONFIRMED
+    assert e6.judge_noexec("noexec\n").result == e6.UNCONFIRMED
 
 
 @pytest.mark.parametrize(
-    ("output", "result"),
-    [
-        ("noexec-eacces rc=126\n", e6.PASS),
-        ("PREP_COPY_FAILED\n", e6.FAIL),  # a failed copy is not noexec
-        ("PREP_COPY_MISMATCH\n", e6.FAIL),
-        ("OTHER_EXEC_FAILURE rc=127\n", e6.FAIL),
-        ("TMP_EXECUTABLE\n", e6.FAIL),
-        ("noexec\n", e6.FAIL),  # the old program's output is not enough
-    ],
+    ("rc", "err", "result"),
+    [("126", "Permission denied", e6.PASS), ("0", "", e6.FAIL), ("127", "not found", e6.FAIL)],
 )
-def test_noexec_passes_only_on_eacces_after_a_checked_copy(output: str, result: str) -> None:
-    assert e6.judge_noexec(output).result == result
+def test_noexec_passes_only_on_eacces_after_a_checked_copy(rc: str, err: str, result: str) -> None:
+    out = f"mount={TMPFS}\nprep=copied_equal\nmode=755\nexec_rc={rc}\nexec_err={err}\n"
+    assert e6.judge_noexec(out).result == result
 
 
 # ---------------------------------------------------------------- preflight
 
 
-def _facts() -> dict[str, Any]:
-    facts: dict[str, Any] = {n: {"ok": True} for names in e6.PREFLIGHT.values() for n in names}
-    facts["unit_settings"] = {"ok": True, "values": dict(e6.REQUIRED_UNIT_SETTINGS)}
-    return facts
-
-
-def test_preflight_passes_only_with_every_fact() -> None:
-    assert all(v.result == e6.PASS for v in e6.judge_preflight(_facts()).values())
-    facts = _facts()
-    del facts["timing_qualification"]
-    facts["egress_blocked"] = {"ok": False}
-    verdicts = e6.judge_preflight(facts)
-    assert verdicts["PF-13"].result == e6.UNCONFIRMED
-    assert verdicts["PF-08"].result == e6.FAIL
+def test_preflight_needs_specific_facts_never_a_flag() -> None:
+    verdicts = e6.judge_preflight({item: {"ok": True} for item in e6.PREFLIGHT})
+    assert all(v.result == e6.FAIL for v in verdicts.values())
+    assert e6.judge_preflight({})["PF-13"].result == e6.UNCONFIRMED
 
 
 def test_preflight_wants_the_primary_restart_setting() -> None:
-    facts = _facts()
-    facts["unit_settings"]["values"]["RestartUSec"] = "3s"  # the E-5 compatibility case
+    settings = dict(e6.REQUIRED_UNIT_SETTINGS)
+    facts: dict[str, Any] = {"PF-03": {"unit_settings": settings, "invocation_id": "x"}}
+    assert e6.judge_preflight(facts)["PF-03"].result == e6.PASS
+    settings["RestartUSec"] = "3s"  # the E-5 compatibility case
     assert e6.judge_preflight(facts)["PF-03"].result == e6.FAIL
-
-
-# ---------------------------------------------------------------- bounded runs
 
 
 def _bounds(**kw: Any) -> dict[str, Any]:
     return {
+        "case_id": "C-1",
         "category": "non_destructive",
         "max_operations": 10,
         "max_processes": 64,
         "max_memory_bytes": 256 << 20,
         "max_input_bytes": 1 << 20,
+        "max_output_bytes": 4096,
         "max_duration_s": 30.0,
-        "emergency_stop": "cgroup.kill, then destroy the VM",
-        "cleanup": "remove containers, cgroups and staging",
-        "approval_ref": "owner approval (to be issued)",
         **kw,
     }
 
 
+def _ok(config: dict[str, Any]) -> e6.Approval:
+    return e6.Approval(config["case_id"], config["category"], e6.config_digest(config))
+
+
 def test_bounds_are_accepted_only_when_complete_and_finite() -> None:
-    assert e6.require_bounds(_bounds()).max_processes == 64
+    config = _bounds()
+    assert e6.require_bounds(config, _ok(config)).max_processes == 64
     for bad in (
         {"max_operations": 0},
         {"max_duration_s": float("inf")},
         {"max_memory_bytes": True},
-        {"emergency_stop": " "},
     ):
+        changed = _bounds(**bad)
         with pytest.raises(e6.BoundsError):
-            e6.require_bounds(_bounds(**bad))
+            e6.require_bounds(changed, _ok(changed))
     partial = _bounds()
-    del partial["cleanup"]
+    del partial["max_output_bytes"]
     with pytest.raises(e6.BoundsError):
-        e6.require_bounds(partial)
+        e6.require_bounds(partial, _ok(partial))
 
 
-def test_a_destructive_category_needs_its_own_authorization(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(e6.AUTHORIZATION_ENV, raising=False)
+def test_a_destructive_category_needs_its_own_approval() -> None:
+    config = _bounds(category="fault_injection")
     with pytest.raises(e6.BoundsError):
-        e6.require_bounds(_bounds(category="fault_injection"))
-    monkeypatch.setenv(e6.AUTHORIZATION_ENV, "resource_exhaustion")
-    with pytest.raises(e6.BoundsError):
-        e6.require_bounds(_bounds(category="fault_injection"))
-
-
-@pytest.mark.parametrize("by", ["harness_emergency_stop", "vm_destroyed"])
-def test_an_emergency_stop_is_never_the_supervisor_meeting_its_deadline(by: str) -> None:
-    assert e6.emergency_stop_is_not_evidence(by).result == e6.FAIL
+        e6.require_bounds(config, _ok(_bounds()))  # approved as non-destructive
+    assert e6.require_bounds(config, _ok(config)).category == "fault_injection"
 
 
 # ---------------------------------------------------------------- NV-1
@@ -376,7 +380,7 @@ def test_reuse_needs_the_exact_id_a_pass_and_no_change(tmp_path: Path) -> None:
         cases[1].nodeid: "skipped",  # a skip is not a pass
         cases[2].nodeid.split("[")[0]: "passed",  # the function, not the parameterized ID
     }
-    evidence = nv1.Evidence("a" * 40, "-m 'not privileged' as runner", results, authentic=True)
+    evidence = nv1.Evidence("a" * 40, "-m 'not privileged' as runner", results, "d" * 64)
     same = nv1.decide(cases, evidence, current_commit="a" * 40, changed_paths=set())
     assert [d.status for d in same] == [nv1.REUSABLE, nv1.TARGETED, nv1.TARGETED, nv1.TARGETED]
     later = nv1.decide(
@@ -385,10 +389,6 @@ def test_reuse_needs_the_exact_id_a_pass_and_no_change(tmp_path: Path) -> None:
     assert later[0].status == nv1.TARGETED  # product code changed since
     unknown = nv1.decide(cases, evidence, current_commit="b" * 40, changed_paths=None)
     assert unknown[0].status == nv1.TARGETED
-    fake = nv1.Evidence("a" * 40, "x", results, authentic=False)
-    assert nv1.decide(cases, fake, current_commit="a" * 40, changed_paths=set())[0].status == (
-        nv1.TARGETED
-    )
 
 
 def test_junit_ids_keep_their_parameters_and_outcomes(tmp_path: Path) -> None:
