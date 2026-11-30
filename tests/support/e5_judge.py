@@ -20,7 +20,19 @@ from typing import Any
 
 from support import e5_signal_trace as signal_trace
 
-DS_MARGIN_MS = 1_000  # Supervisor(margin_ms=1_000), the service's default
+DS_MARGIN_MS = 1_000  # the historical margin (before D59): J3 applies it to old records only
+TIMING_VERSION = 2  # D59 (DL-1 option A): enforced from B = registration + deadline + grace
+
+
+def ds_margin_ms(register: dict[str, Any] | None) -> int:
+    """D57 6.5 (J3): the historical margin is part of a registration's stored
+    deadline only in records written before D59; a registration of the new
+    timing (``timing: 2``) has none, and is never judged by the old formula."""
+    if register is not None and register.get("timing") == TIMING_VERSION:
+        return 0
+    return DS_MARGIN_MS
+
+
 DS_CONFIRM_MS = 2_000  # Supervisor(confirm_ms=2_000)
 DS_TICK_MS = 1_000  # the service's --tick-s default
 IN_CONTAINER_MARGIN_S = 5.0  # docker_backend.SUPERVISOR_MARGIN_MS
@@ -108,7 +120,7 @@ def judge_independent_stop(
         ),
         None,
     )
-    due = deadline_ms + grace_ms + DS_MARGIN_MS
+    due = deadline_ms + grace_ms + ds_margin_ms(register)
     request_rel = (
         requested["kill_at_ms"] - register["at_boot_ms"] if requested and register else None
     )
@@ -200,7 +212,7 @@ def judge_restart(facts: dict[str, Any]) -> dict[str, Any]:
     stopped = any(line.rstrip().endswith("Stopped.") or " Stopped " in line for line in journal)
     before, after = facts["shown_before"], facts["shown_after"]
     expected_deadline = (
-        register["at_boot_ms"] + unseen["deadline_ms"] + unseen["grace_ms"] + DS_MARGIN_MS
+        register["at_boot_ms"] + unseen["deadline_ms"] + unseen["grace_ms"] + ds_margin_ms(register)
         if register
         else None
     )

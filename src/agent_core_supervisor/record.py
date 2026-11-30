@@ -184,6 +184,22 @@ class SupervisorRecord:
             os.close(lock)
             raise
 
+    @classmethod
+    def inspect(cls, path: Path, key: bytes) -> tuple[str, list[dict[str, Any]], bool]:
+        """D59 (D58-04): read and verify the record WITHOUT changing anything
+        (no partial tail cut, no head moved): its id, its events and whether a
+        partial last line is present. Takes the lock for the read only, so it
+        fails (``SupervisorRecordBusyError``) while a supervisor holds it."""
+        if len(key) < 16:
+            raise ValueError("the record key is at least 16 bytes")
+        lock = _lock(path)
+        try:
+            record = cls(path, key, lock, -1, [])
+            record._load(_read(path, "record"), _read(head_path(path), "head"))
+            return record.record_id, record.entries, record.repaired_partial_tail
+        finally:
+            os.close(lock)
+
     def _load(self, data: bytes, head_raw: bytes) -> None:
         if not data:
             raise SupervisorRecordError("the record is empty (no genesis): replaced or lost")

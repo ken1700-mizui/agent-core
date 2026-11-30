@@ -11,6 +11,7 @@ There is no option to skip these checks.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import posixpath
 import socket
@@ -28,8 +29,10 @@ from agent_core_supervisor.cgroups import (
     parse_mountinfo,
     prepare_a1_subtree,
 )
+from agent_core_supervisor.diagnostic import DiagnosticWriter
 from agent_core_supervisor.server import SupervisorServer
-from agent_core_supervisor.supervisor import Supervisor
+from agent_core_supervisor.supervisor import Supervisor, system_boot_clock, system_stamp_ns
+from agent_core_supervisor.transition import check_transition
 
 
 def systemd_unavailable() -> str | None:
@@ -94,7 +97,23 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--p2-uid", type=int, required=True)
     serve.add_argument("--tick-s", type=float, default=1.0)
     serve.add_argument("--cgroup-layout", choices=LAYOUTS, default="systemd")
+    # D59 (D58-04): read-only; run with the service stopped (its lock free)
+    check = commands.add_parser("check-transition")
+    check.add_argument("--record", type=Path, required=True)
+    check.add_argument("--key-file", type=Path, required=True)
+    check.add_argument("--cgroup-root", type=Path, required=True)
+    check.add_argument("--cgroup-layout", choices=LAYOUTS, default="systemd")
     args = parser.parse_args(argv)
+    if args.command == "check-transition":
+        report = check_transition(
+            args.record,
+            _key(args.key_file),
+            CgroupV2(args.cgroup_root, require_owner=args.cgroup_layout == "a1-parent"),
+            layout=args.cgroup_layout,
+            boot=system_boot_clock,
+        )
+        print(json.dumps({"ready": report.ready, "reasons": list(report.reasons)}), flush=True)
+        return 0 if report.ready else 3
     if args.command == "init":
         Supervisor.initialize(args.record, _key(args.key_file))
         print("record created", flush=True)
@@ -124,13 +143,18 @@ def main(argv: list[str] | None = None) -> int:
         # D41: systemd's id of this start of the unit (a new one after every stop)
         invocation=os.environ.get("INVOCATION_ID") or None,
     )
+    if ds.record_id is not None:
+        # D59 (D57 4.4, option A): its own thread; a failure never stops enforcement
+        ds.attach_diagnostic(DiagnosticWriter(args.record, key, ds.record_id))
     server = SupervisorServer(ds, key=key, p2_uid=args.p2_uid)
 
     def enforce() -> None:
+        # D59: a cycle per period counted from each cycle's start, or sooner at
+        # the earliest deadline B (or when a registration re-plans it)
         while True:
-            ds.tick()
+            ds.tick(woke_ns=system_stamp_ns())
             _notify("WATCHDOG=1")
-            time.sleep(args.tick_s)
+            ds.wait_next(args.tick_s)
 
     threading.Thread(target=enforce, daemon=True).start()
     if args.socket.exists():
