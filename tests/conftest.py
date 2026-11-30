@@ -105,7 +105,8 @@ SANDBOX_USERS = ("agentcore-p1", "agentcore-p2")
 # command is unchanged; never counted as passed when not run): ``sandbox``
 # (D17, needs E-1/E-2) and ``simulation`` (WP2-07, D 16.1: long).
 # (D32: the two D31 ``e5_candidate`` tests are in ``e5`` now; that category is gone.)
-SEPARATE_CATEGORIES = ("sandbox", "simulation", "e5")
+# D59: ``e6`` (the E-6 real-environment checks; never run without authorization).
+SEPARATE_CATEGORIES = ("sandbox", "simulation", "e5", "e6")
 _CONFORMING_HOST = ("e5",)
 
 
