@@ -455,14 +455,10 @@ ATTACHED: list[dict[str, Any]] = [
 
 def _signal_window(sender: str, *, sig: int = 9, run_id: str = "run-1") -> cases.TraceWindow:
     """D65 (D64-07): a complete window holding one stop signal to the
-    workload's member 100, sent by thread 501 of process 500 (``sender``)."""
-    c = TraceCollector(expected_cpus=frozenset({0}), max_events=10, window=(0, 100))
-    c.online_before = c.online_after = frozenset({0})
-    c.tgid_of = {501: 500}
-    c.add(TraceEvent(0, 10, 501, "signal:signal_generate", {"sig": sig, "pid": 100}))
-    c.stats = {0: CpuStats(1, 0, 0, 1)}
-    who = {sender: e6.Identity(500, 1)}
-    return cases.TraceWindow("w1", run_id, "r", "boot-a", 7, c, frozenset({(100, 0)}), who, who)
+    workload's member 100, sent by thread 501 of process 500 (``sender``).
+    D67 (D66-04): with the signal's code, generation type and result, the
+    old Supervisor's exit before it and the member's exit after it."""
+    return harness.stop_window(sender, sig=sig, run_id=run_id)
 
 
 def _eval(
@@ -482,11 +478,14 @@ def _eval(
 def test_d62_08_sv02_needs_its_invocation_and_stop_sender_evidence() -> None:
     assert _eval("SV-02").result == e6.UNCONFIRMED  # PASS before D63
     assert cases.invocation_change(ATTACHED, "r") == ("inv-1", "inv-2")
-    assert _eval("SV-02", traces=(_signal_window("harness"),)).result == e6.PASS
-    wrong = _eval("SV-02", traces=(_signal_window("systemd"),))
+    # D67 (D66-04, D55 7.3, E-5 crash case A): the harness only CAUSES the
+    # old Supervisor's exit; systemd stops the workload. Before D67 this test
+    # required the harness as the workload's stop sender, which was wrong.
+    assert _eval("SV-02", traces=(_signal_window("systemd"),)).result == e6.PASS
+    wrong = _eval("SV-02", traces=(_signal_window("harness"),))
     assert wrong.result == e6.FAIL  # sent by another than the expected sender
     same = [ATTACHED[0], {**ATTACHED[1], "basis": {"invocation": "inv-1"}}]
-    assert _eval("SV-02", traces=(_signal_window("harness"),), events=same).result == e6.FAIL
+    assert _eval("SV-02", traces=(_signal_window("systemd"),), events=same).result == e6.FAIL
 
 
 def test_d62_08_sv03_and_sv04_evidence() -> None:

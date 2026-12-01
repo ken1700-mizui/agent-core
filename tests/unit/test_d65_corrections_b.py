@@ -872,24 +872,12 @@ def test_d64_07_removal_is_derived_from_a_verified_collection(tmp_path: Path) ->
 
 
 def _window(**kw: Any) -> cases.TraceWindow:
-    c = TraceCollector(expected_cpus=frozenset({0}), max_events=10, window=(0, 100))
-    c.online_before = c.online_after = frozenset({0})
-    c.tgid_of = {501: 500}
-    c.add(TraceEvent(0, 10, 501, "signal:signal_generate", {"sig": 9, "pid": kw.pop("pid", 100)}))
-    c.stats = {0: CpuStats(1, 0, 0, 1)}
-    who = kw.pop("who", {"harness": e6.Identity(500, 1)})
-    base: dict[str, Any] = {
-        "window_id": "w1",
-        "run_id": "run-1",
-        "receipt": "r",
-        "boot_id": "boot-a",
-        "cgroup_id": 7,
-        "collector": c,
-        "members_at_start": frozenset({(100, 0)}),
-        "known_at_start": who,
-        "known_at_end": who,
-    }
-    return cases.TraceWindow(**{**base, **kw})
+    """D67 (D66-04): built by ``harness.stop_window``: systemd stops the
+    workload after the old Supervisor ended (before D67: the harness)."""
+    pid = kw.pop("pid", 100)
+    who = kw.pop("who", None)
+    w = harness.stop_window("systemd", pid=pid, who=who)
+    return dataclasses.replace(w, **kw)
 
 
 SV_EVENTS: list[dict[str, Any]] = [
