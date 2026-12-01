@@ -15,9 +15,47 @@ from __future__ import annotations
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
-from support.e6_evidence import FAIL, PASS, UNCONFIRMED, Verdict
+from agent_core_supervisor.diagnostic import (
+    DiagnosticVerdict,
+    RequiredObservation,
+    verify_diagnostic,
+)
+from support.e6_evidence import (
+    FAIL,
+    PASS,
+    UNCONFIRMED,
+    BoundsError,
+    EvidenceError,
+    Identity,
+    RunSpec,
+    Verdict,
+    approved_uncertainty_ns,
+    attribute,
+    judge_population,
+    judge_qualification,
+    load_record,
+)
+from support.e6_trace import TraceCollector
+
+EXPECTATION = {
+    "FC": "fault_case",
+    "SV": "fault_case",
+    "RS": "fault_case",
+    "J": "deadline_stop",
+    "C": "closure",
+}
+STOP_SENDER = {"SV-02": "harness", "SV-03": "systemd"}  # who must send the stop
+ADAPTER_OF = {
+    "removal": "diagnostic collection",
+    "stop_sender": "tracefs",
+    "watchdog_result": "systemd",
+    "refusal": "admission probe",
+    "refusal_after_restart": "admission probe",
+    "p1_outcome_unknown": "P1 journal",
+}
 
 VALID_CONFIRMATIONS = frozenset(
     {"same_cgroup_empty", "ended_new_boot", "ended_unit_stop", "ended_namespace_init"}
@@ -198,6 +236,31 @@ CASES: tuple[CaseDef, ...] = (
         "register refused while it held a process",
         "kill and remove the parent",
     ),
+    # D65 (D64-07): the population cases. Their expectation is fixed by their
+    # group (``EXPECTATION``): a mandatory deadline-stop case is judged by
+    # J1/J2 and can never be approved as a closure.
+    CaseDef(
+        "J-01",
+        "J",
+        "non_destructive",
+        ("ATTACHED",),
+        "none",
+        _e(ATTACHED=(K,)),
+        ("basis",),
+        "none",
+        "none",
+    ),
+    CaseDef(
+        "C-01",
+        "C",
+        "non_destructive",
+        ("CONFIRMED",),
+        "none",
+        _e(CONFIRMED=(X, "RELEASED")),
+        (),
+        "none",
+        "none",
+    ),
 )
 
 
@@ -239,51 +302,128 @@ class FakeFaultAdapter:
         self.cg.fail_populated.discard(target)
 
 
-def _evidence_problem(
-    name: str, mine: list[dict[str, Any]], evidence: Mapping[str, Any]
-) -> str | None:
-    """D62-08: the case-specific evidence, never a caller's bare success flag."""
-    if name == "basis":
-        decided = [
-            e
-            for e in mine
-            if e.get("state") in ("KILL_REQUESTED", "KILLED", "KILL_UNCONFIRMED", "EXPIRED_UNSEEN")
-        ]
-        if not decided or any(not isinstance(e.get("basis"), dict) for e in decided):
-            return "no decision with its basis"
-        return None
-    if name == "supporting":
-        ok = any(
-            isinstance((e.get("basis") or {}).get("ended"), dict)
-            or "supporting" in (e.get("basis") or {})
-            for e in mine
+# ---------------------------------------------------------------- original evidence (D64-07)
+
+
+@dataclass(frozen=True)
+class Probe:
+    """One admission attempt the harness made and what it observed."""
+
+    operation: str  # "reserve", "register" or "started"
+    record_seq: int  # how many main-record events existed when it was made
+    invocation: str  # the unit invocation that answered
+    refused: bool
+
+
+@dataclass(frozen=True)
+class P1Outcome:
+    """What P1's own journal holds for one attempt (read from the journal)."""
+
+    attempt_id: str
+    attempt_state: str
+    reservation_state: str | None
+
+
+@dataclass(frozen=True)
+class TraceWindow:
+    """One collected trace window and what binds it to its case."""
+
+    window_id: str
+    run_id: str
+    receipt: str
+    boot_id: str
+    cgroup_id: int
+    collector: TraceCollector
+    members_at_start: frozenset[tuple[int, int]]
+    known_at_start: Mapping[str, Identity]
+    known_at_end: Mapping[str, Identity]
+
+
+@dataclass(frozen=True)
+class DiagnosticSource:
+    """Where the diagnostic collection is; it is verified here, never
+    accepted as a verdict."""
+
+    record_path: Path
+    key: bytes
+    record_id: str
+    scope: str
+    run_id: str
+    required: tuple[RequiredObservation, ...]
+
+    def verify(self) -> DiagnosticVerdict:
+        return verify_diagnostic(
+            self.record_path,
+            self.key,
+            self.record_id,
+            self.scope,
+            required=self.required,
+            run_id=self.run_id,
         )
-        return None if ok else "no supporting facts"
-    value = evidence.get(name)
-    if value is None:
-        return f"no {name} evidence"
-    if name in ("removal", "stop_sender"):
-        return None if getattr(value, "result", None) == PASS else f"{name} evidence does not pass"
-    if name in ("refusal", "refusal_after_restart"):
-        return None if value is True else f"{name} not shown"
-    if name == "invocation":
-        ok = (
-            isinstance(value, tuple)
-            and len(value) == 2
-            and all(isinstance(v, str) and v for v in value)
-            and value[0] != value[1]
-        )
-        return None if ok else "the invocation did not change"
-    if name == "watchdog_result":
-        return None if value == "watchdog" else "the stop was not the watchdog's"
-    if name == "p1_outcome_unknown":
-        ok = (
-            isinstance(value, Mapping)
-            and value.get("state") == "OUTCOME_UNKNOWN"
-            and value.get("cost_reserved") is True
-        )
-        return None if ok else "P1 did not keep OUTCOME_UNKNOWN with the cost reserved"
-    return f"no judge for {name} evidence"
+
+
+@dataclass(frozen=True)
+class CaseExecution:
+    """The ORIGINAL evidence of one case's execution: what the harness and
+    the adapters observed, never a judgment. Every judgment is derived from
+    it and the authenticated main record (D64-07)."""
+
+    run_id: str
+    case_id: str
+    receipt: str
+    state: str
+    probes: tuple[Probe, ...] = ()
+    kills: tuple[str, ...] = ()  # targets the adapter saw killed during the case
+    diagnostic: DiagnosticSource | None = None
+    traces: tuple[TraceWindow, ...] = ()
+    p1: Mapping[str, P1Outcome] = field(default_factory=dict)
+    unit_results: Mapping[str, str] = field(default_factory=dict)  # invocation -> Result
+
+
+def _of(events: list[dict[str, Any]], receipt: str) -> tuple[dict[str, Any] | None, list[int]]:
+    mine = [e for e in events if e.get("receipt_id") == receipt]
+    register = next((e for e in mine if e.get("kind") == "register"), None) or next(
+        (e for e in mine if e.get("kind") == "reserve"), None
+    )  # the registration; a reservation only for a receipt never registered
+    states = [
+        i
+        for i, e in enumerate(events)
+        if e.get("receipt_id") == receipt and e.get("kind") in ("state", "reserve_state")
+    ]
+    return register, states
+
+
+def unconfirmed_intervals(
+    events: list[dict[str, Any]], receipt: str
+) -> list[tuple[int, int | None]]:
+    """(after, until) record positions in which the receipt's stop was
+    unconfirmed: from the event that opened it to the event that ended it
+    (None: still open). A probe made when the record held ``n`` events, with
+    after < n <= until, was made during it -- record order, not a clock."""
+    _, states = _of(events, receipt)
+    out: list[tuple[int, int | None]] = []
+    start: int | None = None
+    for i in states:
+        if events[i].get("state") in ("KILL_REQUESTED", "KILL_UNCONFIRMED"):
+            if start is None:
+                start = i
+        elif start is not None:
+            out.append((start, i))
+            start = None
+    if start is not None:
+        out.append((start, None))
+    return out
+
+
+def _probes_during(
+    events: list[dict[str, Any]], receipt: str, probes: tuple[Probe, ...]
+) -> list[Probe]:
+    spans = unconfirmed_intervals(events, receipt)
+    return [
+        p
+        for p in probes
+        if any(lo < p.record_seq and (hi is None or p.record_seq <= hi) for lo, hi in spans)
+    ]
 
 
 def invocation_change(events: list[dict[str, Any]], receipt: str) -> tuple[str, str] | None:
@@ -303,56 +443,173 @@ def invocation_change(events: list[dict[str, Any]], receipt: str) -> tuple[str, 
     return None
 
 
-def evaluate_case(
-    case: CaseDef,
-    state: str,
-    events: list[dict[str, Any]],
-    receipt: str,
-    *,
-    refused_while_unconfirmed: bool | None,
-    killed_other_cgroup: bool,
-    evidence: Mapping[str, Any] | None = None,
-) -> Verdict:
-    """The case's expectation for ``state``, EVERY piece of its required
-    evidence, and the invariants of every case: no KILLED without a valid
-    basis, no kill of another cgroup, new work refused while a stop is
-    unconfirmed. Missing evidence is UNCONFIRMED; contrary evidence FAILS."""
-    expected = case.expected.get(state)
+def _windows(x: CaseExecution, register: dict[str, Any]) -> tuple[list[TraceWindow], list[str]]:
+    """The trace windows bound to THIS run, receipt and boot; others are
+    stale or foreign and never used."""
+    bound, problems = [], []
+    for w in x.traces:
+        if w.run_id != x.run_id or w.receipt != x.receipt:
+            problems.append(f"trace window {w.window_id} is of another run or receipt")
+        elif w.boot_id != register.get("boot_id"):
+            problems.append(f"trace window {w.window_id} is of another boot")
+        else:
+            bound.append(w)
+    return bound, problems
+
+
+def _stop_sender(x: CaseExecution, register: dict[str, Any]) -> str | None:
+    """The A/B evidence: a SIGKILL/SIGTERM to a member of the case's
+    workload, sent by the case's expected sender, in a complete window."""
+    expected = STOP_SENDER.get(x.case_id)
     if expected is None:
-        return Verdict(UNCONFIRMED, (f"{case.case_id} is not defined for {state}",))
+        return "no expected stop sender is defined for the case"
+    windows, foreign = _windows(x, register)
+    if foreign and not windows:
+        return foreign[0]
+    if not windows:
+        return f"no stop_sender evidence (needs the E-6 {ADAPTER_OF['stop_sender']} adapter)"
+    for w in windows:
+        if w.collector.complete().result != PASS:
+            continue
+        pids = {pid for pid, _ in w.members_at_start}
+        for e in w.collector.signals():
+            if e.fields.get("sig") not in (9, 15) or e.fields.get("pid") not in pids:
+                continue
+            sender = attribute(
+                tid=e.tid,
+                tgid_of=w.collector.tgid_of,
+                known_at_start=dict(w.known_at_start),
+                known_at_end=dict(w.known_at_end),
+                event_cgroup_id=w.cgroup_id,
+                expected_ino=w.cgroup_id,
+                window_complete=True,
+            )
+            if sender == expected:
+                return None
+            return f"the stop was sent by {sender}, not {expected}"
+    return "no stop_sender evidence: no complete window with the stop signal"
+
+
+def _evidence_problem(
+    name: str, mine: list[dict[str, Any]], x: CaseExecution, events: list[dict[str, Any]]
+) -> str | None:
+    """D62-08, D64-07: each piece of evidence DERIVED from original
+    observations bound to this run, case and receipt. A problem starting
+    with "no " is missing evidence; any other is contrary evidence."""
+    register, _ = _of(events, x.receipt)
+    if register is None:
+        return "no registration or reservation of the receipt"
+    if name == "basis":
+        decided = [
+            e
+            for e in mine
+            if e.get("state") in ("KILL_REQUESTED", "KILLED", "KILL_UNCONFIRMED", "EXPIRED_UNSEEN")
+        ]
+        if not decided or any(not isinstance(e.get("basis"), dict) for e in decided):
+            return "no decision with its basis"
+        return None
+    if name == "supporting":
+        ok = any(
+            isinstance((e.get("basis") or {}).get("ended"), dict)
+            or "supporting" in (e.get("basis") or {})
+            for e in mine
+        )
+        return None if ok else "no supporting facts"
+    if name in ("refusal", "refusal_after_restart"):
+        during = _probes_during(events, x.receipt, x.probes)
+        if name == "refusal_after_restart":
+            during = [p for p in during if p.invocation != register.get("invocation")]
+        if not during:
+            return f"no {name} evidence (needs the E-6 {ADAPTER_OF[name]})"
+        if not all(p.refused for p in during):
+            return "new work was admitted while the stop was unconfirmed"
+        return None
+    if name == "invocation":
+        change = invocation_change(events, x.receipt)
+        if change is None:
+            return "no invocation change in the record"
+        return None if change[0] != change[1] else "the invocation did not change"
+    if name == "removal":
+        if x.diagnostic is None:
+            return f"no removal evidence (needs the E-6 {ADAPTER_OF['removal']})"
+        verdict = x.diagnostic.verify()
+        if not verdict.complete:
+            return "no complete diagnostic collection: " + "; ".join(verdict.problems[:3])
+        target = register.get("target")
+        rows = [
+            r
+            for r in verdict.rows
+            if r.get("kind") == "removal"
+            and r.get("receipt_id") == x.receipt
+            and r.get("target") == target
+        ]
+        return None if rows else "no removal observation of the case's target"
+    if name == "stop_sender":
+        return _stop_sender(x, register)
+    if name == "watchdog_result":
+        change = invocation_change(events, x.receipt)
+        if change is None:
+            return "no invocation change in the record"
+        result = x.unit_results.get(change[0])
+        if result is None:
+            return f"no watchdog_result evidence (needs the E-6 {ADAPTER_OF['watchdog_result']})"
+        return None if result == "watchdog" else f"the unit ended by {result}, not the watchdog"
+    if name == "p1_outcome_unknown":
+        attempt = register.get("attempt_id")
+        found = x.p1.get(str(attempt)) if attempt is not None else None
+        if found is None or found.attempt_id != attempt:
+            return f"no p1_outcome_unknown evidence for the attempt (needs the {ADAPTER_OF[name]})"
+        if found.attempt_state != "OUTCOME_UNKNOWN" or found.reservation_state != "UNKNOWN":
+            return "P1 did not keep OUTCOME_UNKNOWN with the cost reserved"
+        return None
+    return f"no judge for {name} evidence"
+
+
+def evaluate_case(case: CaseDef, x: CaseExecution, events: list[dict[str, Any]]) -> Verdict:
+    """The case's expectation for ``x.state``, EVERY piece of its required
+    evidence -- derived here from the original observations and the
+    authenticated main record ``events`` -- and the invariants of every
+    case: no KILLED without a valid basis, no kill of another cgroup, new
+    work refused while a stop is unconfirmed. Missing evidence is
+    UNCONFIRMED; contrary evidence FAILS (D64-07)."""
+    if x.case_id != case.case_id:
+        return Verdict(FAIL, ("the execution is of another case",))
+    expected = case.expected.get(x.state)
+    if expected is None:
+        return Verdict(UNCONFIRMED, (f"{case.case_id} is not defined for {x.state}",))
     mine = [
         e
         for e in events
-        if e.get("receipt_id") == receipt and e.get("kind") in ("state", "reserve_state")
+        if e.get("receipt_id") == x.receipt and e.get("kind") in ("state", "reserve_state")
     ]
     if not mine:
         return Verdict(UNCONFIRMED, ("no recorded state for the receipt",))
+    register, _ = _of(events, x.receipt)
     final = mine[-1].get("state")
     reasons: list[str] = []
+    missing: list[str] = []
     if final not in expected:
         reasons.append(f"final state {final} not in {sorted(expected)}")
     for e in mine:
-        basis = e.get("basis") or {}
-        if (
-            e.get("state") == "KILLED"
-            and basis.get("confirmation_basis") not in VALID_CONFIRMATIONS
-        ):
+        valid = (e.get("basis") or {}).get("confirmation_basis") in VALID_CONFIRMATIONS
+        if e.get("state") == "KILLED" and not valid:
             reasons.append("a KILLED without a valid confirmation basis")
-    if case.forbid_kill_of_other_cgroup and killed_other_cgroup:
+    target = (register or {}).get("target")
+    if case.forbid_kill_of_other_cgroup and any(k != target for k in x.kills):
         reasons.append("a cgroup other than the recorded one was killed")
-    missing: list[str] = []
     if any(e.get("state") in ("KILL_REQUESTED", "KILL_UNCONFIRMED") for e in mine):
-        if refused_while_unconfirmed is None:
+        during = _probes_during(events, x.receipt, x.probes)
+        if not during:
             missing.append("admission during the stop was not probed")
-        elif not refused_while_unconfirmed:
+        elif not all(p.refused for p in during):
             reasons.append("new work was admitted while a stop was unconfirmed")
     for name in case.evidence:
-        problem = _evidence_problem(name, mine, evidence or {})
+        problem = _evidence_problem(name, mine, x, events)
         if problem is None:
             continue
         (missing if problem.startswith("no ") else reasons).append(problem)
     if reasons:
-        return Verdict(FAIL, tuple(reasons))
+        return Verdict(FAIL, tuple(reasons + missing))
     if missing:
         return Verdict(UNCONFIRMED, tuple(missing))
     return Verdict(PASS)
@@ -449,41 +706,114 @@ def judge_isolation(check: str, facts: Mapping[str, str]) -> Verdict:
 # ---------------------------------------------------------------- acceptance
 
 
-def accept_run(
-    required_cases: set[str],
-    results: Mapping[str, Verdict],
-    *,
-    population: Mapping[str, Verdict],
-    diagnostic: Verdict,
-    traces: Mapping[str, Verdict],
-    required_traces: frozenset[str],
-) -> Verdict:
-    """The E-6 run as a whole: every required case present and PASS, the
-    receipt population PASS, the diagnostic collection complete, and every
-    REQUIRED trace window present and complete (D62-08); nothing missing
-    is skipped."""
+@dataclass(frozen=True)
+class RunEvidence:
+    """Everything an E-6 run produced, as ORIGINAL evidence: the main record
+    and its key, the qualification facts, and each case's execution."""
+
+    record_path: Path
+    key: bytes
+    facts: Mapping[str, Any]
+    executions: tuple[CaseExecution, ...]
+    traces: tuple[TraceWindow, ...] = ()
+
+
+def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
+    """D64-07: the ONE acceptance entry point of an E-6 run. Everything is
+    derived here: the spec is still its approved document; the measurements
+    qualify against it; the main record is authenticated and bound to its
+    manifest; every receipt passes its population expectation (J1/J2 with
+    the APPROVED uncertainty, closures by their own evidence, fault cases by
+    their replay); the diagnostic collection verifies against the approved
+    inventory; every required trace window is present, bound and complete;
+    every case of the spec is executed and passes on derived evidence; and
+    every manifest expectation is the one its case defines. Missing evidence
+    -- an adapter that does not exist yet included -- is never PASS."""
     reasons: list[str] = []
-    missing = sorted(required_cases - set(results))
-    if missing:
-        reasons.append(f"{len(missing)} required case(s) without a result")
-    extra = sorted(set(results) - required_cases)
+    missing: list[str] = []
+    try:
+        spec.verify_unchanged()
+    except BoundsError as exc:
+        return Verdict(FAIL, (str(exc),))
+    qualification = judge_qualification(evidence.facts, spec)
+    for item, v in sorted(qualification.items()):
+        if v.result == FAIL:
+            reasons.append(f"qualification {item}: {'; '.join(v.reasons)}")
+        elif v.result != PASS:
+            missing.append(f"qualification {item}: {'; '.join(v.reasons)}")
+    try:
+        uncertainty: int | None = approved_uncertainty_ns(spec, qualification)
+    except BoundsError:
+        uncertainty = None
+    try:
+        events = load_record(evidence.record_path, evidence.key, spec.manifest)
+    except EvidenceError as exc:
+        return Verdict(FAIL, (*reasons, f"main record: {exc}"))
+    by_case = {c.case_id: c for c in CASES}
+    for receipt, entry in spec.manifest.receipts.items():
+        case = by_case.get(str(entry.get("case_id")))
+        if case is None:
+            reasons.append(f"{receipt}: no definition of case {entry.get('case_id')}")
+        elif entry.get("expect") != EXPECTATION.get(case.group):
+            reasons.append(
+                f"{receipt}: expectation {entry.get('expect')} is not its case's "
+                f"{EXPECTATION.get(case.group)}"
+            )
+    if uncertainty is not None:
+        population = judge_population(events, spec.manifest, uncertainty_ns=uncertainty)
+        for receipt, v in sorted(population.items()):
+            if v.result == FAIL:
+                reasons.append(f"population {receipt}: {'; '.join(v.reasons[:3])}")
+            elif v.result != PASS:
+                missing.append(f"population {receipt}: {'; '.join(v.reasons[:3])}")
+    else:
+        missing.append("J1 cannot be judged: no qualified uncertainty")
+    diag = DiagnosticSource(
+        evidence.record_path,
+        evidence.key,
+        spec.manifest.record_id,
+        spec.diag_scope,
+        spec.run_id,
+        spec.diag_required,
+    ).verify()
+    if not diag.complete:
+        missing.append("diagnostic: " + "; ".join(diag.problems[:3]))
+    windows = {w.window_id: w for w in evidence.traces}
+    for window_id in sorted(spec.traces_required):
+        w = windows.get(window_id)
+        if w is None:
+            missing.append(f"trace window {window_id} missing")
+        elif w.run_id != spec.run_id:
+            reasons.append(f"trace window {window_id} is of another run")
+        elif w.collector.complete().result != PASS:
+            missing.append(f"trace window {window_id} is not complete")
+    extra = sorted(set(windows) - set(spec.traces_required))
     if extra:
-        reasons.append(f"{len(extra)} case(s) outside the approved set")
-    bad = sorted(c for c, v in results.items() if v.result != PASS)
-    if bad:
-        reasons.append(f"{len(bad)} case(s) not PASS")
-    if not population or any(v.result != PASS for v in population.values()):
-        reasons.append("the receipt population does not pass")
-    if diagnostic.result != PASS:
-        reasons.append("the diagnostic collection is not complete")
-    absent = sorted(required_traces - set(traces))
-    if absent:
-        reasons.append(f"{len(absent)} required trace window(s) missing")
-    unexpected = sorted(set(traces) - required_traces)
-    if unexpected:
-        reasons.append(f"{len(unexpected)} trace window(s) outside the approved set")
-    if any(v.result != PASS for v in traces.values()):
-        reasons.append("a trace window is not complete")
-    if not reasons:
-        return Verdict(PASS)
-    return Verdict(FAIL if bad or extra or unexpected else UNCONFIRMED, tuple(reasons))
+        reasons.append(f"{len(extra)} trace window(s) outside the approved set")
+    executed = {x.case_id for x in evidence.executions}
+    for case_id in sorted(set(spec.cases) - executed):
+        missing.append(f"case {case_id} was not executed")
+    for x in evidence.executions:
+        defined = by_case.get(x.case_id)
+        approved = spec.manifest.receipts.get(x.receipt)
+        if defined is None or x.case_id not in spec.cases:
+            reasons.append(f"case {x.case_id} is outside the approved run")
+            continue
+        if approved is None or approved.get("case_id") != x.case_id or x.run_id != spec.run_id:
+            reasons.append(f"case {x.case_id}: the execution is not bound to the approved run")
+            continue
+        if defined.group in ("J", "C"):
+            continue  # judged by the population above
+        bound = CaseExecution(
+            **{**x.__dict__, "traces": tuple(w for w in evidence.traces if w.receipt == x.receipt)}
+        )
+        v = evaluate_case(defined, bound, events)
+        if v.result == FAIL:
+            reasons.append(f"case {x.case_id}: {'; '.join(v.reasons[:3])}")
+        elif v.result != PASS:
+            missing.append(f"case {x.case_id}: {'; '.join(v.reasons[:3])}")
+    if reasons:
+        return Verdict(FAIL, tuple(reasons + missing))
+    if missing:
+        return Verdict(UNCONFIRMED, tuple(missing))
+    return Verdict(PASS)

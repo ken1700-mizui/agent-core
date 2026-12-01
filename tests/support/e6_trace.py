@@ -136,6 +136,36 @@ class TraceCollector:
                 exits[ended] = e.ts_ns
         return created, exits, consistent
 
+    def membership(
+        self, cgroup_id: int, start: set[tuple[int, int]]
+    ) -> tuple[set[tuple[int, int]], dict[tuple[int, int], int], set[tuple[int, int]], bool]:
+        """D64-07: the workload's members over the window -- ``lifetimes``
+        plus the cgroup moves: a process attached INTO ``cgroup_id`` becomes
+        a member (a new identity), a member attached to ANOTHER cgroup left
+        the workload alive (``moved_out``): no exit of it can end the
+        workload, so its termination cannot be shown."""
+        created, exits, consistent = self.lifetimes(start)
+        live = {pid: ident for ident in (start | created) for pid in [ident[0]]}
+        for ident in exits:
+            if live.get(ident[0]) == ident:
+                live.pop(ident[0])
+        moved_out: set[tuple[int, int]] = set()
+        joined: set[tuple[int, int]] = set()
+        for e in sorted(self.events, key=lambda x: x.ts_ns):
+            if e.name != "cgroup:cgroup_attach_task":
+                continue
+            pid, dst = e.fields.get("pid"), e.fields.get("dst_id")
+            if not isinstance(pid, int) or not isinstance(dst, int):
+                consistent = False
+                continue
+            if dst == cgroup_id and pid not in live:
+                ident = (pid, e.ts_ns)
+                joined.add(ident)
+                live[pid] = ident
+            elif dst != cgroup_id and pid in live:
+                moved_out.add(live.pop(pid))
+        return created | joined, exits, moved_out, consistent
+
     def removal_actor(
         self,
         cgroup_id: int,

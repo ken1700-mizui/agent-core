@@ -1,0 +1,230 @@
+"""D65 (D64-07): the FAKE harness side of E-6 -- the original observations a
+harness makes (admission probes, observed kills, P1's journal) and one
+complete synthetic run for the acceptance entry point.
+
+Synthetic only (category B/A of the D65 report): the supervisor logic is
+real, the cgroups, sandbox, clocks and trace events are fakes. A real
+harness needs the E-6 VM adapters, which do not exist.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from agent_core.types.ids import AttemptId, BrokerInstanceId, ReceiptId
+from agent_core.types.sandbox import SandboxState
+from agent_core.types.supervisor import Registration, parent_name
+from agent_core_broker.fake import FakeSandbox, container_id_of, fake_pid, program_ref
+from agent_core_supervisor.diagnostic import DiagnosticWriter
+from agent_core_supervisor.supervisor import DsRefusedError, Supervisor
+from support import builders as b
+from support import e6_evidence as e6
+from support import supervisor_world as dsw
+from support.e6_cases import CaseExecution, P1Outcome, Probe, RunEvidence, TraceWindow
+from support.e6_spec_fixture import good_facts, spec_doc
+from support.e6_trace import CpuStats, TraceCollector
+
+MS = 1_000_000
+
+
+class Boot:
+    def __init__(self) -> None:
+        self.boot_id, self.ms = "boot-a", 1_000_000
+
+    def __call__(self) -> tuple[str, int]:
+        return self.boot_id, self.ms
+
+
+def probe(ds: Supervisor, operation: str = "reserve") -> Probe:
+    """One admission attempt, as the harness observes it (a fresh receipt),
+    with the record position it was made at."""
+    refused = False
+    try:
+        ds.reserve(b.new_id(ReceiptId))
+    except DsRefusedError:
+        refused = True
+    return Probe(operation, len(ds.record_entries()), str(ds._invocation), refused)
+
+
+def kills_of(cg: Any) -> tuple[str, ...]:
+    """The targets the fake cgroups saw killed (what an adapter observes)."""
+    return tuple(target for target, _ in cg.checked_kills)
+
+
+def p1_outcomes(st: Any, attempt_ids: list[AttemptId]) -> dict[str, P1Outcome]:
+    """What P1's own journal holds for each attempt (read, never claimed)."""
+    from support import ledger_world as lw
+
+    found: dict[str, P1Outcome] = {}
+    for attempt_id in attempt_ids:
+        attempt = st.sm.state.attempts[attempt_id]
+        reservation = st.journal.reservation(lw.rsv(attempt))
+        found[str(attempt_id)] = P1Outcome(
+            str(attempt_id),
+            attempt.state.value,
+            None if reservation is None else reservation.state.value,
+        )
+    return found
+
+
+@dataclass
+class SyntheticRun:
+    where: Path
+    sandbox: FakeSandbox = field(default_factory=FakeSandbox)
+    boot: Boot = field(default_factory=Boot)
+    attempts: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.cg = dsw.ParentCgroups(self.sandbox)
+        self._n = 0
+        self.ds = dsw.supervisor(
+            self.where,
+            self.cg,
+            boot=self.boot,
+            layout="a1-parent",
+            invocation="inv-1",
+            stamp=self.stamp,
+        )
+
+    def stamp(self) -> int:
+        """The supervisor's stamp and boot clock are one clock (production)."""
+        self._n += 1
+        return self.boot.ms * MS + self._n * 1_000
+
+    @property
+    def path(self) -> Path:
+        return self.where / "deadline-supervisor.log"
+
+    def register(self, *, start: bool) -> str:
+        receipt = b.new_id(ReceiptId)
+        attempt = b.new_id(AttemptId)
+        self.attempts[str(receipt)] = str(attempt)
+        reserved = self.ds.reserve(receipt)
+        self.sandbox.create(
+            receipt, program_ref("hang"), 5_000, cgroup_parent=reserved.cgroup_parent
+        )
+        self.ds.register(
+            Registration(
+                receipt_id=receipt,
+                attempt_id=attempt,
+                container_id=container_id_of(receipt),
+                deadline_ms=5_000,
+                grace_ms=1_000,
+                p2_instance=b.new_id(BrokerInstanceId),
+            )
+        )
+        self.ds.confirm_start(receipt)
+        if start:
+            self.sandbox.start_created(receipt)
+            self.ds.started(receipt, fake_pid(receipt))
+        return str(receipt)
+
+
+def complete_window(run_id: str, receipt: str, cgroup_id: int) -> TraceWindow:
+    """A complete synthetic trace window of one receipt: one CPU, no event."""
+    collector = TraceCollector(expected_cpus=frozenset({0}), max_events=16, window=(0, 10**18))
+    collector.online_before = collector.online_after = frozenset({0})
+    collector.stats = {0: CpuStats(0, 0, 0, 0)}
+    return TraceWindow(
+        f"w-{receipt}",
+        run_id,
+        receipt,
+        "boot-a",
+        cgroup_id,
+        collector,
+        frozenset(),
+        {},
+        {},
+    )
+
+
+def synthetic_run(
+    where: Path, *, change_doc: Any = None
+) -> tuple[e6.RunSpec, RunEvidence, SyntheticRun]:
+    """One complete synthetic E-6 run: a deadline stop (J-01) and a closure
+    (C-01), both released, under a diagnostic collection of their removals,
+    with a trace window, qualification facts and an approved specification
+    (approved HERE, for the test only -- never in ``e6_approved_runs``)."""
+    run = SyntheticRun(where)
+    record_id = str(run.ds.record_id)
+    writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
+    run.ds.attach_diagnostic(writer)
+    stop = run.register(start=True)
+    closure = run.register(start=False)
+    # the approved inventory: every removal operation the run must show --
+    # the stopped target's parent removed once closed, then each release
+    required: list[dict[str, Any]] = [
+        {
+            "kind": "removal",
+            "target": parent_name(ReceiptId(r)),
+            "episode": r,
+            "site": site,
+            "fields": ["result", "start_ns", "return_ns"],
+        }
+        for r, site in ((stop, "closed_target"), (stop, "release"), (closure, "release"))
+    ]
+    doc = spec_doc(
+        cases={
+            "J-01": dict(spec_doc()["cases"]["FC-01"], category="non_destructive"),
+            "C-01": dict(spec_doc()["cases"]["FC-01"], category="non_destructive"),
+        },
+        manifest={
+            "record_id": record_id,
+            "receipts": {
+                stop: {
+                    "attempt_id": run.attempts[stop],
+                    "case_id": "J-01",
+                    "expect": "deadline_stop",
+                },
+                closure: {
+                    "attempt_id": run.attempts[closure],
+                    "case_id": "C-01",
+                    "expect": "closure",
+                },
+            },
+        },
+        diag_required=required,
+        traces_required=[f"w-{stop}"],
+    )
+    if change_doc is not None:
+        change_doc(doc)
+    from agent_core_supervisor.diagnostic import RequiredObservation
+
+    writer.begin(
+        doc["diag_scope"],
+        [RequiredObservation(**{**r, "fields": tuple(r.get("fields", ()))}) for r in required],
+        run_id=doc["run_id"],
+    )
+    run.boot.ms += 6_000  # the deadline of both
+    run.ds.tick()
+    run.boot.ms += 100
+    run.ds.tick()
+    run.sandbox.containers[ReceiptId(stop)].state = SandboxState.STOPPED
+    run.ds.release(ReceiptId(stop))
+    run.ds.release(ReceiptId(closure))
+    writer.seal(doc["diag_scope"])
+    writer.run_pending()
+    writer.close(1.0)
+    cg_ino = next(
+        e["cg_ino"]
+        for e in run.ds.record_entries()
+        if e.get("receipt_id") == stop and "cg_ino" in e
+    )
+    run.ds.close()
+    spec = e6.load_run_spec(
+        doc, execution_sha=doc["execution_sha"], approved=frozenset({e6.spec_digest(doc)})
+    )
+    executions = (
+        CaseExecution(doc["run_id"], "J-01", stop, "ATTACHED"),
+        CaseExecution(doc["run_id"], "C-01", closure, "CONFIRMED"),
+    )
+    evidence = RunEvidence(
+        run.path,
+        dsw.DS_KEY,
+        good_facts(doc),
+        executions,
+        (complete_window(doc["run_id"], stop, int(cg_ino)),),
+    )
+    return spec, evidence, run

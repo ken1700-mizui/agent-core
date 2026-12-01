@@ -6,16 +6,15 @@ environment."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from agent_core.types.cost import ReservationState
 from agent_core.types.errors import SandboxUnavailableError
 from agent_core.types.ids import AttemptId, BrokerInstanceId, ReceiptId
-from agent_core.types.records import AttemptState as A
 from agent_core.types.supervisor import Registration, parent_name
 from agent_core.types.supervisor import TargetState as S
 from agent_core_broker.fake import FakeSandbox, container_id_of, fake_pid, program_ref
@@ -25,10 +24,11 @@ from support import builders as b
 from support import e6_approved_runs
 from support import e6_cases as cases
 from support import e6_evidence as e6
-from support import ledger_world as lw
+from support import e6_harness as harness
 from support import nv1_match as nv1
 from support import sandbox_world as sw
 from support import supervisor_world as dsw
+from support.e6_spec_fixture import spec_doc
 from support.e6_trace import CpuStats, TraceCollector, TraceEvent
 
 MS = 1_000_000
@@ -106,7 +106,8 @@ def _stopped(where: Path) -> tuple[World, str, e6.Manifest]:
     w.boot.ms += 100
     w.ds.tick()
     manifest = e6.Manifest(
-        record_id=str(w.ds.record_id), receipts={receipt: {"attempt_id": attempt, "case_id": "J"}}
+        record_id=str(w.ds.record_id),
+        receipts={receipt: {"attempt_id": attempt, "case_id": "J", "expect": "deadline_stop"}},
     )
     w.ds.close()
     return w, receipt, manifest
@@ -186,7 +187,10 @@ def test_d62_03_case_specific_expectation(tmp_path: Path) -> None:
     closure = e6.Manifest(
         manifest.record_id, {receipt: {**manifest.receipts[receipt], "expect": "closure"}}
     )
-    assert e6.population_passes(e6.judge_population(events, closure, uncertainty_ns=MS))
+    # D65 (D64-02): a stopped receipt is never a closure (before: PASS)
+    stopped = e6.judge_population(events, closure, uncertainty_ns=MS)[receipt]
+    assert stopped.result == e6.FAIL
+    assert "a closure case was stopped" in stopped.reasons
     unknown = e6.Manifest(
         manifest.record_id, {receipt: {**manifest.receipts[receipt], "expect": "anything"}}
     )
@@ -243,29 +247,8 @@ def test_d62_03_j2_uses_the_earliest_intent_and_needs_it_proven() -> None:
 
 
 def _spec_doc(**kw: Any) -> dict[str, Any]:
-    return {
-        "run_id": "run-1",
-        "execution_sha": "a" * 40,
-        "cases": {
-            "FC-01": {
-                "category": "fault_injection",
-                "max_operations": 5,
-                "max_processes": 64,
-                "max_memory_bytes": 256 << 20,
-                "max_input_bytes": 1 << 20,
-                "max_output_bytes": 4096,
-                "max_duration_s": 10.0,
-            }
-        },
-        "manifest": {
-            "record_id": "rec-1",
-            "receipts": {"r1": {"attempt_id": "a1", "case_id": "FC-01"}},
-        },
-        "diag_scope": "s1",
-        "diag_required": [{"kind": "removal", "target": "t", "episode": "r1", "site": "release"}],
-        "traces_required": ["w1"],
-        **kw,
-    }
+    # D65 (D64-03): the full schema (qualification, evidence, expectations)
+    return spec_doc(**kw)
 
 
 def test_d62_04_only_an_approved_spec_for_this_code_loads() -> None:
@@ -332,34 +315,36 @@ class Adapter:
     def __init__(self, clock: Clock, **fail: Any) -> None:
         self.clock, self.fail = clock, fail
         self.calls: list[str] = []
-        self.timeouts: list[float] = []
+        self.deadlines: list[float] = []
 
     def _maybe(self, name: str) -> None:
         if self.fail.get(name) == "raise":
             raise RuntimeError(f"synthetic: {name} failed")
 
-    def arm_emergency_stop(self, deadline_s: float) -> str:
+    def arm_emergency_stop(self, until: float) -> str:
         self.calls.append("arm")
         self._maybe("arm")
         return "" if self.fail.get("arm") == "empty" else "tok"
 
-    def apply_limits(self, bounds: e6.RunBounds) -> dict[str, int] | None:
+    def apply_limits(self, bounds: e6.RunBounds, deadline: float) -> dict[str, int] | None:
         self.calls.append("limits")
         self._maybe("limits")
         if self.fail.get("limits") == "mismatch":
             return {"max_processes": bounds.max_processes + 1, "max_memory_bytes": 1}
         return {"max_processes": bounds.max_processes, "max_memory_bytes": bounds.max_memory_bytes}
 
-    def execute(self, operation: str, payload: bytes, timeout_s: float) -> bytes:
+    def execute(
+        self, operation: str, payload: bytes, deadline: float, max_output_bytes: int
+    ) -> bytes:
         self.calls.append(operation)
-        self.timeouts.append(timeout_s)
+        self.deadlines.append(deadline)
         return b"ok"
 
-    def cleanup(self, deadline_s: float) -> bool:
+    def cleanup(self, deadline: float) -> bool:
         self.calls.append("cleanup")
         self._maybe("cleanup")
         if self.fail.get("cleanup") == "late":
-            self.clock.t = deadline_s + 1
+            self.clock.t = deadline + 1
             return True
         return self.fail.get("cleanup") != "false"
 
@@ -379,6 +364,7 @@ BOUNDS = e6._validate_bounds(
         "max_input_bytes": 8,
         "max_output_bytes": 4096,
         "max_duration_s": 10.0,
+        "cleanup_reserve_s": 2.0,
     }
 )
 
@@ -392,7 +378,8 @@ def _run(adapter: Adapter, clock: Clock, body: Any = None) -> None:
 @pytest.mark.parametrize(
     ("fail", "error", "calls"),
     [
-        ({"arm": "raise"}, RuntimeError, ["arm", "cleanup"]),
+        # D65 (D64-04): an arm that raised may have armed: unknown, never plain
+        ({"arm": "raise"}, e6.ProtectionStateUnknownError, ["arm", "cleanup"]),
         ({"arm": "empty"}, e6.BoundsError, ["arm", "cleanup"]),
         ({"limits": "raise"}, RuntimeError, ["arm", "limits", "cleanup", "disarm"]),
         ({"limits": "mismatch"}, e6.BoundsError, ["arm", "limits", "cleanup", "disarm"]),
@@ -449,7 +436,8 @@ def test_d62_05_the_bounds_apply_to_the_actual_calls() -> None:
 
     _run(adapter, clock, body)
     assert adapter.calls == ["arm", "limits", "a", "b", "cleanup", "disarm"]
-    assert adapter.timeouts == [10.0, 6.0]  # each call gets only the time left
+    # D65 (D64-04): one absolute deadline (the end less the clean-up reserve)
+    assert adapter.deadlines == [8.0, 8.0]
 
 
 # ---------------------------------------------------------------- D62-08 case, trace, run
@@ -460,45 +448,53 @@ def _case(case_id: str) -> cases.CaseDef:
 
 
 ATTACHED: list[dict[str, Any]] = [
-    {"kind": "register", "receipt_id": "r", "invocation": "inv-1"},
+    {"kind": "register", "receipt_id": "r", "invocation": "inv-1", "boot_id": "boot-a"},
     {"kind": "state", "receipt_id": "r", "state": "ATTACHED", "basis": {"invocation": "inv-2"}},
 ]
 
 
-def _eval(case_id: str, evidence: dict[str, Any] | None, events: Any = None) -> e6.Verdict:
-    return cases.evaluate_case(
-        _case(case_id),
-        "ATTACHED",
-        ATTACHED if events is None else events,
-        "r",
-        refused_while_unconfirmed=None,
-        killed_other_cgroup=False,
-        evidence=evidence,
+def _signal_window(sender: str, *, sig: int = 9, run_id: str = "run-1") -> cases.TraceWindow:
+    """D65 (D64-07): a complete window holding one stop signal to the
+    workload's member 100, sent by thread 501 of process 500 (``sender``)."""
+    c = TraceCollector(expected_cpus=frozenset({0}), max_events=10, window=(0, 100))
+    c.online_before = c.online_after = frozenset({0})
+    c.tgid_of = {501: 500}
+    c.add(TraceEvent(0, 10, 501, "signal:signal_generate", {"sig": sig, "pid": 100}))
+    c.stats = {0: CpuStats(1, 0, 0, 1)}
+    who = {sender: e6.Identity(500, 1)}
+    return cases.TraceWindow("w1", run_id, "r", "boot-a", 7, c, frozenset({(100, 0)}), who, who)
+
+
+def _eval(
+    case_id: str,
+    *,
+    traces: tuple[cases.TraceWindow, ...] = (),
+    units: dict[str, str] | None = None,
+    events: Any = None,
+) -> e6.Verdict:
+    # D65 (D64-07): original evidence only (before: supplied verdicts)
+    x = cases.CaseExecution(
+        "run-1", case_id, "r", "ATTACHED", traces=traces, unit_results=units or {}
     )
+    return cases.evaluate_case(_case(case_id), x, ATTACHED if events is None else events)
 
 
 def test_d62_08_sv02_needs_its_invocation_and_stop_sender_evidence() -> None:
-    assert _eval("SV-02", None).result == e6.UNCONFIRMED  # PASS before D63
-    change = cases.invocation_change(ATTACHED, "r")
-    assert change == ("inv-1", "inv-2")
-    assert _eval("SV-02", {"invocation": change}).result == e6.UNCONFIRMED
-    full = {"invocation": change, "stop_sender": PASS_V}
-    assert _eval("SV-02", full).result == e6.PASS
-    wrong = {"invocation": change, "stop_sender": e6.Verdict(e6.FAIL)}
-    assert _eval("SV-02", wrong).result == e6.FAIL
-    same = {"invocation": ("inv-1", "inv-1"), "stop_sender": PASS_V}
-    assert _eval("SV-02", same).result == e6.FAIL
+    assert _eval("SV-02").result == e6.UNCONFIRMED  # PASS before D63
+    assert cases.invocation_change(ATTACHED, "r") == ("inv-1", "inv-2")
+    assert _eval("SV-02", traces=(_signal_window("harness"),)).result == e6.PASS
+    wrong = _eval("SV-02", traces=(_signal_window("systemd"),))
+    assert wrong.result == e6.FAIL  # sent by another than the expected sender
+    same = [ATTACHED[0], {**ATTACHED[1], "basis": {"invocation": "inv-1"}}]
+    assert _eval("SV-02", traces=(_signal_window("harness"),), events=same).result == e6.FAIL
 
 
 def test_d62_08_sv03_and_sv04_evidence() -> None:
-    change = ("inv-1", "inv-2")
-    assert _eval("SV-03", {"invocation": change}).result == e6.UNCONFIRMED
-    assert _eval("SV-03", {"invocation": change, "stop_sender": PASS_V}).result == e6.PASS
-    assert _eval("SV-04", {"invocation": change}).result == e6.UNCONFIRMED
-    stopped = {"invocation": change, "watchdog_result": "watchdog"}
-    assert _eval("SV-04", stopped).result == e6.PASS
-    other = {"invocation": change, "watchdog_result": "signal"}
-    assert _eval("SV-04", other).result == e6.FAIL
+    assert _eval("SV-03").result == e6.UNCONFIRMED
+    assert _eval("SV-03", traces=(_signal_window("systemd"),)).result == e6.PASS
+    assert _eval("SV-04").result == e6.UNCONFIRMED
+    assert _eval("SV-04", units={"inv-1": "watchdog"}).result == e6.PASS
+    assert _eval("SV-04", units={"inv-1": "signal"}).result == e6.FAIL
 
 
 def test_d62_08_the_invocation_comes_from_the_record_or_not_at_all() -> None:
@@ -509,18 +505,16 @@ def test_d62_08_the_invocation_comes_from_the_record_or_not_at_all() -> None:
     assert cases.invocation_change(no_later, "r") is None
 
 
-def test_d62_08_traces_are_required_by_the_spec() -> None:
-    common: dict[str, Any] = {
-        "population": {"r": PASS_V},
-        "diagnostic": PASS_V,
-        "required_traces": frozenset({"w1", "w2"}),
-    }
-    run = {"FC-01"}, {"FC-01": PASS_V}
-    assert cases.accept_run(*run, traces={}, **common).result != e6.PASS  # PASS before D63
-    assert cases.accept_run(*run, traces={"w1": PASS_V}, **common).result != e6.PASS
-    extra = {"w1": PASS_V, "w2": PASS_V, "w3": PASS_V}
-    assert cases.accept_run(*run, traces=extra, **common).result == e6.FAIL
-    assert cases.accept_run(*run, traces={"w1": PASS_V, "w2": PASS_V}, **common).result == (e6.PASS)
+def test_d62_08_traces_are_required_by_the_spec(tmp_path: Path) -> None:
+    # D65 (D64-07): through the one acceptance entry point (before: accept_run
+    # over supplied verdicts)
+    spec, evidence, _ = harness.synthetic_run(tmp_path / "a")
+    assert cases.accept_e6(spec, evidence).result == e6.PASS
+    no_trace = dataclasses.replace(evidence, traces=())
+    assert cases.accept_e6(spec, no_trace).result != e6.PASS  # PASS before D63
+    extra = harness.complete_window(spec.run_id, "r-extra", 1)
+    more = dataclasses.replace(evidence, traces=(*evidence.traces, extra))
+    assert cases.accept_e6(spec, more).result == e6.FAIL
 
 
 def _collector(cpus: frozenset[int] = frozenset({0, 1})) -> TraceCollector:
@@ -714,17 +708,14 @@ def test_fc06_release_and_new_work_are_refused_while_stopping(tmp_path: Path) ->
     receipt, _ = w.registered()
     _stopping(w, receipt)
     assert w.ds.view(ReceiptId(receipt)).state in (S.KILL_REQUESTED, S.KILL_UNCONFIRMED)
-    refused = _refused(lambda: w.ds.release(ReceiptId(receipt)))
-    admission = _refused(lambda: w.ds.reserve(b.new_id(ReceiptId)))
-    verdict = cases.evaluate_case(
-        _case("FC-06"),
-        "KILL_REQUESTED",
-        w.ds.record_entries(),
-        receipt,
-        refused_while_unconfirmed=admission,
-        killed_other_cgroup=False,
-        evidence={"refusal": refused and admission},
+    # D65 (D64-07): the harness's observations, bound to record positions
+    seq = len(w.ds.record_entries())
+    release = cases.Probe("release", seq, "inv", _refused(lambda: w.ds.release(ReceiptId(receipt))))
+    admission = harness.probe(w.ds)
+    x = cases.CaseExecution(
+        "run-1", "FC-06", receipt, "KILL_REQUESTED", probes=(release, admission)
     )
+    verdict = cases.evaluate_case(_case("FC-06"), x, w.ds.record_entries())
     assert verdict.result == e6.PASS, verdict
 
 
@@ -763,16 +754,9 @@ def test_fc07_refusal_survives_a_unit_restart(tmp_path: Path) -> None:
     w.ds.close()
     again = w.open(init=False, instance_id="ds-2")
     again.tick()
-    refused = _refused(lambda: again.reserve(b.new_id(ReceiptId)))
-    verdict = cases.evaluate_case(
-        _case("FC-07"),
-        "KILL_UNCONFIRMED",
-        again.record_entries(),
-        receipt,
-        refused_while_unconfirmed=refused,
-        killed_other_cgroup=False,
-        evidence={"refusal_after_restart": refused},
-    )
+    probed = harness.probe(again)  # answered by the NEW invocation
+    x = cases.CaseExecution("run-1", "FC-07", receipt, "KILL_UNCONFIRMED", probes=(probed,))
+    verdict = cases.evaluate_case(_case("FC-07"), x, again.record_entries())
     assert verdict.result == e6.PASS, verdict
 
 
@@ -800,6 +784,7 @@ def test_fc09_repeated_forks_are_never_confirmed_until_the_subtree_is_empty(
     w.cg.fail_kill.add(target)  # the children survive the first kill
     w.boot.ms += 6_000
     w.ds.tick()
+    probed = harness.probe(w.ds)
     w.cg.extra.setdefault(target, set()).add(9_303)  # and fork again
     w.ds.tick()
     assert w.ds.view(ReceiptId(receipt)).state is not S.KILLED
@@ -807,62 +792,43 @@ def test_fc09_repeated_forks_are_never_confirmed_until_the_subtree_is_empty(
     w.ds.tick()
     w.ds.tick()
     assert w.ds.view(ReceiptId(receipt)).state is S.KILLED
-    verdict = cases.evaluate_case(
-        _case("FC-09"),
-        "ATTACHED",
-        w.ds.record_entries(),
-        receipt,
-        refused_while_unconfirmed=True,
-        killed_other_cgroup=any(t != target for t, _ in w.cg.checked_kills),
+    x = cases.CaseExecution(
+        "run-1", "FC-09", receipt, "ATTACHED", probes=(probed,), kills=harness.kills_of(w.cg)
     )
+    verdict = cases.evaluate_case(_case("FC-09"), x, w.ds.record_entries())
     assert verdict.result == e6.PASS, verdict
 
 
-def _p1_outcome_unknown(tmp_path: Path) -> dict[str, Any]:
+def _p1_of_another_execution(tmp_path: Path) -> dict[str, cases.P1Outcome]:
     """P1 after a stop it cannot confirm (the product path of
-    test_wp2_04_p5 item 4): the attempt OUTCOME_UNKNOWN, its cost held."""
+    test_wp2_04_p5 item 4), in a SEPARATE fake execution."""
     st, broker = sw.setup(tmp_path)
     attempt = sw.consumed(st, program="hang")
     with pytest.raises(SandboxUnavailableError):
         sw.run_with(st, broker, attempt, stopped=lambda: True)
-    state = st.sm.state.attempts[attempt.attempt_id].state
-    reservation = st.journal.reservation(lw.rsv(attempt))
+    found = harness.p1_outcomes(st, [attempt.attempt_id])
     broker.close()
-    return {
-        "state": "OUTCOME_UNKNOWN" if state is A.OUTCOME_UNKNOWN else str(state),
-        "cost_reserved": reservation is not None and reservation.state is ReservationState.UNKNOWN,
-    }
+    return found
 
 
-def test_fc08_confirmed_then_parent_removed_keeps_p1_unknown_and_the_cost(
-    tmp_path: Path,
-) -> None:
+def test_fc08_p1_evidence_of_another_execution_is_never_bound(tmp_path: Path) -> None:
+    """D65 (D64-07): before, P1 and DS evidence of two separate executions
+    made FC-08 PASS. P1's outcome is now bound to the DS registration's own
+    attempt; the integrated execution is in test_d65_corrections_b."""
     w = World(tmp_path / "ds")
     receipt, _ = w.registered(stage="confirmed")  # CONFIRMED: created, not started
     cases.FakeFaultAdapter(w.cg, w.sandbox).apply("remove_parent", parent_name(ReceiptId(receipt)))
     w.boot.ms += 6_000
     w.ds.tick()
+    probed = harness.probe(w.ds)
     events = w.ds.record_entries()
-    kw: dict[str, Any] = {"refused_while_unconfirmed": True, "killed_other_cgroup": False}
-    bare = cases.evaluate_case(_case("FC-08"), "CONFIRMED", events, receipt, **kw)
-    assert bare.result == e6.UNCONFIRMED  # no P1 evidence, no PASS
     (tmp_path / "p1").mkdir()
-    p1 = _p1_outcome_unknown(tmp_path / "p1")
-    assert p1 == {"state": "OUTCOME_UNKNOWN", "cost_reserved": True}
-    verdict = cases.evaluate_case(
-        _case("FC-08"), "CONFIRMED", events, receipt, evidence={"p1_outcome_unknown": p1}, **kw
-    )
-    assert verdict.result == e6.PASS, verdict
-    released = {"state": "OUTCOME_UNKNOWN", "cost_reserved": False}
-    lost = cases.evaluate_case(
-        _case("FC-08"),
-        "CONFIRMED",
-        events,
-        receipt,
-        evidence={"p1_outcome_unknown": released},
-        **kw,
-    )
-    assert lost.result == e6.FAIL
+    p1 = _p1_of_another_execution(tmp_path / "p1")
+    assert {o.attempt_state for o in p1.values()} == {"OUTCOME_UNKNOWN"}
+    x = cases.CaseExecution("run-1", "FC-08", receipt, "CONFIRMED", probes=(probed,), p1=p1)
+    verdict = cases.evaluate_case(_case("FC-08"), x, events)
+    assert verdict.result == e6.UNCONFIRMED
+    assert any("p1_outcome_unknown" in r for r in verdict.reasons)
 
 
 def test_the_fault_is_restored_even_when_the_check_fails(tmp_path: Path) -> None:

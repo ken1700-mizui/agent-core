@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol
 
 from agent_core_supervisor.diagnostic import RequiredObservation, verify_diagnostic
@@ -286,6 +287,25 @@ _LEGAL: dict[str | None, frozenset[str]] = {
 _KINDS = frozenset({"reserve", "unreserve", "reserve_state", "register", "state", "members"})
 
 
+_RESERVE_LEGAL: dict[str | None, frozenset[str]] = {
+    None: frozenset({"KILL_REQUESTED", "KILL_UNCONFIRMED"}),
+    "KILL_REQUESTED": frozenset({"KILLED", "KILL_UNCONFIRMED"}),
+    "KILL_UNCONFIRMED": frozenset({"KILLED"}),
+    "KILLED": frozenset({"KILL_REQUESTED", "KILL_UNCONFIRMED"}),
+}
+EXPECTATIONS = frozenset({"deadline_stop", "closure", "reservation_only", "fault_case"})
+
+
+@dataclass
+class Reservation:
+    receipt: str
+    reserve: int
+    target: str | None
+    states: list[int] = field(default_factory=list)
+    unreserve: int | None = None
+    problems: list[str] = field(default_factory=list)
+
+
 @dataclass
 class History:
     receipt: str
@@ -293,38 +313,71 @@ class History:
     target: str | None = None
     states: list[int] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    reservation: Reservation | None = None
+    ino_at: list[tuple[int, int]] = field(default_factory=list)  # (event, cgroup identity)
+    init_recorded: bool = False
 
 
-def replay(events: list[dict[str, Any]]) -> tuple[dict[str, History], list[str]]:
-    """Every event, in order: known kinds only, one registration per
-    receipt, events only for known receipts, legal transitions, the same
-    target throughout (D62-03)."""
+def replay(
+    events: list[dict[str, Any]],
+) -> tuple[dict[str, History], list[str], dict[str, Reservation]]:
+    """Every event, in order: known kinds only, one reservation and one
+    registration per receipt, a registration only after its reservation
+    when the record reserves (A1) and never after a reservation-stage stop,
+    events only for known receipts, legal transitions of both the target
+    and the reservation, the same target throughout (D62-03, D64-02)."""
     found: dict[str, History] = {}
-    reserved: dict[str, str] = {}
+    reserved: dict[str, Reservation] = {}
     problems: list[str] = []
+    a1 = any(e.get("kind") == "reserve" for e in events)
     for i, e in enumerate(events):
         kind, receipt = e.get("kind"), _str(e.get("receipt_id"))
         if kind not in _KINDS or receipt is None:
             problems.append(f"event {i}: unknown kind or no receipt")
             continue
+        r = reserved.get(receipt)
         if kind == "reserve":
-            if receipt in reserved or receipt in found:
+            if r is not None or receipt in found:
                 problems.append(f"event {i}: a second reservation")
-            reserved[receipt] = str(e.get("target"))
-        elif kind in ("unreserve", "reserve_state"):
-            if receipt not in reserved:
-                problems.append(f"event {i}: for no reservation")
+                continue
+            reserved[receipt] = Reservation(receipt, i, _str(e.get("target")))
+        elif kind == "unreserve":
+            if r is None or r.unreserve is not None or receipt in found:
+                problems.append(f"event {i}: an unreserve of no open reservation")
+                continue
+            r.unreserve = i
+        elif kind == "reserve_state":
+            if r is None or r.unreserve is not None or receipt in found:
+                problems.append(f"event {i}: a reservation state of no open reservation")
+                continue
+            before = events[r.states[-1]].get("state") if r.states else None
+            if e.get("state") not in _RESERVE_LEGAL.get(before, frozenset()):
+                r.problems.append(f"event {i}: {before} -> {e.get('state')} is not a transition")
+            r.states.append(i)
         elif kind == "register":
             if receipt in found:
                 problems.append(f"event {i}: a duplicate registration of {receipt}")
                 found[receipt].problems.append(f"event {i}: registered again")
                 continue
             h = found[receipt] = History(receipt, register=i, target=_str(e.get("target")))
-            if receipt in reserved and reserved[receipt] != h.target:
-                h.problems.append("the registration's target is not the reserved one")
+            ino = _int(e.get("cg_ino"))
+            if ino is not None:
+                h.ino_at.append((i, ino))
+            if r is not None:
+                h.reservation = r
+                if r.target != h.target:
+                    h.problems.append("the registration's target is not the reserved one")
+                if r.unreserve is not None:
+                    h.problems.append("registered after its reservation ended")
+                if r.states:
+                    h.problems.append("registered after a reservation-stage stop")
+            elif a1:
+                h.problems.append("registered without a reservation")
         elif kind == "members":
-            if receipt not in found and receipt not in reserved:
+            if receipt not in found and r is None:
                 problems.append(f"event {i}: members of an unknown receipt")
+            elif receipt in found and e.get("inits"):
+                found[receipt].init_recorded = True
         else:  # state
             known = found.get(receipt)
             if known is None:
@@ -337,8 +390,16 @@ def replay(events: list[dict[str, Any]]) -> tuple[dict[str, History], list[str]]
             target = _dict(e.get("basis")).get("target")
             if target is not None and target != h.target:
                 h.problems.append(f"event {i}: the basis is of another target")
+            if "init" in e:
+                h.init_recorded = True
+            ino = _int(e.get("cg_ino"))
+            if ino is not None:
+                h.ino_at.append((i, ino))
             h.states.append(i)
-    return found, problems
+    for receipt, r in reserved.items():
+        if receipt not in found:
+            found[receipt] = History(receipt, target=r.target, reservation=r)
+    return found, problems, reserved
 
 
 def _judge_episode(
@@ -353,15 +414,217 @@ def _judge_episode(
     return judge_j1(register, events[seq], events[k], uncertainty_ns=uncertainty_ns), j2
 
 
+# ---------------------------------------------------------------- closure (D64-02)
+
+
+def _times_ok(obs: dict[str, Any]) -> bool:
+    start, end = _int(obs.get("start_ns")), _int(obs.get("end_ns"))
+    return start is not None and end is not None and 0 <= start <= end
+
+
+def _identity_of(h: History, before: int) -> int | None:
+    found = [ino for i, ino in h.ino_at if i < before]
+    return found[-1] if found else None
+
+
+def _empty_obs_problem(basis: dict[str, Any], identity: int | None) -> tuple[str | None, bool]:
+    """An EMPTY read of exactly the recorded cgroup: (problem, missing?)."""
+    obs = _dict(basis.get("obs"))
+    if obs.get("state") != "empty":
+        return "the closure's observation is not an empty read", False
+    if not _times_ok(obs):
+        return "the observation has no valid times", False
+    expected, seen = _int(basis.get("expected_ino")), _int(obs.get("ino"))
+    if identity is None or expected is None:
+        return "no recorded cgroup identity to read", True
+    if expected != identity or seen != identity:
+        return "the empty read is of another cgroup", False
+    if obs.get("owned") is False:
+        return "the empty cgroup is not the supervisor's", False
+    return None, False
+
+
+def _absent_obs_problem(basis: dict[str, Any]) -> str | None:
+    obs = _dict(basis.get("obs"))
+    if obs.get("state") != "absent":
+        return "the closure's observation is not an absent read"
+    if not _times_ok(obs):
+        return "the observation has no valid times"
+    return None
+
+
+def _ended_problem(
+    basis: dict[str, Any], h: History, register: dict[str, Any]
+) -> tuple[str | None, bool]:
+    """The inference that every process ended, branch by branch."""
+    branch, support = basis.get("branch"), _dict(basis.get("supporting"))
+    if branch == "new_boot":
+        recorded, current = support.get("recorded_boot_id"), support.get("current_boot_id")
+        if not (_str(recorded) and _str(current)):
+            return "the new boot is not shown", True
+        if recorded != register.get("boot_id") or current == recorded:
+            return "the boots contradict the registration", False
+        if current != basis.get("boot_id"):
+            return "the current boot is not the decision's", False
+        return None, False
+    if branch == "unit_stop":
+        recorded, current = support.get("recorded_invocation"), support.get("current_invocation")
+        if not (_str(recorded) and _str(current)):
+            return "the unit stop is not shown", True
+        if recorded != register.get("invocation") or current == recorded:
+            return "the invocations contradict the registration", False
+        if current != basis.get("invocation"):
+            return "the current invocation is not the decision's", False
+        if support.get("seen_by_this_invocation") is not False or support.get("prior_loss"):
+            return "the new invocation saw the cgroup or a loss was recorded", False
+        return None, False
+    if branch == "namespace_init":
+        if not (h.init_recorded and support.get("init_recorded") is True):
+            return "no recorded namespace init", False
+        processes = support.get("processes")
+        if not isinstance(processes, list) or not processes:
+            return "no recorded process shown ended", True
+        for p in processes:
+            if not (isinstance(p, list) and len(p) == 3 and p[1] != p[2]):
+                return "a recorded process is not shown ended", False
+        return None, False
+    return f"no inference branch {branch!r}", branch is None
+
+
+def _could_not_have_run(h: History) -> frozenset[str]:
+    """The states from which nothing can have run (the supervisor's own
+    ``_may_have_run``): A1 from the reservation on, the systemd layout
+    until the start was attached."""
+    if h.reservation is not None:
+        return frozenset({"REGISTERED", "EXPIRED_UNSEEN", "KILLED", "RELEASED"})
+    return frozenset({"REGISTERED", "CONFIRMED", "EXPIRED_UNSEEN", "KILLED", "RELEASED"})
+
+
+def _closure_problem(
+    events: list[dict[str, Any]], h: History, k: int, before: str
+) -> tuple[str | None, bool]:
+    """D64-02: one RELEASED or EXPIRED_UNSEEN event judged on its own branch:
+    (problem, missing?). Never a termination claim: a closure says only that
+    nothing can still run, through the branch's own evidence."""
+    if h.register is None:
+        return "a closure of an unregistered receipt", False
+    register, e = events[h.register], events[k]
+    basis = _dict(e.get("basis"))
+    closure = basis.get("closure_basis")
+    if closure is None:
+        return "no closure evidence", True
+    same_boot = _same(basis.get("boot_id"), register.get("boot_id"))
+    state = e.get("state")
+    if state == "EXPIRED_UNSEEN":
+        closed, deadline = _int(e.get("closed_at_ms")), _int(register.get("deadline_boot_ms"))
+        start_by = _int(register.get("start_by_boot_ms"))
+        if closed is None or deadline is None or start_by is None:
+            return "no closure time", True
+        if same_boot:
+            late_start = before != "ATTACHED" and closed > start_by
+            if closed < deadline and not late_start:
+                return "closed before its deadline and start window", False
+        if closure == "confirm_start_expired":
+            if basis.get("site") != "C2" or before != "REGISTERED":
+                return "a start-confirmation expiry outside its branch", False
+            if basis.get("obs") != {"not_observed": "time_only_decision"}:
+                return "the expiry claims an observation it did not make", False
+            if not same_boot:
+                return "the expiry is not of the registration's boot", True
+            return None, False
+        if basis.get("site") != "C1":
+            return "an expiry outside its branch", False
+        if closure == "observed_empty":
+            return _empty_obs_problem(basis, _identity_of(h, k))
+        if closure == "absent_ended":
+            problem = _absent_obs_problem(basis)
+            return (problem, False) if problem else _ended_problem(basis, h, register)
+        if closure == "absent_no_inference_required":
+            problem = _absent_obs_problem(basis)
+            if problem:
+                return problem, False
+            if basis.get("state_before") != before:
+                return "the closure names another prior state", False
+            if before not in _could_not_have_run(h):
+                return f"something may have run in {before}: an inference is required", False
+            return None, False
+        return f"unknown expiry closure {closure!r}", False
+    # RELEASED
+    if basis.get("site") != "C3":
+        return "a release outside its branch", False
+    if closure == "released_observed_empty":
+        return _empty_obs_problem(basis, _identity_of(h, k))
+    if closure == "released_absent_ended":
+        problem = _absent_obs_problem(basis)
+        return (problem, False) if problem else _ended_problem(basis, h, register)
+    if closure == "released_absent_no_inference_required":
+        problem = _absent_obs_problem(basis)
+        if problem:
+            return problem, False
+        if basis.get("state_before") != before:
+            return "the release names another prior state", False
+        if before not in _could_not_have_run(h):
+            return f"something may have run in {before}: an inference is required", False
+        return None, False
+    return f"unknown release closure {closure!r}", False
+
+
+def _reservation_problems(
+    events: list[dict[str, Any]], r: Reservation
+) -> tuple[list[str], list[str]]:
+    """A reservation never registered: its stops confirmed on exactly its own
+    cgroup, and its end shown by the supervisor's own removal."""
+    bad: list[str] = list(r.problems)
+    missing: list[str] = []
+    identity = _int(events[r.reserve].get("cg_ino"))
+    final = events[r.states[-1]].get("state") if r.states else None
+    if final in _KILLING:
+        (bad if final == "KILL_UNCONFIRMED" else missing).append(
+            f"the reservation's stop is {final}"
+        )
+    for i in r.states:
+        e = events[i]
+        if e.get("state") == "KILLED":
+            basis = _dict(e.get("basis"))
+            if basis.get("confirmation_basis") != "same_cgroup_empty":
+                bad.append("a reservation-stage KILLED without an empty read")
+            else:
+                problem, absent = _empty_obs_problem(basis, identity)
+                if problem:
+                    (missing if absent else bad).append(problem)
+    if r.unreserve is None:
+        missing.append("the reservation has not ended")
+        return bad, missing
+    removal = _dict(events[r.unreserve].get("removal"))
+    if removal.get("result") == "removed_by_ds":
+        if (
+            removal.get("seen_before") != "empty"
+            or removal.get("seen_after") != "absent"
+            or identity is None
+            or _int(removal.get("ino")) != identity
+        ):
+            bad.append("the removal is not of the reserved cgroup, empty")
+    elif removal.get("result") == "absent_before":
+        missing.append("the reserved cgroup was removed by someone else")
+    else:
+        missing.append("the reservation ended without the supervisor's removal")
+    return bad, missing
+
+
 def judge_population(
     events: list[dict[str, Any]], manifest: Manifest, *, uncertainty_ns: int
 ) -> dict[str, Verdict]:
-    """Every manifest receipt judged on its whole replayed history:
-    ``expect`` "deadline_stop" needs every stop episode to pass J1 and J2
-    and a safe final state; "closure" accepts a legitimate closure. A
-    failed or unresolved episode is never masked by a later success, and
-    an unsafe final state is never masked by an earlier KILLED."""
-    histories, problems = replay(events)
+    """Every manifest receipt judged on its whole replayed history (D62-03,
+    D64-02). ``expect``:
+    - "deadline_stop": every stop episode passes J1 and J2 and the final
+      state is safe;
+    - "closure": no stop at all, and the final state is a closure whose
+      OWN evidence (branch, identity, observation, time, inference) holds;
+    - "reservation_only": reserved, never registered, its end shown.
+    Every RELEASED and EXPIRED_UNSEEN event of every receipt is judged on
+    its own branch. A failed or unresolved episode or closure is never
+    masked by a later success."""
+    histories, problems, _ = replay(events)
     verdicts: dict[str, Verdict] = {}
     if problems:
         verdicts["<record>"] = Verdict(FAIL, tuple(problems[:10]))
@@ -369,40 +632,78 @@ def judge_population(
         if receipt not in manifest.receipts:
             verdicts[receipt] = Verdict(FAIL, ("a receipt outside the approved manifest",))
     for receipt, entry in manifest.receipts.items():
+        expect = entry.get("expect")
         h = histories.get(receipt)
-        if h is None or h.register is None:
+        if expect not in EXPECTATIONS:
+            verdicts[receipt] = Verdict(FAIL, (f"unknown expectation {expect!r}",))
+            continue
+        if h is None:
+            verdicts[receipt] = Verdict(UNCONFIRMED, ("not executed",))
+            continue
+        reasons = list(h.problems)
+        missing: list[str] = []
+        if expect == "reservation_only":
+            if h.register is not None:
+                reasons.append("a reservation-only receipt was registered")
+            elif h.reservation is None:
+                missing.append("no reservation")
+            else:
+                bad, open_ = _reservation_problems(events, h.reservation)
+                reasons.extend(bad)
+                missing.extend(open_)
+            verdicts[receipt] = _verdict(reasons, missing, {"final": "UNRESERVED"})
+            continue
+        if h.register is None:
             verdicts[receipt] = Verdict(UNCONFIRMED, ("no registration: not executed",))
             continue
         register = events[h.register]
-        reasons = list(h.problems)
         if not _same(register.get("attempt_id"), entry.get("attempt_id")):
             reasons.append("the attempt is not the approved one")
         final = events[h.states[-1]].get("state") if h.states else "REGISTERED"
-        expect = entry.get("expect", "deadline_stop")
         results: list[Verdict] = []
-        for k in (i for i in h.states if events[i].get("state") == "KILLED"):
-            results.extend(_judge_episode(events, register, k, uncertainty_ns=uncertainty_ns))
+        before = "REGISTERED"
+        for k in h.states:
+            state = events[k].get("state")
+            if state in ("RELEASED", "EXPIRED_UNSEEN"):
+                problem, absent = _closure_problem(events, h, k, before)
+                if problem:
+                    (missing if absent else reasons).append(f"event {k}: {problem}")
+            elif state == "KILLED":
+                results.extend(_judge_episode(events, register, k, uncertainty_ns=uncertainty_ns))
+            before = str(state)
+        if expect == "fault_case":
+            # D64-07: a fault case's outcome is judged by its case evaluation
+            # (e6_cases) on its own evidence; here only its replay and closures
+            verdicts[receipt] = _verdict(reasons, missing, {"final": final})
+            continue
+        stopped = any(events[i].get("state") in _KILLING for i in h.states)
         if final == "KILL_UNCONFIRMED":
             reasons.append("the final state is KILL_UNCONFIRMED")
         elif final == "KILL_REQUESTED":
-            results.append(Verdict(UNCONFIRMED, ("the last stop is still unconfirmed",)))
+            missing.append("the last stop is still unconfirmed")
         if expect == "deadline_stop" and not any(
             events[i].get("state") == "KILL_REQUESTED" for i in h.states
         ):
-            results.append(Verdict(UNCONFIRMED, ("no deadline stop was observed",)))
-        if expect == "closure" and final not in ("EXPIRED_UNSEEN", "RELEASED", "KILLED"):
-            results.append(Verdict(UNCONFIRMED, ("not closed",)))
-        if expect not in ("deadline_stop", "closure"):
-            reasons.append(f"unknown expectation {expect!r}")
-        bad = [v for v in results if v.result in (FAIL,)]
-        open_ = [v for v in results if v.result not in (PASS, NOT_APPLICABLE)]
-        if reasons or bad:
-            verdicts[receipt] = Verdict(FAIL, (*reasons, *(r for v in bad for r in v.reasons)))
-        elif open_:
-            verdicts[receipt] = Verdict(UNCONFIRMED, tuple(r for v in open_ for r in v.reasons))
-        else:
-            verdicts[receipt] = Verdict(PASS, (), {"final": final})
+            missing.append("no deadline stop was observed")
+        if expect == "closure":
+            if stopped:
+                reasons.append("a closure case was stopped")
+            if final not in ("EXPIRED_UNSEEN", "RELEASED"):
+                missing.append("not closed")
+        reasons.extend(r for v in results if v.result == FAIL for r in v.reasons)
+        missing.extend(
+            r for v in results if v.result not in (PASS, NOT_APPLICABLE, FAIL) for r in v.reasons
+        )
+        verdicts[receipt] = _verdict(reasons, missing, {"final": final})
     return verdicts
+
+
+def _verdict(reasons: list[str], missing: list[str], values: dict[str, Any]) -> Verdict:
+    if reasons:
+        return Verdict(FAIL, tuple(reasons + missing))
+    if missing:
+        return Verdict(UNCONFIRMED, tuple(missing))
+    return Verdict(PASS, (), values)
 
 
 def population_passes(verdicts: Mapping[str, Verdict]) -> bool:
@@ -419,6 +720,7 @@ def termination_from_trace(
     created: set[tuple[int, int]],
     exits: dict[tuple[int, int], int],
     consistent: bool = True,
+    moved_out: set[tuple[int, int]] | None = None,
 ) -> Verdict:
     """Exit tracing establishes U_term only when the window is complete, the
     lifetimes are consistent, and EVERY member identity -- (pid, start) of
@@ -429,6 +731,8 @@ def termination_from_trace(
         return Verdict(UNCONFIRMED, ("the trace window is not complete",))
     if not consistent:
         return Verdict(UNCONFIRMED, ("the process lifetimes are inconsistent",))
+    if moved_out:
+        return Verdict(UNCONFIRMED, (f"{len(moved_out)} member(s) left the cgroup alive",))
     everyone = members_at_start | created
     if not everyone:
         return Verdict(UNCONFIRMED, ("no member is known",))
@@ -724,6 +1028,7 @@ _BOUND_NAMES = (
     "max_input_bytes",
     "max_output_bytes",
     "max_duration_s",
+    "cleanup_reserve_s",
 )
 
 
@@ -736,7 +1041,8 @@ class RunBounds:
     max_memory_bytes: int
     max_input_bytes: int
     max_output_bytes: int
-    max_duration_s: float
+    max_duration_s: float  # D64-04: the WHOLE protected run: preparation, work, clean-up
+    cleanup_reserve_s: float  # the part of it kept for a verified clean-up
 
 
 def _validate_bounds(config: Mapping[str, Any]) -> RunBounds:
@@ -748,23 +1054,72 @@ def _validate_bounds(config: Mapping[str, Any]) -> RunBounds:
         value = config[n]
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             raise BoundsError(f"{n} must be a positive integer")
-    duration = config["max_duration_s"]
-    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
-        raise BoundsError("max_duration_s must be a number")
-    if not math.isfinite(duration) or duration <= 0:
-        raise BoundsError("max_duration_s must be finite and positive")
+    for n in ("max_duration_s", "cleanup_reserve_s"):
+        value = config[n]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise BoundsError(f"{n} must be a number")
+        if not math.isfinite(value) or value <= 0:
+            raise BoundsError(f"{n} must be finite and positive")
+    if config["cleanup_reserve_s"] >= config["max_duration_s"]:
+        raise BoundsError("the clean-up reserve leaves no time for the work")
     if not _str(config["case_id"]):
         raise BoundsError("case_id must be named")
     return RunBounds(**{n: config[n] for n in _BOUND_NAMES})
 
 
+def _freeze(value: Any) -> Any:
+    """A deep, private, read-only copy (D64-03): mappings become read-only
+    views of NEW dicts, lists become tuples; nothing aliases the input."""
+    if isinstance(value, Mapping):
+        if not all(isinstance(k, str) for k in value):
+            raise BoundsError("a specification key is not a string")
+        return MappingProxyType({k: _freeze(value[k]) for k in sorted(value)})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise BoundsError("a specification number is not finite")
+        return value
+    raise BoundsError(f"a specification value of type {type(value).__name__}")
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(v) for v in value]
+    return value
+
+
+def spec_digest(doc: Mapping[str, Any]) -> str:
+    """The canonical digest of a specification (sorted keys, no spaces)."""
+    canonical = json.dumps(_thaw(_freeze(doc)), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Qualification:
+    """D64-03: what the run's measurements must come from and satisfy --
+    approved WITH the run, never supplied beside it."""
+
+    environment_id: str
+    environment_config_digest: str
+    sources: Mapping[str, str]  # measurement -> its approved source
+    min_timing_trials: int
+    load_min: float
+    load_max: float
+    uncertainty_max_ns: int
+    preflight_required: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class RunSpec:
-    """D62-04: ONE immutable approved run: its identity, the exact code, the
-    cases with their bounds, the manifest, the evidence scope. Trusted only
-    when its canonical digest is in the owner-approved list committed to the
-    repository (``e6_approved_runs.APPROVED_RUN_SPECS``) -- a caller's hash,
-    approval reference or document is never self-authenticating."""
+    """D62-04, D64-03: ONE immutable approved run. Every field is a deep,
+    private, read-only copy of the approved document (``source``), whose
+    canonical digest is ``digest``. The run names its execution code E
+    (``execution_sha``); the owner approves the digest separately, in a
+    later commit V that changes nothing but the approval list
+    (``e6_identity``): a commit never has to contain its own SHA."""
 
     run_id: str
     execution_sha: str
@@ -773,22 +1128,34 @@ class RunSpec:
     diag_scope: str
     diag_required: tuple[RequiredObservation, ...]
     traces_required: frozenset[str]
+    qualification: Qualification
+    evidence: Mapping[str, str]
     digest: str
+    source: Mapping[str, Any]
+
+    def verify_unchanged(self) -> None:
+        """The spec still IS its approved document: re-derived from the
+        frozen source, field by field, and the source's digest unchanged."""
+        if spec_digest(self.source) != self.digest:
+            raise BoundsError("the specification changed after its approval")
+        again = _derive(self.source, self.digest)
+        for name in (
+            "run_id",
+            "execution_sha",
+            "cases",
+            "manifest",
+            "diag_scope",
+            "diag_required",
+            "traces_required",
+            "qualification",
+            "evidence",
+        ):
+            if getattr(again, name) != getattr(self, name):
+                raise BoundsError(f"the specification's {name} is not its approved one")
 
 
-def spec_digest(doc: Mapping[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(dict(doc), sort_keys=True).encode()).hexdigest()
-
-
-def load_run_spec(
-    doc: Mapping[str, Any], *, execution_sha: str, approved: frozenset[str]
-) -> RunSpec:
-    """The run specification, refused unless its digest is approved and it
-    is for exactly the code under test."""
-    digest = spec_digest(doc)
-    if digest not in approved:
-        raise BoundsError("the run specification is not an approved one")
-    keys = {
+_SPEC_KEYS = frozenset(
+    {
         "run_id",
         "execution_sha",
         "cases",
@@ -796,41 +1163,214 @@ def load_run_spec(
         "diag_scope",
         "diag_required",
         "traces_required",
+        "qualification",
+        "evidence",
     }
-    if set(doc) != keys:
+)
+_QUAL_KEYS = frozenset(
+    {
+        "environment",
+        "sources",
+        "min_timing_trials",
+        "load_range",
+        "uncertainty_max_ns",
+        "preflight_required",
+    }
+)
+REQUIRED_SOURCES = frozenset({"timing", "uncertainty", "trace", "preflight"})
+
+
+def _qualification(doc: Any) -> Qualification:
+    if not isinstance(doc, Mapping) or set(doc) != _QUAL_KEYS:
+        raise BoundsError("the qualification is malformed")
+    env, sources, load = doc["environment"], doc["sources"], doc["load_range"]
+    if not isinstance(env, Mapping) or set(env) != {"id", "config_digest"}:
+        raise BoundsError("the environment identity is malformed")
+    if not (_str(env["id"]) and _str(env["config_digest"])):
+        raise BoundsError("the environment must be named and its configuration fixed")
+    if not isinstance(sources, Mapping) or set(sources) != REQUIRED_SOURCES:
+        raise BoundsError("every measurement needs its approved source")
+    if not all(_str(v) for v in sources.values()):
+        raise BoundsError("an unnamed measurement source")
+    trials = _count(doc["min_timing_trials"], minimum=1)
+    uncertainty = _count(doc["uncertainty_max_ns"], minimum=0)
+    if trials is None or uncertainty is None:
+        raise BoundsError("trial count and uncertainty bound must be integers")
+    if not isinstance(load, Mapping) or set(load) != {"min", "max"}:
+        raise BoundsError("the load range is malformed")
+    lo, hi = load["min"], load["max"]
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in (lo, hi)):
+        raise BoundsError("the load range must be numbers")
+    if not 0 <= lo <= hi:
+        raise BoundsError("the load range is empty or negative")
+    required = tuple(doc["preflight_required"])
+    if not required or len(set(required)) != len(required) or not set(required) <= set(PREFLIGHT):
+        raise BoundsError("the required preflight items are not known items")
+    return Qualification(
+        env["id"],
+        env["config_digest"],
+        sources,
+        trials,
+        float(lo),
+        float(hi),
+        uncertainty,
+        required,
+    )
+
+
+def _derive(source: Mapping[str, Any], digest: str) -> RunSpec:
+    if set(source) != _SPEC_KEYS:
         raise BoundsError("the run specification is malformed")
-    if doc["execution_sha"] != execution_sha or len(execution_sha) != 40:
-        raise BoundsError("the specification is for other code")
-    if not (_str(doc["run_id"]) and _str(doc["diag_scope"])):
+    execution_sha = source["execution_sha"]
+    if not (isinstance(execution_sha, str) and re.fullmatch(r"[0-9a-f]{40}", execution_sha)):
+        raise BoundsError("the execution code is not a full commit id")
+    if not (_str(source["run_id"]) and _str(source["diag_scope"])):
         raise BoundsError("the run and its evidence scope must be named")
-    if not doc["cases"] or not all(_str(t) for t in doc["traces_required"]):
+    if not source["cases"] or not all(_str(t) for t in source["traces_required"]):
         raise BoundsError("no cases, or an unnamed trace window")
-    cases = {cid: _validate_bounds({**b, "case_id": cid}) for cid, b in doc["cases"].items()}
-    manifest_doc = doc["manifest"]
+    cases = MappingProxyType(
+        {cid: _validate_bounds({**b, "case_id": cid}) for cid, b in source["cases"].items()}
+    )
+    manifest_doc = source["manifest"]
+    if not isinstance(manifest_doc, Mapping) or set(manifest_doc) != {"record_id", "receipts"}:
+        raise BoundsError("the manifest is malformed")
     manifest = Manifest(record_id=manifest_doc["record_id"], receipts=manifest_doc["receipts"])
     for entry in manifest.receipts.values():
         if entry.get("case_id") not in cases:
             raise BoundsError("a receipt of a case outside the specification")
-    required = tuple(RequiredObservation(**r) for r in doc["diag_required"])
+        if entry.get("expect") not in EXPECTATIONS:
+            raise BoundsError("a receipt without an approved expectation")
+    evidence = source["evidence"]
+    if not isinstance(evidence, Mapping) or set(evidence) != {"collection_id", "scope"}:
+        raise BoundsError("the evidence collection is not identified")
+    if not (_str(evidence["collection_id"]) and _str(evidence["scope"])):
+        raise BoundsError("the evidence collection is not identified")
+    try:
+        required = tuple(RequiredObservation(**_thaw(r)) for r in source["diag_required"])
+    except TypeError as exc:
+        raise BoundsError(f"a required observation is malformed: {exc}") from exc
     return RunSpec(
-        doc["run_id"],
-        doc["execution_sha"],
+        source["run_id"],
+        execution_sha,
         cases,
         manifest,
-        doc["diag_scope"],
+        source["diag_scope"],
         required,
-        frozenset(doc["traces_required"]),
+        frozenset(source["traces_required"]),
+        _qualification(source["qualification"]),
+        evidence,
         digest,
+        source,
     )
 
 
-class RunAdapter(Protocol):
-    """What a real environment provides (not implemented: it needs the E-6 VM)."""
+def load_run_spec(
+    doc: Mapping[str, Any], *, execution_sha: str, approved: frozenset[str]
+) -> RunSpec:
+    """The run specification, refused unless its digest is approved and it
+    names exactly the code under test. ``doc`` is copied: later changes to
+    it never reach the spec. ``execution_sha`` is the identity
+    ``e6_identity.verify_execution`` established from the actual code,
+    never a caller's claim."""
+    source = _freeze(doc)
+    digest = spec_digest(source)
+    if digest not in approved:
+        raise BoundsError("the run specification is not an approved one")
+    spec = _derive(source, digest)
+    if spec.execution_sha != execution_sha:
+        raise BoundsError("the specification is for other code")
+    return spec
 
-    def arm_emergency_stop(self, deadline_s: float) -> str: ...
-    def apply_limits(self, bounds: RunBounds) -> Mapping[str, int] | None: ...
-    def execute(self, operation: str, payload: bytes, timeout_s: float) -> bytes: ...
-    def cleanup(self, deadline_s: float) -> bool: ...
+
+def judge_qualification(facts: Mapping[str, Any], spec: RunSpec) -> dict[str, Verdict]:
+    """D64-03: the preflight and timing facts judged against the APPROVED
+    qualification: from the approved environment and configuration, each
+    measurement from its approved source, at least the approved trials,
+    within the approved load, an uncertainty measured and within the
+    approved bound. A well-formed fact from elsewhere is not evidence."""
+    q = spec.qualification
+    verdicts: dict[str, Verdict] = {}
+    env = _dict(facts.get("environment"))
+    provenance: list[str] = []
+    if env.get("id") != q.environment_id or env.get("config_digest") != (
+        q.environment_config_digest
+    ):
+        provenance.append("the facts are not of the approved environment and configuration")
+    if facts.get("collection_id") != spec.evidence["collection_id"]:
+        provenance.append("the facts are not of the approved evidence collection")
+    if facts.get("run_id") != spec.run_id:
+        provenance.append("the facts are not of this run")
+    verdicts["provenance"] = Verdict(FAIL, tuple(provenance)) if provenance else Verdict(PASS)
+    sources = _dict(facts.get("sources"))
+    wrong = sorted(k for k in q.sources if sources.get(k) != q.sources[k])
+    verdicts["sources"] = (
+        Verdict(FAIL, tuple(f"{k} is not from its approved source" for k in wrong))
+        if wrong
+        else Verdict(PASS)
+    )
+    timing = _dict(facts.get("timing"))
+    load = timing.get("load")
+    timing_problems: list[str] = []
+    if isinstance(load, bool) or not isinstance(load, (int, float)):
+        timing_problems.append("the load is not measured")
+    elif not q.load_min <= load <= q.load_max:
+        timing_problems.append("the load is outside the approved range")
+    items = _dict(facts.get("items"))
+    pf13 = {**_dict(items.get("PF-13")), "approved_min_trials": q.min_timing_trials}
+    if _dict(items.get("PF-13")).get("approved_min_trials") not in (None, q.min_timing_trials):
+        timing_problems.append("the facts name another trial minimum than the approved one")
+    verdicts["timing"] = Verdict(FAIL, tuple(timing_problems)) if timing_problems else Verdict(PASS)
+    u = _dict(facts.get("uncertainty"))
+    measured, samples = _count(u.get("measured_ns"), minimum=0), _count(u.get("samples"), minimum=1)
+    if measured is None or samples is None:
+        verdicts["uncertainty"] = Verdict(UNCONFIRMED, ("no measured uncertainty",))
+    elif measured > q.uncertainty_max_ns:
+        verdicts["uncertainty"] = Verdict(FAIL, ("the measured uncertainty exceeds its bound",))
+    else:
+        verdicts["uncertainty"] = Verdict(PASS, (), {"uncertainty_ns": q.uncertainty_max_ns})
+    judged = judge_preflight({**items, "PF-13": pf13})
+    for item in q.preflight_required:
+        verdicts[item] = judged[item]
+    return verdicts
+
+
+def approved_uncertainty_ns(spec: RunSpec, qualification: Mapping[str, Verdict]) -> int:
+    """The uncertainty J1 uses: the APPROVED bound, and only once a measured
+    uncertainty within it is shown -- never a smaller value supplied later."""
+    if qualification.get("uncertainty", Verdict(UNCONFIRMED)).result != PASS:
+        raise BoundsError("the uncertainty is not qualified")
+    return spec.qualification.uncertainty_max_ns
+
+
+class RunAdapter(Protocol):
+    """What a real environment provides (not implemented: it needs the E-6
+    VM). D64-04, the CONTRACT every implementation must enforce itself --
+    the caller cannot interrupt a blocking call, so checking time or size
+    after a call returns is detection, not enforcement:
+
+    - ``arm_emergency_stop(until)``: an EXTERNAL stop (outside the VM) that
+      ends everything at the absolute monotonic time ``until`` unless
+      disarmed; returns its token, "" when it is surely NOT armed, and
+      raises when its state is unknown (it may be armed);
+    - ``apply_limits(bounds, deadline)``: the process and memory limits,
+      enforced by the environment (cgroup), returning what was applied;
+    - ``execute(operation, payload, deadline, max_output_bytes)``: returns by
+      the absolute ``deadline`` (it stops the work itself) with at most
+      ``max_output_bytes`` (it truncates or fails itself);
+    - ``cleanup(deadline)``: returns True only when the clean-up is VERIFIED,
+      by ``deadline``;
+    - ``disarm_emergency_stop(token)``: True only when surely disarmed.
+
+    The fake adapters of the tests verify the CALLER's side of this
+    contract; the environment's enforcement is unverified until a real
+    adapter exists and is qualified."""
+
+    def arm_emergency_stop(self, until: float) -> str: ...
+    def apply_limits(self, bounds: RunBounds, deadline: float) -> Mapping[str, int] | None: ...
+    def execute(
+        self, operation: str, payload: bytes, deadline: float, max_output_bytes: int
+    ) -> bytes: ...
+    def cleanup(self, deadline: float) -> bool: ...
     def disarm_emergency_stop(self, token: str) -> bool: ...
 
 
@@ -838,44 +1378,55 @@ class BoundExceededError(Exception):
     pass
 
 
+class ContractViolationError(BoundExceededError):
+    """The adapter returned late or too much: its own enforcement failed."""
+
+
 class CleanupIncompleteError(Exception):
     """Clean-up was not verified: the external protection stays armed."""
 
 
 class ProtectionStateUnknownError(Exception):
-    """Clean-up verified, but the protection could not be disarmed."""
-
-
-CLEANUP_S = 30.0
+    """The protection may still be armed (a failed arm or disarm)."""
 
 
 @dataclass
 class BoundedRun:
-    """Every adapter call goes through ``call``: operations, input, output
-    and time are bounded here (D62-05)."""
+    """D64-04: one absolute budget. ``end`` is when the external protection
+    fires; work may use time only up to ``work_end`` = ``end`` minus the
+    approved clean-up reserve. The time left is computed BEFORE every
+    adapter call, a call that cannot fit is never started, and the call
+    gets the absolute deadline (never a fresh, full duration)."""
 
     bounds: RunBounds
     adapter: RunAdapter
     clock: Callable[[], float]
+    end: float
     operations: int = 0
     output_bytes: int = 0
-    started: float = 0.0
+
+    @property
+    def work_end(self) -> float:
+        return self.end - self.bounds.cleanup_reserve_s
+
+    def left(self) -> float:
+        return self.work_end - self.clock()
 
     def call(self, operation: str, payload: bytes = b"") -> bytes:
-        self.operations += 1
-        if self.operations > self.bounds.max_operations:
+        if self.operations + 1 > self.bounds.max_operations:
             raise BoundExceededError("operations")
         if len(payload) > self.bounds.max_input_bytes:
             raise BoundExceededError("input")
-        left = self.bounds.max_duration_s - (self.clock() - self.started)
-        if left <= 0:
-            raise BoundExceededError("duration")
-        out = self.adapter.execute(operation, payload, left)
+        if self.left() <= 0:
+            raise BoundExceededError("duration: no time left before the clean-up reserve")
+        allowed = self.bounds.max_output_bytes - self.output_bytes
+        self.operations += 1
+        out = self.adapter.execute(operation, payload, self.work_end, allowed)
+        if self.clock() > self.work_end:
+            raise ContractViolationError("the adapter returned after its deadline")
+        if len(out) > allowed:
+            raise ContractViolationError("the adapter returned more than its output bound")
         self.output_bytes += len(out)
-        if self.output_bytes > self.bounds.max_output_bytes:
-            raise BoundExceededError("output")
-        if self.clock() - self.started > self.bounds.max_duration_s:
-            raise BoundExceededError("duration")
         return out
 
 
@@ -883,36 +1434,52 @@ class BoundedRun:
 def bounded_run(
     bounds: RunBounds, adapter: RunAdapter, clock: Callable[[], float]
 ) -> Iterator[BoundedRun]:
-    """Protection first, then limits, then the body; clean-up is ALWAYS
-    attempted (also after a failed preparation) with a bounded deadline,
-    and the protection is disarmed only after clean-up is verified. A
-    failed clean-up keeps the protection and raises; nothing here ever
-    claims the environment is safe without that verification."""
+    """Protection first, armed until ``end`` = start + ``max_duration_s``:
+    preparation, work and clean-up all fall inside it (D64-04). Limits and
+    work get only the time left before the clean-up reserve; the clean-up
+    gets the time left before ``end``. Clean-up is ALWAYS attempted, and
+    the protection is disarmed only after it is verified in time. A failed
+    clean-up keeps the protection; an arm or disarm of unknown outcome is
+    reported as such; the original failure is re-raised after them."""
+    end = clock() + bounds.max_duration_s
     token = ""
+    arm_unknown = False
     failure: BaseException | None = None
     try:
-        token = adapter.arm_emergency_stop(bounds.max_duration_s)
+        try:
+            token = adapter.arm_emergency_stop(end)
+        except Exception as exc:
+            arm_unknown = True  # it may be armed: never reported as unarmed
+            raise ProtectionStateUnknownError("the protection may be armed") from exc
         if not token:
             raise BoundsError("no external emergency stop")
-        applied = adapter.apply_limits(bounds)
+        run = BoundedRun(bounds, adapter, clock, end)
+        if run.left() <= 0:
+            raise BoundExceededError("duration: no time left to prepare")
+        applied = adapter.apply_limits(bounds, run.work_end)
+        if clock() > run.work_end:
+            raise ContractViolationError("the limits were applied after their deadline")
         if (
             not applied
             or applied.get("max_processes") != bounds.max_processes
             or applied.get("max_memory_bytes") != bounds.max_memory_bytes
         ):
             raise BoundsError("the environment did not apply the limits")
-        yield BoundedRun(bounds, adapter, clock, started=clock())
+        yield run
     except BaseException as exc:  # noqa: BLE001 -- kept and re-raised after clean-up
         failure = exc
-    deadline = clock() + CLEANUP_S
     try:
-        verified = adapter.cleanup(deadline) is True
+        verified = adapter.cleanup(end) is True
     except Exception:  # noqa: BLE001 -- a failed clean-up is reported below
         verified = False
-    if clock() > deadline:
-        verified = False  # a clean-up past its deadline is not a verified one
+    if clock() > end:
+        verified = False  # past the protected time: not a verified clean-up
     if not verified:
         raise CleanupIncompleteError("clean-up not verified: protection retained") from failure
+    if arm_unknown:
+        raise ProtectionStateUnknownError("the arm failed: the protection may be armed") from (
+            failure
+        )
     if token:
         try:
             disarmed = adapter.disarm_emergency_stop(token) is True

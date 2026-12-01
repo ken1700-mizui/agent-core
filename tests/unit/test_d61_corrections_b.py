@@ -5,6 +5,7 @@ cgroups (an authenticated record), then deliberately falsified."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from agent_core_supervisor.supervisor import Supervisor
 from support import builders as b
 from support import e6_cases as cases
 from support import e6_evidence as e6
+from support import e6_harness as harness
 from support import nv1_match as nv1
 from support import supervisor_world as dsw
 from support.e6_trace import CpuStats, TraceCollector, TraceEvent
@@ -97,7 +99,8 @@ def stopped(tmp_path: Path) -> tuple[World, e6.Manifest, list[dict[str, Any]]]:
     w.boot.ms += 100
     w.ds.tick()
     manifest = e6.Manifest(
-        record_id=str(w.ds.record_id), receipts={receipt: {"attempt_id": attempt, "case_id": "J"}}
+        record_id=str(w.ds.record_id),
+        receipts={receipt: {"attempt_id": attempt, "case_id": "J", "expect": "deadline_stop"}},
     )
     w.ds.close()
     return w, manifest, e6.load_record(w.path, dsw.DS_KEY, manifest)
@@ -167,7 +170,10 @@ def test_r06_a_missing_or_unexpected_receipt_fails_the_population(stopped: Any) 
     _, manifest, events = stopped
     wider = e6.Manifest(
         manifest.record_id,
-        {**manifest.receipts, "rcp_never_run": {"attempt_id": "x", "case_id": "J"}},
+        {
+            **manifest.receipts,
+            "rcp_never_run": {"attempt_id": "x", "case_id": "J", "expect": "deadline_stop"},
+        },
     )
     verdicts = e6.judge_population(events, wider, uncertainty_ns=MS)
     assert not e6.population_passes(verdicts)
@@ -204,6 +210,7 @@ def _config(**kw: Any) -> dict[str, Any]:
         "max_input_bytes": 1 << 20,
         "max_output_bytes": 4096,
         "max_duration_s": 10.0,
+        "cleanup_reserve_s": 2.0,
         **kw,
     }
 
@@ -229,21 +236,23 @@ class Adapter:
         self.limits, self.token, self.cleanup_ok = limits, token, cleanup
         self.calls: list[str] = []
 
-    def arm_emergency_stop(self, deadline_s: float) -> str:
+    def arm_emergency_stop(self, until: float) -> str:
         self.calls.append("arm")
         return self.token
 
-    def apply_limits(self, bounds: e6.RunBounds) -> dict[str, int] | None:
+    def apply_limits(self, bounds: e6.RunBounds, deadline: float) -> dict[str, int] | None:
         self.calls.append("limits")
         if not self.limits:
             return None
         return {"max_processes": bounds.max_processes, "max_memory_bytes": bounds.max_memory_bytes}
 
-    def execute(self, operation: str, payload: bytes, timeout_s: float) -> bytes:
+    def execute(
+        self, operation: str, payload: bytes, deadline: float, max_output_bytes: int
+    ) -> bytes:
         self.calls.append(operation)
         return b"x" * 1000 if operation == "big" else b"ok"
 
-    def cleanup(self, deadline_s: float) -> bool:
+    def cleanup(self, deadline: float) -> bool:
         self.calls.append("cleanup")
         return self.cleanup_ok
 
@@ -270,7 +279,7 @@ def test_r09_the_run_enforces_its_bounds_and_always_cleans_up() -> None:
 
     def late_call() -> None:
         with e6.bounded_run(bounds, adapter, lambda: now["t"]) as run:
-            now["t"] = 11.0
+            now["t"] = 9.0  # D65 (D64-04): inside the clean-up reserve (work ends at 8 s)
             run.call("op")
 
     with pytest.raises(e6.BoundExceededError):
@@ -461,12 +470,9 @@ def _case(case_id: str) -> cases.CaseDef:
     return next(c for c in cases.CASES if c.case_id == case_id)
 
 
-def _probe(ds: Supervisor) -> bool:
-    try:
-        ds.reserve(b.new_id(ReceiptId))
-    except Exception:  # noqa: BLE001 -- the refusal is what is probed
-        return True
-    return False
+def _probe(w: World) -> cases.Probe:
+    # D65 (D64-07): the harness's own observation of one admission attempt
+    return harness.probe(w.ds)
 
 
 @pytest.mark.parametrize(
@@ -489,22 +495,22 @@ def test_fault_cases_on_the_fake_adapter(tmp_path: Path, case_id: str, state: st
     adapter.apply(case.fault, target)
     w.boot.ms += 6_000
     w.ds.tick()
-    refused = _probe(w.ds)
+    probed = _probe(w)
     w.ds.tick()
     events = w.ds.record_entries()
-    killed_other = any(t != target for t, _ in w.cg.checked_kills)
-    kw: dict[str, Any] = {
-        "refused_while_unconfirmed": refused,
-        "killed_other_cgroup": killed_other,
-    }
+    x = cases.CaseExecution(
+        "run-1", case_id, receipt, state, probes=(probed,), kills=harness.kills_of(w.cg)
+    )
+    verdict = cases.evaluate_case(case, x, events)
     if "removal" in case.evidence:
-        # D63 (D62-08): without the removal evidence the case is not PASS
-        bare = cases.evaluate_case(case, state, events, receipt, **kw)
-        assert bare.result == e6.UNCONFIRMED, bare
-        # the diagnostic judge's verdict (its own tests: test_d63_corrections_a)
-        kw["evidence"] = {"removal": e6.Verdict(e6.PASS)}
-    verdict = cases.evaluate_case(case, state, events, receipt, **kw)
-    assert verdict.result == e6.PASS, verdict
+        # D65 (D64-07): the removal evidence is derived from a verified
+        # diagnostic collection, never a supplied verdict; the fake run has
+        # none here, so the case stays UNCONFIRMED (before D65: a supplied
+        # PASS verdict made it PASS)
+        assert verdict.result == e6.UNCONFIRMED, verdict
+        assert any("removal" in r for r in verdict.reasons)
+    else:
+        assert verdict.result == e6.PASS, verdict
     adapter.restore(case.fault, target)
 
 
@@ -514,17 +520,10 @@ def test_reservation_stage_case_on_the_fake_adapter(tmp_path: Path) -> None:
     w.ds.reserve(receipt)
     cases.FakeFaultAdapter(w.cg, w.sandbox).apply("process_in_reservation", parent_name(receipt))
     w.ds.tick()
-    refused = _probe(w.ds)
+    probed = _probe(w)
     w.ds.tick()
-    verdict = cases.evaluate_case(
-        _case("RS-01"),
-        "RESERVED",
-        w.ds.record_entries(),
-        str(receipt),
-        refused_while_unconfirmed=refused,
-        killed_other_cgroup=False,
-        evidence={"refusal": refused},
-    )
+    x = cases.CaseExecution("run-1", "RS-01", str(receipt), "RESERVED", probes=(probed,))
+    verdict = cases.evaluate_case(_case("RS-01"), x, w.ds.record_entries())
     assert verdict.result == e6.PASS, verdict
 
 
@@ -541,19 +540,13 @@ def test_sv_unit_restart_on_the_fake_adapter(tmp_path: Path) -> None:
     change = cases.invocation_change(events, receipt)  # from the record itself
     assert change is not None
     assert change[0] != change[1]
-    verdict = cases.evaluate_case(
-        _case("SV-01"),
-        "ATTACHED",
-        events,
-        receipt,
-        refused_while_unconfirmed=None,
-        killed_other_cgroup=False,
-        evidence={"invocation": change},
-    )
+    x = cases.CaseExecution("run-1", "SV-01", receipt, "ATTACHED")
+    verdict = cases.evaluate_case(_case("SV-01"), x, events)
     assert verdict.result == e6.PASS, verdict
 
 
 def test_the_case_evaluation_fails_closed() -> None:
+    register = {"kind": "register", "receipt_id": "r", "target": "t", "invocation": "i"}
     killed = {
         "kind": "state",
         "receipt_id": "r",
@@ -562,25 +555,17 @@ def test_the_case_evaluation_fails_closed() -> None:
     }
     request = {"kind": "state", "receipt_id": "r", "state": "KILL_REQUESTED"}
     case = _case("FC-09")
-    bad = cases.evaluate_case(
-        case,
-        "ATTACHED",
-        [request, killed],
-        "r",
-        refused_while_unconfirmed=True,
-        killed_other_cgroup=False,
+    refused = cases.Probe("reserve", 2, "i", refused=True)
+    x = cases.CaseExecution("run-1", "FC-09", "r", "ATTACHED", probes=(refused,))
+    assert cases.evaluate_case(case, x, [register, request, killed]).result == e6.FAIL
+    unprobed = cases.CaseExecution("run-1", "FC-09", "r", "ATTACHED")
+    assert cases.evaluate_case(case, unprobed, [register, request]).result == e6.UNCONFIRMED
+    other = cases.CaseExecution("run-1", "FC-09", "r", "REGISTERED")
+    assert cases.evaluate_case(case, other, [register]).result == e6.UNCONFIRMED
+    admitted = cases.CaseExecution(
+        "run-1", "FC-09", "r", "ATTACHED", probes=(cases.Probe("reserve", 2, "i", refused=False),)
     )
-    assert bad.result == e6.FAIL
-    unprobed = cases.evaluate_case(
-        case, "ATTACHED", [request], "r", refused_while_unconfirmed=None, killed_other_cgroup=False
-    )
-    assert unprobed.result == e6.UNCONFIRMED
-    assert (
-        cases.evaluate_case(
-            case, "REGISTERED", [], "r", refused_while_unconfirmed=True, killed_other_cgroup=False
-        ).result
-        == e6.UNCONFIRMED
-    )
+    assert cases.evaluate_case(case, admitted, [register, request]).result == e6.FAIL
 
 
 def test_cross_uid_inbox_judgement() -> None:
@@ -685,51 +670,16 @@ def test_an_incomplete_trace_window_is_never_complete(change: str) -> None:
     assert c.removal_actor(7, expected_ino=7, known_at_start={}, known_at_end={}) == "actor_unknown"
 
 
-def test_the_run_is_accepted_only_whole() -> None:
-    p = e6.Verdict(e6.PASS)
-    w = frozenset({"w"})
-    full = cases.accept_run(
-        {"FC-01"},
-        {"FC-01": p},
-        population={"r": p},
-        diagnostic=p,
-        traces={"w": p},
-        required_traces=w,
-    )
-    assert full.result == e6.PASS
-    assert (
-        cases.accept_run(
-            {"FC-01", "FC-02"},
-            {"FC-01": p},
-            population={"r": p},
-            diagnostic=p,
-            traces={"w": p},
-            required_traces=w,
-        ).result
-        != e6.PASS
-    )
-    assert (
-        cases.accept_run(
-            {"FC-01"},
-            {"FC-01": p},
-            population={},
-            diagnostic=p,
-            traces={"w": p},
-            required_traces=w,
-        ).result
-        != e6.PASS
-    )
-    assert (
-        cases.accept_run(
-            {"FC-01"},
-            {"FC-01": p},
-            population={"r": p},
-            diagnostic=e6.Verdict(e6.UNCONFIRMED),
-            traces={"w": p},
-            required_traces=w,
-        ).result
-        != e6.PASS
-    )
+def test_the_run_is_accepted_only_whole(tmp_path: Path) -> None:
+    # D65 (D64-07): the one entry point, on ORIGINAL evidence (before:
+    # ``accept_run`` over supplied verdicts)
+    spec, evidence, _ = harness.synthetic_run(tmp_path / "a")
+    assert cases.accept_e6(spec, evidence).result == e6.PASS
+    spec, evidence, _ = harness.synthetic_run(tmp_path / "b")
+    one_case = dataclasses.replace(evidence, executions=evidence.executions[:1])
+    assert cases.accept_e6(spec, one_case).result != e6.PASS
+    no_trace = dataclasses.replace(evidence, traces=())
+    assert cases.accept_e6(spec, no_trace).result != e6.PASS
 
 
 def test_no_case_definition_is_left_without_an_expectation() -> None:

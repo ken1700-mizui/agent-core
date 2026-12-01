@@ -334,6 +334,7 @@ def _bounds(**kw: Any) -> dict[str, Any]:
         "max_input_bytes": 1 << 20,
         "max_output_bytes": 4096,
         "max_duration_s": 30.0,
+        "cleanup_reserve_s": 2.0,
         **kw,
     }
 
