@@ -21,8 +21,8 @@
 | W1 | 再開の記録と、環境の要件（提案） | 完了 | `33f3cd5` |
 | W2 | E-6 の adapter の interface と、明示の blocker | 完了 | `ef37077` |
 | W3 | tracefs の文字の解析（TraceCollector へ） | 完了 | `a823b97` |
-| W4 | 能力の発見の解析器（事前の確認の事実へ） | 完了 | 次の更新で記入 |
-| W5 | 証拠の書き出しの manifest | 未着手 | — |
+| W4 | 能力の発見の解析器（事前の確認の事実へ） | 完了 | `76a9a0b` |
+| W5 | 証拠の書き出しの manifest | 完了 | 次の更新で記入 |
 | W6 | 実行しない環境の準備の script と設定の雛形 | 未着手 | — |
 | W7 | 最終の確認と、ブランチの通常の push 1 回 | 未着手 | — |
 
@@ -65,3 +65,13 @@
 - **限界：** 発見は適格の確認ではない（承認された仕様の下で `judge_qualification` に出所とともに渡す）。`cgroup.kill` の有無は委任された cgroup の下のファイルの存在で見ている。実の Ubuntu 24.04 での各ファイルの形は確認していない。
 - **依存：** `e6_evidence`（`REQUIRED_UNIT_SETTINGS`、`judge_preflight`）。
 - **次の作業：** W5（証拠の書き出しの manifest）。
+
+## W5：証拠の書き出しの manifest
+
+- **要件：** D65 14 章（証拠の収集と書き出しの interface）。16 章（証拠の保管と書き出し）。PF-10（書き出しの manifest の digest）。
+- **実装：** `tests/support/e6_export.py`。`build_manifest`：各ファイルの相対の path、大きさ、SHA-256 を、run・承認した仕様の digest・実行のコード・収集の識別に結び付け、manifest 自身の digest（`manifest_sha256`、PF-10 が名指すもの）を付ける。`verify_manifest`：manifest の digest、各ファイル、`exact` なら manifest の外のファイルを検査。拒否：絶対の path・外に出る path、symlink（途中の directory を含む）と普通のファイルでないもの、上限を超える大きさ、リポジトリが禁じる名前と鍵の名前、秘密情報の検査（`tools/secret_scan.py` を再利用）に当たる内容。一部だけの manifest は作らない。upload はしない。
+- **変更したファイル：** `tests/support/e6_export.py`、`tests/unit/test_weekend_export.py`。
+- **試験：** 一時ディレクトリだけで 13 成功。秘密情報の目印は試験の中で組み立て、リポジトリに置かない。ruff、mypy 合格。
+- **限界：** 保管先と保管の承認（PF-10 の `storage_approval_ref`）は環境と承認が要る。鍵の受け渡しは別の承認。
+- **依存：** `tools/secret_scan.py`。
+- **次の作業：** W6（実行しない環境の準備の script と設定の雛形）。
