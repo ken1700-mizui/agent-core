@@ -1,0 +1,48 @@
+{
+  "environment_id": "<environment id, assigned at approval>",
+  "network": {
+    "egress": "deny",
+    "egress_allowlist": [],
+    "admin_path": "<independent administration path, not the workload's>",
+    "inbound": "admin_only"
+  },
+  "lifetime": {"max_vm_lifetime_s": 0, "idle_shutdown_s": 0, "destroy_after_run": true},
+  "administration": {
+    "operator": "<operator role>",
+    "independent_of_workload": true,
+    "access_log_ref": "<where administrative access is recorded>"
+  },
+  "emergency_stop": {
+    "mechanism": "<external, outside the VM>",
+    "owner": "<who can trigger it>",
+    "test_procedure_sha256": "<sha256 of the stop test procedure>"
+  },
+  "destruction": {
+    "procedure_sha256": "<sha256 of the destruction procedure>",
+    "billing_termination_ref": "<how billing termination is confirmed>",
+    "verification": "<how the destruction is verified>"
+  },
+  "evidence": {
+    "storage": "<approved storage outside the VM>",
+    "retention_days": 0,
+    "approval_ref": "<owner approval reference>"
+  },
+  "trust": {
+    "launcher_location": "<outside the VM, owner-controlled>",
+    "anchor_delivery": "<how the owner anchor reaches the launcher>",
+    "collector_key_delivery": "<how the collector key reaches the collector and verifier>",
+    "export_digest_ledger": "<where the export digest is retained>"
+  },
+  "cost_inputs": {
+    "provider": "<provider>",
+    "region": "<region>",
+    "instance_type": "<instance type>",
+    "vcpus": 0,
+    "memory_bytes": 0,
+    "disk_bytes": 0,
+    "expected_hours": 0,
+    "runs": 0,
+    "evidence_storage_bytes": 0,
+    "egress_bytes": 0
+  }
+}
