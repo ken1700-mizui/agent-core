@@ -1132,6 +1132,11 @@ class RunSpec:
     evidence: Mapping[str, str]
     digest: str
     source: Mapping[str, Any]
+    # D68: the approved population (None: every manifest receipt is a fixed
+    # instance -- the D67 behaviour) and the approved run bounds (None: the
+    # coordinator refuses to run)
+    population: Population | None = None
+    run_bounds: ApprovedRunBounds | None = None
 
     def verify_unchanged(self) -> None:
         """The spec still IS its approved document: re-derived from the
@@ -1149,9 +1154,283 @@ class RunSpec:
             "traces_required",
             "qualification",
             "evidence",
+            "population",
+            "run_bounds",
         ):
             if getattr(again, name) != getattr(self, name):
                 raise BoundsError(f"the specification's {name} is not its approved one")
+
+
+# ---------------------------------------------------------------- D68 population (owner decision)
+
+FIXED, DYNAMIC, INDEPENDENT = "fixed", "dynamic", "independent"
+# D68 4: the category of each case follows its requirements and is never
+# chosen by the execution subject. FC-08's receipt is created by P1 during
+# the approved operation (dynamic); the judged cases create no receipt.
+INDEPENDENT_CASES = frozenset(
+    {
+        "IB-01",
+        "ISO-CAP",
+        "ISO-NNP",
+        "ISO-SECCOMP",
+        "ISO-SOCKET",
+        "ISO-NET",
+        "ISO-HOST",
+        "RES-PIDS",
+        "RES-MEM",
+        "RES-CPU",
+        "DIAG-01",
+        "DQ-8-TMPFS",
+        "DQ-8-NOEXEC",
+    }
+)
+DYNAMIC_CASES = frozenset({"FC-08"})
+ALLOCATION_OPERATIONS = frozenset({"sandbox_run", "reserve", "register", "started", "release"})
+ALLOCATION_PHASES = frozenset({"execution", "during_stop", "after_restart", "after_confirmation"})
+ALLOCATION_EFFECTS = frozenset({"none", "reservation", "receipt"})
+ALLOCATION_CLEANUP = frozenset({"none", "reservation_end", "cost_retained"})
+CRITERIA_KEYS = frozenset(
+    {"cpus", "workload_id", "window_ns", "tolerance", "trials", "synthetic", "limit_mib"}
+)
+
+
+def category_of(case_id: str) -> str:
+    if case_id in INDEPENDENT_CASES:
+        return INDEPENDENT
+    if case_id in DYNAMIC_CASES:
+        return DYNAMIC
+    return FIXED
+
+
+@dataclass(frozen=True)
+class CaseInstance:
+    instance_id: str
+    case_id: str
+    category: str
+    receipts: tuple[str, ...] = ()  # fixed: the approved receipts
+    max_allocations: int = 0  # how many of its slots it may consume
+    criteria: Mapping[str, Any] = field(default_factory=dict)  # independent
+
+
+@dataclass(frozen=True)
+class Allocation:
+    """D68-A1: one approved finite allocation slot -- exactly ONE receipt at
+    most, linked through the authenticated record, never a caller's claim."""
+
+    slot_id: str
+    instance_id: str
+    bind_kind: str  # "attempt_id" (linked by the registration) or "receipt_id"
+    bind_value: str
+    operation: str
+    phase: str
+    expect: str  # "admitted" or "refused"
+    mode: str  # "mandatory" or "conditional"
+    side_effects: str
+    population_expect: str | None  # how a linked receipt is judged
+    cleanup: str
+    required_evidence: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Population:
+    instances: Mapping[str, CaseInstance]
+    allocations: Mapping[str, Allocation]
+
+    def slots_of(self, instance_id: str) -> tuple[Allocation, ...]:
+        return tuple(a for a in self.allocations.values() if a.instance_id == instance_id)
+
+
+@dataclass(frozen=True)
+class ApprovedRunBounds:
+    """D68-A3: the run's own approved bounds -- never taken from elsewhere."""
+
+    total_s: float
+    preparation_s: float
+    finalization: RunBounds
+    external_protection: str
+
+
+def _unique(items: list[str], what: str) -> None:
+    if len(set(items)) != len(items):
+        raise BoundsError(f"a {what} is listed twice")
+
+
+def _population(doc: Any, cases: Mapping[str, RunBounds], manifest: Manifest) -> Population:
+    if not isinstance(doc, Mapping) or set(doc) != {"instances", "allocations"}:
+        raise BoundsError("the population is not exactly instances and allocations")
+    inst_docs, alloc_docs = doc["instances"], doc["allocations"]
+    if not isinstance(inst_docs, (list, tuple)) or not isinstance(alloc_docs, (list, tuple)):
+        raise BoundsError("the population lists are malformed")
+    _unique([str(_dict(d).get("instance_id")) for d in inst_docs], "case instance")
+    _unique([str(_dict(d).get("slot_id")) for d in alloc_docs], "slot")
+    instances: dict[str, CaseInstance] = {}
+    owner: dict[str, str] = {}
+    for d in inst_docs:
+        d = _dict(d)
+        keys = set(d)
+        iid, cid, category = d.get("instance_id"), d.get("case_id"), d.get("category")
+        if not (_str(iid) and _str(cid)) or cid not in cases:
+            raise BoundsError(f"instance {iid!r}: not of an approved case")
+        if category != category_of(str(cid)):
+            raise BoundsError(f"instance {iid}: {cid} is a {category_of(str(cid))} case")
+        if category == FIXED:
+            if keys != {"instance_id", "case_id", "category", "receipts", "max_allocations"}:
+                raise BoundsError(f"instance {iid}: a fixed instance is malformed")
+            receipts = tuple(d["receipts"]) if isinstance(d["receipts"], (list, tuple)) else ()
+            if not receipts:
+                raise BoundsError(f"instance {iid}: no approved receipt")
+            for r in receipts:
+                entry = manifest.receipts.get(r)
+                if entry is None or entry.get("case_id") != cid:
+                    raise BoundsError(f"instance {iid}: {r} is not its case's manifest receipt")
+                if r in owner:
+                    raise BoundsError(f"receipt {r} in two instances")
+                owner[r] = str(iid)
+        elif category == DYNAMIC:
+            if keys != {"instance_id", "case_id", "category", "max_allocations"}:
+                raise BoundsError(f"instance {iid}: a dynamic instance is malformed")
+            receipts = ()
+        else:
+            if keys - {"criteria"} != {"instance_id", "case_id", "category"}:
+                raise BoundsError(f"instance {iid}: an independent instance is malformed")
+            receipts = ()
+        maximum = d.get("max_allocations", 0)
+        if category != INDEPENDENT and _count(maximum, minimum=0) is None:
+            raise BoundsError(f"instance {iid}: max_allocations is not a count")
+        criteria = d.get("criteria", {})
+        if not isinstance(criteria, Mapping) or not set(criteria) <= CRITERIA_KEYS:
+            raise BoundsError(f"instance {iid}: unknown criteria")
+        if "synthetic" in criteria and not isinstance(criteria["synthetic"], bool):
+            raise BoundsError(f"instance {iid}: synthetic must be a boolean")
+        instances[str(iid)] = CaseInstance(
+            str(iid), str(cid), str(category), receipts, int(maximum or 0), criteria
+        )
+    missing = sorted(set(manifest.receipts) - set(owner))
+    if missing:
+        raise BoundsError(f"{len(missing)} manifest receipt(s) in no fixed instance")
+    allocations: dict[str, Allocation] = {}
+    binds: list[str] = []
+    approved_attempts = {str(e.get("attempt_id")) for e in manifest.receipts.values()}
+    for d in alloc_docs:
+        d = _dict(d)
+        expected = {
+            "slot_id",
+            "instance_id",
+            "bind",
+            "operation",
+            "phase",
+            "expect",
+            "mode",
+            "side_effects",
+            "population_expect",
+            "cleanup",
+            "required_evidence",
+        }
+        if set(d) != expected:
+            raise BoundsError(f"slot {d.get('slot_id')!r}: not exactly {sorted(expected)}")
+        sid, iid, bind = d["slot_id"], d["instance_id"], _dict(d["bind"])
+        inst = instances.get(str(iid))
+        if not _str(sid) or inst is None or inst.category == INDEPENDENT:
+            raise BoundsError(f"slot {sid!r}: not of an approved receipt-creating instance")
+        if len(bind) != 1 or next(iter(bind), None) not in ("attempt_id", "receipt_id"):
+            raise BoundsError(f"slot {sid}: bind exactly one attempt_id or receipt_id")
+        kind, value = next(iter(bind.items()))
+        if not _str(value):
+            raise BoundsError(f"slot {sid}: an unnamed binding")
+        if kind == "receipt_id" and value in manifest.receipts:
+            raise BoundsError(f"slot {sid}: binds a fixed receipt")
+        if kind == "attempt_id" and value in approved_attempts:
+            raise BoundsError(f"slot {sid}: binds a fixed receipt's attempt")
+        binds.append(f"{kind}:{value}")
+        if not (
+            d["operation"] in ALLOCATION_OPERATIONS
+            and d["phase"] in ALLOCATION_PHASES
+            and d["expect"] in ("admitted", "refused")
+            and d["mode"] in ("mandatory", "conditional")
+            and d["side_effects"] in ALLOCATION_EFFECTS
+            and d["cleanup"] in ALLOCATION_CLEANUP
+            and isinstance(d["required_evidence"], (list, tuple))
+            and all(_str(e) for e in d["required_evidence"])
+        ):
+            raise BoundsError(f"slot {sid}: a field is not an approved value")
+        if d["expect"] == "refused":
+            if d["mode"] != "conditional" or d["side_effects"] != "none":
+                raise BoundsError(f"slot {sid}: a refusal is conditional and creates nothing")
+            if d["population_expect"] is not None or d["cleanup"] != "none":
+                raise BoundsError(f"slot {sid}: a refusal has no population expectation")
+        else:
+            if d["side_effects"] == "none" or d["population_expect"] not in EXPECTATIONS:
+                raise BoundsError(f"slot {sid}: an admission needs its effect and expectation")
+            if d["cleanup"] == "reservation_end" and d["population_expect"] != "reservation_only":
+                raise BoundsError(f"slot {sid}: a reservation end needs reservation_only")
+            if d["cleanup"] == "cost_retained" and kind != "attempt_id":
+                raise BoundsError(f"slot {sid}: a retained cost is of an attempt")
+        allocations[str(sid)] = Allocation(
+            str(sid),
+            str(iid),
+            str(kind),
+            str(value),
+            d["operation"],
+            d["phase"],
+            d["expect"],
+            d["mode"],
+            d["side_effects"],
+            d["population_expect"],
+            d["cleanup"],
+            tuple(d["required_evidence"]),
+        )
+    _unique(binds, "slot binding")
+    for inst in instances.values():
+        slots = [a for a in allocations.values() if a.instance_id == inst.instance_id]
+        if inst.category != INDEPENDENT and inst.max_allocations != len(slots):
+            raise BoundsError(f"instance {inst.instance_id}: max_allocations is not its slots")
+        if inst.category == DYNAMIC and not any(
+            a.mode == "mandatory" and a.expect == "admitted" and a.bind_kind == "attempt_id"
+            for a in slots
+        ):
+            raise BoundsError(f"instance {inst.instance_id}: no mandatory attempt allocation")
+    return Population(MappingProxyType(instances), MappingProxyType(allocations))
+
+
+def case_executions(
+    spec_cases: Mapping[str, RunBounds], manifest: Manifest, population: Population | None
+) -> tuple[str, ...]:
+    """The case of every protected case execution the run approves: one per
+    fixed receipt, one per dynamic or independent instance."""
+    if population is None:
+        return tuple(str(e.get("case_id")) for e in manifest.receipts.values())
+    out: list[str] = []
+    for inst in population.instances.values():
+        out += [inst.case_id] * (len(inst.receipts) if inst.category == FIXED else 1)
+    return tuple(out)
+
+
+def _run_bounds(
+    doc: Any, cases: Mapping[str, RunBounds], manifest: Manifest, population: Population | None
+) -> ApprovedRunBounds:
+    keys = {"total_s", "preparation_s", "finalization", "external_protection"}
+    if not isinstance(doc, Mapping) or set(doc) != keys:
+        raise BoundsError(f"the run bounds are not exactly {sorted(keys)}")
+    for n in ("total_s", "preparation_s"):
+        v = doc[n]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+            raise BoundsError(f"run bound {n} must be finite and positive")
+    if doc["external_protection"] != "required":
+        raise BoundsError("the external protection is required")
+    final_doc = doc["finalization"]
+    if not isinstance(final_doc, Mapping):
+        raise BoundsError("the finalization bound is malformed")
+    final = _validate_bounds({**final_doc, "case_id": "finalization"})
+    if final.category != "non_destructive":
+        raise BoundsError("the finalization creates no workload: non_destructive only")
+    need = (
+        float(doc["preparation_s"])
+        + final.max_duration_s
+        + sum(cases[c].max_duration_s for c in case_executions(cases, manifest, population))
+    )
+    if float(doc["total_s"]) < need:
+        raise BoundsError("the total run budget is smaller than its parts")
+    return ApprovedRunBounds(float(doc["total_s"]), float(doc["preparation_s"]), final, "required")
 
 
 _SPEC_KEYS = frozenset(
@@ -1167,6 +1446,7 @@ _SPEC_KEYS = frozenset(
         "evidence",
     }
 )
+_OPTIONAL_SPEC_KEYS = frozenset({"population", "run_bounds"})  # D68, additive
 _QUAL_KEYS = frozenset(
     {
         "environment",
@@ -1219,7 +1499,7 @@ def _qualification(doc: Any) -> Qualification:
 
 
 def _derive(source: Mapping[str, Any], digest: str) -> RunSpec:
-    if set(source) != _SPEC_KEYS:
+    if not _SPEC_KEYS <= set(source) <= _SPEC_KEYS | _OPTIONAL_SPEC_KEYS:
         raise BoundsError("the run specification is malformed")
     execution_sha = source["execution_sha"]
     if not (isinstance(execution_sha, str) and re.fullmatch(r"[0-9a-f]{40}", execution_sha)):
@@ -1249,6 +1529,16 @@ def _derive(source: Mapping[str, Any], digest: str) -> RunSpec:
         required = tuple(RequiredObservation(**_thaw(r)) for r in source["diag_required"])
     except TypeError as exc:
         raise BoundsError(f"a required observation is malformed: {exc}") from exc
+    population = (
+        _population(_thaw(source["population"]), cases, manifest)
+        if "population" in source
+        else None
+    )
+    run_bounds = (
+        _run_bounds(_thaw(source["run_bounds"]), cases, manifest, population)
+        if "run_bounds" in source
+        else None
+    )
     return RunSpec(
         source["run_id"],
         execution_sha,
@@ -1261,6 +1551,8 @@ def _derive(source: Mapping[str, Any], digest: str) -> RunSpec:
         evidence,
         digest,
         source,
+        population,
+        run_bounds,
     )
 
 
