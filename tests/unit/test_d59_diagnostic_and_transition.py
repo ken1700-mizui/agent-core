@@ -57,7 +57,10 @@ def _required(rows: int) -> list[RequiredObservation]:
 def _collect(w: DiagnosticWriter, scope: str, rows: int) -> None:
     w.begin(scope, required=_required(rows))
     for i in range(rows):
-        w.submit("removal", site="test", target=f"r-{i}")
+        # D65 (D64-05): a complete, valid removal
+        w.submit(
+            "removal", site="test", target=f"r-{i}", result="removed_by_ds", start_ns=1, return_ns=2
+        )
     w.seal(scope)
     w.run_pending()
 
@@ -186,7 +189,9 @@ def test_the_writer_thread_handles_rows_without_the_caller_waiting(tmp_path: Pat
     path, record_id = _record(tmp_path)
     w = DiagnosticWriter(path, KEY, record_id)  # its own thread
     w.begin("s1", required=_required(1))
-    w.submit("removal", target="r-0")
+    w.submit(
+        "removal", site="test", target="r-0", result="removed_by_ds", start_ns=1, return_ns=2
+    )  # D65 (D64-05)
     w.seal("s1")
     assert w.flush(5.0)
     assert verify_diagnostic(path, KEY, record_id, "s1", required=_required(1)).complete

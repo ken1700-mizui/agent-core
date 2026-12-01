@@ -128,6 +128,79 @@ class RequiredObservation:
         )
 
 
+_STATES = frozenset({"absent", "empty", "populated", "unreadable", "foreign", "replaced"})
+_RESULTS = frozenset({"removed_by_ds", "absent_before", "failed"})
+_MANDATORY: dict[str, tuple[str, ...]] = {
+    "removal": ("site", "target", "result", "start_ns", "return_ns"),
+    "kill_attempt_failed": ("target", "start_ns", "return_ns"),
+    "persisted": ("receipt_id", "main_seq", "persisted_ns"),
+}
+
+
+def _marker(value: Any) -> bool:
+    """``{"not_applicable": "<why>"}`` or ``{"not_observed": "<why>"}``."""
+    return (
+        isinstance(value, dict)
+        and len(value) == 1
+        and next(iter(value)) in ("not_applicable", "not_observed")
+        and isinstance(next(iter(value.values())), str)
+        and bool(next(iter(value.values())))
+    )
+
+
+def _count_ok(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _text_ok(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _field_ok(kind: str, name: str, value: Any) -> bool:
+    """D64-05: a field's type and meaning, not only its presence."""
+    if name.endswith("_ns"):
+        return _count_ok(value)
+    if name in ("ino", "expected_ino", "observed_ino", "main_seq"):
+        return _count_ok(value) or _marker(value) or (name == "ino" and value is None)
+    if name in ("receipt_id", "boot_id", "invocation"):
+        return _text_ok(value) or _marker(value)
+    if name in ("seen_before", "seen_after"):
+        return isinstance(value, str) and value in _STATES
+    if name == "result" and kind == "removal":
+        return isinstance(value, str) and (
+            value in _RESULTS or (value.startswith("left:") and value[5:] in _STATES)
+        )
+    if name == "main_ref":
+        return _marker(value) or _count_ok(value)
+    if name in ("site", "target", "result", "error"):
+        return _text_ok(value)
+    if isinstance(value, bool) or _count_ok(value) or _text_ok(value):
+        return True
+    return _marker(value)  # never an empty object, a list or a negative number
+
+
+def observation_problems(row: dict[str, Any], extra_fields: Iterable[str] = ()) -> list[str]:
+    """Every problem of one observation row: its kind's mandatory fields and
+    the required ones present and valid, every present field valid, and its
+    chronology (start before return)."""
+    kind = str(row.get("kind"))
+    problems: list[str] = []
+    for name in (*_MANDATORY.get(kind, ()), *extra_fields):
+        if name not in row or row[name] is None:
+            problems.append(f"{kind} lacks {name}")
+    for name, value in row.items():
+        if name in ("kind", "n", "v") or value is None:
+            continue
+        if not _field_ok(kind, name, value):
+            problems.append(f"{kind} has an invalid {name}")
+    start, end = row.get("start_ns"), row.get("return_ns")
+    if isinstance(start, int) and isinstance(end, int) and start > end:
+        problems.append(f"{kind} returns before it starts")
+    if kind == "removal" and row.get("result") == "failed" and not _text_ok(row.get("error")):
+        problems.append("a failed removal without its error")
+    return problems
+
+
 def inventory_digest(required: Iterable[RequiredObservation], run_id: str) -> str:
     """The digest a collection's ``begin`` carries: its run and its inventory."""
     items = sorted(json.dumps(r.doc(), sort_keys=True) for r in required)
@@ -244,10 +317,15 @@ class DiagnosticWriter:
 
     def flush(self, timeout: float = 5.0) -> bool:
         """True when everything queued was handled within ``timeout`` -- one
-        absolute deadline for the whole call (D62-07)."""
+        absolute deadline for the whole call (D62-07). D64-06: the caller
+        never performs the writes itself (a slow fsync would hold it past its
+        timeout): without the writer's thread there is nothing that can write
+        within a finite timeout, so a non-empty queue is reported as not
+        flushed, at once, and the rows stay queued (incomplete evidence until
+        ``run_pending`` -- synchronous and NOT time-bounded -- writes them)."""
         deadline = time.monotonic() + timeout
         if self._thread is None:
-            return self.run_pending(deadline)
+            return self._queue.empty() and not self._seals
         done = threading.Event()
         try:
             self._queue.put(done, timeout=max(0.0, deadline - time.monotonic()))
@@ -283,8 +361,11 @@ class DiagnosticWriter:
     # ------------------------------------------------------------ the writer
 
     def run_pending(self, deadline: float | None = None) -> bool:
-        """Handle what is queued now; False when ``deadline`` (monotonic)
-        passed first (tests without a thread, and the thread's last pass)."""
+        """Handle what is queued now, IN THE CALLER (the thread's last pass,
+        and tests without a thread). D64-06: synchronous and excluded from
+        every finite-timeout guarantee -- ``deadline`` (monotonic) only stops
+        it before the NEXT row; a row being written (its fsync) is never
+        interrupted. False when ``deadline`` passed first."""
         while True:
             if deadline is not None and time.monotonic() > deadline:
                 return False
@@ -604,23 +685,46 @@ def _verify(
     if any(r.get("kind") in ("overflow", "oversize", "exhausted") for r in inside):
         problems.append("an overflow, oversize or exhausted row inside the scope")
     observations = [r for r in inside[1:-1] if r.get("kind") not in ("seal",)]
-    claimed: set[int] = set()
+    problems.extend(_inventory_problems(wanted))
+    claimed: dict[int, int] = {}
     for need in wanted:
         found = [i for i, r in enumerate(observations) if need.matches(r)]
-        claimed.update(found)
+        for i in found:
+            claimed[i] = claimed.get(i, 0) + 1
         if len(found) < need.count:
             problems.append(f"missing {need.kind} of {need.target}: {len(found)}/{need.count}")
         elif len(found) > need.count:
             problems.append(f"unexplained duplicate {need.kind} of {need.target}")
         for i in found:
-            lacking = [f for f in need.fields if observations[i].get(f) is None]
-            if lacking:
-                problems.append(f"{need.kind} of {need.target} lacks {', '.join(lacking)}")
-    extras = [
-        r
-        for i, r in enumerate(observations)
-        if i not in claimed and r.get("kind") not in SUPPLEMENTARY
-    ]
+            for problem in observation_problems(observations[i], need.fields):
+                problems.append(f"{need.target}: {problem}")
+    if any(n > 1 for n in claimed.values()):
+        problems.append("an observation satisfies more than one required operation")
+    extras = []
+    for i, r in enumerate(observations):
+        if i in claimed:
+            continue
+        if r.get("kind") in SUPPLEMENTARY:
+            problems.extend(f"supplementary: {p}" for p in observation_problems(r))
+        else:
+            extras.append(r)
     if extras:
         problems.append(f"{len(extras)} observation(s) outside the approved inventory")
     return DiagnosticVerdict(not problems, tuple(problems), tuple(inside))
+
+
+def _inventory_problems(wanted: list[RequiredObservation]) -> list[str]:
+    """D64-05: each required operation has ONE identity -- kind, target,
+    episode, site -- and a positive count; two requirements of one identity,
+    or a site-less one beside a site-specific one of the same kind, target
+    and episode, would let one observation count twice."""
+    problems: list[str] = []
+    seen: dict[tuple[str, str, str | None], list[str | None]] = {}
+    for need in wanted:
+        if need.count < 1:
+            problems.append(f"a required count below one for {need.kind} of {need.target}")
+        sites = seen.setdefault((need.kind, need.target, need.episode), [])
+        if need.site in sites or (sites and (need.site is None or None in sites)):
+            problems.append(f"ambiguous required operations: {need.kind} of {need.target}")
+        sites.append(need.site)
+    return problems

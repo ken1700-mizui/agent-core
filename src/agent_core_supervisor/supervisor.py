@@ -639,12 +639,24 @@ class Supervisor:
                 },
             )
         if members and entry.get("init_recorded"):
-            if entry.get("receipt_id") not in self._local and not entry.get("_listed_here"):
-                # D63 (D62-01): restored from the record and never listed by
-                # this instance: a member seen by an earlier instance may
-                # never have been persisted, so the recorded init does not
-                # show that EVERY member ended
-                return None, "none", {**support, "member_history": "incomplete_after_restart"}
+            if entry.get("receipt_id") not in self._local:
+                # D65 (D64-01): restored from the record. A member seen by an
+                # earlier instance may never have been persisted (a failed
+                # append, then a crash), and no later observation -- however
+                # complete -- shows what was in the cgroup BEFORE it: a
+                # complete CURRENT list is not a complete HISTORY. The
+                # recorded init therefore never shows that every member
+                # ended. Other confirmations (same-identity EMPTY, new boot,
+                # unit stop) are unaffected; this one stays unconfirmed.
+                return (
+                    None,
+                    "none",
+                    {
+                        **support,
+                        "member_history": "continuity_unprovable_after_restart",
+                        "current_list_complete": bool(entry.get("_listed_here")),
+                    },
+                )
             return True, "namespace_init", support
         return None, "none", support
 
@@ -847,7 +859,9 @@ class Supervisor:
         except (CgroupError, OSError):
             self._cycle_errors += 1
             return None
-        entry["_listed_here"] = True  # D63: a complete list read by THIS instance
+        # a complete CURRENT list read by this instance (D65: evidence of the
+        # present membership only, never of the history before it)
+        entry["_listed_here"] = True
         known = {(p, s) for p, s in entry.get("members") or []}
         new = [[p, s] for p, s in found if (p, s) not in known]
         inits = []

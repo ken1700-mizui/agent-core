@@ -431,7 +431,9 @@ def test_r07_a_cut_line_after_a_complete_collection_makes_it_incomplete(tmp_path
     w = DiagnosticWriter(path, KEY, record_id, start_thread=False)
     required = [RequiredObservation("removal", "r-0", None)]
     w.begin("s1", required=required)
-    w.submit("removal", target="r-0")
+    w.submit(
+        "removal", site="test", target="r-0", result="removed_by_ds", start_ns=1, return_ns=2
+    )  # D65 (D64-05)
     w.seal("s1")
     w.run_pending()
     assert verify_diagnostic(path, KEY, record_id, "s1", required=required).complete

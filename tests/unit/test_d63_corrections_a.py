@@ -388,6 +388,7 @@ GOOD: dict[str, Any] = {
     "site": "release",
     "result": "removed_by_ds",
     "start_ns": 1,
+    "return_ns": 2,  # D65 (D64-05): a removal carries its whole time
 }
 
 

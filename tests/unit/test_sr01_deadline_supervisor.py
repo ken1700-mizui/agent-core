@@ -116,6 +116,22 @@ def test_the_deadline_is_enforced_without_p1_or_p2(tmp_path: Path, program: str)
 # ---------------------------------------------------------------- criterion 2: restart
 
 
+def _confirmed_only_independently(ds: Any, boot: Any, reg: Registration) -> None:
+    """D65 (D64-01): no namespace-init confirmation for a restored receipt;
+    new work stays refused; an independent confirmation (a new boot) holds."""
+    with pytest.raises(DsRefusedError):
+        ds.register(_reg())
+    assert not any(
+        (e.get("basis") or {}).get("ended_branch") == "namespace_init"
+        or (e.get("basis") or {}).get("confirmation_basis") == "ended_namespace_init"
+        for e in ds.record_entries()
+        if e.get("state") == "KILLED"
+    )
+    boot.boot_id = "boot-b"
+    ds.tick()
+    assert _state(ds, reg) is S.KILLED
+
+
 def test_after_a_restart_the_deadlines_come_back_from_the_record(tmp_path: Path) -> None:
     ds, cg, _, boot, reg = _started(tmp_path)
     ds.close()
@@ -124,7 +140,11 @@ def test_after_a_restart_the_deadlines_come_back_from_the_record(tmp_path: Path)
     assert _state(again, reg) is S.ATTACHED
     again.tick()
     again.tick()
-    assert _state(again, reg) is S.KILLED
+    # D65 (D64-01): the restored deadline is enforced (the stop is made) ...
+    assert _state(again, reg) in (S.KILL_REQUESTED, S.KILL_UNCONFIRMED)
+    # ... but a restored receipt's history cannot be shown complete, so the
+    # scope's disappearance with its init's end no longer confirms it
+    _confirmed_only_independently(again, boot, reg)
 
 
 def test_while_the_supervisor_is_down_p2_refuses_starts(tmp_path: Path) -> None:
@@ -400,7 +420,8 @@ def test_an_unseen_registration_survives_a_restart(tmp_path: Path) -> None:
     _start(sandbox, reg)
     again.tick()
     again.tick()
-    assert _state(again, reg) is S.KILLED
+    assert _state(again, reg) in (S.KILL_REQUESTED, S.KILL_UNCONFIRMED)  # D65 (D64-01)
+    _confirmed_only_independently(again, boot, reg)
 
 
 def test_a_released_or_killed_container_that_reappears_is_killed(tmp_path: Path) -> None:
