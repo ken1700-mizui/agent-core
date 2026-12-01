@@ -77,6 +77,14 @@ from support.e6_evidence import (
     Verdict,
     bounded_run,
     emergency_stop_is_not_evidence,
+    load_record,
+)
+from support.e6_probes import (
+    AuthorizedProber,
+    ProbeAuthorizationError,
+    ProbeRecord,
+    authorizations,
+    judge_probes,
 )
 
 BLOCKED = "BLOCKED"
@@ -294,6 +302,13 @@ def run_e6(
     )
     tracked = _Tracked(adapters.run_adapter)
     guarded = replace(adapters, run_adapter=tracked)
+    # D66-10 A: admission probes only as the approved spec authorizes them
+    try:
+        approved_probes = authorizations(spec.manifest.receipts)
+    except ProbeAuthorizationError as exc:
+        return RunReport(spec.run_id, spec.digest, FAIL, (f"probe authorization: {exc}",), ())
+    probe_records: list[ProbeRecord] = []
+    used_slots: set[str] = set()
     # D66-05: one run deadline, coherent with every case's approved duration
     durations = [
         spec.cases[p.request.case_id].max_duration_s
@@ -315,8 +330,21 @@ def run_e6(
         ):
             outcomes.append(_unexecuted(r, "it cannot fit the run's deadline"))
             continue
+        prober = AuthorizedProber(
+            adapters.admission_prober,
+            r.receipt,
+            approved_probes.get(r.receipt, ()),
+            probe_records,
+            used_slots,
+        )
         outcome = _run_one(
-            spec, p, by_id, guarded, tracked, clock, diagnostic if p.diagnostic else None
+            spec,
+            p,
+            by_id,
+            replace(guarded, admission_prober=prober),
+            tracked,
+            clock,
+            diagnostic if p.diagnostic else None,
         )
         outcomes.append(outcome)
         if outcome.disposition in HALTING:
@@ -341,6 +369,16 @@ def run_e6(
             tuple(w for x in executions for w in x.traces),
         ),
     )
+    try:
+        events = load_record(record_path, key, spec.manifest)
+        probes = judge_probes(spec.manifest.receipts, probe_records, events)
+    except Exception as exc:  # noqa: BLE001 -- an unreadable record judges nothing
+        probes = Verdict(UNCONFIRMED, (f"the probes cannot be judged: {type(exc).__name__}",))
+    if probes.result != PASS:
+        acceptance = Verdict(
+            FAIL if FAIL in (probes.result, acceptance.result) else UNCONFIRMED,
+            (*acceptance.reasons, *(f"probes: {r}" for r in probes.reasons)),
+        )
     return _report(spec, outcomes, acceptance, disposition, halted_after)
 
 

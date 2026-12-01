@@ -60,7 +60,9 @@ class AdmissionProber(Protocol):
     """One admission attempt through the real P2/DS path, with the main
     record's position (its head) when it was made."""
 
-    def probe(self, operation: str) -> Probe: ...
+    def probe(self, operation: str, slot: str | None = None) -> Probe: ...
+    # D67 (D66-10 A): the main record's head, read before and after a probe
+    def head(self) -> int: ...
 
 
 class P1JournalReader(Protocol):
@@ -119,7 +121,10 @@ class UnavailableUnitInspector(_Unavailable):
 class UnavailableAdmissionProber(_Unavailable):
     name = "admission_prober"
 
-    def probe(self, operation: str) -> Probe:
+    def probe(self, operation: str, slot: str | None = None) -> Probe:
+        raise self._missing()
+
+    def head(self) -> int:
         raise self._missing()
 
 

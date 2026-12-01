@@ -34,6 +34,16 @@ from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS
 MS = 1_000_000
 SENDERS = {"harness": 4100, "systemd": 1}  # tgid of each synthetic sender
 SUPERVISOR_PID = 4200  # the synthetic Supervisor's main process (start time 1)
+FC05_PROBE = {
+    "probe_id": "fc05-reserve-during-stop",
+    "phase": "during_stop",
+    "operation": "reserve",
+    "expect": "refused",
+    "max_count": 1,
+    "target_episode": "stop",
+    "side_effects": "none",
+    "slots": [],
+}
 # D67 (D66-08): SYNTHETIC clock relations for an export (the real ones are
 # measured in the E-6 VM: BOOTTIME, REALTIME and the trace clock together)
 CLOCK_RELATIONS = {
@@ -229,14 +239,20 @@ class FakeProber:
     world: FakeE6World
     receipt: str
 
-    def probe(self, operation: str) -> Probe:
+    def head(self) -> int:
+        """D67 (D66-10 A): the main record's position (its event count)."""
+        return len(self.world.ds.record_entries())
+
+    def probe(self, operation: str, slot: str | None = None) -> Probe:
+        """An admission attempt; an admitted reservation uses ``slot`` (an
+        approved receipt id) -- without one it is a NEW, unapproved id."""
         ds = self.world.ds
         seq = len(ds.record_entries())
         try:
             if operation == "release":
                 ds.release(ReceiptId(self.receipt))
             else:
-                ds.reserve(b.new_id(ReceiptId))
+                ds.reserve(ReceiptId(slot) if slot is not None else b.new_id(ReceiptId))
         except DsRefusedError:
             return Probe(operation, seq, self.world.invocation, refused=True)
         return Probe(operation, seq, self.world.invocation, refused=False)
@@ -499,6 +515,9 @@ def coordinated_run(
         diag_required=required,
         traces_required=[f"w-{receipts['SV-03']}"] if sv03 else [],
     )
+    # D67 (D66-10 A): FC-05's one admission probe, approved BEFORE the run:
+    # made during the stop, it must be refused and may create nothing
+    doc["manifest"]["receipts"][receipts["FC-05"]]["probes"] = [dict(FC05_PROBE)]
     if change_doc is not None:
         change_doc(doc)
     writer.begin(

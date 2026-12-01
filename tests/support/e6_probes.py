@@ -1,0 +1,272 @@
+"""D67 (D66-10 A, provisional): admission probes authorized BEFORE the run.
+
+Every admission probe of an E-6 run is named in the APPROVED RunSpec, inside
+the manifest entry of the receipt whose case makes it (``"probes"``): its id,
+phase, operation, expected outcome (refused or admitted), maximum count, the
+stop episode it targets, the side effects it may have and -- only when it
+may create a reservation -- the finite allocation slots (approved receipt
+ids, each listed in the manifest as ``reservation_only``) it may use.
+
+``AuthorizedProber`` wraps the admission prober: a probe that is not
+authorized, or over its count, is never made; an admission may only use an
+approved, unused slot; the record position before and after each probe is
+kept. ``judge_probes`` re-checks everything against the authenticated main
+record: an unexpected admission FAILS, a reservation of an unapproved
+receipt (a self-authorized expansion of the population) FAILS, a slot used
+twice FAILS, a slot's attempt must be its approved one.
+
+KNOWN LIMIT (fail closed): ``accept_e6`` (D67-A) still requires an execution
+for every approved receipt; an allocation slot is not one, so a run that
+approves slots stays UNCONFIRMED there until the shared reconciliation
+recognises slots (an owner decision on the next shared correction).
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from support.e6_cases import Probe
+from support.e6_evidence import FAIL, PASS, UNCONFIRMED, Verdict
+
+PHASES = frozenset({"during_stop", "after_restart", "after_confirmation"})
+OPERATIONS = frozenset({"reserve", "register", "started", "release"})
+EXPECTS = frozenset({"refused", "admitted"})
+SIDE_EFFECTS = frozenset({"none", "reservation"})
+_KEYS = frozenset(
+    {
+        "probe_id",
+        "phase",
+        "operation",
+        "expect",
+        "max_count",
+        "target_episode",
+        "side_effects",
+        "slots",
+    }
+)
+
+
+class ProbeAuthorizationError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ProbeAuthorization:
+    receipt: str  # the receipt whose case makes the probe
+    probe_id: str
+    phase: str
+    operation: str
+    expect: str
+    max_count: int
+    target_episode: str  # "stop": the receipt's unconfirmed stop episode
+    side_effects: str
+    slots: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ProbeRecord:
+    receipt: str
+    probe_id: str
+    operation: str
+    before: int  # main-record events when the probe was made
+    after: int  # ... and when it returned
+    invocation: str
+    refused: bool
+    slot: str | None
+
+
+def _str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def authorizations(
+    receipts: Mapping[str, Mapping[str, Any]],
+) -> dict[str, tuple[ProbeAuthorization, ...]]:
+    """Every probe authorization of the approved manifest, strictly read
+    (``ProbeAuthorizationError`` on anything malformed)."""
+    found: dict[str, tuple[ProbeAuthorization, ...]] = {}
+    slot_owner: dict[str, str] = {}
+    for receipt, entry in receipts.items():
+        docs = entry.get("probes", ())
+        if not isinstance(docs, (list, tuple)):
+            raise ProbeAuthorizationError(f"{receipt}: probes is not a list")
+        auths = []
+        for doc in docs:
+            if not isinstance(doc, Mapping) or set(doc) != _KEYS:
+                raise ProbeAuthorizationError(f"{receipt}: a probe is not exactly {sorted(_KEYS)}")
+            count = doc["max_count"]
+            slots = doc["slots"]
+            if not (
+                _str(doc["probe_id"])
+                and doc["phase"] in PHASES
+                and doc["operation"] in OPERATIONS
+                and doc["expect"] in EXPECTS
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and 1 <= count <= 64
+                and doc["target_episode"] == "stop"
+                and doc["side_effects"] in SIDE_EFFECTS
+                and isinstance(slots, (list, tuple))
+                and all(_str(s) for s in slots)
+            ):
+                raise ProbeAuthorizationError(
+                    f"{receipt}: probe {doc.get('probe_id')!r} is malformed"
+                )
+            if doc["expect"] == "admitted" and doc["side_effects"] == "reservation":
+                if len(slots) != count:
+                    raise ProbeAuthorizationError(f"{receipt}: one approved slot per admission")
+            elif slots:
+                raise ProbeAuthorizationError(f"{receipt}: slots without an approved admission")
+            for slot in slots:
+                slot_entry = receipts.get(slot)
+                if slot_entry is None or slot_entry.get("expect") != "reservation_only":
+                    raise ProbeAuthorizationError(f"{slot}: not an approved reservation-only slot")
+                if slot in slot_owner:
+                    raise ProbeAuthorizationError(f"{slot}: a slot approved twice")
+                slot_owner[slot] = receipt
+            auths.append(
+                ProbeAuthorization(
+                    receipt,
+                    str(doc["probe_id"]),
+                    str(doc["phase"]),
+                    str(doc["operation"]),
+                    str(doc["expect"]),
+                    int(count),
+                    "stop",
+                    str(doc["side_effects"]),
+                    tuple(str(s) for s in slots),
+                )
+            )
+        ids = [a.probe_id for a in auths]
+        if len(set(ids)) != len(ids):
+            raise ProbeAuthorizationError(f"{receipt}: a probe id twice")
+        if auths:
+            found[receipt] = tuple(auths)
+    return found
+
+
+@dataclass
+class AuthorizedProber:
+    """The admission prober as the approved plan allows it, and no more."""
+
+    inner: Any
+    receipt: str
+    auths: tuple[ProbeAuthorization, ...]
+    records: list[ProbeRecord]
+    used_slots: set[str] = field(default_factory=set)
+    counts: Counter[str] = field(default_factory=Counter)
+
+    def probe(self, operation: str) -> Probe:
+        auth = next(
+            (
+                a
+                for a in self.auths
+                if a.operation == operation and self.counts[a.probe_id] < a.max_count
+            ),
+            None,
+        )
+        if auth is None:
+            raise ProbeAuthorizationError(
+                f"a {operation} probe of {self.receipt} is not authorized"
+            )
+        slot = None
+        if auth.side_effects == "reservation":
+            slot = next((s for s in auth.slots if s not in self.used_slots), None)
+            if slot is None:
+                raise ProbeAuthorizationError(f"no approved slot left for {auth.probe_id}")
+        self.counts[auth.probe_id] += 1
+        before = int(self.inner.head())
+        made: Probe = self.inner.probe(operation, slot=slot)
+        after = int(self.inner.head())
+        if slot is not None and not made.refused:
+            self.used_slots.add(slot)
+        self.records.append(
+            ProbeRecord(
+                self.receipt,
+                auth.probe_id,
+                operation,
+                before,
+                after,
+                made.invocation,
+                made.refused,
+                slot if not made.refused else None,
+            )
+        )
+        return made
+
+
+def _new_receipts(events: Sequence[Mapping[str, Any]], lo: int, hi: int) -> set[str]:
+    """Receipts that first appear in the record within [lo, hi)."""
+    seen = {str(e.get("receipt_id")) for e in events[:lo] if e.get("receipt_id")}
+    return {
+        str(e.get("receipt_id"))
+        for e in events[lo:hi]
+        if e.get("receipt_id") and str(e.get("receipt_id")) not in seen
+    }
+
+
+def judge_probes(
+    receipts: Mapping[str, Mapping[str, Any]],
+    records: Sequence[ProbeRecord],
+    events: Sequence[Mapping[str, Any]],
+) -> Verdict:
+    """Every probe against its prior authorization and the authenticated
+    main record. Contrary evidence FAILS; an authorization that cannot be
+    read FAILS (nothing is authorized then)."""
+    try:
+        by_receipt = authorizations(receipts)
+    except ProbeAuthorizationError as exc:
+        return Verdict(FAIL, (str(exc),))
+    reasons: list[str] = []
+    missing: list[str] = []
+    counts: Counter[tuple[str, str]] = Counter()
+    slots_used: Counter[str] = Counter()
+    for r in records:
+        auth = next((a for a in by_receipt.get(r.receipt, ()) if a.probe_id == r.probe_id), None)
+        if auth is None or auth.operation != r.operation:
+            reasons.append(f"{r.receipt}/{r.probe_id}: not an authorized probe")
+            continue
+        counts[(r.receipt, r.probe_id)] += 1
+        if not 0 <= r.before <= r.after <= len(events):
+            reasons.append(
+                f"{r.probe_id}: record positions {r.before}..{r.after} are not of this record"
+            )
+            continue
+        new = _new_receipts(events, r.before, r.after)
+        if r.refused:
+            if auth.expect == "admitted":
+                reasons.append(f"{r.probe_id}: refused although its admission was expected")
+            if new:
+                reasons.append(f"{r.probe_id}: refused, yet {sorted(new)} appeared")
+            continue
+        if auth.expect == "refused":
+            reasons.append(f"{r.probe_id}: new work was admitted")
+        if r.slot is None or r.slot not in auth.slots:
+            reasons.append(f"{r.probe_id}: an admission outside the approved slots")
+            continue
+        slots_used[r.slot] += 1
+        if new != {r.slot}:
+            reasons.append(f"{r.probe_id}: the admission is not exactly its slot in the record")
+        approved_attempt = receipts[r.slot].get("attempt_id")
+        reasons.extend(
+            f"{r.slot}: not its approved attempt"
+            for e in events
+            if e.get("receipt_id") == r.slot
+            and e.get("kind") == "register"
+            and e.get("attempt_id") != approved_attempt
+        )
+    for (receipt, probe_id), n in counts.items():
+        auth = next(a for a in by_receipt[receipt] if a.probe_id == probe_id)
+        if n > auth.max_count:
+            reasons.append(f"{probe_id}: {n} probes, more than the approved {auth.max_count}")
+    reasons.extend(f"{s}: an approved slot used {n} times" for s, n in slots_used.items() if n > 1)
+    if not records and by_receipt:
+        missing.append("no authorized probe was made")
+    if reasons:
+        return Verdict(FAIL, tuple(reasons + missing))
+    if missing:
+        return Verdict(UNCONFIRMED, tuple(missing))
+    return Verdict(PASS)

@@ -95,8 +95,15 @@ def test_d66_05_a_prepare_that_returns_late_is_a_detected_violation(tmp_path: Pa
 
 def test_d66_05_probes_beyond_the_approved_operations_are_refused(tmp_path: Path) -> None:
     """A drive that probes more often than the case's ``max_operations``
-    cannot: the gate refuses the step before it starts."""
-    c = fk.coordinated_run(tmp_path / "ds")
+    cannot: the gate refuses the step before it starts (here the probe's
+    own authorization allows ten)."""
+
+    def generous(doc: dict[str, Any]) -> None:
+        for entry in doc["manifest"]["receipts"].values():
+            for probe in entry.get("probes", ()):
+                probe["max_count"] = 10
+
+    c = fk.coordinated_run(tmp_path / "ds", change_doc=generous)
     first = c.plan[0]
 
     def greedy(probe: Any) -> None:
@@ -107,6 +114,20 @@ def test_d66_05_probes_beyond_the_approved_operations_are_refused(tmp_path: Path
     fc05 = next(o for o in report.outcomes if o.case_id == "FC-05")
     assert fc05.status == "failed"
     assert any("operations" in r for r in fc05.reasons)
+
+
+def test_d66_10_a_probe_beyond_its_authorized_count_is_never_made(tmp_path: Path) -> None:
+    c = fk.coordinated_run(tmp_path / "ds")
+    first = c.plan[0]
+
+    def twice(probe: Any) -> None:
+        probe()
+        probe()
+
+    report = _run(c, plan=[dataclasses.replace(first, drive=twice), *c.plan[1:]])
+    fc05 = next(o for o in report.outcomes if o.case_id == "FC-05")
+    assert fc05.status == "failed"
+    assert any("not authorized" in r for r in fc05.reasons)
 
 
 def test_d66_05_no_step_starts_without_time_left(tmp_path: Path) -> None:
