@@ -19,8 +19,8 @@
 | # | 要件 | 状態 | コミット |
 |---|---|---|---|
 | W1 | 再開の記録と、環境の要件（提案） | 完了 | `33f3cd5` |
-| W2 | E-6 の adapter の interface と、明示の blocker | 完了 | 次の更新で記入 |
-| W3 | tracefs の文字の解析（TraceCollector へ） | 未着手 | — |
+| W2 | E-6 の adapter の interface と、明示の blocker | 完了 | `ef37077` |
+| W3 | tracefs の文字の解析（TraceCollector へ） | 完了 | 次の更新で記入 |
 | W4 | 能力の発見の解析器（事前の確認の事実へ） | 未着手 | — |
 | W5 | 証拠の書き出しの manifest | 未着手 | — |
 | W6 | 実行しない環境の準備の script と設定の雛形 | 未着手 | — |
@@ -45,3 +45,13 @@
 - **限界：** interface は E-6 の計画と D65 の評価器から導いたもので、実環境の adapter で確かめていない。
 - **依存：** D65 の `e6_cases`（`Probe`、`P1Outcome`）。
 - **次の作業：** W3（tracefs の文字の解析。`RawTrace` を `TraceCollector` に）。
+
+## W3：tracefs の文字の解析
+
+- **要件：** D65 14 章（trace の解析と検査）。D64-07（trace の窓と寿命の結び付き）。
+- **実装：** `tests/support/e6_tracefs.py` の `parse_raw`。`TraceSource` の `RawTrace`（行、CPU ごとの統計、online の CPU、窓）を `TraceCollector` に。`record-tgid` の `(tgid)` を TID→TGID の対応に。時刻は浮動小数点を使わず ns の整数に。読めないもの（lost の印、事象でない行、欄のない事象、予定にない事象、統計のない CPU、読めない CPU の一覧）は、収集器の `overflow`・`unknown`・統計の欠けとして、必ず窓を不完全にする。CPU ごとの統計の読み取りと CPU の一覧の形式は E-5 の `e5_signal_trace` を再利用した。
+- **変更したファイル：** `tests/support/e6_tracefs.py`、`tests/unit/test_weekend_tracefs.py`。
+- **試験：** `pytest tests/unit/test_weekend_tracefs.py` → 12 成功（合成の trace の文字から、SV-02 の送り手の判定と、生きたまま移ったメンバーによる未終了まで）。ruff、mypy 合格。
+- **限界（未確認）：** E-6 のカーネルでの各 tracepoint の欄の名前（既定値は公開の形式から。`fields` で差し替える）。`read events` の意味（消費した数か）と `entries` との関係は、E-6 のカーネルで確認が要る。tracefs そのものは読んでいない。
+- **依存：** W2（`RawTrace`）、`e6_trace`、`e5_signal_trace`。
+- **次の作業：** W4（能力の発見の解析器）。
