@@ -90,6 +90,13 @@ class CaseRequest:
     signal_results: Mapping[int, str] = field(default_factory=dict)
 
 
+# D67 (D66-06): the recovery of a collection's side effects
+RECOVERY_NONE = "none_needed"
+RECOVERY_VERIFIED = "verified"
+RECOVERY_UNVERIFIED = "unverified"
+MAX_RECOVERY_ATTEMPTS = 2
+
+
 @dataclass(frozen=True)
 class CollectionResult:
     request: CaseRequest
@@ -97,10 +104,16 @@ class CollectionResult:
     blockers: tuple[str, ...] = ()
     problems: tuple[str, ...] = ()
     raw_traces: Mapping[str, RawTrace] = field(default_factory=dict)  # window id -> text
+    recovery: str = RECOVERY_NONE  # D66-06: none_needed, verified or unverified
 
     @property
     def complete(self) -> bool:
-        return self.execution is not None and not self.blockers and not self.problems
+        return (
+            self.execution is not None
+            and not self.blockers
+            and not self.problems
+            and self.recovery != RECOVERY_UNVERIFIED
+        )
 
 
 def required_adapters(case: CaseDef) -> frozenset[str]:
@@ -142,7 +155,10 @@ def collect_case_execution(
     if problems:
         return CollectionResult(request, None, problems=tuple(problems))
     trace_needed = "stop_sender" in case.evidence
-    window_open = fault_applied = False
+    # D66-06: recovery responsibility is taken BEFORE each side-effecting
+    # call: a call that raises after (part of) its effect, or before its
+    # result was delivered, is still recovered
+    pending: list[str] = []
     probes: list[Probe] = []
     windows: list[TraceWindow] = []
     p1: dict[str, P1Outcome] = {}
@@ -153,13 +169,13 @@ def collect_case_execution(
     started_ns = time.monotonic_ns()  # kills are observed from here: this case only
     try:
         if trace_needed:
+            pending.append("trace")
             adapters.trace_source.start(str(request.window_id), TRACE_EVENTS)
-            window_open = True
         if "watchdog_result" in case.evidence:
             invocation_before = adapters.unit_inspector.invocation_id()
         if case.fault != "none":
+            pending.append("fault")
             adapters.fault_adapter.apply(case.fault, request.target)
-            fault_applied = True
 
         def probe() -> None:  # the run decides WHEN: during the stop it exercises
             probes.extend(adapters.admission_prober.probe(op) for op in request.probes)
@@ -169,7 +185,7 @@ def collect_case_execution(
             problems.append("the run made no admission probe")
         if trace_needed:
             raw = adapters.trace_source.stop(str(request.window_id))
-            window_open = False
+            pending.remove("trace")  # stopped and read: nothing left open
             raws[str(request.window_id)] = raw
             collector, report = parse_raw(
                 raw,
@@ -206,9 +222,10 @@ def collect_case_execution(
     except Exception as exc:  # noqa: BLE001 -- an interrupted collection is reported
         problems.append(f"collection interrupted: {type(exc).__name__}: {exc}"[:300])
     finally:
-        problems.extend(_clean_up(case, request, adapters, fault_applied, window_open))
+        recovery, failed = recover(case, request, adapters, pending)
+        problems.extend(failed)
     if problems:
-        return CollectionResult(request, None, problems=tuple(problems))
+        return CollectionResult(request, None, problems=tuple(problems), recovery=recovery)
     return CollectionResult(
         request,
         CaseExecution(
@@ -224,24 +241,67 @@ def collect_case_execution(
             unit_results=units,
         ),
         raw_traces=raws,
+        recovery=recovery,
     )
 
 
-def _clean_up(
-    case: CaseDef, request: CaseRequest, adapters: AdapterSet, fault: bool, window: bool
-) -> list[str]:
-    problems = []
-    if fault:
+def _verified_absent(probe: Any, *args: str) -> bool:
+    """Whether the adapter can SHOW the effect is absent (False otherwise)."""
+    query = getattr(probe, "is_active", None)
+    if query is None:
+        return False
+    try:
+        return query(*args) is False
+    except Exception:  # noqa: BLE001 -- an unanswered query proves nothing
+        return False
+
+
+def _undo(undo: Any, check: Any, args: tuple[str, ...], what: str) -> str | None:
+    """Bounded, idempotent recovery of one effect: at most
+    ``MAX_RECOVERY_ATTEMPTS`` undo calls, then the adapter must show the
+    effect absent. A problem text when that cannot be shown."""
+    last = ""
+    for _ in range(MAX_RECOVERY_ATTEMPTS):
         try:
-            adapters.fault_adapter.restore(case.fault, request.target)
-        except Exception as exc:  # noqa: BLE001 -- reported, never swallowed
-            problems.append(f"the fault was not restored: {type(exc).__name__}")
-    if window:
-        try:
-            adapters.trace_source.stop(str(request.window_id))
-        except Exception as exc:  # noqa: BLE001 -- reported, never swallowed
-            problems.append(f"the trace window was not stopped: {type(exc).__name__}")
-    return problems
+            undo(*args)
+        except Exception as exc:  # noqa: BLE001 -- recorded; absence still checked
+            last = f"{type(exc).__name__}"
+        if _verified_absent(check, *args):
+            return None
+    return f"{what} not shown recovered" + (f" ({last})" if last else "")
+
+
+def recover(
+    case: CaseDef, request: CaseRequest, adapters: AdapterSet, pending: list[str]
+) -> tuple[str, list[str]]:
+    """D66-06: undo every effect whose responsibility was taken -- whether
+    the call completed, failed part-way or never returned -- and VERIFY it
+    undone through the adapter's own query (``is_active``). Idempotent:
+    calling it again on recovered effects changes nothing. (recovery state,
+    problems): unverified when any effect cannot be shown undone."""
+    if not pending:
+        return RECOVERY_NONE, []
+    problems: list[str] = []
+    if "fault" in pending:
+        problem = _undo(
+            adapters.fault_adapter.restore,
+            adapters.fault_adapter,
+            (case.fault, request.target),
+            "the fault",
+        )
+        if problem:
+            problems.append(problem)
+    if "trace" in pending:
+        problem = _undo(
+            adapters.trace_source.stop,
+            adapters.trace_source,
+            (str(request.window_id),),
+            "the trace window",
+        )
+        if problem:
+            problems.append(problem)
+    pending.clear()
+    return (RECOVERY_UNVERIFIED if problems else RECOVERY_VERIFIED), problems
 
 
 def describe(result: CollectionResult) -> dict[str, Any]:

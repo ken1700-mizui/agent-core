@@ -17,32 +17,62 @@ From an approved-style RunSpec and a plan of case executions it:
 7. reports EVERY outcome: a failed, blocked, duplicate, unexpected, missing
    or emergency case is a row of the report and keeps the run from PASS.
 
-It adds receipt-level and duplicate-window reconciliation in FRONT of
-``accept_e6`` because ``accept_e6`` (D65, frozen) reconciles cases by id and
-keys trace windows by id (see the W10 record: two D65 gaps, reproduced).
+It reconciles the plan at the receipt level in FRONT of execution (nothing
+unexpected or duplicated is ever run). Since D67 (D66-02) ``accept_e6``
+itself also reconciles receipts and rejects duplicate trace windows: the
+coordinator is no longer the only protection.
 
 An emergency intervention is never the supervisor meeting its deadline
 (``e6_evidence.emergency_stop_is_not_evidence``): a case during which the
 external stop fired FAILS.
+
+D67 (D66-05, D66-06): a RUN-LEVEL safety disposition. Each case ends in one
+of: ``clean``; ``ordinary_failure`` (it failed, its clean-up and recovery
+verified, the protection disarmed); ``unsafe`` (clean-up unverified, an arm
+or disarm of unknown outcome, an unknown emergency state); ``emergency``
+(the external stop fired for THIS case's token); ``incomplete_recovery``
+(a collection side effect not shown undone). After any of the last three
+NO further case is prepared, armed or started: the remaining cases are
+reported ``unexecuted`` and the protection that was not verified released
+stays armed. ``prepare``, ``drive`` and each probe go through a gate on the
+case's ``BoundedRun`` (operations, output and time checked BEFORE each
+step; a step that returns late is a contract violation DETECTED after the
+return -- the enforcement is the external protection). The run's deadline
+is the sum of the planned cases' approved durations and the finalization
+bound: a case that cannot fit is never started. The finalization (sealing)
+runs inside its own protected lifecycle with a GIVEN bound (none is in the
+approved RunSpec yet: an owner decision). A clean-up failure never yields
+PASS.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from support.e6_adapters import AdapterSet
 from support.e6_cases import CASES, CaseExecution, DiagnosticSource, RunEvidence, accept_e6
-from support.e6_collect import CaseRequest, CollectionResult, collect_case_execution
+from support.e6_collect import (
+    RECOVERY_UNVERIFIED,
+    CaseRequest,
+    CollectionResult,
+    collect_case_execution,
+)
 from support.e6_collect import required_adapters as case_adapters
 from support.e6_evidence import (
     FAIL,
     PASS,
     UNCONFIRMED,
+    BoundedRun,
+    BoundExceededError,
     BoundsError,
+    CleanupIncompleteError,
+    ContractViolationError,
+    ProtectionStateUnknownError,
+    RunBounds,
     RunSpec,
     Verdict,
     bounded_run,
@@ -50,6 +80,12 @@ from support.e6_evidence import (
 )
 
 BLOCKED = "BLOCKED"
+CLEAN = "clean"
+ORDINARY = "ordinary_failure"
+UNSAFE = "unsafe"
+EMERGENCY = "emergency"
+INCOMPLETE_RECOVERY = "incomplete_recovery"
+HALTING = frozenset({UNSAFE, EMERGENCY, INCOMPLETE_RECOVERY})
 
 
 @dataclass(frozen=True)
@@ -64,10 +100,13 @@ class PlannedCase:
 class CaseOutcome:
     case_id: str
     receipt: str
-    status: str  # collected, blocked, failed, duplicate, unexpected, missing, emergency
+    status: str  # collected, blocked, failed, duplicate, unexpected, missing, emergency,
+    # unexecuted (D67: the run halted, or the case could not fit the run's deadline)
     reasons: tuple[str, ...] = ()
     collection: CollectionResult | None = None
     cleanup_verified: bool | None = None
+    disposition: str | None = None  # D67: clean, ordinary_failure, unsafe, emergency, ...
+    token: str | None = None  # D67: the protection this case armed
 
 
 @dataclass(frozen=True)
@@ -80,12 +119,16 @@ class RunReport:
     acceptance: Verdict | None = None
     missing_adapters: tuple[str, ...] = ()
     extra: Mapping[str, Any] = field(default_factory=dict)
+    disposition: str = CLEAN  # D67: the run's safety disposition
+    halted_after: str | None = None  # D67: the case after which nothing ran
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
             "spec_digest": self.spec_digest,
             "verdict": self.verdict,
+            "disposition": self.disposition,
+            "halted_after": self.halted_after,
             "reasons": list(self.reasons),
             "missing_adapters": list(self.missing_adapters),
             "acceptance": None
@@ -98,21 +141,78 @@ class RunReport:
                     "status": o.status,
                     "reasons": list(o.reasons),
                     "cleanup_verified": o.cleanup_verified,
+                    "disposition": o.disposition,
                 }
                 for o in self.outcomes
             ],
         }
 
 
-def _emergency_fired(adapter: Any) -> bool | None:
-    """Whether the external stop fired; None when the adapter cannot say."""
+@dataclass
+class _Tracked:
+    """The run adapter, recording every protection token it hands out, so
+    an emergency is tied to the case (and token) that armed it."""
+
+    inner: Any
+    tokens: list[str] = field(default_factory=list)
+
+    def arm_emergency_stop(self, until: float) -> str:
+        token = self.inner.arm_emergency_stop(until)
+        if token:
+            self.tokens.append(str(token))
+        return token  # type: ignore[no-any-return]
+
+    def apply_limits(self, bounds: Any, deadline: float) -> Any:
+        return self.inner.apply_limits(bounds, deadline)
+
+    def execute(self, operation: str, payload: bytes, deadline: float, max_out: int) -> bytes:
+        return self.inner.execute(operation, payload, deadline, max_out)  # type: ignore[no-any-return]
+
+    def cleanup(self, deadline: float) -> Any:
+        return self.inner.cleanup(deadline)
+
+    def disarm_emergency_stop(self, token: str) -> Any:
+        return self.inner.disarm_emergency_stop(token)
+
+
+def _emergency_fired(adapter: Any, token: str | None) -> bool | None:
+    """Whether the external stop of ``token`` fired; None when unknown (no
+    token, no per-token query, or no answer)."""
     probe = getattr(adapter, "emergency_fired", None)
-    if probe is None:
+    if probe is None or token is None:
         return None
     try:
-        return bool(probe())
+        answer = probe(token)
     except Exception:  # noqa: BLE001 -- unknown, reported by the caller
         return None
+    return answer if isinstance(answer, bool) else None
+
+
+@dataclass
+class _Gate:
+    """D66-05: every coordinator-invoked step on the case's budget."""
+
+    run: BoundedRun
+    clock: Callable[[], float]
+
+    def step(self, name: str, fn: Callable[[], Any], weight: int = 1) -> Any:
+        bounds = self.run.bounds
+        if self.run.operations + weight > bounds.max_operations:
+            raise BoundExceededError(f"operations: {name} would exceed the approved count")
+        if self.run.left() <= 0:
+            raise BoundExceededError(f"duration: no time left for {name}")
+        self.run.operations += weight
+        out = fn()
+        if self.clock() > self.run.work_end:
+            raise ContractViolationError(
+                f"{name} returned after its deadline (detected after the return; "
+                "the external protection is the enforcement)"
+            )
+        size = len(out) if isinstance(out, (bytes, str)) else 0
+        if size > bounds.max_output_bytes - self.run.output_bytes:
+            raise ContractViolationError(f"{name} returned more than its output bound")
+        self.run.output_bytes += size
+        return out
 
 
 def _reconcile(
@@ -159,10 +259,12 @@ def run_e6(
     facts: Mapping[str, Any],
     clock: Callable[[], float],
     finish: Callable[[], None],
+    finalize: RunBounds,
 ) -> RunReport:
     """One synthetic run, start to report. ``finish`` ends the run (the
     supervisor releases its record, collections are sealed) before any
-    evidence is judged: a live record is never judged."""
+    evidence is judged: a live record is never judged. It runs inside a
+    protected lifecycle bounded by ``finalize``."""
     try:
         spec.verify_unchanged()
     except BoundsError as exc:
@@ -190,21 +292,45 @@ def run_e6(
     diagnostic = DiagnosticSource(
         record_path, key, spec.manifest.record_id, spec.diag_scope, spec.run_id, spec.diag_required
     )
+    tracked = _Tracked(adapters.run_adapter)
+    guarded = replace(adapters, run_adapter=tracked)
+    # D66-05: one run deadline, coherent with every case's approved duration
+    durations = [
+        spec.cases[p.request.case_id].max_duration_s
+        for p in runnable
+        if p.request.case_id in spec.cases
+    ]
+    run_end = clock() + sum(durations) + finalize.max_duration_s
     executions: list[CaseExecution] = []
+    disposition, halted_after = CLEAN, None
     for p in runnable:
-        outcome = _run_one(spec, p, by_id, adapters, clock, diagnostic if p.diagnostic else None)
+        r = p.request
+        if disposition in HALTING:
+            outcomes.append(_unexecuted(r, f"the run halted after {halted_after} ({disposition})"))
+            continue
+        bounds = spec.cases.get(r.case_id)
+        if (
+            bounds is not None
+            and clock() + bounds.max_duration_s > run_end - finalize.max_duration_s
+        ):
+            outcomes.append(_unexecuted(r, "it cannot fit the run's deadline"))
+            continue
+        outcome = _run_one(
+            spec, p, by_id, guarded, tracked, clock, diagnostic if p.diagnostic else None
+        )
         outcomes.append(outcome)
+        if outcome.disposition in HALTING:
+            disposition, halted_after = str(outcome.disposition), f"{r.case_id}/{r.receipt}"
+        elif outcome.disposition == ORDINARY and disposition == CLEAN:
+            disposition = ORDINARY
         collected = outcome.collection.execution if outcome.collection is not None else None
         if outcome.status == "collected" and collected is not None:
             executions.append(collected)
-    try:
-        finish()
-    except Exception as exc:  # noqa: BLE001 -- an unfinished run is reported, never judged
-        return _report(
-            spec,
-            outcomes,
-            Verdict(UNCONFIRMED, (f"the run did not finish: {type(exc).__name__}",)),
-        )
+    final, final_disposition = _finalize(finish, finalize, tracked, clock)
+    if final_disposition in HALTING and disposition not in HALTING:
+        disposition = final_disposition
+    if final is not None:
+        return _report(spec, outcomes, final, disposition, halted_after)
     acceptance = accept_e6(
         spec,
         RunEvidence(
@@ -215,7 +341,33 @@ def run_e6(
             tuple(w for x in executions for w in x.traces),
         ),
     )
-    return _report(spec, outcomes, acceptance)
+    return _report(spec, outcomes, acceptance, disposition, halted_after)
+
+
+def _unexecuted(r: CaseRequest, why: str) -> CaseOutcome:
+    return CaseOutcome(r.case_id, r.receipt, "unexecuted", (f"not started: {why}",))
+
+
+def _finalize(
+    finish: Callable[[], None], bounds: RunBounds, tracked: _Tracked, clock: Callable[[], float]
+) -> tuple[Verdict | None, str]:
+    """The sealing, inside its own protected lifecycle. (a verdict that
+    replaces the acceptance when the run did not finish, its disposition)."""
+    before = len(tracked.tokens)
+    try:
+        with bounded_run(bounds, tracked, clock) as run:
+            _Gate(run, clock).step("finish", finish)
+    except (CleanupIncompleteError, ProtectionStateUnknownError) as exc:
+        return Verdict(UNCONFIRMED, (f"the run did not finish safely: {exc}",)), UNSAFE
+    except Exception as exc:  # noqa: BLE001 -- an unfinished run is reported, never judged
+        return Verdict(UNCONFIRMED, (f"the run did not finish: {type(exc).__name__}",)), ORDINARY
+    token = tracked.tokens[-1] if len(tracked.tokens) > before else None
+    fired = _emergency_fired(tracked.inner, token)
+    if fired:
+        return Verdict(FAIL, ("the external stop fired during the finalization",)), EMERGENCY
+    if fired is None:
+        return Verdict(UNCONFIRMED, ("the finalization's emergency state is unknown",)), UNSAFE
+    return None, CLEAN
 
 
 def _run_one(
@@ -223,6 +375,7 @@ def _run_one(
     p: PlannedCase,
     by_id: Mapping[str, Any],
     adapters: AdapterSet,
+    tracked: _Tracked,
     clock: Callable[[], float],
     diagnostic: DiagnosticSource | None,
 ) -> CaseOutcome:
@@ -234,45 +387,94 @@ def _run_one(
     collection: CollectionResult | None = None
     reasons: list[str] = []
     cleanup: bool | None = None
+    disposition = CLEAN
+    before = len(tracked.tokens)
     try:
         with bounded_run(bounds, adapters.run_adapter, clock) as run:
+            gate = _Gate(run, clock)
             if p.prepare is not None:
-                p.prepare()
+                gate.step("prepare", p.prepare)
+            weight = max(1, len(r.probes))
+
+            def drive(probe: Callable[[], None]) -> None:
+                gate.step("drive", lambda: p.drive(lambda: gate.step("probe", probe, weight)))
+
             collection = collect_case_execution(
-                case, r, adapters, drive=p.drive, diagnostic=diagnostic
+                case, r, adapters, drive=drive, diagnostic=diagnostic
             )
-            if run.left() <= 0:
-                reasons.append("the time budget was exhausted before the case ended")
         cleanup = True
-    except Exception as exc:  # noqa: BLE001 -- every lifecycle failure is an outcome
+    except CleanupIncompleteError as exc:
+        reasons.append(f"CleanupIncompleteError: {exc}")
+        cleanup, disposition = False, UNSAFE
+    except ProtectionStateUnknownError as exc:
+        reasons.append(f"ProtectionStateUnknownError: {exc}")
+        cleanup, disposition = True, UNSAFE
+    except Exception as exc:  # noqa: BLE001 -- clean-up and disarm verified: ordinary
         reasons.append(f"{type(exc).__name__}: {exc}"[:300])
-        cleanup = type(exc).__name__ not in ("CleanupIncompleteError",)
-    fired = _emergency_fired(adapters.run_adapter)
+        cleanup, disposition = True, ORDINARY
+    token = tracked.tokens[-1] if len(tracked.tokens) > before else None
+    fired = _emergency_fired(tracked.inner, token)
     if fired:
         verdict = emergency_stop_is_not_evidence("harness_emergency_stop")
-        return CaseOutcome(r.case_id, r.receipt, "emergency", verdict.reasons, collection, cleanup)
+        return CaseOutcome(
+            r.case_id,
+            r.receipt,
+            "emergency",
+            verdict.reasons,
+            collection,
+            cleanup,
+            EMERGENCY,
+            token,
+        )
     if fired is None:
-        reasons.append("the emergency-stop state is unknown")
+        reasons.append("the emergency-stop state of this case is unknown")
+        disposition = UNSAFE
+    if collection is not None and collection.recovery == RECOVERY_UNVERIFIED:
+        reasons.append("a side effect of the collection was not shown undone")
+        if disposition != UNSAFE:
+            disposition = INCOMPLETE_RECOVERY
     if collection is not None and not collection.complete:
         reasons.extend(collection.blockers)
         reasons.extend(collection.problems)
     if reasons or collection is None:
-        return CaseOutcome(r.case_id, r.receipt, "failed", tuple(reasons), collection, cleanup)
-    return CaseOutcome(r.case_id, r.receipt, "collected", (), collection, cleanup)
+        if disposition == CLEAN:
+            disposition = ORDINARY
+        return CaseOutcome(
+            r.case_id, r.receipt, "failed", tuple(reasons), collection, cleanup, disposition, token
+        )
+    return CaseOutcome(r.case_id, r.receipt, "collected", (), collection, cleanup, CLEAN, token)
 
 
-def _report(spec: RunSpec, outcomes: list[CaseOutcome], acceptance: Verdict) -> RunReport:
+def _report(
+    spec: RunSpec,
+    outcomes: list[CaseOutcome],
+    acceptance: Verdict,
+    disposition: str = CLEAN,
+    halted_after: str | None = None,
+) -> RunReport:
     failing = [
         o for o in outcomes if o.status in ("failed", "duplicate", "unexpected", "emergency")
     ]
-    open_ = [o for o in outcomes if o.status in ("missing", "blocked")]
+    open_ = [o for o in outcomes if o.status in ("missing", "blocked", "unexecuted")]
     reasons = [f"{o.case_id}/{o.receipt}: {o.status}" for o in failing + open_]
     if acceptance.result != PASS:
         reasons.append(f"accept_e6: {acceptance.result}")
-    if failing or acceptance.result == FAIL:
-        verdict = FAIL
+    if disposition in HALTING:
+        reasons.append(f"run disposition: {disposition} (halted after {halted_after})")
+    unverified = any(o.cleanup_verified is False for o in outcomes)
+    if failing or acceptance.result == FAIL or disposition in HALTING or unverified:
+        verdict = FAIL  # D66-05: an unsafe run or a clean-up failure is never PASS
     elif open_ or acceptance.result != PASS:
         verdict = UNCONFIRMED
     else:
         verdict = PASS
-    return RunReport(spec.run_id, spec.digest, verdict, tuple(reasons), tuple(outcomes), acceptance)
+    return RunReport(
+        spec.run_id,
+        spec.digest,
+        verdict,
+        tuple(reasons),
+        tuple(outcomes),
+        acceptance,
+        disposition=disposition,
+        halted_after=halted_after,
+    )

@@ -65,6 +65,7 @@ def pipeline(
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        finalize=c.finalize,
     )
     if report.verdict == BLOCKED or not report.outcomes:
         return c, Outcome(report, None, ["nothing ran"])
@@ -146,6 +147,7 @@ def test_altered_run_spec(tmp_path: Path) -> None:
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        finalize=c.finalize,
     )
     assert report.verdict == e6.FAIL
     assert report.outcomes == ()
@@ -265,19 +267,25 @@ def test_exhausted_time_budget(tmp_path: Path) -> None:
     _, outcome = pipeline(tmp_path, plan=slow)
     j01 = next(o for o in outcome.report.outcomes if o.case_id == "J-01")
     assert j01.status == "failed"
-    assert any("time budget" in r for r in j01.reasons)
+    # D67 (D66-05): a late return is a contract violation DETECTED after it,
+    # never presented as the enforcement (the external protection is)
+    assert any("after its deadline" in r and "detected" in r for r in j01.reasons)
 
 
 def test_cleanup_failure(tmp_path: Path) -> None:
     _, outcome = pipeline(tmp_path, run_fail="cleanup")
     assert outcome.report.verdict == e6.FAIL
-    assert all(o.cleanup_verified is False for o in outcome.report.outcomes)
+    # D67 (D66-05): the first case's clean-up is unverified; nothing else ran
+    first, *rest = outcome.report.outcomes
+    assert first.cleanup_verified is False
+    assert {o.status for o in rest} == {"unexecuted"}
 
 
 def test_emergency_intervention_never_establishes_the_deadline(tmp_path: Path) -> None:
     _, outcome = pipeline(tmp_path, run_fail="emergency")
     assert outcome.report.verdict == e6.FAIL
-    assert {o.status for o in outcome.report.outcomes} == {"emergency"}
+    # D67 (D66-05): the first case's emergency halts the run
+    assert {o.status for o in outcome.report.outcomes} == {"emergency", "unexecuted"}
     assert not outcome.accepted
 
 

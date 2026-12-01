@@ -32,6 +32,7 @@ def _run(c: fk.CoordinatedRun, plan: Any = None, adapters: Any = None) -> RunRep
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        finalize=c.finalize,
     )
 
 
@@ -44,8 +45,11 @@ def test_the_whole_synthetic_run_passes(tmp_path: Path) -> None:
     report = _run(c)
     assert report.verdict == PASS, report.as_dict()
     assert _status(report) == {"FC-05": "collected", "J-01": "collected", "C-01": "collected"}
-    assert c.run_adapter.calls.count("arm") == 3  # one protected lifecycle per case
+    # one protected lifecycle per case, and (D67) one for the finalization
+    assert c.run_adapter.calls.count("arm") == 4
     assert all(o.cleanup_verified for o in report.outcomes)
+    assert report.disposition == "clean"
+    assert c.run_adapter.armed == []  # every protection verified released
 
 
 def test_a_missing_adapter_blocks_before_anything_runs(tmp_path: Path) -> None:
@@ -88,31 +92,86 @@ def test_an_entry_outside_the_manifest_is_unexpected(tmp_path: Path) -> None:
     assert any(o.status == "unexpected" for o in report.outcomes)
 
 
-@pytest.mark.parametrize(
-    ("fail", "status"),
-    [
-        ("arm", "failed"),  # partial preparation: the arm's outcome is unknown
-        ("limits", "failed"),
-        ("slow", "failed"),  # the preparation exhausted the time budget
-        ("cleanup", "failed"),
-        ("disarm", "failed"),
-        ("emergency", "emergency"),
-    ],
-)
-def test_every_lifecycle_failure_is_an_outcome(tmp_path: Path, fail: str, status: str) -> None:
+@pytest.mark.parametrize("fail", ["limits", "slow"])
+def test_an_ordinary_failure_with_verified_cleanup_continues(tmp_path: Path, fail: str) -> None:
+    """D67 (D66-05): the limits refused, or a preparation that overran: the
+    clean-up was verified and the protection released -- the next cases
+    may run."""
     c = fk.coordinated_run(tmp_path / "ds", run_fail=fail)
     report = _run(c)
     assert report.verdict == FAIL, report.as_dict()
-    assert {o.status for o in report.outcomes} == {status}
+    assert {o.status for o in report.outcomes} == {"failed"}
+    assert {o.disposition for o in report.outcomes} == {"ordinary_failure"}
+    assert report.disposition == "ordinary_failure"
+
+
+@pytest.mark.parametrize(
+    ("fail", "status", "disposition"),
+    [
+        ("arm", "failed", "unsafe"),  # the arm's outcome is unknown
+        ("cleanup", "failed", "unsafe"),  # the clean-up was not verified
+        ("disarm", "failed", "unsafe"),  # the protection may still be armed
+        ("emergency", "emergency", "emergency"),
+    ],
+)
+def test_an_unsafe_state_halts_the_run(
+    tmp_path: Path, fail: str, status: str, disposition: str
+) -> None:
+    """D66-05, the counterexamples: before D67 every later case was still
+    prepared, armed and started after a clean-up failure, an unknown arm or
+    disarm, or an emergency. Now nothing more runs; the rest is reported."""
+    c = fk.coordinated_run(tmp_path / "ds", run_fail=fail)
+    report = _run(c)
+    assert report.verdict == FAIL, report.as_dict()
+    assert _status(report) == {"FC-05": status, "J-01": "unexecuted", "C-01": "unexecuted"}
+    assert report.disposition == disposition
+    assert report.halted_after == f"FC-05/{c.receipts['FC-05']}"
+    # the later cases were never prepared: their receipts were never registered
+    later = {c.receipts["J-01"], c.receipts["C-01"]}
+    assert not any(e.get("receipt_id") in later for e in c.world.ds.record_entries())
+    # one case lifecycle and the finalization only: nothing else was armed
+    assert c.run_adapter.calls.count("arm") == 2
+    for o in report.outcomes:
+        if o.status == "unexecuted":
+            assert any("halted after FC-05" in r for r in o.reasons)
+
+
+def test_an_unverified_cleanup_keeps_the_protection_and_never_passes(tmp_path: Path) -> None:
+    c = fk.coordinated_run(tmp_path / "ds", run_fail="cleanup")
+    report = _run(c)
+    assert report.verdict == FAIL
+    assert "tok-1" in c.run_adapter.armed  # never disarmed: protection retained
+    assert "disarm" not in c.run_adapter.calls
 
 
 def test_an_emergency_intervention_never_establishes_the_deadline(tmp_path: Path) -> None:
     c = fk.coordinated_run(tmp_path / "ds", run_fail="emergency")
     report = _run(c)
     assert report.verdict == FAIL
-    for o in report.outcomes:
-        assert o.status == "emergency"
-        assert any("not by the supervisor" in r for r in o.reasons)
+    (fc05,) = [o for o in report.outcomes if o.status == "emergency"]
+    assert any("not by the supervisor" in r for r in fc05.reasons)
+    assert fc05.token == "tok-1"  # noqa: S105 -- a synthetic protection id, not a secret
+
+
+def test_an_emergency_is_tied_to_its_own_token(tmp_path: Path) -> None:
+    """A stop that fired for another protection is not this case's."""
+    c = fk.coordinated_run(tmp_path / "ds")
+    c.run_adapter.fired_tokens.add("tok-99")
+    report = _run(c)
+    assert report.verdict == PASS, report.as_dict()
+
+
+def test_an_unknown_emergency_state_halts_the_run(tmp_path: Path) -> None:
+    c = fk.coordinated_run(tmp_path / "ds")
+
+    def no_answer(token: str) -> bool:
+        raise TimeoutError("synthetic: the stop's state cannot be read")
+
+    c.run_adapter.emergency_fired = no_answer  # type: ignore[method-assign]
+    report = _run(c)
+    assert report.verdict == FAIL
+    assert report.disposition == "unsafe"
+    assert _status(report)["J-01"] == "unexecuted"
 
 
 def test_one_failed_case_is_never_hidden_by_the_others(tmp_path: Path) -> None:

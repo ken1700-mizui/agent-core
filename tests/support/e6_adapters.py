@@ -45,6 +45,8 @@ class TraceSource(Protocol):
 
     def start(self, window_id: str, events: Sequence[str]) -> None: ...
     def stop(self, window_id: str) -> RawTrace: ...
+    # D67 (D66-06): whether the window is still open (recovery's check)
+    def is_active(self, window_id: str) -> bool: ...
 
 
 class UnitInspector(Protocol):
@@ -98,6 +100,9 @@ class UnavailableTraceSource(_Unavailable):
         raise self._missing()
 
     def stop(self, window_id: str) -> RawTrace:
+        raise self._missing()
+
+    def is_active(self, window_id: str) -> bool:
         raise self._missing()
 
 

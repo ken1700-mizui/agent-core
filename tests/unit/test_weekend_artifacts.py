@@ -31,6 +31,7 @@ def _finished(tmp_path: Path, **kw: Any) -> tuple[fk.CoordinatedRun, RunReport]:
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        finalize=c.finalize,
     )
     return c, report
 

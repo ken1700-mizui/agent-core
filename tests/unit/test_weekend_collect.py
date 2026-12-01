@@ -216,7 +216,9 @@ def test_a_failed_restore_is_never_swallowed(tmp_path: Path) -> None:
         drive=_drive(w),
     )
     assert result.execution is None
-    assert any("not restored" in p for p in result.problems)
+    # D67 (D66-06): the fault is not SHOWN recovered: the collection is unsafe
+    assert any("the fault not shown recovered" in p for p in result.problems)
+    assert result.recovery == "unverified"
 
 
 def test_p1_outcomes_of_another_attempt_are_refused(tmp_path: Path) -> None:

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -155,11 +155,24 @@ class FakeE6World:
         raise KeyError(target)
 
 
+# D67 (D66-06): faults whose effect a restore takes back (others are
+# consumed by the case itself: the supervisor's handling is what is tested)
+RESTORABLE = {"chown": "foreign", "make_unreadable": "fail_populated"}
+RESTORABLE["release_while_stopping"] = "fail_populated"
+
+
 @dataclass
 class FakeFaults:
     world: FakeE6World
     applied: list[tuple[str, str]] = field(default_factory=list)
     fail_restore: bool = False
+    fail_after_effect: bool = False  # D66-06: the effect happens, then apply raises
+    restores: int = 0
+
+    def is_active(self, fault: str, target: str) -> bool:
+        """D66-06: whether the fault is still in effect (the recovery's check)."""
+        where = RESTORABLE.get(fault)
+        return where is not None and target in getattr(self.world.cg, where)
 
     def apply(self, fault: str, target: str) -> None:
         w = self.world
@@ -190,8 +203,11 @@ class FakeFaults:
             w.restart({"restart_unit": "success", "stop_watchdog": "watchdog"}.get(fault, "signal"))
         else:
             FakeFaultAdapter(w.cg, w.sandbox).apply(fault, target)
+        if self.fail_after_effect:
+            raise TimeoutError("synthetic: the fault took effect, its answer was lost")
 
     def restore(self, fault: str, target: str) -> None:
+        self.restores += 1
         if self.fail_restore:
             raise OSError("synthetic: the restore failed")
         FakeFaultAdapter(self.world.cg, self.world.sandbox).restore(fault, target)
@@ -252,11 +268,21 @@ class FakeTrace:
 
     world: FakeE6World
     started: set[str] = field(default_factory=set)
+    fail_after_open: bool = False  # D66-06: the window opens, then start raises
+    fail_stop: int = 0  # D66-06: the next n stops raise and leave it open
+
+    def is_active(self, window_id: str) -> bool:
+        return window_id in self.started
 
     def start(self, window_id: str, events: Sequence[str]) -> None:
         self.started.add(window_id)
+        if self.fail_after_open:
+            raise TimeoutError("synthetic: the window opened, its answer was lost")
 
     def stop(self, window_id: str) -> RawTrace:
+        if self.fail_stop > 0:
+            self.fail_stop -= 1
+            raise OSError("synthetic: the stop failed")
         if window_id not in self.started:
             raise RuntimeError(f"window {window_id} was not started")
         self.started.discard(window_id)
@@ -320,13 +346,19 @@ class FakeRun:
     clock: Any
     calls: list[str] = field(default_factory=list)
     fail: str = ""  # "arm", "limits", "cleanup", "disarm", "emergency", "slow"
-    fired: bool = False
+    fired_tokens: set[str] = field(default_factory=set)  # D67: per protection
+    armed: list[str] = field(default_factory=list)  # tokens never verified released
+    arms: int = 0
+    disarm_takes: float = 0.0  # D67: synthetic seconds a release uses (after the check)
 
     def arm_emergency_stop(self, until: float) -> str:
         self.calls.append("arm")
         if self.fail == "arm":
             raise TimeoutError("synthetic: the arm request timed out")
-        return "tok"
+        self.arms += 1
+        token = f"tok-{self.arms}"
+        self.armed.append(token)
+        return token
 
     def apply_limits(self, bounds: Any, deadline: float) -> dict[str, int] | None:
         self.calls.append("limits")
@@ -344,16 +376,22 @@ class FakeRun:
 
     def cleanup(self, deadline: float) -> bool:
         self.calls.append("cleanup")
-        if self.fail == "emergency":
-            self.fired = True  # the external stop intervened during the case
+        if self.fail == "emergency" and self.armed:
+            self.fired_tokens.add(self.armed[-1])  # the external stop intervened
         return self.fail != "cleanup"
 
     def disarm_emergency_stop(self, token: str) -> bool:
         self.calls.append("disarm")
-        return self.fail != "disarm"
+        self.clock.t += self.disarm_takes
+        if self.fail == "disarm":
+            return False
+        if token in self.armed:
+            self.armed.remove(token)
+        return True
 
-    def emergency_fired(self) -> bool:
-        return self.fired
+    def emergency_fired(self, token: str) -> bool:
+        """D67 (D66-05): whether the stop of THIS protection fired."""
+        return token in self.fired_tokens
 
 
 class FakeClock:
@@ -375,6 +413,7 @@ class CoordinatedRun:
     run_adapter: FakeRun
     receipts: dict[str, str]
     writer: Any
+    finalize: Any = None  # D67: a SYNTHETIC finalization bound (none is approved)
 
     def finish(self) -> None:
         """The run ends: the collection is sealed and written, the
@@ -552,6 +591,7 @@ def coordinated_run(
     clock = FakeClock()
     run_adapter = FakeRun(clock, fail=run_fail)
     adapters = fake_adapters(w, fault, run_adapter=run_adapter)
+    finalize = replace(spec.cases["FC-05"], case_id="finalize")
     return CoordinatedRun(
-        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer
+        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer, finalize
     )
