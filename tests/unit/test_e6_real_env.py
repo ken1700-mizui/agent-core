@@ -4,11 +4,12 @@ IMPLEMENTED, NOT EXECUTED. Deselected unless ``-m e6`` names them; then
 they fail closed (never skip) unless the run is authorized:
 
 - ``AGENTCORE_E6=1`` and ``AGENTCORE_E6_RUN_SPEC``, ONE run specification;
-- D64-03: the code that runs is identified from the checkout itself
-  (``e6_identity.verify_execution``): the specification names its execution
-  code E, the checkout must be the separate approval commit V that changes
-  nothing but the approval list, and the approved digests are read from V.
-  No environment variable is an identity;
+- D64-03, D66-01: the code that runs is verified against a TRUSTED ANCHOR
+  (``e6_identity.TrustAnchor``: V, E and the RunSpec digest) that only a
+  trusted launcher outside the execution subject may hand over. No such
+  launcher exists: the run fails with E6_NO_TRUSTED_LAUNCHER before anything
+  else. The specification, an environment variable or a file in the
+  checkout never establishes its own authority;
 - D64-07: the run is accepted only through ``e6_cases.accept_e6``, on the
   original evidence of every approved case. That evidence needs the real
   E-6 adapters (fault injection, systemd, tracefs, admission probes, P1's
@@ -39,14 +40,26 @@ def _required(name: str) -> str:
     return value
 
 
+def _trusted_anchor() -> e6_identity.TrustAnchor:
+    """D66-01: the anchor must come from a trusted launcher outside the
+    execution subject. None exists in this repository (it needs the future
+    E-6 environment and the owner's approval): refuse explicitly. Reading it
+    from the environment or the checkout would let the subject authorize
+    itself."""
+    pytest.fail(
+        "E6_NO_TRUSTED_LAUNCHER: no trusted launcher hands over the approval anchor "
+        "(V, E, RunSpec digest); the execution subject cannot establish it"
+    )
+
+
 @pytest.fixture(autouse=True)
 def spec() -> e6.RunSpec:
     if os.environ.get("AGENTCORE_E6") != "1":
         pytest.fail("E6_NOT_AUTHORIZED: AGENTCORE_E6=1 is not set")
+    anchor = _trusted_anchor()
     doc = json.loads(Path(_required("AGENTCORE_E6_RUN_SPEC")).read_text())
-    execution_sha = doc.get("execution_sha") if isinstance(doc, dict) else None
     try:
-        identity = e6_identity.verify_execution(ROOT, str(execution_sha))
+        identity = e6_identity.verify_execution(ROOT, anchor)
     except e6_identity.IdentityError as exc:
         pytest.fail(f"E6_NOT_IDENTIFIED: {exc}")
     try:

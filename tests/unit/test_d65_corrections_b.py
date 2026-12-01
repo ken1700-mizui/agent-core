@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import importlib.machinery
 import subprocess
 import types
 from pathlib import Path
@@ -587,33 +588,58 @@ def _repo(tmp_path: Path, *, digests: str = "") -> tuple[Path, str, str]:
     return repo, e_sha, _git(repo, "rev-parse", "HEAD")
 
 
+def _anchor(v_sha: str, e_sha: str, digest: str = "ab" * 32) -> e6_identity.TrustAnchor:
+    """D67 (D66-01): the synthetic stand-in for the trusted launcher's anchor."""
+    return e6_identity.TrustAnchor(approval_commit=v_sha, execution_sha=e_sha, spec_digest=digest)
+
+
+def _source_module(name: str, file: Path) -> types.ModuleType:
+    module = types.ModuleType(name)
+    module.__file__ = str(file)
+    module.__loader__ = importlib.machinery.SourceFileLoader(name, str(file))
+    return module
+
+
+def _verify(
+    repo: Path,
+    anchor: e6_identity.TrustAnchor,
+    modules: dict[str, types.ModuleType | None] | None = None,
+) -> e6_identity.ExecutionIdentity:
+    return e6_identity.verify_execution(
+        repo, anchor, modules=modules or {}, path_entries=[], dont_write_bytecode=True
+    )
+
+
 def test_d64_03_e_and_v_verified_from_the_checkout(tmp_path: Path) -> None:
     digest = "ab" * 32
     repo, e_sha, v_sha = _repo(tmp_path, digests=f'"{digest}"')
-    found = e6_identity.verify_execution(repo, e_sha, modules={})
+    found = _verify(repo, _anchor(v_sha, e_sha))
     assert found.execution_sha == e_sha
     assert found.approval_commit == v_sha
     assert found.approved == frozenset({digest})
 
 
 def test_d64_03_the_checkout_must_not_be_e_itself(tmp_path: Path) -> None:
-    repo, e_sha, _ = _repo(tmp_path)
+    repo, e_sha, v_sha = _repo(tmp_path, digests=f'"{"ab" * 32}"')
     _git(repo, "checkout", "-q", e_sha)
-    with pytest.raises(e6_identity.IdentityError, match="separate approval"):
-        e6_identity.verify_execution(repo, e_sha, modules={})
+    with pytest.raises(e6_identity.IdentityError, match="not the approval commit"):
+        _verify(repo, _anchor(v_sha, e_sha))
+    with pytest.raises(e6_identity.IdentityError, match="must not be the execution code"):
+        _anchor(e_sha, e_sha)
 
 
 def test_d64_03_code_changed_between_e_and_v_is_not_e(tmp_path: Path) -> None:
-    repo, e_sha, _ = _repo(tmp_path)
+    repo, e_sha, _ = _repo(tmp_path, digests=f'"{"ab" * 32}"')
     (repo / "src" / "pkg" / "code.py").write_text("X = 2\n")
     _git(repo, "commit", "-q", "-am", "code after E")
+    v_sha = _git(repo, "rev-parse", "HEAD")
     with pytest.raises(e6_identity.IdentityError, match="changed between E and V"):
-        e6_identity.verify_execution(repo, e_sha, modules={})
+        _verify(repo, _anchor(v_sha, e_sha))
 
 
 @pytest.mark.parametrize("kind", ["modified", "untracked", "ignored"])
 def test_d64_03_modified_or_stray_inputs_are_refused(tmp_path: Path, kind: str) -> None:
-    repo, e_sha, _ = _repo(tmp_path)
+    repo, e_sha, v_sha = _repo(tmp_path, digests=f'"{"ab" * 32}"')
     if kind == "modified":
         (repo / "src" / "pkg" / "code.py").write_text("X = 3\n")
     elif kind == "untracked":
@@ -622,32 +648,32 @@ def test_d64_03_modified_or_stray_inputs_are_refused(tmp_path: Path, kind: str) 
         (repo / ".gitignore").write_text("*.pth\n")
         _git(repo, "add", ".gitignore")
         _git(repo, "commit", "-q", "-m", "docs-like ignore")
+        v_sha = _git(repo, "rev-parse", "HEAD")
         (repo / "src" / "hook.pth").write_text("import os\n")
     with pytest.raises(e6_identity.IdentityError):
-        e6_identity.verify_execution(repo, e_sha, modules={})
+        _verify(repo, _anchor(v_sha, e_sha))
 
 
 def test_d64_03_a_module_from_elsewhere_is_refused(tmp_path: Path) -> None:
-    repo, e_sha, _ = _repo(tmp_path)
+    repo, e_sha, v_sha = _repo(tmp_path, digests=f'"{"ab" * 32}"')
     outside = tmp_path / "elsewhere.py"
     outside.write_text("Z = 1\n")
-    module = types.ModuleType("agent_core.planted")
-    module.__file__ = str(outside)
-    with pytest.raises(e6_identity.IdentityError, match="not loaded from a tracked file"):
-        e6_identity.verify_execution(repo, e_sha, modules={"agent_core.planted": module})
-    inside = types.ModuleType("agent_core.code")
-    inside.__file__ = str(repo / "src" / "pkg" / "code.py")
-    e6_identity.verify_execution(repo, e_sha, modules={"agent_core.code": inside})
+    planted = _source_module("agent_core.planted", outside)
+    with pytest.raises(e6_identity.IdentityError, match="not loaded from the approved code"):
+        _verify(repo, _anchor(v_sha, e_sha), {"agent_core.planted": planted})
+    inside = _source_module("agent_core.code", repo / "src" / "pkg" / "code.py")
+    _verify(repo, _anchor(v_sha, e_sha), {"agent_core.code": inside})
 
 
 def test_d64_03_an_environment_variable_is_not_an_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, e_sha, v_sha = _repo(tmp_path)
+    repo, e_sha, v_sha = _repo(tmp_path, digests=f'"{"ab" * 32}"')
     monkeypatch.setenv("AGENTCORE_E6_EXECUTION_SHA", v_sha)  # ignored: never read
-    assert e6_identity.verify_execution(repo, e_sha, modules={}).execution_sha == e_sha
+    found = _verify(repo, _anchor(v_sha, e_sha))
+    assert found.execution_sha == e_sha
     with pytest.raises(e6_identity.IdentityError):
-        e6_identity.verify_execution(repo, "f" * 40, modules={})
+        _verify(repo, _anchor(v_sha, "f" * 40))
 
 
 @pytest.mark.parametrize(
