@@ -23,8 +23,8 @@
 | W3 | tracefs の文字の解析（TraceCollector へ） | 完了 | `a823b97` |
 | W4 | 能力の発見の解析器（事前の確認の事実へ） | 完了 | `76a9a0b` |
 | W5 | 証拠の書き出しの manifest | 完了 | `dbef804` |
-| W6 | 実行しない環境の準備の script と設定の雛形 | 完了 | 次の更新で記入 |
-| W7 | 最終の確認と、ブランチの通常の push 1 回 | 未着手 | — |
+| W6 | 実行しない環境の準備の script と設定の雛形 | 完了 | `54573c0` |
+| W7 | 最終の確認と、ブランチの通常の push 1 回 | 完了（この記録の最後のコミット） | 最終の報告に記入 |
 
 ## W1：再開の記録と、環境の要件
 
@@ -88,3 +88,25 @@
 - **限界：** 準備の各段階の実の命令は未実装（環境の承認と事実が要る）。費用と能力は未確認。
 - **依存：** なし（`e6_evidence` の RunSpec が `config_digest` を使う）。
 - **次の作業：** W7（最終の確認と、ブランチの push）。
+
+## W7：最終の確認
+
+- **品質：** `ruff check src tests tools`：合格。`ruff format --check`：335 ファイル。`mypy`：335 ファイルで問題なし。`lint-imports`：10 契約を維持。各コミットの秘密情報の検査（index とコミット）：0 件。
+- **試験：** 週末の試験 5 ファイル：W2 10、W3 12、W4 7、W5 13、W6 12 成功。D65 の影響のある試験の集合と週末の試験（81 ファイル）：1798 成功、100 除外（sandbox 56、e5 41、e6 3）。全件の pytest は実行していない。
+- **既存のコードの変更：** なし。週末の作業は新しいファイルだけ（`tests/support/e6_adapters.py`、`e6_tracefs.py`、`e6_capabilities.py`、`e6_export.py`、`e6_environment.py`、試験 5 ファイル、`deploy/e6/`、`tools/e6/`、文書）。
+
+## 完了したもの、止まっているもの
+
+| 区分 | 内容 |
+|---|---|
+| 完了 | W1〜W6（上の表） |
+| 止まっている（環境） | 実の adapter（tracefs、systemd、受付の試み、P1 の journal の読み取り、kill の観測、外部の保護と実行、故障の注入）。すべて `AdapterSet().missing()` が名前で示す |
+| 止まっている（承認） | 環境の準備、RunSpec の承認（一覧は空）、証拠の保管先、鍵の受け渡し |
+| 残る仮の作業（環境に依存しない） | adapter からケースの実行の証拠（`CaseExecution`）を組み立てる harness の部品（W2 の interface と W3 の解析器をつなぐ）。E-6 の時間のケースの一覧を承認された計画と照合すること |
+
+## 次の作業（正確に）
+
+1. オーナー：D65（`0bf3778`）の独立の審査。週末のブランチは審査の対象ではない（仮）。
+2. オーナー：環境の準備の承認の判断（`docs/e6/ENVIRONMENT_REQUIREMENTS.md`）。
+3. 次の session（許可があれば）：`AdapterSet` から `CaseExecution` を組み立てる harness の部品を、偽の adapter で作る（`tests/support/e6_harness.py` の偽の観測を adapter の形に移す）。
+4. 環境の承認の後：E-6 のカーネルの tracepoint の format ファイルから `e6_tracefs.FIELDS` を確かめ、`e6_capabilities` を実の VM の `/` で読む（それでも適格の確認は別の承認）。
