@@ -89,7 +89,8 @@ def _placeholder(value: Any) -> bool:
 def load_preparation(doc: Mapping[str, Any]) -> list[str]:
     """The document's shape (``PreparationError``); returns the
     placeholders still in it."""
-    if not isinstance(doc, Mapping) or set(doc) != {"environment_id", *SHAPE}:
+    given: object = doc
+    if not isinstance(given, Mapping) or set(given) != {"environment_id", *SHAPE}:
         raise PreparationError("not exactly the preparation sections")
     placeholders: list[str] = []
     if not isinstance(doc["environment_id"], str) or not doc["environment_id"]:

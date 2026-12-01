@@ -26,9 +26,9 @@ TEMPLATE = json.loads((ROOT / "deploy" / "e6" / "preparation.example.json").read
 
 
 def _filled() -> dict[str, Any]:
-    doc = copy.deepcopy(TEMPLATE)
+    doc: dict[str, Any] = copy.deepcopy(TEMPLATE)
     doc["environment_id"] = "env-synthetic"
-    for section, part in doc.items():
+    for part in doc.values():
         if not isinstance(part, dict):
             continue
         for key, value in part.items():
