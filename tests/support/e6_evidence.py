@@ -1137,6 +1137,8 @@ class RunSpec:
     # coordinator refuses to run)
     population: Population | None = None
     run_bounds: ApprovedRunBounds | None = None
+    # D70 §15B: the owner explicitly approved an EMPTY diagnostic inventory
+    diag_approved_empty: bool = False
 
     def verify_unchanged(self) -> None:
         """The spec still IS its approved document: re-derived from the
@@ -1156,6 +1158,7 @@ class RunSpec:
             "evidence",
             "population",
             "run_bounds",
+            "diag_approved_empty",
         ):
             if getattr(again, name) != getattr(self, name):
                 raise BoundsError(f"the specification's {name} is not its approved one")
@@ -1190,7 +1193,16 @@ ALLOCATION_PHASES = frozenset({"execution", "during_stop", "after_restart", "aft
 ALLOCATION_EFFECTS = frozenset({"none", "reservation", "receipt"})
 ALLOCATION_CLEANUP = frozenset({"none", "reservation_end", "cost_retained"})
 CRITERIA_KEYS = frozenset(
-    {"cpus", "workload_id", "window_ns", "tolerance", "trials", "synthetic", "limit_mib"}
+    {
+        "cpus",
+        "workload_id",
+        "window_ns",
+        "tolerance",
+        "trials",
+        "synthetic",
+        "limit_mib",
+        "max_uncertainty_ns",  # D70 (D69-05): the approved measurement uncertainty limit
+    }
 )
 
 
@@ -1446,7 +1458,8 @@ _SPEC_KEYS = frozenset(
         "evidence",
     }
 )
-_OPTIONAL_SPEC_KEYS = frozenset({"population", "run_bounds"})  # D68, additive
+# D68, D70: additive optional keys
+_OPTIONAL_SPEC_KEYS = frozenset({"population", "run_bounds", "diag_approved_empty"})
 _QUAL_KEYS = frozenset(
     {
         "environment",
@@ -1539,6 +1552,13 @@ def _derive(source: Mapping[str, Any], digest: str) -> RunSpec:
         if "run_bounds" in source
         else None
     )
+    approved_empty = source.get("diag_approved_empty", False)
+    if not isinstance(approved_empty, bool):
+        raise BoundsError("diag_approved_empty must be a boolean")
+    if approved_empty and required:
+        raise BoundsError("an approved-empty diagnostic inventory lists observations")
+    if "diag_approved_empty" in source and not approved_empty:
+        raise BoundsError("diag_approved_empty is present only as an explicit approval")
     return RunSpec(
         source["run_id"],
         execution_sha,
@@ -1553,6 +1573,7 @@ def _derive(source: Mapping[str, Any], digest: str) -> RunSpec:
         source,
         population,
         run_bounds,
+        approved_empty,
     )
 
 

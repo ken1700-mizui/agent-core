@@ -18,12 +18,18 @@ from support import e6_evidence as e6
 from support import e6_harness as harness
 from support.e6_cases import AllocationObservation, CaseExecution, P1Outcome
 from support.e6_independent import IndependentExecution
+from support.e6_observations import Observation, TrustedCollector, digest, resign
 from support.e6_spec_fixture import spec_doc
+
+# D70: the D68 tests below run under the CURRENT contract: the observations
+# are the synthetic trusted collector's (signed, sealed), never caller
+# claims; each changed expectation is recorded in D70_D69_CORRECTIONS.md.
+TRUST = harness.SYNTHETIC_TRUST
 
 
 def _accept(tmp_path: Path, change_doc: Any = None, **evidence_changes: Any) -> e6.Verdict:
     spec, evidence, _ = harness.population_run(tmp_path / "ds", change_doc=change_doc)
-    return cases.accept_e6(spec, dataclasses.replace(evidence, **evidence_changes))
+    return cases.accept_e6(spec, dataclasses.replace(evidence, **evidence_changes), trust=TRUST)
 
 
 def _has(verdict: e6.Verdict, text: str) -> bool:
@@ -37,7 +43,9 @@ def test_d68_the_three_category_population_is_accepted(tmp_path: Path) -> None:
     spec, evidence, _ = harness.population_run(tmp_path / "ds")
     assert spec.population is not None
     assert {i.category for i in spec.population.instances.values()} == {"fixed", "independent"}
-    assert cases.accept_e6(spec, evidence).result == e6.PASS
+    verdict = cases.accept_e6(spec, evidence, trust=TRUST)
+    assert verdict.result == e6.PASS
+    assert verdict.values == {"mode": "current", "provenance": "synthetic", "qualifying": False}
 
 
 def test_d68_a_spec_without_population_keeps_the_d67_behaviour(tmp_path: Path) -> None:
@@ -174,24 +182,85 @@ DYN_REGISTER = {"kind": "register", "receipt_id": "r-dyn", "attempt_id": "a-dyn"
 OUTCOME = P1Outcome("a-dyn", "OUTCOME_UNKNOWN", "UNKNOWN")
 
 
+def _stream(
+    spec: e6.RunSpec,
+    *,
+    op: dict[str, Any] | None = None,
+    journal: tuple[P1Outcome, ...] | None = (OUTCOME,),
+    cleanup: bool = True,
+) -> tuple[Observation, ...]:
+    """The synthetic collector's stream of the unit population: the FC-08
+    sandbox_run admission at record positions 1..2 (``op``: its changes;
+    an empty dict omits it), its cost cleanup, the P1 journal readings of
+    ``journal`` (one entry each, the last one final) and ISO-NNP."""
+    col = TrustedCollector(TRUST, cases.binding_of(spec), iter(range(10**9)).__next__)
+    if op != {}:
+        fields: dict[str, Any] = {
+            "invocation_id": "inv-fc08",
+            "status": "admitted",
+            "instance_id": "i-fc08",
+            "slot_id": "s-fc08",
+            "operation": "sandbox_run",
+            "record_before": 1,
+            "record_after": 2,
+            "payload": {
+                "receipt": "r-dyn",
+                "episode": "r-dyn",
+                "side_effects": ["receipt"],
+                "evidence": ["record_positions"],
+            },
+        }
+        fields.update(op or {})
+        col.observe("operation", **fields)
+    if cleanup and op != {}:  # no admission: nothing to clean up
+        col.observe(
+            "cleanup",
+            invocation_id="inv-fc08-cleanup",
+            status="completed",
+            instance_id="i-fc08",
+            slot_id="s-fc08",
+            record_before=2,
+            record_after=2,
+            payload={"cleanup": "cost_retained", "receipt": "r-dyn"},
+        )
+    for n, outcome in enumerate(journal or ()):
+        col.observe(
+            "p1_outcome",
+            invocation_id=f"inv-journal-{n}",
+            status="completed",
+            payload={
+                "attempt_id": outcome.attempt_id,
+                "journal_seq": n,
+                "attempt_head": len(journal or ()) - 1,
+                "attempt_state": outcome.attempt_state,
+                "reservation_state": outcome.reservation_state,
+                "final": n == len(journal or ()) - 1,
+            },
+        )
+    iso = IndependentExecution("run-1", "i-iso", "ISO-NNP", {"NoNewPrivs": "1"})
+    harness.observe_independent(col, dataclasses.replace(iso, instance_id="i-iso"))
+    col.seal()
+    return tuple(col.stream)
+
+
 def _reconcile(
-    events: list[dict[str, Any]], *executions: CaseExecution, allocations: Any = None
+    events: list[dict[str, Any]],
+    *executions: CaseExecution,
+    op: dict[str, Any] | None = None,
+    journal: tuple[P1Outcome, ...] | None = None,
 ) -> tuple[list[str], list[str]]:
     spec = _load(_pop_doc())
-    obs = (
-        (AllocationObservation("run-1", "s-fc08", "sandbox_run", "execution", False, 1, 2),)
-        if allocations is None
-        else allocations
-    )
+    if journal is None:  # the journal holds what the executions report (or the default)
+        journal = tuple(o for x in executions for o in x.p1.values())[:1] or (OUTCOME,)
     evidence = cases.RunEvidence(
         Path("/nonexistent"),
         b"",
         {},
         executions,
-        allocations=obs,
         independents=(IndependentExecution("run-1", "i-iso", "ISO-NNP", {"NoNewPrivs": "1"}),),
+        observations=_stream(spec, op=op, journal=journal),
     )
-    reasons, missing, _, _, _ = cases.reconcile_instances(spec, evidence, events)
+    reasons, missing, _, _, _ = cases.reconcile_instances(spec, evidence, events, TRUST)
     return reasons, missing
 
 
@@ -208,7 +277,7 @@ def test_d68_a_a_generated_receipt_is_linked_by_the_authenticated_record() -> No
 
 
 def test_d68_a_a_missing_mandatory_dynamic_allocation_is_unconfirmed() -> None:
-    reasons, missing = _reconcile(_events(), J01, allocations=())
+    reasons, missing = _reconcile(_events(), J01, op={})
     assert not reasons
     assert any("mandatory allocation was not made" in m for m in missing)
     assert any("FC-08 was not executed" in m for m in missing)
@@ -253,17 +322,23 @@ def test_d68_a_contrary_dynamic_evidence_fails(
 
 
 def test_d68_a_the_admission_must_be_observed_in_its_window() -> None:
-    late = AllocationObservation("run-1", "s-fc08", "sandbox_run", "execution", False, 0, 1)
-    reasons, _ = _reconcile(_events(DYN_REGISTER), J01, FC08, allocations=(late,))
+    late = {"record_before": 0, "record_after": 1}
+    reasons, _ = _reconcile(_events(DYN_REGISTER), J01, FC08, op=late)
     assert any("not created in the observed window" in r for r in reasons)
-    reasons, missing = _reconcile(_events(DYN_REGISTER), J01, FC08, allocations=())
+    reasons, missing = _reconcile(_events(DYN_REGISTER), J01, FC08, op={})
     assert not reasons
     assert any("no observation of the admission" in m for m in missing)
 
 
 def test_d68_a_a_missing_p1_outcome_is_unconfirmed() -> None:
-    _, missing = _reconcile(_events(DYN_REGISTER), J01, dataclasses.replace(FC08, p1={}))
+    # D70: the P1 outcome is read from the journal; without a reading it is
+    # missing whatever an execution reports
+    _, missing = _reconcile(
+        _events(DYN_REGISTER), J01, dataclasses.replace(FC08, p1={}), journal=()
+    )
     assert any("no P1 outcome" in m for m in missing)
+    _, missing = _reconcile(_events(DYN_REGISTER), J01, FC08, journal=())
+    assert any("no observation of P1's journal" in m for m in missing)
 
 
 def test_d68_a_one_receipt_claimed_by_two_slots_fails() -> None:
@@ -318,21 +393,48 @@ def _obs(tmp_path: Path) -> tuple[e6.RunSpec, cases.RunEvidence]:
     return spec, evidence
 
 
+def _op(evidence: cases.RunEvidence, slot: str) -> Observation:
+    found: Observation = next(
+        o for o in evidence.observations if o.slot_id == slot and o.kind == "operation"
+    )
+    return found
+
+
+def _swap(evidence: cases.RunEvidence, old: Observation, new: Observation) -> cases.RunEvidence:
+    return dataclasses.replace(
+        evidence, observations=tuple(new if o is old else o for o in evidence.observations)
+    )
+
+
 def test_d68_a_a_refusal_needs_its_evidence(tmp_path: Path) -> None:
     spec, evidence = _obs(tmp_path)
-    only_admitted = tuple(o for o in evidence.allocations if o.slot_id != "s-refused")
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, allocations=only_admitted))
+    refused = _op(evidence, "s-refused")
+    # the refusal observation removed and the stream re-sealed by the collector
+    without = tuple(o for o in evidence.observations if o is not refused)
+    renumbered = tuple(resign(o, TRUST, seq=n) for n, o in enumerate(without))
+    *body, seal = renumbered
+    renumbered = (*body, resign(seal, TRUST, payload={"count": len(body)}))
+    verdict = cases.accept_e6(
+        spec, dataclasses.replace(evidence, observations=renumbered), trust=TRUST
+    )
     assert verdict.result == e6.UNCONFIRMED  # an unused slot never PASSES by itself
     assert _has(verdict, "no evidence of its refusal")
+    # merely dropped: the sealed stream shows the gap
+    verdict = cases.accept_e6(
+        spec, dataclasses.replace(evidence, observations=without), trust=TRUST
+    )
+    assert verdict.result == e6.UNCONFIRMED
+    assert _has(verdict, "incomplete") or _has(verdict, "gap")
 
 
 @pytest.mark.parametrize(
     ("change", "why"),
     [
         ({"run_id": "run-other"}, "another run"),
-        ({"phase": "after_restart"}, "operation and phase"),
-        ({"operation": "register"}, "operation and phase"),
-        ({"record_before": 0, "record_after": 10_000}, "not of this record"),
+        # D70: the phase is derived from the record at the observed position
+        ({"record_before": 0, "record_after": 0}, "observed in phase"),
+        ({"operation": "register"}, "the operation was register"),
+        ({"record_before": 0, "record_after": 10_000}, "record positions are inconsistent"),
         ({"slot_id": "s-unknown"}, "not an approved allocation"),
     ],
 )
@@ -340,28 +442,53 @@ def test_d68_a_contrary_allocation_observations_fail(
     tmp_path: Path, change: dict[str, Any], why: str
 ) -> None:
     spec, evidence = _obs(tmp_path)
-    first, *rest = evidence.allocations
-    bad = dataclasses.replace(first, **change)
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, allocations=(bad, *rest)))
+    first = _op(evidence, "s-refused")
+    bad = resign(first, TRUST, **change)
+    verdict = cases.accept_e6(spec, _swap(evidence, first, bad), trust=TRUST)
     assert verdict.result == e6.FAIL
     assert _has(verdict, why), verdict.reasons
 
 
+def test_d68_a_a_legacy_unauthenticated_claim_is_refused(tmp_path: Path) -> None:
+    spec, evidence = _obs(tmp_path)
+    claim = AllocationObservation(spec.run_id, "s-refused", "reserve", "during_stop", True, 10, 10)
+    verdict = cases.accept_e6(
+        spec, dataclasses.replace(evidence, allocations=(claim,)), trust=TRUST
+    )
+    assert verdict.result == e6.FAIL
+    assert _has(verdict, "unauthenticated allocation claim")
+    first = _op(evidence, "s-refused")
+    forged = dataclasses.replace(first, status="admitted")  # not signed again
+    verdict = cases.accept_e6(spec, _swap(evidence, first, forged), trust=TRUST)
+    assert verdict.result == e6.FAIL
+    assert _has(verdict, "not authenticated")
+
+
 def test_d68_a_a_claimed_refusal_with_a_new_receipt_fails(tmp_path: Path) -> None:
     spec, evidence = _obs(tmp_path)
-    refused, admitted = evidence.allocations
-    lie = dataclasses.replace(
-        refused, record_before=admitted.record_before, record_after=admitted.record_after
-    )
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, allocations=(lie, admitted)))
+    admitted = _op(evidence, "s-admitted")
+    lie = resign(admitted, TRUST, status="refused", payload={"refusal": "DsRefusedError"})
+    verdict = cases.accept_e6(spec, _swap(evidence, admitted, lie), trust=TRUST)
     assert verdict.result == e6.FAIL
     assert _has(verdict, "refused, yet")
 
 
 def test_d68_a_duplicate_observations_fail_before_any_keying(tmp_path: Path) -> None:
     spec, evidence = _obs(tmp_path)
-    doubled = (*evidence.allocations, evidence.allocations[0])
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, allocations=doubled))
+    first = evidence.observations[0]
+    doubled = (*evidence.observations, first)
+    verdict = cases.accept_e6(
+        spec, dataclasses.replace(evidence, observations=doubled), trust=TRUST
+    )
+    assert verdict.result == e6.FAIL
+    assert _has(verdict, "present more than once")
+    # a second, separately numbered observation of the same slot
+    again = resign(first, TRUST, seq=len(evidence.observations), invocation_id="inv-again")
+    verdict = cases.accept_e6(
+        spec,
+        dataclasses.replace(evidence, observations=(*evidence.observations, again)),
+        trust=TRUST,
+    )
     assert verdict.result == e6.FAIL
     assert _has(verdict, "observed more than once")
 
@@ -372,7 +499,7 @@ def test_d68_a_duplicate_observations_fail_before_any_keying(tmp_path: Path) -> 
 def test_d68_a_a_missing_fixed_receipt_is_unconfirmed(tmp_path: Path) -> None:
     spec, evidence = _obs(tmp_path)
     verdict = cases.accept_e6(
-        spec, dataclasses.replace(evidence, executions=evidence.executions[:1])
+        spec, dataclasses.replace(evidence, executions=evidence.executions[:1]), trust=TRUST
     )
     assert verdict.result == e6.UNCONFIRMED
     assert _has(verdict, "C-01 was not executed")
@@ -385,13 +512,15 @@ def test_d68_a_an_execution_must_name_its_instance(tmp_path: Path) -> None:
         dataclasses.replace(first, instance_id=None),
         dataclasses.replace(first, instance_id="i-c01"),
     ):
-        verdict = cases.accept_e6(spec, dataclasses.replace(evidence, executions=(bad, second)))
+        verdict = cases.accept_e6(
+            spec, dataclasses.replace(evidence, executions=(bad, second)), trust=TRUST
+        )
         assert verdict.result == e6.FAIL
 
 
 def test_d68_a_a_missing_independent_case_is_unconfirmed(tmp_path: Path) -> None:
     spec, evidence = _obs(tmp_path)
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, independents=()))
+    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, independents=()), trust=TRUST)
     assert verdict.result == e6.UNCONFIRMED
     assert _has(verdict, "ISO-NNP was not executed")
 
@@ -412,7 +541,11 @@ def test_d68_a_contrary_independent_evidence_fails(
     spec, evidence = _obs(tmp_path)
     (ix,) = evidence.independents
     bad = dataclasses.replace(ix, **change)
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, independents=(bad,)))
+    seen = next(o for o in evidence.observations if o.kind == "independent")
+    if "evidence" in change:  # D70: the collector observed this evidence (data validation)
+        payload = {**seen.payload, "evidence_digest": digest(bad.evidence)}
+        evidence = _swap(evidence, seen, resign(seen, TRUST, payload=payload))
+    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, independents=(bad,)), trust=TRUST)
     assert verdict.result == e6.FAIL
     assert _has(verdict, why), verdict.reasons
 
@@ -420,7 +553,9 @@ def test_d68_a_contrary_independent_evidence_fails(
 def test_d68_a_a_duplicated_independent_execution_fails(tmp_path: Path) -> None:
     spec, evidence = _obs(tmp_path)
     doubled = evidence.independents * 2
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, independents=doubled))
+    verdict = cases.accept_e6(
+        spec, dataclasses.replace(evidence, independents=doubled), trust=TRUST
+    )
     assert verdict.result == e6.FAIL
     assert _has(verdict, "executed more than once")
 
@@ -429,7 +564,12 @@ def test_d68_a_missing_independent_facts_are_never_pass(tmp_path: Path) -> None:
     spec, evidence = _obs(tmp_path)
     (ix,) = evidence.independents
     empty = dataclasses.replace(ix, evidence=None)
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, independents=(empty,)))
+    seen = next(o for o in evidence.observations if o.kind == "independent")
+    payload = {**seen.payload, "evidence_digest": digest(None)}
+    evidence = _swap(evidence, seen, resign(seen, TRUST, payload=payload))
+    verdict = cases.accept_e6(
+        spec, dataclasses.replace(evidence, independents=(empty,)), trust=TRUST
+    )
     assert verdict.result == e6.UNCONFIRMED
 
 
@@ -437,10 +577,12 @@ def test_d68_a_the_d67_rejections_hold_in_the_population_path(tmp_path: Path) ->
     spec, evidence = _obs(tmp_path)
     (w,) = evidence.traces
     substitute = dataclasses.replace(w, boot_id="boot-z")
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, traces=(substitute, w)))
+    verdict = cases.accept_e6(
+        spec, dataclasses.replace(evidence, traces=(substitute, w)), trust=TRUST
+    )
     assert verdict.result == e6.FAIL
     doubled = (*evidence.executions, evidence.executions[0])
-    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, executions=doubled))
+    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, executions=doubled), trust=TRUST)
     assert verdict.result == e6.FAIL
     doc = e6._thaw(spec.source)
     assert doc["population"]  # the approved population is part of the digest
