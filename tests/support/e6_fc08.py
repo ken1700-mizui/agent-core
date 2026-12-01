@@ -227,12 +227,18 @@ class FC08Run:
         return self.world.where / "ds" / "deadline-supervisor.log"
 
 
-def fc08_run(where: Path, *, change_doc: Any = None, run_fail: str = "") -> FC08Run:
+def fc08_run(
+    where: Path, *, change_doc: Any = None, run_fail: str = "", standalone: bool = False
+) -> FC08Run:
     """D68-B2: a synthetic run of TWO approved instances on one supervisor:
     a fixed C-01 closure (registered first: admission is refused once FC-08's
     stop is unconfirmed) and the DYNAMIC FC-08 through the actual P1, broker
     and supervisor, with an approved refusal slot for its probe. The spec is
-    approved HERE, for the test only."""
+    approved HERE, for the test only.
+
+    D70 (15C) ``standalone``: FC-08 ALONE, without the C-01 closure: no
+    fixed receipt, and a diagnostic collection whose EMPTY inventory the
+    spec approves explicitly (``diag_approved_empty``)."""
     from agent_core.types.ids import BrokerInstanceId
     from agent_core.types.supervisor import Registration
     from agent_core_broker.fake import container_id_of, program_ref
@@ -334,6 +340,15 @@ def fc08_run(where: Path, *, change_doc: Any = None, run_fail: str = "") -> FC08
             "finalization": dict(bounds),
         },
     )
+    if standalone:
+        doc["manifest"]["receipts"] = {}
+        doc["population"]["instances"] = [
+            i for i in doc["population"]["instances"] if i["case_id"] != "C-01"
+        ]
+        del doc["cases"]["C-01"]
+        doc["diag_required"] = []
+        doc["diag_approved_empty"] = True
+        required = []
     if change_doc is not None:
         change_doc(doc)
     w.writer.begin(
@@ -398,6 +413,8 @@ def fc08_run(where: Path, *, change_doc: Any = None, run_fail: str = "") -> FC08
             operation="sandbox_run",  # what fc08_drive actually performs
         ),
     ]
+    if standalone:
+        plan = plan[1:]
     clock = FakeClock()
     run_adapter = FakeRun(clock, fail=run_fail)
     adapters = AdapterSet(

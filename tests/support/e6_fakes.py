@@ -468,7 +468,12 @@ class CoordinatedRun:
 
 
 def coordinated_run(
-    where: Path, *, change_doc: Any = None, run_fail: str = "", sv03: bool = False
+    where: Path,
+    *,
+    change_doc: Any = None,
+    run_fail: str = "",
+    sv03: bool = False,
+    admitted_probe: bool = False,
 ) -> CoordinatedRun:
     """A synthetic run of three cases, one after the other on one fake
     world: FC-05 (fault case), J-01 (deadline stop) and C-01 (closure),
@@ -489,6 +494,10 @@ def coordinated_run(
     ids = {c: (b.new_id(ReceiptId), b.new_id(AttemptId)) for c in names}
     receipts = {c: str(r) for c, (r, _) in ids.items()}
     fault, stop, closure = receipts["FC-05"], receipts["J-01"], receipts["C-01"]
+    # D70 (15A): J-01's approved, legitimately ADMITTED probe after its stop
+    # was confirmed: a reservation-only receipt fixed before the run, ended
+    # by the supervisor when its start window passes
+    admitted_slot = str(b.new_id(ReceiptId))
     fields_ = ["result", "start_ns", "return_ns"]
     # the predetermined inventory: FC-05's parent is removed once closed and,
     # at the next tick, seen absent (the product reports a changed outcome
@@ -507,6 +516,7 @@ def coordinated_run(
             (stop, "closed_target", 1),
             (stop, "release", 1),
             (closure, "release", 1),
+            *(((admitted_slot, "window_passed", 1),) if admitted_probe else ()),
         )
     ]
     # D70: every adapter call is a metered gate step: SYNTHETIC budgets
@@ -550,7 +560,7 @@ def coordinated_run(
                 "case_id": c,
                 "category": "fixed",
                 "receipts": [receipts[c]],
-                "max_allocations": 1 if c == "FC-05" else 0,
+                "max_allocations": 1 if c == "FC-05" or (c == "J-01" and admitted_probe) else 0,
             }
             for c in names
         ],
@@ -567,7 +577,26 @@ def coordinated_run(
                 "population_expect": None,
                 "cleanup": "none",
                 "required_evidence": ["record_positions"],
-            }
+            },
+            *(
+                (
+                    {
+                        "slot_id": "s-j01-admitted",
+                        "instance_id": "i-J-01",
+                        "bind": {"receipt_id": admitted_slot},
+                        "operation": "reserve",
+                        "phase": "after_confirmation",
+                        "expect": "admitted",
+                        "mode": "conditional",
+                        "side_effects": "reservation",
+                        "population_expect": "reservation_only",
+                        "cleanup": "reservation_end",
+                        "required_evidence": ["record_positions"],
+                    },
+                )
+                if admitted_probe
+                else ()
+            ),
         ],
     }
     doc["run_bounds"] = {
@@ -612,6 +641,10 @@ def coordinated_run(
         w.ds.tick()
         w.sandbox.containers[ids["J-01"][0]].state = SandboxState.STOPPED
         w.ds.release(ids["J-01"][0])
+        if admitted_probe:
+            probe()  # after the confirmed stop: admitted
+            w.boot.ms += 60_000  # its start window passes: the supervisor ends it
+            w.ds.tick()
 
     def c01(probe: Any) -> None:
         w.boot.ms += 60_000
@@ -644,7 +677,7 @@ def coordinated_run(
             prepare=lambda: register("FC-05", "attached"),
         ),
         PlannedCase(
-            request("J-01", "ATTACHED", ()),
+            request("J-01", "ATTACHED", ("reserve",) if admitted_probe else ()),
             j01,
             prepare=lambda: settle_then_register("J-01"),
         ),
