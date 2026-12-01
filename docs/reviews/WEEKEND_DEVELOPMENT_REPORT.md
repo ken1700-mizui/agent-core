@@ -378,3 +378,96 @@ owner_decision 1（RES-3：実の CPU の基準）、unverified 2（P5-C の古�
 1. D67 と D68（A と B）の合同の独立の再審査。
 2. オーナーの判断（上の一覧）。
 3. 環境の準備は別の承認。VM、配置、実の移行、環境の適格の確認、E-6 の実行はしない。
+
+# 第 5 の batch：D70-B（D69 の指摘への訂正と体系的な検証、2026-12-01 の D70 の指示）
+
+> 文書の状態：**DRAFT**（仮。D71 の独立の審査を待つ）。D69 の独立の審査は二つの対象とも FAIL。**D69 の指摘の解消は、ここでは判定しない（D71 が判定）。**
+>
+> - 起点：`2eded32b427ae6b7f04c1f14ac382f0ad2254d74`（リモートと一致、作業ツリーはきれい）。D70-A（`impl/phase-2-evaluation`、`66c9ce0` まで push 済み）の記録は `docs/reviews/D70_D69_CORRECTIONS.md`（このブランチにも cherry-pick 済み）。
+> - 履歴の審査の対象は変えない：D65 `0bf3778`、W1〜W12 `d3bfe1e`、D67-B `61903a4`、D68-B `2eded32`。
+> - 実環境の操作、故障の注入、setup script の実行、CI、費用、新しい依存関係はない。製品のコード（`src/`）と主記録の形式は変えていない。
+
+## B1：D70-A の cherry-pick
+
+通常の `git cherry-pick -x`（衝突なし）。`git patch-id --stable` で同じ内容。共通の support のファイル（`e6_cases`、`e6_evidence`、`e6_harness`、`e6_independent`、`e6_observations`、`e6_trust`、`e6_cpu_fixture`）は二つのブランチで同じ。
+
+| D70-A（元） | このブランチ（結果） | patch-id |
+|---|---|---|
+| `4a2502d`（観測の契約と訂正） | `eccb41b` | 同じ（`bd451dfdf9cf…`） |
+| `f960647`（体系的な検証） | `a320ed5` | 同じ（`6c4909e261e2…`） |
+| `66c9ce0`（D70-A の文書） | `5115ce4` | 同じ（`a4217873b6c1…`） |
+
+## B2〜B6：コミットと処置（解消の判定ではない）
+
+| コミット | 指摘 | 内容 |
+|---|---|---|
+| `ba48ae9` | 共通の契約の統合、D69-04、D69-07、D69-01（計画） | 調整役は収集の主体の信頼の出所（起動の部品が渡す。試験では合成）が無ければ何も実行しない。受付の試み、動的な操作（完了の時点で一度）、後始末（記録の窓に見える予約の終わり、P1 の journal に残る費用の保留）、受付に依らない実行、P1 の journal の最終の読み取りを、信頼された収集の主体が観測（承認の名札から作らない）。**D69-04**：受付のケース、受付に依らない実行、終了処理に一つの安全の処置の経路（`_dispose`）：その lifecycle の token の緊急の状態を**最初に**確かめ、次に後始末・保護の失敗と不明の状態（unsafe）、最後に通常の失敗。止める処置の後は、どの作業も始めない。**D69-07**：開始の時に一つの不変の絶対の期限。終了処理の時間を予約し、期限までに終われない終了処理は開始しない（それを超える保護を張らない）。出力は上限のある決定的な計上（循環・深すぎ・対応しない型は拒否、上限を超えた時点で止める）。ケースの中の adapter の呼び出しはすべて門の段階（前に回数と時間、後で遅れと出力を検出。後の検査は強制ではない）。動的な instance は承認された attempt ごとに計画 |
+| `2b60269` | D69-08、D69-09 | **D69-08**：書き出しは承認された RunSpec、信頼された観測の流れ、各実行の元の証拠、受付に依らない実行、診断の収集（常に）、記録、trace、事実、結び付き、時計を含み、鍵は含まない（bytes は拒否）。必要な証拠が無ければ不完全。`e6_replay` は権威の側の承認された spec の digest・保持された書き出しの digest・記録の鍵・収集の信頼の出所で、書き出した元の証拠から判定をやり直す（報告は比べるだけ）。改ざん・欠け・すり替えは再現されない。完全性・欠けのなさ・真正性・正しさは分けて報告。**D69-09**：書き出し全体（成果物、manifest、封筒）を書く前に用意して大きさを確定。予算を超えれば決まった小さな「不完全」の封筒だけ（それも入らなければ何も）書く。`bytes_written` は書いた量で、ディスクの上と一致。一時ファイルは最後の名前に移るので、ピークは最終の大きさ |
+| `d1fc6c3` | §15A・C・D、§16 | 受け入れられた試み（下）、単独の FC-08（下）、P5-C（下）、統合の体系的な検証（下） |
+| この記録のコミット | — | 対応表の更新（101 行）と生成した文書、この節 |
+
+## 反例（作り直したもの）の前と後
+
+前は凍結した `2eded32` の一時的な worktree での手元の再現（scratch の script、試験には含めない）。
+
+| 指摘 | 前（`2eded32`） | 後（恒久の試験） |
+|---|---|---|
+| D69-04 | Type C の収集の例外の間に緊急の停止：処置は `ordinary_failure`、次の Type C も実行された | `emergency`、次は unexecuted（`test_d70_b_lifecycle.py::test_d69_04_a_type_c_exception_during_an_emergency_is_an_emergency`） |
+| D69-07 | 合計 50 秒（合成）、解除が各 14 秒：終了処理を 42 秒に開始し、52 秒までの保護を張った（4 回目の arm） | 開始しない、arm は 3 回、FAIL・unsafe（`test_d69_07_the_finalization_never_starts_after_the_deadline`） |
+| D69-07 | 2 MB の mapping の出力が 0 バイトと数えられ、判定は PASS | 出力の上限で失敗（`test_d69_07_structured_output_is_accounted`） |
+| D69-09 | 予算 21,195 バイト（成果物の合計）で 22,597 バイトを書き、complete と報告 | 予算ちょうどで complete、1 バイト少なければ incomplete で予算の内（`test_d70_b_export.py::test_d69_09_*`） |
+| D69-08 | 書き出しは記録・事実・報告・結び付き・時計だけ（観測、実行の元の証拠、RunSpec なし） | 元の証拠から再現（`test_d69_08_the_replay_re_derives_the_verdict`）、報告を信じない（`..._never_trusts_the_report`） |
+
+## D70-B の統合の場面（合成）
+
+| 場面 | 結果 |
+|---|---|
+| 正当に受け入れられた試み（§15A、`coordinated_run(admitted_probe=True)`）：J-01 の承認された枠を停止の確認の後に使う | PASS。観測は受け入れ・一度だけの枠の消費・記録の予約・予約の終わり（後始末）。書き出しと再現も PASS。拒否として承認、後始末の欠け、二度目の使用は PASS にならない |
+| 単独の FC-08（§15C、`fc08_run(standalone=True)`）：C-01 なし、承認された空の診断の inventory、実際の P1・broker・DS の論理 | PASS。P1 の結果は journal の位置付きの最終の読み取り（attempt の head と一致）。書き出しと再現も PASS。承認の無い空は UNCONFIRMED、費用の解放は FAIL、位置の無い読み取りは PASS にならない |
+| P5-C（§15D） | 要件を特定（`docs/design/phase-2/WP2-04_P5.md` の C：生存の記録は 1 つで追記しない、以前の版の DB を開ける）。三つに分けた：(1) heartbeat の上書き（`test_wp2_04_p5.py::test_item_c_one_liveness_record_overwritten`）、(2) 古い journal の互換（`test_wp2_01_journal_v4.py::test_phase1_journals_open_with_the_same_meaning`）、(3) 古い journal の上の監視（`test_d70_b_p5c.py`：Phase 1 の実の v3 journal 4 種で監視の周期を回し、生存の記録は journal の外に 1 つ、古い事象と表は不変、新しい事象は v4、journal は検証でき同じ状態に開き直せる） |
+| 体系的な検証（§16、`test_d70_b_mutations.py`） | adapter の呼び出しの各境界（24 まで、全部）で失敗を注入、単独と緊急の停止との組み合わせ。性質：PASS にならない、緊急は必ず緊急、止める処置の後に作業なし、期限を超える保護なし。組み合わせ：遅い終了処理＋出力の超過、予期しない受け入れ＋後始末の失敗、途中の操作＋token の欠け |
+
+## 変えた既存の試験の期待と、代わりの範囲
+
+| 試験 | 変更 | 理由と代わり |
+|---|---|---|
+| 調整役を呼ぶ試験（`test_weekend_coordinator`・`_integrated`・`_artifacts`、`test_d67_b_export`・`_harness`・`_i2`・`_probes`、`test_d68_b_integration`） | `trust=SYNTHETIC_TRUST` を渡す | 信頼の出所が無ければ何も実行しない（D70）。代わり：`test_d69_08_a_run_without_evidence_exports_incomplete` |
+| `test_d66_05_probes_beyond_the_approved_operations_are_refused` | FC-05 の合成の `max_operations` を 20 に | adapter の呼び出しをすべて数える（既定の合成の値は 64）。性質（10 回の試みは収まらず門が拒否）は同じ |
+| `test_d68_b2_a_released_cost_hold_fails` | 偽の journal が位置付きの読み取り（`readings`）でも RELEASED を返す | P1 の結果は journal の読み取りから（D69-03）。性質は同じ |
+| `test_d68_b2_a_receipt_of_another_attempt_is_never_linked` | 「s-fc08: refused, yet」の代わりに「s-fc08: the operation is unknown」 | 収集の主体は観測しなかった拒否を主張しない。「manifest の外」の FAIL は同じ |
+| `test_d66_10_c_*`、`test_d68_b4_cpu_enforcement_stays_unqualified` | CPU の試行に測定の識別と counter の系列、基準に不確かさの上限、文言は「only under formal acceptance」 | D69-05 の契約。性質（資格にならない）は同じ |
+| 書き出しの合計の上限の試験（`test_the_total_size_bound_holds`） | 変更なし（文言「total bound」を保った） | — |
+| fixture（`coordinated_run`、`fc08_run`） | 合成の `max_operations` 64、`max_output_bytes` 1 MiB | adapter の呼び出しをすべて数え、構造の出力を計上するため |
+
+削除・skip した試験はありません。
+
+## 対応表（101 行。行の数で、試験の数ではない）
+
+owner_decision 1（RES-3）、unverified 2（ISO-X の独立の手順、P5-C：要件を特定し三つの部分を試験したが、対応は独立の審査の確認まで unverified のまま）、missing 0、environment_dependent 80、fake_product 13、synthetic_validator 5。FC-08 の行に単独の FC-08、受付に依らないケースの行に信頼された観測の結び付きを追記。最終の正式な試験の数は決めていない。
+
+## 手元の確認（D70-B、非 root。Docker・systemd・tracefs・ネットワークなし）
+
+| 命令 | 結果 |
+|---|---|
+| `uv run --offline python -B -m pytest -q -p no:cacheprovider` に E-6 の対象の全ファイル（`tests/unit/test_d6*_*.py`、`test_d70_*.py`、`test_weekend_*.py`、`test_e6_real_env.py`、`test_d59_e6_evidence.py`） | 956 成功、3 除外（`e6`）、失敗・エラー・skip なし |
+| うち D70-B の新しい試験（このブランチだけ） | 54（`test_d70_b_lifecycle` 18、`_export` 18、`_scenarios` 8、`_mutations` 6、`_p5c` 4） |
+| うち D70-A の共通の新しい試験（両方のブランチ） | 95（`test_d70_a_population` 51、`_independent` 28、`_mutations` 16） |
+| `uv run --offline python -B -m pytest -q -p no:cacheprovider tests`（全件） | 4289 成功、134 除外（印：sandbox 56、simulation 34、e5 41、e6 3）、失敗・エラーなし（200 秒）。最初の全件の実行では、P5-C の状態を unverified から外した変更が既存の試験 `test_d66_10_e_the_inventory_names_every_judged_case_and_each_row_once` に失敗した（1 件）。独立の確認の前に確定とするのは過大な主張なので、P5-C を unverified に戻した（試験は変えていない）後の結果 |
+| `AGENTCORE_E6=1 AGENTCORE_E6_RUN_SPEC=/dev/null pytest -m e6 tests/unit/test_e6_real_env.py` | 3 件とも `E6_NO_TRUSTED_LAUNCHER` で失敗（skip なし） |
+| `uv run --offline ruff check .`、`ruff format --check .` | 合格（373 ファイル） |
+| `uv run --offline mypy` | 合格（373 ファイル） |
+| `PYTHONPATH=src uv run --offline lint-imports` | 10 契約を維持 |
+| `python3 -I tools/secret_scan.py --mode index` / `--mode commit --rev HEAD`（各コミット） | 0 件 |
+
+## 前提、環境に依存するもの、残る局所の欠け
+
+- **前提**：受付の試みの副作用と予約の終わりは、収集の主体が主記録の窓から読む（`record_window`）。実の収集の主体は同じものを実の記録から読む必要がある。P1 の journal の位置は費用の予約の ledger の最後の entry（`entry_seq`）。
+- **環境に依存（実環境の資格が要る）**：実の adapter（故障の注入、systemd、tracefs、受付の試み、P1 の journal の読み取り、外部の緊急の停止、証拠の保管）、信頼された起動の部品と収集の鍵の配送（`E6_NO_TRUSTED_LAUNCHER` を保つ）。
+- **局所の欠け（環境に依存とはしない、D71 で扱う）**：DIAG-01 の受付に依らない証拠は、その digest が診断の記録の元の path を含むため、別の場所での再現では観測と一致しない（`e6_replay` に記録）。HMAC の鍵の保護は同じプロセスの中では主張しない。
+- **オーナーの判断**：RES-3 の実の基準（不確かさの上限を含む）、実の run と終了処理の上限、信頼された起動の部品・収集の鍵・オーナーの anchor の配送・書き出しの digest の保管、必須の診断の観測を持つケースの集合の確認、P5-C の三つの対応の確認。
+
+## 次の作業（正確に）と再開の手順
+
+1. D71 の独立の審査（A と B）。D69 の指摘の解消は D71 が判定する。
+2. 再開：`docs/STATUS.md`、`docs/reviews/D70_D69_CORRECTIONS.md`、この節を読み、A と B の HEAD をリモートで確かめる（A は `66c9ce0`、B はこの記録のコミット）。
+3. 環境の準備は別の承認。VM、配置、実の移行、環境の適格の確認、E-6 の実行はしない。

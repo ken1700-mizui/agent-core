@@ -1228,21 +1228,58 @@ def _d67(rows: tuple[Requirement, ...]) -> tuple[Requirement, ...]:
     return tuple(out)
 
 
-REQUIREMENTS: tuple[Requirement, ...] = _d67(
-    (
-        *P5,
-        *SELF_DIAGNOSIS,
-        *ISOLATION,
-        *DS_ACCEPT,
-        *SR04,
-        *REGRESSIONS,
-        *CONFIRMATION,
-        *FAULTS,
-        *SUPERVISOR,
-        *RESERVATION,
-        *RESOURCES,
-        *OUTPUTS,
-        *QUALIFICATION,
+# D70: P5-C's requirement identified (WP2-04_P5.md item C: one liveness
+# record, never appended; a previous-version journal can be opened) and its
+# three parts tested apart; FC-08 also runs ALONE; the receipt-independent
+# and dynamic rows are bound to the trusted observation contract
+D70_UPDATES: dict[str, dict[str, str]] = {
+    "P5-C": {
+        "existing": "heartbeat overwrite: test_wp2_04_p5.py::"
+        "test_item_c_one_liveness_record_overwritten; old journal: "
+        "test_wp2_01_journal_v4.py::test_phase1_journals_open_with_the_same_meaning; "
+        "the monitor on real Phase 1 journals: test_d70_b_p5c.py",
+        "implemented": "three parts identified and tested apart (D70, WP2-04_P5.md item C)",
+        "missing": "the independent reviewer's confirmation of the three-part mapping",
+        "blocker": "UNVERIFIED until the independent review confirms the mapping (D70 identified "
+        "it from WP2-04_P5.md item C and tests the three parts)",
+    },
+}
+_FC08_ALONE = (
+    " + FC-08 alone with an approved-empty diagnostic inventory and P1 journal positions "
+    "(test_d70_b_scenarios, D70)"
+)
+_TRUSTED = " + trusted observation binding (D70)"
+
+
+def _d70(rows: tuple[Requirement, ...]) -> tuple[Requirement, ...]:
+    out = []
+    for r in rows:
+        change: dict[str, Any] = dict(D70_UPDATES.get(r.rid, {}))
+        if "FC-08" in r.cases and "implemented" not in change:
+            change["implemented"] = r.implemented + _FC08_ALONE
+        elif set(r.cases) & _INDEPENDENT and "implemented" not in change:
+            change["implemented"] = r.implemented + _TRUSTED
+        out.append(replace(r, **change) if change else r)
+    return tuple(out)
+
+
+REQUIREMENTS: tuple[Requirement, ...] = _d70(
+    _d67(
+        (
+            *P5,
+            *SELF_DIAGNOSIS,
+            *ISOLATION,
+            *DS_ACCEPT,
+            *SR04,
+            *REGRESSIONS,
+            *CONFIRMATION,
+            *FAULTS,
+            *SUPERVISOR,
+            *RESERVATION,
+            *RESOURCES,
+            *OUTPUTS,
+            *QUALIFICATION,
+        )
     )
 )
 
@@ -1287,8 +1324,10 @@ KNOWN_AMBIGUITIES = (
     "not a named case list. The final formal case and test count is not fixed (D55 9.1).",
     "RES-3 (CPU 1): D67 judges its evidence contract (cpu.max, cpu.stat windows); comparing the "
     "observed usage needs an approved tolerance, workload and trial count (owner decision).",
-    "P5-C: the old-DB part is mapped to the Phase 1 journal compatibility test as a PROPOSAL "
-    "(unverified); P5-D, P5-G and OL-2 are mapped (D67).",
+    "P5-C: D70 identified the requirement (WP2-04_P5.md item C) and tests its three parts "
+    "apart (heartbeat overwrite, old journal compatibility, the monitor on real Phase 1 "
+    "journals); the independent reviewer confirms the mapping. P5-D, P5-G and OL-2 are mapped "
+    "(D67).",
     "D68 (owner decision): the population is fixed, dynamic (FC-08) or receipt-independent "
     "(inbox, isolation, resource, diagnostic, DQ-8); FC-08, admission slots and judged cases are "
     "reconciled by accept_e6 itself. Their real adapters remain environment-dependent.",
