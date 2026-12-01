@@ -32,7 +32,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from support.e6_adapters import AdapterSet
+from support.e6_adapters import AdapterSet, RawTrace
 from support.e6_cases import (
     CaseDef,
     CaseExecution,
@@ -92,6 +92,7 @@ class CollectionResult:
     execution: CaseExecution | None
     blockers: tuple[str, ...] = ()
     problems: tuple[str, ...] = ()
+    raw_traces: Mapping[str, RawTrace] = field(default_factory=dict)  # window id -> text
 
     @property
     def complete(self) -> bool:
@@ -144,6 +145,7 @@ def collect_case_execution(
     units: dict[str, str] = {}
     kills: tuple[str, ...] = ()
     invocation_before: str | None = None
+    raws: dict[str, RawTrace] = {}
     started_ns = time.monotonic_ns()  # kills are observed from here: this case only
     try:
         if trace_needed:
@@ -164,6 +166,7 @@ def collect_case_execution(
         if trace_needed:
             raw = adapters.trace_source.stop(str(request.window_id))
             window_open = False
+            raws[str(request.window_id)] = raw
             collector, report = parse_raw(
                 raw, expected_cpus=request.expected_cpus, max_events=request.max_events
             )
@@ -212,6 +215,7 @@ def collect_case_execution(
             p1=p1,
             unit_results=units,
         ),
+        raw_traces=raws,
     )
 
 
