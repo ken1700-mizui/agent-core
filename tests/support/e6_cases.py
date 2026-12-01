@@ -315,6 +315,32 @@ class Probe:
     refused: bool
 
 
+# D66-03: the supervisor is the only actor approved to kill a workload, and
+# only through its kill operation, inside a recorded stop episode of the
+# receipt whose identified target it kills.
+APPROVED_KILL_ACTORS = frozenset({"deadline_supervisor"})
+APPROVED_KILL_OPERATIONS = frozenset({"cgroup.kill"})
+
+
+@dataclass(frozen=True)
+class KillObservation:
+    """D66-03: one kill the adapter observed, with what attributes it.
+
+    ``episode`` is the record position of the state event that opened the
+    receipt's stop (``unconfirmed_intervals``); ``record_seq`` how many
+    main-record events existed when the kill was observed (record order,
+    as for probes). ``None`` where the adapter could not attribute it."""
+
+    run_id: str
+    target: str
+    ino: int | None
+    receipt: str | None
+    episode: int | None
+    actor: str | None
+    operation: str | None
+    record_seq: int
+
+
 @dataclass(frozen=True)
 class P1Outcome:
     """What P1's own journal holds for one attempt (read from the journal)."""
@@ -373,7 +399,9 @@ class CaseExecution:
     receipt: str
     state: str
     probes: tuple[Probe, ...] = ()
-    kills: tuple[str, ...] = ()  # targets the adapter saw killed during the case
+    # what the adapter saw killed during the case: an attributed observation,
+    # or a bare target (attribution unknown) -- D66-03
+    kills: tuple[KillObservation | str, ...] = ()
     diagnostic: DiagnosticSource | None = None
     traces: tuple[TraceWindow, ...] = ()
     p1: Mapping[str, P1Outcome] = field(default_factory=dict)
@@ -565,7 +593,87 @@ def _evidence_problem(
     return f"no judge for {name} evidence"
 
 
-def evaluate_case(case: CaseDef, x: CaseExecution, events: list[dict[str, Any]]) -> Verdict:
+def _recorded_identity(events: list[dict[str, Any]], receipt: str) -> tuple[Any, Any]:
+    """The receipt's recorded target and parent inode (reserve or register)."""
+    target = ino = None
+    for e in events:
+        if e.get("receipt_id") == receipt and e.get("kind") in ("reserve", "register"):
+            target = e.get("target", target)
+            ino = e.get("cg_ino", ino)
+    return target, ino
+
+
+def kill_problems(
+    x: CaseExecution,
+    events: list[dict[str, Any]],
+    approved: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[list[str], list[str]]:
+    """D66-03: every observed kill classified, never ignored. (contrary,
+    missing): a kill of the case's own recorded target, or one attributed to
+    an approved receipt's own stop episode by the supervisor's kill
+    operation on that receipt's identified target, is accepted; an
+    unapproved target, receipt, actor, operation, identity or time FAILS;
+    a kill whose attribution is unknown is UNCONFIRMED. ``approved`` is the
+    approved run's manifest receipts (``None``: only the case's own)."""
+    receipts = dict(approved) if approved is not None else {x.receipt: {}}
+    own_target, _ = _recorded_identity(events, x.receipt)
+    approved_targets = {_recorded_identity(events, r)[0] for r in receipts if r != x.receipt} - {
+        None
+    }
+    reasons: list[str] = []
+    missing: list[str] = []
+    for kill in x.kills:
+        if isinstance(kill, str):
+            if kill == own_target:
+                continue
+            if kill in approved_targets:
+                missing.append(f"no attribution of the kill of {kill}")
+            else:
+                reasons.append("a cgroup other than the recorded one was killed")
+            continue
+        if kill.run_id != x.run_id:
+            reasons.append("a kill observation of another run")
+            continue
+        if kill.receipt is None or kill.episode is None or kill.actor is None:
+            if kill.target == own_target:
+                continue  # the case's own stop, as a bare target
+            if kill.target in approved_targets:
+                missing.append(f"no attribution of the kill of {kill.target}")
+            else:
+                reasons.append("a cgroup other than the recorded one was killed")
+            continue
+        if kill.receipt not in receipts:
+            reasons.append(f"a kill attributed to {kill.receipt}, outside the approved run")
+            continue
+        target, ino = _recorded_identity(events, kill.receipt)
+        if target is None or kill.target != target:
+            reasons.append(f"the killed target is not the recorded one of {kill.receipt}")
+            continue
+        if kill.actor not in APPROVED_KILL_ACTORS or kill.operation not in APPROVED_KILL_OPERATIONS:
+            reasons.append(f"an unapproved kill ({kill.actor}, {kill.operation})")
+            continue
+        spans = {lo: hi for lo, hi in unconfirmed_intervals(events, kill.receipt)}
+        if kill.episode not in spans:
+            reasons.append(f"a kill outside any recorded stop episode of {kill.receipt}")
+            continue
+        hi = spans[kill.episode]
+        if not (kill.episode < kill.record_seq and (hi is None or kill.record_seq <= hi)):
+            reasons.append(f"a kill outside its stop episode of {kill.receipt}")
+            continue
+        if not isinstance(ino, int) or isinstance(ino, bool):
+            missing.append(f"no recorded identity of {kill.receipt}'s target")
+        elif kill.ino != ino:
+            reasons.append(f"the killed cgroup is not the identified one of {kill.receipt}")
+    return reasons, missing
+
+
+def evaluate_case(
+    case: CaseDef,
+    x: CaseExecution,
+    events: list[dict[str, Any]],
+    *,
+    approved: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Verdict:
     """The case's expectation for ``x.state``, EVERY piece of its required
     evidence -- derived here from the original observations and the
     authenticated main record ``events`` -- and the invariants of every
@@ -584,7 +692,6 @@ def evaluate_case(case: CaseDef, x: CaseExecution, events: list[dict[str, Any]])
     ]
     if not mine:
         return Verdict(UNCONFIRMED, ("no recorded state for the receipt",))
-    register, _ = _of(events, x.receipt)
     final = mine[-1].get("state")
     reasons: list[str] = []
     missing: list[str] = []
@@ -594,9 +701,10 @@ def evaluate_case(case: CaseDef, x: CaseExecution, events: list[dict[str, Any]])
         valid = (e.get("basis") or {}).get("confirmation_basis") in VALID_CONFIRMATIONS
         if e.get("state") == "KILLED" and not valid:
             reasons.append("a KILLED without a valid confirmation basis")
-    target = (register or {}).get("target")
-    if case.forbid_kill_of_other_cgroup and any(k != target for k in x.kills):
-        reasons.append("a cgroup other than the recorded one was killed")
+    if case.forbid_kill_of_other_cgroup:
+        contrary, unattributed = kill_problems(x, events, approved)
+        reasons.extend(contrary)
+        missing.extend(unattributed)
     if any(e.get("state") in ("KILL_REQUESTED", "KILL_UNCONFIRMED") for e in mine):
         during = _probes_during(events, x.receipt, x.probes)
         if not during:
@@ -718,6 +826,70 @@ class RunEvidence:
     traces: tuple[TraceWindow, ...] = ()
 
 
+def _duplicates(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    dup: list[str] = []
+    for v in values:
+        if v in seen and v not in dup:
+            dup.append(v)
+        seen.add(v)
+    return dup
+
+
+def reconcile_population(
+    approved_cases: frozenset[str] | set[str],
+    receipts: Mapping[str, Mapping[str, Any]],
+    run_id: str,
+    executions: tuple[CaseExecution, ...],
+    traces: tuple[TraceWindow, ...],
+) -> tuple[list[str], list[str], list[CaseExecution]]:
+    """D66-02: the executions reconciled one-to-one with the approved
+    receipts, BEFORE anything is keyed by an identity. (contrary, missing,
+    the executions that may be judged.)
+
+    - a receipt executed more than once FAILS and none of its executions is
+      judged (which one is genuine cannot be told);
+    - an execution of a receipt outside the manifest, of another case than
+      the manifest's or of another run FAILS (unexpected or substituted);
+    - an approved receipt without its execution is UNCONFIRMED, and so is
+      an approved case without any receipt;
+    - a trace window id present twice -- in the run or in one execution --
+      FAILS;
+    - several receipts of one case are legitimate multiplicity, as are
+      repeated probes and kills (each judged, never deduplicated)."""
+    reasons: list[str] = []
+    missing: list[str] = []
+    for window_id in _duplicates([w.window_id for w in traces]):
+        reasons.append(f"trace window id {window_id} is present more than once")
+    for x in executions:
+        for window_id in _duplicates([w.window_id for w in x.traces]):
+            reasons.append(f"trace window id {window_id} is present more than once in {x.receipt}")
+    doubled = set(_duplicates([x.receipt for x in executions]))
+    for receipt in sorted(doubled):
+        reasons.append(f"receipt {receipt} is executed more than once")
+    accepted: list[CaseExecution] = []
+    for x in executions:
+        if x.receipt in doubled:
+            continue
+        entry = receipts.get(x.receipt)
+        if entry is None:
+            reasons.append(f"an execution of {x.receipt}, outside the approved manifest")
+        elif x.case_id not in approved_cases:
+            reasons.append(f"case {x.case_id} is outside the approved run")
+        elif entry.get("case_id") != x.case_id or x.run_id != run_id:
+            reasons.append(f"case {x.case_id}: the execution is not bound to the approved run")
+        else:
+            accepted.append(x)
+    executed = {x.receipt for x in executions}
+    for receipt, entry in sorted(receipts.items()):
+        if entry.get("case_id") in approved_cases and receipt not in executed:
+            missing.append(f"case {entry.get('case_id')} was not executed (receipt {receipt})")
+    with_receipt = {str(entry.get("case_id")) for entry in receipts.values()}
+    for case_id in sorted(set(approved_cases) - with_receipt):
+        missing.append(f"case {case_id} was not executed (no approved receipt)")
+    return reasons, missing, accepted
+
+
 def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
     """D64-07: the ONE acceptance entry point of an E-6 run. Everything is
     derived here: the spec is still its approved document; the measurements
@@ -778,7 +950,18 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
     ).verify()
     if not diag.complete:
         missing.append("diagnostic: " + "; ".join(diag.problems[:3]))
-    windows = {w.window_id: w for w in evidence.traces}
+    contrary, absent, accepted = reconcile_population(
+        frozenset(spec.cases),
+        spec.manifest.receipts,
+        spec.run_id,
+        evidence.executions,
+        evidence.traces,
+    )
+    reasons.extend(contrary)
+    missing.extend(absent)
+    windows: dict[str, TraceWindow] = {}
+    for trace in evidence.traces:
+        windows.setdefault(trace.window_id, trace)  # duplicates already FAIL above
     for window_id in sorted(spec.traces_required):
         w = windows.get(window_id)
         if w is None:
@@ -790,24 +973,17 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
     extra = sorted(set(windows) - set(spec.traces_required))
     if extra:
         reasons.append(f"{len(extra)} trace window(s) outside the approved set")
-    executed = {x.case_id for x in evidence.executions}
-    for case_id in sorted(set(spec.cases) - executed):
-        missing.append(f"case {case_id} was not executed")
-    for x in evidence.executions:
+    for x in accepted:
         defined = by_case.get(x.case_id)
-        approved = spec.manifest.receipts.get(x.receipt)
-        if defined is None or x.case_id not in spec.cases:
-            reasons.append(f"case {x.case_id} is outside the approved run")
-            continue
-        if approved is None or approved.get("case_id") != x.case_id or x.run_id != spec.run_id:
-            reasons.append(f"case {x.case_id}: the execution is not bound to the approved run")
+        if defined is None:
+            reasons.append(f"case {x.case_id} has no definition")
             continue
         if defined.group in ("J", "C"):
             continue  # judged by the population above
         bound = CaseExecution(
             **{**x.__dict__, "traces": tuple(w for w in evidence.traces if w.receipt == x.receipt)}
         )
-        v = evaluate_case(defined, bound, events)
+        v = evaluate_case(defined, bound, events, approved=spec.manifest.receipts)
         if v.result == FAIL:
             reasons.append(f"case {x.case_id}: {'; '.join(v.reasons[:3])}")
         elif v.result != PASS:
