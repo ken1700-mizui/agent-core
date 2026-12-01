@@ -145,9 +145,10 @@ def judge_case(case: JudgedCase, facts: Any, *, approved_cpus: float | None = No
 
 @dataclass(frozen=True)
 class PlannedJudgment:
-    """One judged case of a run: ``collect`` reads its facts (through the
-    case's gate, inside its protected lifecycle)."""
+    """One receipt-independent (Type C) execution of a run: its APPROVED
+    case instance, and ``collect`` that reads its original evidence (through
+    the case's gate, inside its protected lifecycle). D68: the case and its
+    criteria come from the approved instance, never from here."""
 
-    case_id: str
+    instance_id: str
     collect: Callable[[], Any]
-    approved_cpus: float | None = None

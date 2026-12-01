@@ -10,6 +10,8 @@ from typing import Any
 
 import pytest
 
+from agent_core.types.ids import ReceiptId
+from support import builders as b
 from support import e6_cases as cases
 from support import e6_fakes as fk
 from support import supervisor_world as dsw
@@ -29,7 +31,6 @@ def _run(c: fk.CoordinatedRun, plan: Any = None, adapters: Any = None) -> RunRep
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
-        finalize=c.finalize,
     )
 
 
@@ -99,9 +100,20 @@ def test_d66_05_probes_beyond_the_approved_operations_are_refused(tmp_path: Path
     own authorization allows ten)."""
 
     def generous(doc: dict[str, Any]) -> None:
-        for entry in doc["manifest"]["receipts"].values():
-            for probe in entry.get("probes", ()):
-                probe["max_count"] = 10
+        # D68: ten approved refusal slots (the probe mechanism is now the
+        # approved population's allocations)
+        (slot,) = doc["population"]["allocations"]
+        doc["population"]["allocations"] = [
+            {
+                **slot,
+                "slot_id": f"s-fc05-probe-{n}",
+                "bind": {"receipt_id": str(b.new_id(ReceiptId))},
+            }
+            for n in range(10)
+        ]
+        for inst in doc["population"]["instances"]:
+            if inst["case_id"] == "FC-05":
+                inst["max_allocations"] = 10
 
     c = fk.coordinated_run(tmp_path / "ds", change_doc=generous)
     first = c.plan[0]
@@ -154,8 +166,14 @@ def test_d66_05_a_case_that_cannot_fit_the_run_deadline_is_never_started(
     durations (and the finalization's). Time spent OUTSIDE the cases'
     protected windows (here: slow releases of the protection) leaves the
     last case no room: it is reported, never started."""
-    c = fk.coordinated_run(tmp_path / "ds")
-    c.run_adapter.disarm_takes = 15.0
+
+    def tight(doc: dict[str, Any]) -> None:
+        # D68: the deadline is the APPROVED total (synthetic): exactly
+        # preparation + three cases + finalization
+        doc["run_bounds"]["total_s"] = 50.0
+
+    c = fk.coordinated_run(tmp_path / "ds", change_doc=tight)
+    c.run_adapter.disarm_takes = 16.0
     report = _run(c)
     assert _status(report)["C-01"] == "unexecuted"
     c01 = next(o for o in report.outcomes if o.case_id == "C-01")

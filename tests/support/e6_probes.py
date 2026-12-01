@@ -270,3 +270,45 @@ def judge_probes(
     if missing:
         return Verdict(UNCONFIRMED, tuple(missing))
     return Verdict(PASS)
+
+
+@dataclass
+class AllocationProber:
+    """D68 (D66-10 A on the shared model): admission probes only through the
+    APPROVED allocation slots of the probing instance (``spec.population``).
+    Each probe consumes the next unused slot of its operation, passes the
+    slot's pre-approved receipt id (so even an unexpected admission is
+    identifiable) and records an ``AllocationObservation`` with the record
+    positions before and after it. No slot left: the probe is never made.
+    ``accept_e6`` re-derives every link from the authenticated record."""
+
+    inner: Any
+    run_id: str
+    slots: tuple[Any, ...]  # e6_evidence.Allocation, receipt-bound, of this instance
+    observations: list[Any]
+    used: set[str] = field(default_factory=set)
+
+    def head(self) -> int:
+        return int(self.inner.head())
+
+    def probe(self, operation: str, slot: str | None = None) -> Probe:
+        from support.e6_cases import AllocationObservation
+
+        alloc = next(
+            (a for a in self.slots if a.operation == operation and a.slot_id not in self.used),
+            None,
+        )
+        if alloc is None:
+            raise ProbeAuthorizationError(
+                f"not authorized: no approved {operation} slot left, not made"
+            )
+        self.used.add(alloc.slot_id)
+        before = self.head()
+        made: Probe = self.inner.probe(operation, slot=alloc.bind_value)
+        after = self.head()
+        self.observations.append(
+            AllocationObservation(
+                self.run_id, alloc.slot_id, operation, alloc.phase, made.refused, before, after
+            )
+        )
+        return made

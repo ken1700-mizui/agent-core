@@ -32,7 +32,6 @@ def _run(c: fk.CoordinatedRun, plan: Any = None, adapters: Any = None) -> RunRep
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
-        finalize=c.finalize,
     )
 
 
@@ -210,6 +209,16 @@ def test_d65_gap_an_unevaluated_receipt_of_an_executed_case(tmp_path: Path) -> N
             "case_id": "FC-05",
             "expect": "fault_case",
         }
+        # D68: the receipt is an approved fixed instance's (left unplanned)
+        doc["population"]["instances"].append(
+            {
+                "instance_id": "i-FC-05-extra",
+                "case_id": "FC-05",
+                "category": "fixed",
+                "receipts": [str(extra)],
+                "max_allocations": 0,
+            }
+        )
 
     c = fk.coordinated_run(tmp_path / "ds", change_doc=add)
 

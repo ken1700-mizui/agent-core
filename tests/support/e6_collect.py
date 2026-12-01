@@ -88,6 +88,9 @@ class CaseRequest:
     # the qualified meaning of ``signal_generate``'s ``res`` (none: unknown)
     supervisor_members: frozenset[tuple[int, int]] = frozenset()
     signal_results: Mapping[int, str] = field(default_factory=dict)
+    # D68: the approved case instance; a DYNAMIC instance has no receipt
+    # before its operation (``receipt == ""``): it is resolved afterwards
+    instance_id: str = ""
 
 
 # D67 (D66-06): the recovery of a collection's side effects
@@ -105,6 +108,10 @@ class CollectionResult:
     problems: tuple[str, ...] = ()
     raw_traces: Mapping[str, RawTrace] = field(default_factory=dict)  # window id -> text
     recovery: str = RECOVERY_NONE  # D66-06: none_needed, verified or unverified
+    # D68: a dynamic instance's operation: (record head before, after, the
+    # receipt it created or None) -- the harness's view; acceptance re-derives
+    # the link from the authenticated record
+    allocation: tuple[int, int, str | None] | None = None
 
     @property
     def complete(self) -> bool:
@@ -145,6 +152,7 @@ def collect_case_execution(
     *,
     drive: Callable[[Callable[[], None]], None],
     diagnostic: DiagnosticSource | None = None,
+    resolve_receipt: Callable[[str], str | None] | None = None,
 ) -> CollectionResult:
     blocked = sorted(required_adapters(case) & set(adapters.missing()))
     if blocked:
@@ -152,8 +160,13 @@ def collect_case_execution(
             request, None, blockers=tuple(f"E6_ADAPTER_MISSING: {n}" for n in blocked)
         )
     problems = _check_request(case, request)
+    dynamic = request.receipt == ""
+    if dynamic and (not request.attempt_id or resolve_receipt is None):
+        problems.append("a dynamic instance needs its approved attempt and a receipt resolver")
     if problems:
         return CollectionResult(request, None, problems=tuple(problems))
+    receipt = request.receipt
+    allocation: tuple[int, int, str | None] | None = None
     trace_needed = "stop_sender" in case.evidence
     # D66-06: recovery responsibility is taken BEFORE each side-effecting
     # call: a call that raises after (part of) its effect, or before its
@@ -180,7 +193,15 @@ def collect_case_execution(
         def probe() -> None:  # the run decides WHEN: during the stop it exercises
             probes.extend(adapters.admission_prober.probe(op) for op in request.probes)
 
+        head_before = adapters.admission_prober.head() if dynamic else 0
         drive(probe)
+        if dynamic and resolve_receipt is not None:
+            created = resolve_receipt(str(request.attempt_id))
+            allocation = (head_before, int(adapters.admission_prober.head()), created)
+            if created is None:
+                problems.append("the approved operation created no receipt")
+            else:
+                receipt = created
         if request.probes and not probes:
             problems.append("the run made no admission probe")
         if trace_needed:
@@ -198,7 +219,7 @@ def collect_case_execution(
                 TraceWindow(
                     str(request.window_id),
                     request.run_id,
-                    request.receipt,
+                    receipt,
                     request.boot_id,
                     int(request.cgroup_id or 0),
                     collector,
@@ -225,13 +246,15 @@ def collect_case_execution(
         recovery, failed = recover(case, request, adapters, pending)
         problems.extend(failed)
     if problems:
-        return CollectionResult(request, None, problems=tuple(problems), recovery=recovery)
+        return CollectionResult(
+            request, None, problems=tuple(problems), recovery=recovery, allocation=allocation
+        )
     return CollectionResult(
         request,
         CaseExecution(
             request.run_id,
             case.case_id,
-            request.receipt,
+            receipt,
             request.state,
             probes=tuple(probes),
             kills=kills,
@@ -239,9 +262,11 @@ def collect_case_execution(
             traces=tuple(windows),
             p1=p1,
             unit_results=units,
+            instance_id=request.instance_id or None,
         ),
         raw_traces=raws,
         recovery=recovery,
+        allocation=allocation,
     )
 
 

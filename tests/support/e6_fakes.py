@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -438,7 +438,6 @@ class CoordinatedRun:
     run_adapter: FakeRun
     receipts: dict[str, str]
     writer: Any
-    finalize: Any = None  # D67: a SYNTHETIC finalization bound (none is approved)
 
     def finish(self) -> None:
         """The run ends: the collection is sealed and written, the
@@ -515,9 +514,43 @@ def coordinated_run(
         diag_required=required,
         traces_required=[f"w-{receipts['SV-03']}"] if sv03 else [],
     )
-    # D67 (D66-10 A): FC-05's one admission probe, approved BEFORE the run:
-    # made during the stop, it must be refused and may create nothing
-    doc["manifest"]["receipts"][receipts["FC-05"]]["probes"] = [dict(FC05_PROBE)]
+    # D68: the approved population and run bounds. FC-05's one admission
+    # probe is an approved conditional slot, bound to a receipt id fixed
+    # before the run: made during the stop, it must be refused
+    probe_slot = str(b.new_id(ReceiptId))
+    doc["population"] = {
+        "instances": [
+            {
+                "instance_id": f"i-{c}",
+                "case_id": c,
+                "category": "fixed",
+                "receipts": [receipts[c]],
+                "max_allocations": 1 if c == "FC-05" else 0,
+            }
+            for c in names
+        ],
+        "allocations": [
+            {
+                "slot_id": "s-fc05-probe",
+                "instance_id": "i-FC-05",
+                "bind": {"receipt_id": probe_slot},
+                "operation": "reserve",
+                "phase": "during_stop",
+                "expect": "refused",
+                "mode": "conditional",
+                "side_effects": "none",
+                "population_expect": None,
+                "cleanup": "none",
+                "required_evidence": ["record_positions"],
+            }
+        ],
+    }
+    doc["run_bounds"] = {
+        "total_s": 600.0,  # SYNTHETIC numbers
+        "preparation_s": 10.0,
+        "external_protection": "required",
+        "finalization": dict(bounds),
+    }
     if change_doc is not None:
         change_doc(doc)
     writer.begin(
@@ -575,6 +608,7 @@ def coordinated_run(
             boot_id="boot-a",
             attempt_id=str(ids[case_id][1]),
             probes=probes,
+            instance_id=f"i-{case_id}",
             **kw,
         )
 
@@ -619,7 +653,6 @@ def coordinated_run(
     clock = FakeClock()
     run_adapter = FakeRun(clock, fail=run_fail)
     adapters = fake_adapters(w, fault, run_adapter=run_adapter)
-    finalize = replace(spec.cases["FC-05"], case_id="finalize")
     return CoordinatedRun(
-        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer, finalize
+        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer
     )

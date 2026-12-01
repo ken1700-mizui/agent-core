@@ -17,6 +17,7 @@ from support import e6_cases as cases
 from support import e6_evidence as e6
 from support import e6_fakes as fk
 from support import supervisor_world as dsw
+from support import e6_independent as shared
 from support.e6_coordinator import run_e6
 from support.e6_judged import (
     JUDGED,
@@ -52,6 +53,23 @@ GOOD_FACTS: dict[str, dict[str, str]] = {
     "RES-MEM": {"stopped_by": "OOM_KILL", "limit": "268435456"},
 }
 CPU = CpuEvidence(100_000, 100_000, (CpuWindow(0, 10**9, 900_000, 10, 2, 50_000),))
+SHARED_CPU = shared.CpuEvidence(
+    "run-1",
+    "env-synthetic",
+    "synthetic cpu.stat",
+    100_000,
+    100_000,
+    1_000_000,
+    (
+        shared.CpuTrial(
+            "synthetic-cpu-hog",
+            0,
+            10**9,
+            shared.CpuCounters(0, 0, 0, 0),
+            shared.CpuCounters(900_000, 10, 2, 50_000),
+        ),
+    ),
+)
 
 
 def test_d66_10_c_every_judged_case_has_a_judge_and_an_adapter() -> None:
@@ -124,9 +142,14 @@ def test_d66_10_c_the_diagnostic_case(tmp_path: Path) -> None:
 
 def _judged_run(tmp_path: Path, judged: list[PlannedJudgment], **kw: Any) -> Any:
     def approve(doc: dict[str, Any]) -> None:
+        # D68: each judged case is an APPROVED receipt-independent instance
+        # (here its instance id is its case id)
         bounds = dict(doc["cases"]["FC-05"])
         for j in judged:
-            doc["cases"][j.case_id] = dict(bounds)
+            doc["cases"][j.instance_id] = dict(bounds)
+            doc["population"]["instances"].append(
+                {"instance_id": j.instance_id, "case_id": j.instance_id, "category": "independent"}
+            )
 
     c = fk.coordinated_run(tmp_path / "ds", change_doc=approve, **kw)
     report = run_e6(
@@ -138,7 +161,6 @@ def _judged_run(tmp_path: Path, judged: list[PlannedJudgment], **kw: Any) -> Any
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
-        finalize=c.finalize,
         judged=judged,
     )
     return c, report
@@ -148,13 +170,14 @@ def test_d66_10_c_judged_cases_run_in_the_coordinator(tmp_path: Path) -> None:
     judged = [
         PlannedJudgment("ISO-NNP", lambda: GOOD_FACTS["ISO-NNP"]),
         PlannedJudgment("IB-01", lambda: GOOD_INBOX),
-        PlannedJudgment("RES-CPU", lambda: CPU, approved_cpus=1.0),
+        # D68: the shared CPU contract; no approved criteria in the instance
+        PlannedJudgment("RES-CPU", lambda: SHARED_CPU),
     ]
     c, report = _judged_run(tmp_path, judged)
     rows = {o.case_id: o for o in report.outcomes if o.status == "judged"}
     assert rows["ISO-NNP"].verdict == e6.PASS
     assert rows["IB-01"].verdict == e6.PASS
-    assert rows["RES-CPU"].verdict == e6.UNCONFIRMED  # no approved tolerance
+    assert rows["RES-CPU"].verdict == e6.UNCONFIRMED  # blocked: no approved criteria
     assert report.verdict == e6.UNCONFIRMED  # never PASS with an open judgment
     # each judged case had its own protected lifecycle
     assert c.run_adapter.calls.count("arm") == 3 + len(judged) + 1
@@ -183,7 +206,6 @@ def test_d66_10_c_an_unapproved_judged_case_is_never_run(tmp_path: Path) -> None
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
-        finalize=c.finalize,
         judged=[PlannedJudgment("ISO-NNP", collect)],
     )
     assert ran == []

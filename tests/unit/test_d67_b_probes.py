@@ -167,7 +167,6 @@ def _run(c: fk.CoordinatedRun, plan: Any = None) -> RunReport:
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
-        finalize=c.finalize,
     )
 
 
@@ -191,13 +190,17 @@ def test_d66_10_a_an_unexpected_admission_fails_the_run(tmp_path: Path) -> None:
     assert report.verdict == FAIL
     assert report.acceptance is not None
     assert any("new work was admitted" in r for r in report.acceptance.reasons)
-    assert any("outside the approved manifest" in r for r in report.acceptance.reasons)
+    # D68: the probe used its approved slot's receipt id, so the admission is
+    # LINKED to that slot (and still judged as a population receipt)
+    assert any("s-fc05-probe" in r for r in report.acceptance.reasons)
 
 
 def test_d66_10_a_an_unauthorized_probe_is_never_made(tmp_path: Path) -> None:
     def none(doc: dict[str, Any]) -> None:
-        for entry in doc["manifest"]["receipts"].values():
-            entry.pop("probes", None)
+        # D68: no approved allocation for the probe
+        doc["population"]["allocations"] = []
+        for inst in doc["population"]["instances"]:
+            inst["max_allocations"] = 0
 
     c = fk.coordinated_run(tmp_path / "ds", change_doc=none)
     before = len(c.world.ds.record_entries())

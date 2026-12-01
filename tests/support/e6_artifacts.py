@@ -285,6 +285,19 @@ def _trace_meta(raw: Any, request: Any) -> dict[str, Any]:
     }
 
 
+def _approved(spec: RunSpec, key: str) -> Any:
+    source = spec.source.get(key)
+    return None if source is None else json.loads(json.dumps(_plain(source)))
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
 def _linkage(
     spec: RunSpec, report: RunReport, facts: Mapping[str, Any], execution_sha: str, approval: str
 ) -> dict[str, Any]:
@@ -299,6 +312,10 @@ def _linkage(
         "primary_record_id": spec.manifest.record_id,
         "diagnostic_scope": spec.diag_scope,
         "qualification_facts_sha256": hashlib.sha256(canonical(dict(facts))).hexdigest(),
+        # D68: the approved population and run bounds, as approved (the
+        # spec's own source), for re-validation
+        "population": _approved(spec, "population"),
+        "run_bounds": _approved(spec, "run_bounds"),
         "cases": [
             {
                 "case_id": o.case_id,
