@@ -38,8 +38,14 @@ def test_an_unavailable_adapter_never_answers(adapter: Any, call: Any) -> None:
 
 
 class FakeProber:
-    def probe(self, operation: str) -> Probe:
+    """D67 (D66-10 A): the protocol now names the approved slot and the
+    record's head read before and after a probe."""
+
+    def probe(self, operation: str, slot: str | None = None) -> Probe:
         return Probe(operation, 3, "inv-1", refused=True)
+
+    def head(self) -> int:
+        return 3
 
 
 class FakeP1:

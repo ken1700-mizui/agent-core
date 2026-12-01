@@ -212,3 +212,80 @@
 1. オーナー：D65（`0bf3778`）の独立の審査に、この記録の D65 の隙 (1)(2)(3) と、SV-02 の送り手のあいまいさを含めるか判断する。
 2. 統合の審査：W8〜W12（このブランチ）を、調整役の照合（受付の単位、重複、緊急の停止）と書き出しの完全さを中心に。
 3. 次の session（許可があれば）：`judge_isolation`・`judge_inbox` の判定を調整役のケースとして組み込む（偽の adapter で）。受付の試みの設計の判断を待つ。
+
+# 第 3 の batch：D67-B（D66 の指摘の訂正、2026-12-01 の D67 の指示）
+
+> 文書の状態：**DRAFT**（仮。独立の再審査を待つ）。D66 の判定（W1〜W12 は FAIL、仮の実装）を受けた訂正。**D66 の指摘が解消したとは、ここでは判定しない。**
+>
+> - 起点：`d3bfe1e83968941a14810851284d4a007ca9cd3b`（手元とリモートが一致、作業ツリーはきれい、`0bf3778` を祖先に持つ）。
+> - D67-A（`impl/phase-2-evaluation`、`e999321` まで push 済み）の記録は `docs/reviews/D67_D66_CORRECTIONS.md`。
+> - 実環境の操作、故障の注入、setup script の実行、CI、費用、新しい依存関係はない。製品のコード（`src/`）は変えていない。
+
+## B1：D67-A の cherry-pick
+
+通常の `git cherry-pick -x`（衝突なし）。`git patch-id --stable` で内容が同じことを確かめた。
+
+| D67-A（元） | このブランチ（結果） | patch-id |
+|---|---|---|
+| `7d06860`（D66-01） | `985e2e5` | 同じ |
+| `5d69ffd`（D66-02・03） | `84ce6cd` | 同じ |
+| `1a3ef61`（D66-04 共通） | `dd81fbf` | 同じ |
+| `e999321`（D67-A の文書） | `7d92e5c` | 同じ |
+
+同じ振る舞いの確認：D67-A の対象の組（`test_d67_a_*`、`test_d65_corrections_b`、`test_d63_corrections_b`、`test_d61_corrections_b`、`test_d59_e6_evidence`、`test_e6_real_env`）は、両方のブランチで 352 成功、3 除外。
+
+## 修正の前の反例の再現（`d3bfe1e` の一時的な worktree）
+
+| 指摘 | 出力 |
+|---|---|
+| D66-05 | 後始末の失敗・arm の不明・disarm の失敗・緊急の停止のどれでも、後のケースがすべて実行された（`statuses=['failed','failed','failed'] arms=3`、緊急は `['emergency','emergency','emergency']`） |
+| D66-06 | 効果の後に `apply` が例外 → `restore` が呼ばれず、故障が残った（`still active = True`） |
+| D66-07 | trace の窓の id `../../escaped` で、書き出しの外に `exp/escaped.txt` が作られた |
+| D66-08 | 報告を書き換え、hash を計算し直し、manifest の行を重複させても `verify_export` は問題なし（`[]`） |
+| D66-09 | `root/etc` を外へのリンクにすると外の `os-release` を読んだ（`{'ID': 'evil', ...}`）。`vm_cpus=True`、`vm_memory_bytes=-1.5`、`max_run_s=inf` が受け入れられた |
+| D65 の隙 (1)(2) | W10 の「隙」の試験そのもの。D67-A の後は `accept_e6` 自身が拒否する（下の B2） |
+
+## B2〜B6：コミットと対処
+
+| コミット | 指摘 | 対処 | 回帰試験 |
+|---|---|---|---|
+| `9fb4560` B2 | D66-04（tracefs） | `signal_generate` の `code`・`grp`・`res` を保つ。TID→TGID は `note_tgid`（矛盾で不完全）。結果の対応は与えられたものだけ。入力の上限（本文、行、統計の塊、TGID の数）。偽の部品は SV-02＝ハーネスが主を kill → 主の終了 → systemd が作業を停止 → 作業の終了、SV-03＝systemd が unit 全体を停止。W10 の D65 の隙の 2 つの試験を、敵対的な条件のまま恒久の拒否の回帰試験に変えた | `test_weekend_tracefs.py`、`test_weekend_coordinator.py` |
+| `ae828c7` B3 | D66-05・06 | run 全体の安全の処分（clean・ordinary_failure・unsafe・emergency・incomplete_recovery）。後の 3 つの後は、次のケースを準備・arm・開始しない（残りは `unexecuted`）。緊急の停止は保護の token ごと。prepare・drive・各 probe は事前の検査の門を通る（遅れた戻りは事後に検出した契約違反で、強制は外部の保護）。run の期限＝承認された各ケースの時間と終了処理の上限の和。終了処理（封印）は与えられた上限の保護の中（承認された値はまだない）。後始末の失敗は PASS にならない。収集の副作用は呼ぶ**前**に回復の責任を取り、上限のある冪等の回復を adapter の `is_active` で確かめる。確かめられなければ unsafe で停止 | `test_d67_b_harness.py`（14 件）、`test_weekend_coordinator.py`、`test_weekend_integrated.py` |
+| `10df730` B4 | D66-07・08 | 書き出しの前にすべての id と名前を検査。ディレクトリの fd に結び付けた入出力（`/` から一つずつ `O_NOFOLLOW`）。祖先のリンク、特殊なファイル（非ブロックで開き読まない）、複数のリンク、ファイルと合計の上限、読む間の変更を拒否。一時的な名前に全部書き、同期して移す。完全さ・完全性・真正性・実行の判定を分ける（`assess_export`）。真正性は別に信頼された期待の digest が要る。再検証の元の入力（窓の統計・online CPU・窓・識別の入力、時計の関係、結び付き）を書き出す。manifest の重複の行は拒否 | `test_d67_b_export.py`（23 件） |
+| `7155af7` B5 | D66-09 | 事実は root の中の通常のファイルからだけ（下の各要素をリンクを辿らずに開く）、上限と厳密な UTF-8。委任のパスは単純な相対のパス。adapter の文字列の重複の鍵は事実なし。設定は欄ごとの型（bool は数でない、有限・負でない、整数、空でない、制御文字なし、名前とパスの形）。上限は表現の限界で、承認された値ではない | `test_d67_b_config.py`（36 件） |
+| `4fc5563` B6a | D66-10 A | 受付の試みの事前の承認（承認された manifest の受付の項目の `probes`：id、段階、操作、期待（拒否・受付）、最大回数、対象の停止の episode、許す副作用、承認された有限の割り当ての枠）。承認されない試み・回数の超過は行わない。受付は承認された未使用の枠だけ。前後の記録の位置を保つ。`judge_probes` が認証された記録と照合（予期しない受付、枠の外、枠の二重の使用、別の attempt は FAIL） | `test_d67_b_probes.py`（23 件） |
+| `e24169d` B6b | D66-10 C〜E | C：判定のケース（IB-01、ISO-*、RES-PIDS・RES-MEM、RES-CPU、DIAG-01）を調整役で実行。RES-3 は証拠の契約だけ（観測の比較は承認された許容・作業・試行の数が要る：UNCONFIRMED のまま）。D：T-01・T-02 の偽の時間の場面（B より前に止めない・厳密な B、P1・P2 なしの停止、子の繰り返しの作成、H の後の確認は J1 FAIL、緊急の停止は証拠でない、B の前の回復は B で強制し J2 は UNCONFIRMED（受け入れた限界）、B の後の回復は FAIL）。E：OL-2 の直接の試験、P5-D・P5-G の対応、P5-C は未検証の提案、101 行の状態の分類と対応表の再生成 | `test_d67_b_i2.py`（31 件）、`test_d67_b_ol2.py`（2 件） |
+| この記録のコミット B7 | — | この節、`test_weekend_adapters.py` の偽の試みを新しい protocol に合わせた | — |
+
+## 阻害と、オーナーの判断が要る事項
+
+| 事項 | 内容 |
+|---|---|
+| FC-08 の収集と調整役への接続（D66-10 B） | P1 は受付を実行の時に作る。承認された manifest は前もってそれを名付けられない。承認された attempt で結び付け、受付を P1 の journal から知る設計は RunSpec・manifest・CaseRequest の変更（設計の判断）。既存の一つの実行の FC-08（D65）は残る |
+| 割り当ての枠と判定のケース（共通の層） | D67-A の `accept_e6` は、承認された受付ごとに実行を、承認されたケースごとに受付を求める。枠の受付と判定のケースはそれに当たらないため、使うと UNCONFIRMED のまま（安全側）。共通の層の訂正（次の D67-A 相当）が要る |
+| RES-3 の比較 | 許容・作業・試行の数の承認 |
+| 終了処理の上限 | RunSpec に終了処理（封印）の上限がない。合成の試験は合成の値 |
+| signal の結果の対応 | E-6 のカーネルで未検証。環境の適格の確認で確かめる |
+| 信頼された起動の部品 | 未実装。実の入口は `E6_NO_TRUSTED_LAUNCHER` で拒否 |
+| P5-C | 古い DB の互換の対応は提案（未検証）。審査者の確認 |
+| ISO-X | 独立の審査者の手順（脱出の探索はしない） |
+
+## 手元の確認（D67-B、非 root。Docker・systemd・ネットワークなし）
+
+| 命令 | 結果 |
+|---|---|
+| D67-A の対象の組（6 ファイル） | 352 成功、3 除外（`e6`） |
+| `pytest -q -p no:cacheprovider` 対象の 25 ファイル（`test_d67_a_*`×3、`test_d67_b_*`×6、`test_d65_corrections_a/b`、`test_d63_corrections_b`、`test_d61_corrections_b`、`test_d59_e6_evidence`、`test_e6_real_env`、`test_weekend_*`×10） | 640 成功、3 除外 |
+| `AGENTCORE_E6=1 AGENTCORE_E6_RUN_SPEC=/dev/null pytest -m e6 tests/unit/test_e6_real_env.py` | 3 件とも `E6_NO_TRUSTED_LAUNCHER` で失敗（skip なし） |
+| `uv run --offline ruff check .`、`ruff format --check .` | 合格（356 ファイル） |
+| `uv run --offline mypy` | 合格（356 ファイル） |
+| `PYTHONPATH=src uv run --offline lint-imports` | 10 契約を維持 |
+| `python3 -I tools/secret_scan.py --mode index` / `--mode commit --rev HEAD`（各コミット） | 0 件 |
+
+件数は実行した試験の数。要件の 101 行は試験の数ではない。**全件の pytest は実行していない。** 最終の正式な試験の数は決めていない。
+
+## 次の作業（正確に）
+
+1. D67（A と B）の独立の再審査。D66 の指摘の受入はオーナーと審査者が判断する。
+2. オーナーの判断：上の阻害の表（FC-08 の結び付け、共通の層の枠と判定のケース、RES-3 の比較、終了処理の上限）。
+3. 環境の準備は別の承認。VM、配置、実の時間の移行、環境の適格の確認、E-6 の実行はしない。
