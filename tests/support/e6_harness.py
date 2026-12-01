@@ -24,7 +24,7 @@ from support import e6_evidence as e6
 from support import supervisor_world as dsw
 from support.e6_cases import CaseExecution, P1Outcome, Probe, RunEvidence, TraceWindow
 from support.e6_spec_fixture import good_facts, spec_doc
-from support.e6_trace import CpuStats, TraceCollector
+from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS, CpuStats, TraceCollector, TraceEvent
 
 MS = 1_000_000
 
@@ -228,3 +228,53 @@ def synthetic_run(
         (complete_window(doc["run_id"], stop, int(cg_ino)),),
     )
     return spec, evidence, run
+
+
+def stop_window(
+    sender: str,
+    *,
+    sig: int = 9,
+    run_id: str = "run-1",
+    receipt: str = "r",
+    boot_id: str = "boot-a",
+    cgroup_id: int = 7,
+    pid: int = 100,
+    fields: dict[str, Any] | None = None,
+    who: dict[str, e6.Identity] | None = None,
+    supervisor_exit_ns: int | None = 5,
+    signal_ns: int = 10,
+    member_exit_ns: int | None = 20,
+    results: Any = KERNEL_SOURCE_SIGNAL_RESULTS,
+) -> TraceWindow:
+    """D66-04: a complete synthetic window of a stop as SV-02/03 require it.
+
+    The old Supervisor (process 200) exits at ``supervisor_exit_ns``; thread
+    501 of process 500 (``sender``) sends ``sig`` to the workload's member
+    ``pid`` at ``signal_ns`` with its code, generation type and result; the
+    member exits at ``member_exit_ns``. The result mapping is GIVEN
+    (``results``), as the environment qualification would."""
+    collector = TraceCollector(expected_cpus=frozenset({0}), max_events=10, window=(0, 100))
+    collector.online_before = collector.online_after = frozenset({0})
+    collector.signal_results = dict(results)
+    collector.note_tgid(501, 500)
+    if supervisor_exit_ns is not None:
+        collector.add(TraceEvent(0, supervisor_exit_ns, 200, "sched:sched_process_exit", {}))
+    signal = {"sig": sig, "pid": pid, "code": 0, "grp": 1, "res": 0, **(fields or {})}
+    collector.add(TraceEvent(0, signal_ns, 501, "signal:signal_generate", signal))
+    if member_exit_ns is not None:
+        collector.add(TraceEvent(0, member_exit_ns, 100, "sched:sched_process_exit", {}))
+    n = len(collector.events)
+    collector.stats = {0: CpuStats(n, 0, 0, n)}
+    known = who if who is not None else {sender: e6.Identity(500, 1)}
+    return TraceWindow(
+        "w1",
+        run_id,
+        receipt,
+        boot_id,
+        cgroup_id,
+        collector,
+        frozenset({(100, 0)}),
+        known,
+        known,
+        supervisor_members=frozenset({(200, 0)}),
+    )

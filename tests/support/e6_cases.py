@@ -37,8 +37,9 @@ from support.e6_evidence import (
     judge_population,
     judge_qualification,
     load_record,
+    termination_from_trace,
 )
-from support.e6_trace import TraceCollector
+from support.e6_trace import STOP_SIGNALS, TraceCollector
 
 EXPECTATION = {
     "FC": "fault_case",
@@ -47,7 +48,13 @@ EXPECTATION = {
     "J": "deadline_stop",
     "C": "closure",
 }
-STOP_SENDER = {"SV-02": "harness", "SV-03": "systemd"}  # who must send the stop
+# D66-04 (D55 7.3, E-5 crash case A in E5_RUN_46296763971 6.1): the harness
+# CAUSES the old Supervisor's abnormal exit (SV-02) or asks systemd to kill
+# (SV-03); the WORKLOAD is stopped by systemd. The two actors are judged
+# separately: the first effective stop signal to the workload must come from
+# systemd, and for SV-02 only after the old Supervisor has ended.
+STOP_SENDER = {"SV-02": "systemd", "SV-03": "systemd"}  # who stops the workload
+STOP_AFTER_SUPERVISOR_EXIT = frozenset({"SV-02"})
 ADAPTER_OF = {
     "removal": "diagnostic collection",
     "stop_sender": "tracefs",
@@ -363,6 +370,8 @@ class TraceWindow:
     members_at_start: frozenset[tuple[int, int]]
     known_at_start: Mapping[str, Identity]
     known_at_end: Mapping[str, Identity]
+    # D66-04: the old Supervisor's processes at the start, (pid, start time)
+    supervisor_members: frozenset[tuple[int, int]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -485,9 +494,78 @@ def _windows(x: CaseExecution, register: dict[str, Any]) -> tuple[list[TraceWind
     return bound, problems
 
 
+def _supervisor_end(w: TraceWindow) -> tuple[int | None, str | None]:
+    """When the old Supervisor had ended in ``w``: every identity of it at
+    the start and every process it forked exited (None and a problem
+    otherwise)."""
+    if not w.supervisor_members:
+        return None, "no evidence of the old supervisor's processes"
+    created, exits, consistent = w.collector.lifetimes(set(w.supervisor_members))
+    everyone = set(w.supervisor_members) | created
+    if not consistent:
+        return None, "no consistent lifetime of the old supervisor"
+    if any(ident not in exits for ident in everyone):
+        return None, "no exit of the old supervisor in the window"
+    return max(exits[ident] for ident in everyone), None
+
+
+def _stop_in_window(x: CaseExecution, w: TraceWindow, expected: str) -> str | None:
+    """D66-04 in one complete window: the FIRST effective stop signal to a
+    member of the workload (by the coherent timeline), its sender, its
+    relation to the old Supervisor's end, and the whole workload's end."""
+    tl = w.collector.timeline(w.cgroup_id, set(w.members_at_start))
+    if not tl.consistent:
+        return "no consistent process timeline: " + "; ".join(tl.problems[:2])
+    first = None
+    for s in w.collector.signal_observations():
+        if s.sig not in STOP_SIGNALS or s.target_pid is None:
+            if s.result == "malformed":
+                return "no well-formed signal record (code, generation type or result missing)"
+            continue
+        if tl.member_at(s.target_pid, s.ts_ns) is None:
+            continue
+        if s.result in ("unknown", "malformed"):
+            return f"no known result of the stop signal to {s.target_pid} ({s.result})"
+        if s.effective:
+            first = s
+            break
+    if first is None:
+        return "no effective stop signal to the workload"
+    sender = attribute(
+        tid=first.sender_tid,
+        tgid_of=w.collector.tgid_of,
+        known_at_start=dict(w.known_at_start),
+        known_at_end=dict(w.known_at_end),
+        event_cgroup_id=w.cgroup_id,
+        expected_ino=w.cgroup_id,
+        window_complete=True,
+    )
+    if sender != expected:
+        return f"the stop was sent by {sender}, not {expected}"
+    if x.case_id in STOP_AFTER_SUPERVISOR_EXIT:
+        end, problem = _supervisor_end(w)
+        if problem is not None:
+            return problem
+        if end is not None and first.ts_ns <= end:
+            return "the workload was stopped before the old supervisor ended"
+    term = termination_from_trace(
+        window_complete=True,
+        members_at_start=set(w.members_at_start),
+        created=set(tl.created),
+        exits=dict(tl.exits),
+        consistent=tl.consistent,
+        moved_out=set(tl.moved_out),
+    )
+    if term.result != PASS:
+        return "no whole-workload termination: " + "; ".join(term.reasons[:2])
+    return None
+
+
 def _stop_sender(x: CaseExecution, register: dict[str, Any]) -> str | None:
-    """The A/B evidence: a SIGKILL/SIGTERM to a member of the case's
-    workload, sent by the case's expected sender, in a complete window."""
+    """The A/B evidence (D66-04): in a complete window bound to the case,
+    the first EFFECTIVE stop signal to the workload is the expected
+    sender's, after the old Supervisor's end where the case requires it,
+    and the whole workload ended."""
     expected = STOP_SENDER.get(x.case_id)
     if expected is None:
         return "no expected stop sender is defined for the case"
@@ -496,26 +574,15 @@ def _stop_sender(x: CaseExecution, register: dict[str, Any]) -> str | None:
         return foreign[0]
     if not windows:
         return f"no stop_sender evidence (needs the E-6 {ADAPTER_OF['stop_sender']} adapter)"
+    missing: str | None = None
     for w in windows:
         if w.collector.complete().result != PASS:
             continue
-        pids = {pid for pid, _ in w.members_at_start}
-        for e in w.collector.signals():
-            if e.fields.get("sig") not in (9, 15) or e.fields.get("pid") not in pids:
-                continue
-            sender = attribute(
-                tid=e.tid,
-                tgid_of=w.collector.tgid_of,
-                known_at_start=dict(w.known_at_start),
-                known_at_end=dict(w.known_at_end),
-                event_cgroup_id=w.cgroup_id,
-                expected_ino=w.cgroup_id,
-                window_complete=True,
-            )
-            if sender == expected:
-                return None
-            return f"the stop was sent by {sender}, not {expected}"
-    return "no stop_sender evidence: no complete window with the stop signal"
+        problem = _stop_in_window(x, w, expected)
+        if problem is None or not problem.startswith("no "):
+            return problem
+        missing = missing or problem
+    return missing or "no stop_sender evidence: no complete window with the stop signal"
 
 
 def _evidence_problem(
