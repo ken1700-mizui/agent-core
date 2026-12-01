@@ -25,8 +25,8 @@
 | W5 | 証拠の書き出しの manifest | 完了 | `dbef804` |
 | W6 | 実行しない環境の準備の script と設定の雛形 | 完了 | `54573c0` |
 | W7 | 最終の確認と、ブランチの通常の push 1 回 | 完了 | `0852563`（push 済み） |
-| W8 | E-6 の要件の対応表（完全な一覧） | 完了 | 次の更新で記入 |
-| W9 | adapter から CaseExecution を組み立てる harness | 未着手 | — |
+| W8 | E-6 の要件の対応表（完全な一覧） | 完了 | `6391af0` |
+| W9 | adapter から CaseExecution を組み立てる harness | 完了 | 次の更新で記入 |
 | W10 | run 全体の調整役（coordinator） | 未着手 | — |
 | W11 | 証拠の書き出しの統合 | 未着手 | — |
 | W12 | 統合した合成の検証と、push | 未着手 | — |
@@ -131,3 +131,18 @@
 - **見つけたこと（D65 の基準は変えない）：** `e6_cases.FakeFaultAdapter` は FC-06（`release_while_stopping`）、FC-07・SV-01（`restart_unit`）、SV-02（`kill_main`）、SV-03（`kill_unit`）、SV-04（`stop_watchdog`）の故障の操作を持たない（`ValueError`）。D65 の試験はそれらを故障の adapter を通さずに直接作っていた。W9 で、故障の操作の抽象を足して扱う。
 - **依存：** `e6_cases`。
 - **次の作業：** W9。
+
+## W9：adapter から CaseExecution を組み立てる harness
+
+- **要件：** 指示の 5 章。D64-07（元の証拠だけ、受付の試みの記録の位置への結び付き）。
+- **実装：**
+  - `tests/support/e6_collect.py` の `collect_case_execution`（環境に依存しない調整）。順に：ケースが要る adapter を**最初に**確かめる（欠ければ名前の blocker、何も触らず何も作らない）→ 要求の検査（ケース、段階、trace の窓・cgroup・CPU、attempt）→ trace の窓を開く・unit の invocation を読む → 故障の操作 → `drive(probe)`（受付の試みは、試す停止の最中に `probe()` で行う。記録の位置に結び付くため、時点が意味を持つ。一度も試みなければ問題）→ trace を閉じて W3 で解析し、run・受付・boot・cgroup に結び付けた窓にする → unit の結果 → P1 の journal（要求した attempt 以外の結果は拒否）→ 観測した kill。**必ず**（失敗の後も）故障を戻し、開いた窓を閉じる。戻せない・閉じられないことは問題として残す。問題か blocker がある結果は実行の証拠を持たない（部分の PASS にしない）。
+  - `tests/support/e6_fakes.py`：本物の Supervisor の論理と偽の cgroup の上の偽の adapter。W8 で欠けていた故障の操作（`release_while_stopping`、`restart_unit`、`kill_main`、`kill_unit`、`stop_watchdog`）を足した。unit の故障は KillMode=control-group の停止（委任したコンテナの停止と部分木の削除。D55 7.3、D34、D38）を真似てから、新しい invocation で開き直す。trace は合成の文字（W3 の形式）。
+- **変更したファイル：** `tests/support/e6_collect.py`、`tests/support/e6_fakes.py`、`tests/unit/test_weekend_collect.py`。
+- **試験：** `pytest tests/unit/test_weekend_collect.py` → 21 成功。FC-02〜05・09、FC-06、FC-07、SV-01〜04、RS-01 を harness の端から端まで集めて `evaluate_case` が PASS。FC-01 は診断の出所がなければ UNCONFIRMED（正直な結果）。blocker（何も触らない）、中断（故障を戻し、窓を閉じる）、戻しの失敗、別の attempt の P1 の結果、段階の違い、trace の消失、受付の試みのない実行。ruff、mypy 合格。
+- **限界・あいまいな点：**
+  - 偽の trace は合成の文字で、実の tracefs ではない。偽の unit の故障は systemd の動作の**模倣**で、その正しさは VM の上でしか確かめられない。
+  - **あいまい（D65 の定義、変えていない）：** `e6_cases.STOP_SENDER` は SV-02 の停止の送り手を `harness` とする。主プロセスの異常終了の後、作業を止めるのは unit の停止（systemd）かもしれない（D55 7.3、E-5 の A）。合成の偽物は今の定義に合わせた。E-5 の A の証拠との照合が要る。後の統合の審査の対象。
+  - FC-08 は W9 の偽物では P1 の journal を作らない（D65 の一つの実行の FC-08 は `test_d65_corrections_b.py` にある）。
+- **依存：** W2、W3、`e6_cases`、`supervisor_world`。
+- **次の作業：** W10（run 全体の調整役）。
