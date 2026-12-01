@@ -18,8 +18,8 @@
 
 | # | 要件 | 状態 | コミット |
 |---|---|---|---|
-| W1 | 再開の記録と、環境の要件（提案） | 完了 | 次の更新で記入 |
-| W2 | E-6 の adapter の interface と、明示の blocker | 未着手 | — |
+| W1 | 再開の記録と、環境の要件（提案） | 完了 | `33f3cd5` |
+| W2 | E-6 の adapter の interface と、明示の blocker | 完了 | 次の更新で記入 |
 | W3 | tracefs の文字の解析（TraceCollector へ） | 未着手 | — |
 | W4 | 能力の発見の解析器（事前の確認の事実へ） | 未着手 | — |
 | W5 | 証拠の書き出しの manifest | 未着手 | — |
@@ -35,3 +35,13 @@
 - **限界：** すべての要件は未確認。費用の見積もりはない。
 - **依存：** なし。
 - **次の作業：** W2。
+
+## W2：E-6 の adapter の interface と、明示の blocker
+
+- **要件：** D65 14 章（残りの E-6 adapter の interface）。D64-07（使えない adapter は明示の blocker）。
+- **実装：** `tests/support/e6_adapters.py`。`TraceSource`（生の trace を渡す。解析は W3）、`UnitInspector`（systemd の InvocationID と Result）、`AdmissionProber`（主記録の位置つきの受付の試み）、`P1JournalReader`、`KillObserver` の Protocol。すべての adapter に `Unavailable*` の実装（呼ぶと `AdapterMissingError`、`E6_ADAPTER_MISSING: <名前>: needs <要る環境>`）。`AdapterSet` は既定ですべて使えない（今のリポジトリの状態）で、`missing()` と `require()` で blocker を名前で示す。既存の `RunAdapter`・`FaultAdapter` は繰り返さず、使えない実装だけを足した。
+- **変更したファイル：** `tests/support/e6_adapters.py`、`tests/unit/test_weekend_adapters.py`。
+- **試験：** `pytest tests/unit/test_weekend_adapters.py` → 10 成功。ruff、mypy 合格。
+- **限界：** interface は E-6 の計画と D65 の評価器から導いたもので、実環境の adapter で確かめていない。
+- **依存：** D65 の `e6_cases`（`Probe`、`P1Outcome`）。
+- **次の作業：** W3（tracefs の文字の解析。`RawTrace` を `TraceCollector` に）。
