@@ -21,7 +21,8 @@ settled carry ``blocker``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -999,7 +1000,7 @@ RESOURCES = [
     for i, s, c, j in (
         (1, "memory 256 MiB", ("RES-MEM",), "e6_cases.judge_isolation RES-MEM"),
         (2, "pids 64", ("RES-PIDS",), "e6_cases.judge_isolation RES-PIDS"),
-        (3, "CPU 1", (), "none"),
+        (3, "CPU 1", ("RES-CPU",), "e6_judged.judge_cpu: evidence contract only (D67)"),
         (4, "tmpfs 16 MiB", (), "e6_evidence.judge_tmpfs_limit (DQ-8)"),
     )
 ]
@@ -1155,20 +1156,82 @@ QUALIFICATION = [
     ),
 ]
 
-REQUIREMENTS: tuple[Requirement, ...] = (
-    *P5,
-    *SELF_DIAGNOSIS,
-    *ISOLATION,
-    *DS_ACCEPT,
-    *SR04,
-    *REGRESSIONS,
-    *CONFIRMATION,
-    *FAULTS,
-    *SUPERVISOR,
-    *RESERVATION,
-    *RESOURCES,
-    *OUTPUTS,
-    *QUALIFICATION,
+_FAKE_TIMING = " + fake T-01/T-02 scenarios (test_d67_b_i2.py, D67)"
+_FC08 = (
+    "FC-08 through the collector/coordinator: P1 creates the receipt at run time, "
+    "so the approved manifest cannot name it (design decision, D67)"
+)
+# D67 (D66-10 E): the settled, proposed or blocked mappings, applied to the
+# rows above (kept apart so that the original rows stay readable)
+D67_UPDATES: dict[str, dict[str, str]] = {
+    "P5-C": {
+        "existing": "test_wp2_04_p5.py::test_item_c_one_liveness_record_overwritten; "
+        "proposed for the old-DB part: test_wp2_01_journal_v4.py::"
+        "test_phase1_journals_open_with_the_same_meaning",
+        "implemented": "mapping proposed (D67)",
+        "missing": "confirmation that the journal compatibility test is the old-DB check "
+        "(the liveness record is a separate HeartbeatFile)",
+        "blocker": "UNVERIFIED mapping (D67): the reviewer confirms or names the old-DB test",
+    },
+    "P5-D": {
+        "existing": "L: test_wp2_02_sandbox_gate.py::"
+        "test_an_unavailable_broker_aborts_before_dispatch_and_releases_the_hold",
+        "implemented": "L mapping (D67): P2 unreachable, the new run is refused before dispatch",
+        "missing": "the V re-run with the real P2 down",
+        "blocker": "",
+    },
+    "P5-G": {
+        "existing": "UID: test_wp2_02_os_users.py::test_p2_refuses_a_peer_that_is_not_p1; "
+        "receipt duplicate: test_wp2_02_broker.py::test_a_receipt_starts_once, "
+        "::test_a_restarted_broker_remembers_every_receipt; stale epoch: test_wp2_02_broker.py::"
+        "test_an_older_owner_epoch_is_refused_and_stays_refused_after_a_restart, "
+        "test_wp2_02_sandbox_gate.py::test_a_stale_owner_epoch_never_runs",
+        "implemented": "mapping (D67)",
+        "missing": "the V re-run of the duplicate and old-epoch tests",
+        "blocker": "",
+    },
+    "OL-2": {
+        "existing": "test_d67_b_ol2.py::test_ol2_the_docker_api_response_is_bounded_at_4_mib",
+        "implemented": "direct L test of DockerAPI.raw (D67)",
+        "missing": "none",
+        "blocker": "",
+    },
+    "RES-3": {
+        "missing": "an approved tolerance, workload and trial count",
+        "blocker": "owner decision (D67): the comparison of the observed CPU usage",
+    },
+    "FC-08": {"blocker": _FC08},
+    "P5-4": {"blocker": _FC08},
+    "UO-1": {"blocker": _FC08},
+}
+
+
+def _d67(rows: tuple[Requirement, ...]) -> tuple[Requirement, ...]:
+    out = []
+    for r in rows:
+        change: dict[str, Any] = dict(D67_UPDATES.get(r.rid, {}))
+        if r.rid in ("J1", "J2", "P5-3", "P5-8", "P5-A", "P5-H", "DS-1"):
+            change["implemented"] = r.implemented + _FAKE_TIMING
+        out.append(replace(r, **change) if change else r)
+    return tuple(out)
+
+
+REQUIREMENTS: tuple[Requirement, ...] = _d67(
+    (
+        *P5,
+        *SELF_DIAGNOSIS,
+        *ISOLATION,
+        *DS_ACCEPT,
+        *SR04,
+        *REGRESSIONS,
+        *CONFIRMATION,
+        *FAULTS,
+        *SUPERVISOR,
+        *RESERVATION,
+        *RESOURCES,
+        *OUTPUTS,
+        *QUALIFICATION,
+    )
 )
 
 # the counts of the authoritative source tables (a row lost is a failure)
@@ -1202,6 +1265,7 @@ JUDGE_CASES = frozenset(
         "ISO-HOST",
         "RES-PIDS",
         "RES-MEM",
+        "RES-CPU",  # D67 (D66-10 C): e6_judged.judge_cpu, the evidence contract
     }
 )
 
@@ -1209,10 +1273,51 @@ KNOWN_AMBIGUITIES = (
     "J-01 and C-01 are minimal synthetic case definitions (D65); the approved plan states "
     "the timing judgments J1/J2 over the deadline-stop tests T-01/T-02 and the closures C1/C3, "
     "not a named case list. The final formal case and test count is not fixed (D55 9.1).",
-    "RES-3 (CPU 1) has no judge: the plan names the limit but not its observable evidence.",
-    "P5-C, P5-D, P5-G, OL-2: the existing test identities are not settled (D55 9.2, 9.8).",
+    "RES-3 (CPU 1): D67 judges its evidence contract (cpu.max, cpu.stat windows); comparing the "
+    "observed usage needs an approved tolerance, workload and trial count (owner decision).",
+    "P5-C: the old-DB part is mapped to the Phase 1 journal compatibility test as a PROPOSAL "
+    "(unverified); P5-D, P5-G and OL-2 are mapped (D67).",
+    "FC-08 through the collector and coordinator: P1 creates the receipt at run time, so an "
+    "approved manifest cannot name it beforehand (design decision, D67).",
+    "Admission slots and judged cases: accept_e6 (D67-A) still expects an execution per approved "
+    "receipt and a receipt per approved case; both stay fail closed (UNCONFIRMED) until the "
+    "shared layer is corrected (D67).",
     "ISO-X: the independent escape-search procedure has no author yet.",
 )
+
+
+STATUSES = (
+    "owner_decision",
+    "unverified",
+    "missing",
+    "environment_dependent",
+    "fake_product",
+    "synthetic_validator",
+)
+
+
+def status(r: Requirement) -> str:
+    """D67: the row's PRIMARY status, derived in this priority order (a row
+    is counted once; rows are not tests): an owner decision is needed; the
+    mapping is unverified; nothing exists yet; it needs the E-6
+    environment; a Fake execution of the product covers it locally; a
+    synthetic validator covers it locally."""
+    text = f"{r.blocker} {r.missing}".lower()
+    if "owner" in text or "design decision" in text:
+        return "owner_decision"
+    if "unverified" in r.blocker.lower() or "not identified" in text or "no author" in text:
+        return "unverified"
+    if r.implemented.strip().lower() == "none" and r.existing.strip().lower() in (
+        "none",
+        "none identified",
+        "",
+    ):
+        return "missing"
+    if r.env != "L":
+        return "environment_dependent"
+    if r.kind in ("case", "rerun", "local"):
+        return "fake_product"
+    return "synthetic_validator"
 
 
 def case_ids() -> frozenset[str]:
@@ -1236,8 +1341,8 @@ def render_markdown() -> str:
         "注入)、I(V と File Broker の受け渡し)。",
         "",
         "| ID | 群 | 出典 | 要件 | 種類 | ケース | 環境 | 既存 | 実装(開発) "
-        "| 欠け | 証拠 | 前提 | 阻害 |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| 欠け | 証拠 | 前提 | 阻害 | 状態(D67) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in REQUIREMENTS:
         cells = [
@@ -1254,8 +1359,23 @@ def render_markdown() -> str:
             r.evidence,
             r.prerequisites,
             r.blocker or "—",
+            status(r),
         ]
         lines.append("| " + " | ".join(c.replace("|", "/") for c in cells) + " |")
+    counts = {s: sum(1 for r in REQUIREMENTS if status(r) == s) for s in STATUSES}
+    lines += [
+        "",
+        "## 行の状態の集計(D67。行の数で、試験の数ではない)",
+        "",
+        "状態は `status()` が優先の順に一つ決める: owner_decision(オーナーの判断が要る)、"
+        "unverified(対応が未検証)、missing(何もない)、environment_dependent(E-6 の環境が要る)、"
+        "fake_product(偽の部品での製品の実行で手元で確かめる)、synthetic_validator(合成の判定器の試験)。",
+        "",
+        "| 状態 | 行の数 |",
+        "|---|---|",
+        *(f"| {s} | {n} |" for s, n in counts.items()),
+        f"| 合計 | {len(REQUIREMENTS)} |",
+    ]
     lines += ["", "## あいまいな点(阻害として記録)", ""]
     lines += [f"- {a}" for a in KNOWN_AMBIGUITIES]
     return "\n".join(lines) + "\n"

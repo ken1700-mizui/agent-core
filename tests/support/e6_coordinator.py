@@ -79,6 +79,7 @@ from support.e6_evidence import (
     emergency_stop_is_not_evidence,
     load_record,
 )
+from support.e6_judged import JUDGED, PlannedJudgment, judge_case
 from support.e6_probes import (
     AuthorizedProber,
     ProbeAuthorizationError,
@@ -115,6 +116,7 @@ class CaseOutcome:
     cleanup_verified: bool | None = None
     disposition: str | None = None  # D67: clean, ordinary_failure, unsafe, emergency, ...
     token: str | None = None  # D67: the protection this case armed
+    verdict: str | None = None  # D67 (D66-10 C): a judged case's verdict
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,7 @@ class RunReport:
                     "reasons": list(o.reasons),
                     "cleanup_verified": o.cleanup_verified,
                     "disposition": o.disposition,
+                    "verdict": o.verdict,
                 }
                 for o in self.outcomes
             ],
@@ -268,6 +271,7 @@ def run_e6(
     clock: Callable[[], float],
     finish: Callable[[], None],
     finalize: RunBounds,
+    judged: Sequence[PlannedJudgment] = (),
 ) -> RunReport:
     """One synthetic run, start to report. ``finish`` ends the run (the
     supervisor releases its record, collections are sealed) before any
@@ -314,7 +318,7 @@ def run_e6(
         spec.cases[p.request.case_id].max_duration_s
         for p in runnable
         if p.request.case_id in spec.cases
-    ]
+    ] + [spec.cases[j.case_id].max_duration_s for j in judged if j.case_id in spec.cases]
     run_end = clock() + sum(durations) + finalize.max_duration_s
     executions: list[CaseExecution] = []
     disposition, halted_after = CLEAN, None
@@ -354,6 +358,21 @@ def run_e6(
         collected = outcome.collection.execution if outcome.collection is not None else None
         if outcome.status == "collected" and collected is not None:
             executions.append(collected)
+    for j in judged:  # D66-10 C: the judged cases, after the receipt cases
+        if disposition in HALTING:
+            outcomes.append(
+                CaseOutcome(
+                    j.case_id,
+                    "-",
+                    "unexecuted",
+                    (f"not started: the run halted after {halted_after}",),
+                )
+            )
+            continue
+        outcome = _judge_one(spec, j, tracked, clock)
+        outcomes.append(outcome)
+        if outcome.disposition in HALTING:
+            disposition, halted_after = str(outcome.disposition), j.case_id
     final, final_disposition = _finalize(finish, finalize, tracked, clock)
     if final_disposition in HALTING and disposition not in HALTING:
         disposition = final_disposition
@@ -380,6 +399,46 @@ def run_e6(
             (*acceptance.reasons, *(f"probes: {r}" for r in probes.reasons)),
         )
     return _report(spec, outcomes, acceptance, disposition, halted_after)
+
+
+def _judge_one(
+    spec: RunSpec, j: PlannedJudgment, tracked: _Tracked, clock: Callable[[], float]
+) -> CaseOutcome:
+    """One judged case: approved in the spec, its facts collected through
+    the gate inside its protected lifecycle, then judged."""
+    case = JUDGED.get(j.case_id)
+    bounds = spec.cases.get(j.case_id)
+    if case is None or bounds is None:
+        return CaseOutcome(j.case_id, "-", "unexpected", ("not an approved judged case",))
+    facts: Any = None
+    before = len(tracked.tokens)
+    try:
+        with bounded_run(bounds, tracked, clock) as run:
+            facts = _Gate(run, clock).step("collect", j.collect)
+    except (CleanupIncompleteError, ProtectionStateUnknownError) as exc:
+        return CaseOutcome(j.case_id, "-", "failed", (str(exc),), disposition=UNSAFE)
+    except Exception as exc:  # noqa: BLE001 -- the facts were not collected
+        return CaseOutcome(
+            j.case_id, "-", "failed", (f"{type(exc).__name__}: {exc}"[:300],), disposition=ORDINARY
+        )
+    token = tracked.tokens[-1] if len(tracked.tokens) > before else None
+    fired = _emergency_fired(tracked.inner, token)
+    if fired or fired is None:
+        why = "the external stop fired" if fired else "the emergency-stop state is unknown"
+        return CaseOutcome(
+            j.case_id, "-", "failed", (why,), disposition=EMERGENCY if fired else UNSAFE
+        )
+    verdict = judge_case(case, facts, approved_cpus=j.approved_cpus)
+    return CaseOutcome(
+        j.case_id,
+        "-",
+        "judged",
+        verdict.reasons,
+        cleanup_verified=True,
+        disposition=CLEAN,
+        token=token,
+        verdict=verdict.result,
+    )
 
 
 def _unexecuted(r: CaseRequest, why: str) -> CaseOutcome:
@@ -491,9 +550,17 @@ def _report(
     halted_after: str | None = None,
 ) -> RunReport:
     failing = [
-        o for o in outcomes if o.status in ("failed", "duplicate", "unexpected", "emergency")
+        o
+        for o in outcomes
+        if o.status in ("failed", "duplicate", "unexpected", "emergency")
+        or (o.status == "judged" and o.verdict == FAIL)
     ]
-    open_ = [o for o in outcomes if o.status in ("missing", "blocked", "unexecuted")]
+    open_ = [
+        o
+        for o in outcomes
+        if o.status in ("missing", "blocked", "unexecuted")
+        or (o.status == "judged" and o.verdict != PASS and o.verdict != FAIL)
+    ]
     reasons = [f"{o.case_id}/{o.receipt}: {o.status}" for o in failing + open_]
     if acceptance.result != PASS:
         reasons.append(f"accept_e6: {acceptance.result}")
