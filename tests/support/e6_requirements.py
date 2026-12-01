@@ -1158,8 +1158,8 @@ QUALIFICATION = [
 
 _FAKE_TIMING = " + fake T-01/T-02 scenarios (test_d67_b_i2.py, D67)"
 _FC08 = (
-    "FC-08 through the collector/coordinator: P1 creates the receipt at run time, "
-    "so the approved manifest cannot name it (design decision, D67)"
+    "dynamic allocation (D68): the actual P1, broker and supervisor over fakes, through the "
+    "collector, the coordinator and accept_e6 (e6_fc08, test_d68_b_integration)"
 )
 # D67 (D66-10 E): the settled, proposed or blocked mappings, applied to the
 # rows above (kept apart so that the original rows stay readable)
@@ -1197,13 +1197,21 @@ D67_UPDATES: dict[str, dict[str, str]] = {
         "blocker": "",
     },
     "RES-3": {
-        "missing": "an approved tolerance, workload and trial count",
-        "blocker": "owner decision (D67): the comparison of the observed CPU usage",
+        "implemented": "shared CPU evidence contract e6_independent.judge_cpu (D68-A4); "
+        "synthetic criteria never qualify in accept_e6",
+        "missing": "the approved real tolerance, workload and trial count; real measurements",
+        "blocker": "owner decision (D68): the real CPU criteria",
     },
-    "FC-08": {"blocker": _FC08},
-    "P5-4": {"blocker": _FC08},
-    "UO-1": {"blocker": _FC08},
+    "FC-08": {"implemented": _FC08, "blocker": ""},
+    "P5-4": {"implemented": _FC08, "blocker": ""},
+    "UO-1": {"implemented": _FC08, "blocker": ""},
 }
+
+
+_INDEPENDENT = frozenset(
+    {"IB-01", "ISO-CAP", "ISO-NNP", "ISO-SECCOMP", "ISO-SOCKET", "ISO-NET", "ISO-HOST"}
+    | {"RES-PIDS", "RES-MEM", "RES-CPU", "DIAG-01"}
+)
 
 
 def _d67(rows: tuple[Requirement, ...]) -> tuple[Requirement, ...]:
@@ -1212,6 +1220,10 @@ def _d67(rows: tuple[Requirement, ...]) -> tuple[Requirement, ...]:
         change: dict[str, Any] = dict(D67_UPDATES.get(r.rid, {}))
         if r.rid in ("J1", "J2", "P5-3", "P5-8", "P5-A", "P5-H", "DS-1"):
             change["implemented"] = r.implemented + _FAKE_TIMING
+        if set(r.cases) & _INDEPENDENT and "implemented" not in change:
+            change["implemented"] = (
+                r.implemented + " + receipt-independent instance in accept_e6 (D68)"
+            )
         out.append(replace(r, **change) if change else r)
     return tuple(out)
 
@@ -1277,11 +1289,9 @@ KNOWN_AMBIGUITIES = (
     "observed usage needs an approved tolerance, workload and trial count (owner decision).",
     "P5-C: the old-DB part is mapped to the Phase 1 journal compatibility test as a PROPOSAL "
     "(unverified); P5-D, P5-G and OL-2 are mapped (D67).",
-    "FC-08 through the collector and coordinator: P1 creates the receipt at run time, so an "
-    "approved manifest cannot name it beforehand (design decision, D67).",
-    "Admission slots and judged cases: accept_e6 (D67-A) still expects an execution per approved "
-    "receipt and a receipt per approved case; both stay fail closed (UNCONFIRMED) until the "
-    "shared layer is corrected (D67).",
+    "D68 (owner decision): the population is fixed, dynamic (FC-08) or receipt-independent "
+    "(inbox, isolation, resource, diagnostic, DQ-8); FC-08, admission slots and judged cases are "
+    "reconciled by accept_e6 itself. Their real adapters remain environment-dependent.",
     "ISO-X: the independent escape-search procedure has no author yet.",
 )
 

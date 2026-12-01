@@ -16,8 +16,8 @@ from agent_core.types.supervisor import TargetState as S
 from support import e6_cases as cases
 from support import e6_evidence as e6
 from support import e6_fakes as fk
-from support import supervisor_world as dsw
 from support import e6_independent as shared
+from support import supervisor_world as dsw
 from support.e6_coordinator import run_e6
 from support.e6_judged import (
     JUDGED,
@@ -364,6 +364,8 @@ def test_d66_10_e_the_inventory_names_every_judged_case_and_each_row_once() -> N
     assert set(statuses) <= set(req.STATUSES)
     by_id = {r.rid: req.status(r) for r in req.REQUIREMENTS}
     assert by_id["P5-C"] == "unverified"  # a proposal, not a settled mapping
-    assert by_id["FC-08"] == "owner_decision"
+    # D68: the approved dynamic model resolved FC-08's design decision; its
+    # real fault adapter keeps it environment-dependent
+    assert by_id["FC-08"] == "environment_dependent"
     assert by_id["RES-3"] == "owner_decision"
     assert by_id["ISO-X"] == "unverified"  # stays with an independent reviewer

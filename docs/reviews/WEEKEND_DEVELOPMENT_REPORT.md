@@ -289,3 +289,92 @@
 1. D67（A と B）の独立の再審査。D66 の指摘の受入はオーナーと審査者が判断する。
 2. オーナーの判断：上の阻害の表（FC-08 の結び付け、共通の層の枠と判定のケース、RES-3 の比較、終了処理の上限）。
 3. 環境の準備は別の承認。VM、配置、実の時間の移行、環境の適格の確認、E-6 の実行はしない。
+
+# 第 4 の batch：D68-B（環境に依存しない統合の最終の sprint、2026-12-01 の D68 の指示）
+
+> 文書の状態：**DRAFT**（仮。D67 と D68 の合同の独立の再審査を待つ）。オーナーの判断（D68）：母集団の三つの区分（固定の受付、上限のある動的な割り当て、受付に依らない実行）。**D66 の指摘の解消、D67・D68 の受入は、ここでは判定しない。**
+>
+> - 起点：`61903a4fb8a2b2f6f088b3144e2895c6fa6a0367`（リモートと一致、作業ツリーはきれい）。D68-A（`impl/phase-2-evaluation`、`8f5c1c5` まで push 済み）の記録は `docs/reviews/D68_POPULATION_INTEGRATION.md`。
+> - 履歴の審査の対象は変えない：D65 `0bf3778`、W1〜W12 `d3bfe1e`。
+> - 実環境の操作、故障の注入、setup script の実行、CI、費用、新しい依存関係はない。製品のコード（`src/`）は変えていない。
+
+## B1：D68-A の cherry-pick
+
+通常の `git cherry-pick -x`（衝突なし）。`git patch-id --stable` で同じ内容。共通の support のファイル（`e6_cases`、`e6_evidence`、`e6_independent`、`e6_harness`、`e6_trace`、`e6_identity`）は二つのブランチで同じ。
+
+| D68-A（元） | このブランチ（結果） | patch-id |
+|---|---|---|
+| `7dc71b3`（A1・A2） | `cca15df` | 同じ |
+| `15eaa73`（A3・A4 の試験） | `f3b64a8` | 同じ |
+| `8f5c1c5`（D68-A の文書） | `ceb55f1` | 同じ |
+
+同じ振る舞い：共通の対象の組（11 ファイル）は両方のブランチで 476 成功、3 除外。
+
+## B2〜B6：コミットと対処
+
+| コミット | 内容 |
+|---|---|
+| `71a7b16`（B3・B4・B5） | `run_e6` は run の期限、準備の予算、終了処理の上限を承認された RunSpec の `run_bounds` からだけ取る（別の `finalize` の引数を廃止）。上限か母集団の無い RunSpec は何も実行せずに拒否。計画は承認された instance と照合（固定は受付、動的は attempt、受付に依らないものは `judged`、各一度）。受付の試みは `AllocationProber` を通る：操作ごとに次の未使用の承認された枠を使い、その枠の前もって決めた受付の識別で試み、前後の記録の位置を `AllocationObservation` に残す。枠が無ければ試みない。動的な instance は操作の後に受付を解決し、`accept_e6` が認証された記録から結び付けを導き直す。受付に依らない実行は門を通して保護の中で集め、`accept_e6` が改めて判定（局所の判定だけでは足りない）。書き出しの結び付けに承認された母集団と上限を入れた |
+| `500bb3d`（B2・B6） | `e6_fc08`：実際の P1・broker・Deadline Supervisor の論理を既存の偽の部品の上で一度に実行。承認された attempt と動的な枠は操作の前に固定。故障は次の開始で親の cgroup を除く（受付は前もって分からない）。開始の報告が失われ、対象は KILL_UNCONFIRMED、P1 は OUTCOME_UNKNOWN、同じ attempt の費用の保留が残る。P1 の結果は P1 自身の journal から。生成された受付は操作の後に解決し、`accept_e6` が認証された記録から結び付ける。同じ supervisor の固定の C-01 が承認された除去の inventory を与える（共通の層は空の inventory を受け入れないため） |
+| この記録のコミット | 対応表の更新（101 行）と生成した文書、この節 |
+
+## D68-B の統合の場面（合成）
+
+| 場面 | 結果 |
+|---|---|
+| 固定の受付（FC-05・J-01・C-01）と、正しく拒否された試みの使われない条件付きの枠（`coordinated_run`） | PASS |
+| 認証された結び付けの動的な受付：FC-08 を実際の P1・broker・DS で（`fc08_run`） | PASS（KILL_UNCONFIRMED、OUTCOME_UNKNOWN、費用の保留、試みは拒否） |
+| 受付に依らない判定のケース（ISO-NNP） | PASS（`accept_e6` が元の証拠で判定） |
+| 承認された終了処理と書き出し | 書き出しは完全で、信頼された digest で formal。digest なしでは formal でない |
+| 受付の試みの受け入れ（承認された予約の枠） | 共通の層の `population_run`（D68-A）で PASS。調整役での受け入れの場面は作っていない（予約の終わりの診断の inventory を合わせる必要があるため。限界として記録） |
+| CPU（RES-CPU） | 局所の合成の判定は PASS、`accept_e6` は UNCONFIRMED（資格にならない） |
+
+負の場面（`test_d68_b_integration.py`、`test_d68_a_population.py`、D67 の回帰試験）：固定の受付の欠け、必須の動的な割り当ての欠け、承認されない割り当て、枠と受付の重複、受付のすり替え、別の run と別の attempt の証拠、誤って受け入れられた試み、隠された失敗した episode（D65 の隙の試験）、受付に依らないケースの欠け、作られた判定、誤って解放された費用の保留、承認されない終了処理の上限（引数が無い）、終了処理の時間切れ、安全でない後始末、緊急の停止、書き出しの証拠の欠けと未認証。
+
+## 変えた既存の試験の期待と、代わりの範囲
+
+| 試験 | 変更 | 理由と代わり |
+|---|---|---|
+| 調整役を呼ぶ W・D67 の試験（`test_weekend_coordinator`・`_integrated`・`_artifacts`、`test_d67_b_export`・`_harness`・`_i2`・`_probes`） | `finalize=c.finalize` を削除 | 終了処理の上限は承認された RunSpec からだけ（D68-A3・B5）。代わり：`test_d68_b5_*` |
+| `test_d65_gap_an_unevaluated_receipt_of_an_executed_case` | 追加の受付を承認された固定の instance に入れる | 母集団のある RunSpec では各受付が instance に属する。性質（計画されない受付は PASS にならない）は同じ |
+| `test_d66_05_probes_beyond_the_approved_operations_are_refused` | 10 回の承認を 10 個の拒否の枠で表す | 試みの仕組みが承認された割り当てになった。性質（操作の上限で門が拒否）は同じ |
+| `test_d66_05_a_case_that_cannot_fit_the_run_deadline_is_never_started` | 期限を承認された合計（合成の 50 秒）に、保護の解除を 16 秒に | 期限は承認された `total_s`。性質は同じ |
+| `test_d66_10_a_an_unexpected_admission_fails_the_run` | 「manifest の外」の代わりに、承認された枠の名を確認 | 試みは枠の前もって決めた受付の識別を使うため、予期しない受付は枠に結び付き、なお FAIL |
+| `test_d66_10_a_an_unauthorized_probe_is_never_made` | 承認の除去を割り当ての除去に | 同上。性質は同じ |
+| `test_d66_10_c_*`（判定のケース） | 判定のケースは承認された受付に依らない instance。RES-CPU は共通の CPU の証拠 | 基準は承認された instance から（呼び出し側の値を廃止）。未承認の基準は blocked |
+| `test_d66_10_e_*`（対応表） | FC-08 の状態を owner_decision から environment_dependent に | D68 の判断で設計の判断が解消。実の故障の adapter は環境に依存 |
+
+削除・skip した試験はありません。
+
+## 対応表（101 行。行の数で、試験の数ではない）
+
+owner_decision 1（RES-3：実の CPU の基準）、unverified 2（P5-C の古い DB の対応の提案、ISO-X の独立の手順）、missing 0、environment_dependent 80、fake_product 13、synthetic_validator 5。FC-08・P5-4・UO-1 は動的な割り当てで実装（実の故障の adapter が要るため environment_dependent）。受付に依らないケースの行は「`accept_e6` の受付に依らない instance」を追記。最終の正式な試験の数は決めていない。
+
+## 手元の確認（D68-B、非 root。Docker・systemd・ネットワークなし）
+
+| 命令 | 結果 |
+|---|---|
+| 共通の対象の組（11 ファイル：`test_d68_a_*`×2、`test_d67_a_*`×3、`test_d65_corrections_a/b`、`test_d63_corrections_b`、`test_d61_corrections_b`、`test_d59_e6_evidence`、`test_e6_real_env`） | 476 成功、3 除外（`e6`） |
+| 対象の 28 ファイル（上の 11、`test_d68_b_integration`、`test_d67_b_*`×6、`test_weekend_*`×10） | 761 成功、3 除外。失敗・エラー・skip なし |
+| うち `test_d68_b_integration.py` | 25 成功 |
+| `AGENTCORE_E6=1 AGENTCORE_E6_RUN_SPEC=/dev/null pytest -m e6 tests/unit/test_e6_real_env.py` | 3 件とも `E6_NO_TRUSTED_LAUNCHER` で失敗（skip なし） |
+| `uv run --offline ruff check .`、`ruff format --check .` | 合格（361 ファイル） |
+| `uv run --offline mypy` | 合格（361 ファイル） |
+| `PYTHONPATH=src uv run --offline lint-imports` | 10 契約を維持 |
+| `python3 -I tools/secret_scan.py --mode index` / `--mode commit --rev HEAD`（各コミット） | 0 件 |
+
+全件の pytest は実行していない。
+
+## 残る環境に依存しない隙と、オーナーの判断
+
+- 調整役での「正当に受け入れられた試み」の場面は無い（共通の層の `population_run` で受入を確かめた）。
+- 共通の `accept_e6` は空の診断の inventory を受け入れない（承認された空の範囲を表す欄が RunSpec に無い）。FC-08 の場面は固定の C-01 で補った。
+- 拒否そのものは主記録に事象が無く、harness の観測と記録の範囲で示す。
+- オーナーの判断：RES-3 の実の基準（許容・作業・試行の数）、実の run と終了処理の上限の値、信頼された起動の部品と書き出しの digest の出所、P5-C の対応の確認。
+- 環境に依存：実の adapter（故障の注入、systemd、tracefs、受付の試み、P1 の journal、外部の緊急の停止、証拠の保管）、信頼された起動の部品（`E6_NO_TRUSTED_LAUNCHER` を保つ）。
+
+## 次の作業（正確に）
+
+1. D67 と D68（A と B）の合同の独立の再審査。
+2. オーナーの判断（上の一覧）。
+3. 環境の準備は別の承認。VM、配置、実の移行、環境の適格の確認、E-6 の実行はしない。
