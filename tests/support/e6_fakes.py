@@ -357,7 +357,9 @@ class CoordinatedRun:
         self.world.ds.close()
 
 
-def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") -> CoordinatedRun:
+def coordinated_run(
+    where: Path, *, change_doc: Any = None, run_fail: str = "", sv03: bool = False
+) -> CoordinatedRun:
     """A synthetic run of three cases, one after the other on one fake
     world: FC-05 (fault case), J-01 (deadline stop) and C-01 (closure),
     under a diagnostic collection of every removal the run makes. Receipts
@@ -373,7 +375,8 @@ def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") 
     w = FakeE6World(where)
     writer = DiagnosticWriter(w.path, dsw.DS_KEY, str(w.ds.record_id), start_thread=False)
     w.ds.attach_diagnostic(writer)
-    ids = {c: (b.new_id(ReceiptId), b.new_id(AttemptId)) for c in ("FC-05", "J-01", "C-01")}
+    names = ("FC-05", "J-01", "C-01", *(("SV-03",) if sv03 else ()))
+    ids = {c: (b.new_id(ReceiptId), b.new_id(AttemptId)) for c in names}
     receipts = {c: str(r) for c, (r, _) in ids.items()}
     fault, stop, closure = receipts["FC-05"], receipts["J-01"], receipts["C-01"]
     fields_ = ["result", "start_ns", "return_ns"]
@@ -397,12 +400,18 @@ def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") 
         )
     ]
     bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
-    expect = {"FC-05": "fault_case", "J-01": "deadline_stop", "C-01": "closure"}
+    expect = {
+        "FC-05": "fault_case",
+        "J-01": "deadline_stop",
+        "C-01": "closure",
+        "SV-03": "fault_case",
+    }
     doc = spec_doc(
         cases={
             "FC-05": dict(bounds, category="fault_injection"),
             "J-01": bounds,
             "C-01": bounds,
+            **({"SV-03": dict(bounds, category="fault_injection")} if sv03 else {}),
         },
         manifest={
             "record_id": str(w.ds.record_id),
@@ -412,7 +421,7 @@ def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") 
             },
         },
         diag_required=required,
-        traces_required=[],
+        traces_required=[f"w-{receipts['SV-03']}"] if sv03 else [],
     )
     if change_doc is not None:
         change_doc(doc)
@@ -456,7 +465,12 @@ def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") 
         w.ds.tick()
         w.ds.release(ids["C-01"][0])
 
-    def request(case_id: str, state: str, probes: tuple[str, ...]) -> CaseRequest:
+    def sv03_drive(probe: Any) -> None:
+        w.boot.ms += 20_000  # the unit was killed (the fault): the new invocation sees it
+        w.ds.tick()
+        w.ds.tick()
+
+    def request(case_id: str, state: str, probes: tuple[str, ...], **kw: Any) -> CaseRequest:
         return CaseRequest(
             run_id=doc["run_id"],
             case_id=case_id,
@@ -466,6 +480,7 @@ def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") 
             boot_id="boot-a",
             attempt_id=str(ids[case_id][1]),
             probes=probes,
+            **kw,
         )
 
     plan = [
@@ -485,6 +500,25 @@ def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") 
             prepare=lambda: register("C-01", "confirmed"),
         ),
     ]
+    if sv03:
+        sv = receipts["SV-03"]
+        plan.append(
+            PlannedCase(
+                request(
+                    "SV-03",
+                    "ATTACHED",
+                    (),
+                    window_id=f"w-{sv}",
+                    cgroup_id=7,
+                    members_at_start=frozenset({(w.pid_of(sv), 1)}),
+                    known_at_start=identities(),
+                    known_at_end=identities(),
+                    expected_cpus=frozenset({0}),
+                ),
+                sv03_drive,
+                prepare=lambda: register("SV-03", "attached"),
+            )
+        )
     clock = FakeClock()
     run_adapter = FakeRun(clock, fail=run_fail)
     adapters = fake_adapters(w, fault, run_adapter=run_adapter)
