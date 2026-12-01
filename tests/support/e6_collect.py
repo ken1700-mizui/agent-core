@@ -84,6 +84,10 @@ class CaseRequest:
     expected_cpus: frozenset[int] = frozenset()
     max_events: int = 4096
     probes: tuple[str, ...] = ("reserve",)
+    # D67 (D66-04): the old Supervisor's processes at the start (SV-02), and
+    # the qualified meaning of ``signal_generate``'s ``res`` (none: unknown)
+    supervisor_members: frozenset[tuple[int, int]] = frozenset()
+    signal_results: Mapping[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -168,7 +172,10 @@ def collect_case_execution(
             window_open = False
             raws[str(request.window_id)] = raw
             collector, report = parse_raw(
-                raw, expected_cpus=request.expected_cpus, max_events=request.max_events
+                raw,
+                expected_cpus=request.expected_cpus,
+                max_events=request.max_events,
+                signal_results=request.signal_results,
             )
             problems.extend(f"trace: {p}" for p in report.problems)
             windows.append(
@@ -182,6 +189,7 @@ def collect_case_execution(
                     request.members_at_start,
                     request.known_at_start,
                     request.known_at_end,
+                    supervisor_members=request.supervisor_members,
                 )
             )
         if invocation_before is not None:

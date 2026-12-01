@@ -29,9 +29,11 @@ from support import supervisor_world as dsw
 from support.e6_adapters import RawTrace
 from support.e6_cases import FakeFaultAdapter, P1Outcome, Probe
 from support.e6_evidence import Identity
+from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS
 
 MS = 1_000_000
 SENDERS = {"harness": 4100, "systemd": 1}  # tgid of each synthetic sender
+SUPERVISOR_PID = 4200  # the synthetic Supervisor's main process (start time 1)
 STATS = (
     "entries: {n}\noverrun: 0\ncommit overrun: 0\nbytes: 0\noldest event ts: 0.0\n"
     "now ts: 0.0\ndropped events: 0\nread events: {n}\n"
@@ -55,7 +57,9 @@ class FakeE6World:
     boot: Boot = field(default_factory=Boot)
     invocation: str = "inv-1"
     results: dict[str, str] = field(default_factory=dict)  # invocation -> Result
-    signals: list[tuple[str, int, int]] = field(default_factory=list)  # (sender, pid, sig)
+    # D67 (D66-04): what the trace shows, in order: ("signal", sender, pid,
+    # sig, res) or ("exit", tid, tgid)
+    trace: list[tuple[Any, ...]] = field(default_factory=list)
     attempts: dict[str, str] = field(default_factory=dict)
     lose_trace: bool = False
 
@@ -164,9 +168,24 @@ class FakeFaults:
             w.cg.fail_populated.add(target)  # the stop cannot be confirmed
         elif fault in ("restart_unit", "kill_main", "kill_unit", "stop_watchdog"):
             if fault in ("kill_main", "kill_unit"):
-                receipt = w.receipt_of(target)
-                sender = "harness" if fault == "kill_main" else "systemd"
-                w.signals.append((sender, w.pid_of(receipt), 9))
+                pid = w.pid_of(w.receipt_of(target))
+                if fault == "kill_main":
+                    # D67 (D66-04, E-5 crash case A): the harness kills the
+                    # Supervisor's main; it exits; then systemd stops the
+                    # workload, which exits
+                    w.trace += [
+                        ("signal", "harness", SUPERVISOR_PID, 9, 0),
+                        ("exit", SUPERVISOR_PID, SUPERVISOR_PID),
+                        ("signal", "systemd", pid, 9, 0),
+                        ("exit", pid, pid),
+                    ]
+                else:  # crash case B: systemd stops the whole unit at once
+                    w.trace += [
+                        ("signal", "systemd", pid, 9, 0),
+                        ("signal", "systemd", SUPERVISOR_PID, 9, 0),
+                        ("exit", pid, pid),
+                        ("exit", SUPERVISOR_PID, SUPERVISOR_PID),
+                    ]
             w.unit_stop()
             w.restart({"restart_unit": "success", "stop_watchdog": "watchdog"}.get(fault, "signal"))
         else:
@@ -242,17 +261,26 @@ class FakeTrace:
             raise RuntimeError(f"window {window_id} was not started")
         self.started.discard(window_id)
         lines = []
-        for n, (sender, pid, sig) in enumerate(self.world.signals):
-            tgid = SENDERS[sender]
-            lines.append(
-                f"  {sender}-{tgid + 1} ({tgid:>5}) [000] ..... 1.{n + 1:09d}: signal_generate: "
-                f"sig={sig} errno=0 code=0 comm=x pid={pid} grp=1 res=0"
-            )
+        for n, item in enumerate(self.world.trace):
+            ts = f"1.{n + 1:09d}"
+            if item[0] == "signal":
+                _, sender, pid, sig, res = item
+                tgid = SENDERS[sender]
+                lines.append(
+                    f"  {sender}-{tgid + 1} ({tgid:>5}) [000] ..... {ts}: signal_generate: "
+                    f"sig={sig} errno=0 code=0 comm=x pid={pid} grp=1 res={res}"
+                )
+            else:
+                _, tid, tgid = item
+                lines.append(
+                    f"  x-{tid} ({tgid:>5}) [000] ..... {ts}: sched_process_exit: "
+                    f"comm=x pid={tid} prio=120"
+                )
         if self.world.lose_trace:
             lines.append("CPU:0 [LOST 2 EVENTS]")
         return RawTrace(
             text="\n".join(lines),
-            stats={0: STATS.format(n=len(self.world.signals))},
+            stats={0: STATS.format(n=len(self.world.trace))},
             online_before="0",
             online_after="0",
             window=(1_000_000_000, 2_000_000_000),
@@ -514,6 +542,8 @@ def coordinated_run(
                     known_at_start=identities(),
                     known_at_end=identities(),
                     expected_cpus=frozenset({0}),
+                    supervisor_members=frozenset({(SUPERVISOR_PID, 1)}),
+                    signal_results=KERNEL_SOURCE_SIGNAL_RESULTS,
                 ),
                 sv03_drive,
                 prepare=lambda: register("SV-03", "attached"),

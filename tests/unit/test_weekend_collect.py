@@ -16,6 +16,7 @@ from support import e6_evidence as e6
 from support import e6_fakes as fk
 from support.e6_adapters import AdapterSet
 from support.e6_collect import CaseRequest, collect_case_execution, required_adapters
+from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS
 
 
 def _case(case_id: str) -> cases.CaseDef:
@@ -38,6 +39,9 @@ def _request(w: fk.FakeE6World, case_id: str, receipt: str, state: str, **kw: An
         "known_at_start": fk.identities(),
         "known_at_end": fk.identities(),
         "expected_cpus": frozenset({0}),
+        # D67 (D66-04): the old Supervisor and the qualified result mapping
+        "supervisor_members": frozenset({(fk.SUPERVISOR_PID, 1)}),
+        "signal_results": KERNEL_SOURCE_SIGNAL_RESULTS,
     }
     base.update(kw)
     return CaseRequest(**base)

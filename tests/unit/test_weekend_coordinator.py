@@ -134,14 +134,15 @@ def test_the_report_holds_every_outcome(tmp_path: Path) -> None:
     assert len(doc["outcomes"]) == 4  # two duplicates and two missing: none dropped
 
 
-# ---------------------------------------------------------------- D65 gaps (recorded)
+# ---------------------------------------------------------------- D65 gaps -> D67 rejections
 
 
 def test_d65_gap_an_unevaluated_receipt_of_an_executed_case(tmp_path: Path) -> None:
-    """D65 ``accept_e6`` reconciles case IDS, not receipts. A second FC-05
-    receipt left with an UNCONFIRMED stop and never evaluated: accept_e6
-    alone says PASS (the gap, recorded for the consolidated review; the
-    frozen D65 baseline is not changed). The coordinator reports it."""
+    """D65 ``accept_e6`` reconciled case IDS, not receipts: a second FC-05
+    receipt left with an UNCONFIRMED stop and never evaluated was PASS
+    (the gap). D67 (D66-02): ``accept_e6`` ITSELF reconciles receipts, so
+    the same adversarial run is never PASS -- not only through the
+    coordinator."""
     extra, attempt = b.new_id(ReceiptId), b.new_id(AttemptId)
 
     def add(doc: dict[str, Any]) -> None:
@@ -162,7 +163,8 @@ def test_d65_gap_an_unevaluated_receipt_of_an_executed_case(tmp_path: Path) -> N
     plan = [*c.plan[:2], dataclasses.replace(c.plan[2], prepare=prepare_c01)]
     report = _run(c, plan=plan)
     assert report.acceptance is not None
-    assert report.acceptance.result == PASS  # the D65 gap: the receipt is never judged
+    assert report.acceptance.result == UNCONFIRMED  # D67: accept_e6 sees the receipt
+    assert any(str(extra) in r and "not executed" in r for r in report.acceptance.reasons)
     assert report.verdict == UNCONFIRMED  # the coordinator: it was never planned
     assert {(o.receipt, o.status) for o in report.outcomes} >= {(str(extra), "missing")}
     events = e6.load_record(c.world.path, dsw.DS_KEY, c.spec.manifest)
@@ -171,18 +173,19 @@ def test_d65_gap_an_unevaluated_receipt_of_an_executed_case(tmp_path: Path) -> N
 
 
 def test_d65_gap_a_duplicate_trace_window_id_hides_an_incomplete_one(tmp_path: Path) -> None:
-    """D65 ``accept_e6`` keys trace windows by id: the last of two windows
-    with one id is the one judged (the gap, recorded). The coordinator never
-    lets two planned cases share a window id."""
+    """D65 ``accept_e6`` keyed trace windows by id: the last of two windows
+    with one id was the one judged (the gap). D67 (D66-02): a duplicated
+    window id FAILS in ``accept_e6`` whichever order; the coordinator still
+    never lets two planned cases share a window id."""
     spec, evidence, _ = harness.synthetic_run(tmp_path / "ds")
     (good,) = evidence.traces
     broken = harness.complete_window(spec.run_id, good.receipt, good.cgroup_id)
     broken.collector.stats[0] = CpuStats(9, 0, 0, 1)  # buffered entries never read
     assert broken.collector.complete().result != PASS
     hidden = dataclasses.replace(evidence, traces=(broken, good))
-    assert cases.accept_e6(spec, hidden).result == PASS  # the gap
+    assert cases.accept_e6(spec, hidden).result == FAIL  # D67: no longer hidden
     shown = dataclasses.replace(evidence, traces=(good, broken))
-    assert cases.accept_e6(spec, shown).result != PASS
+    assert cases.accept_e6(spec, shown).result == FAIL
     c = fk.coordinated_run(tmp_path / "coord")
     same = [
         dataclasses.replace(p, request=dataclasses.replace(p.request, window_id="w-same"))
