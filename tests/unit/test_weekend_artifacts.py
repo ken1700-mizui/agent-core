@@ -45,7 +45,7 @@ def _export(c: fk.CoordinatedRun, report: RunReport, out: Path, **kw: Any) -> ar
         directory=out,
         execution_sha=E_SHA,
         approval_commit=V_SHA,
-        **kw,
+        **{"clock_relations": fk.CLOCK_RELATIONS, **kw},
     )
 
 
@@ -155,3 +155,7 @@ def test_trace_artifacts_are_linked_to_their_windows(tmp_path: Path) -> None:
     present = _export(c, with_trace, tmp_path / "b")
     assert present.status == "complete", present.problems
     assert (tmp_path / "b" / "trace" / "w-x.txt").read_text() == raw.text
+    # D67 (D66-08): the window's revalidation inputs are exported with it
+    meta = json.loads((tmp_path / "b" / "trace" / "w-x.json").read_text())
+    assert meta["window"] == [0, 1]
+    assert meta["receipt"] == first.receipt

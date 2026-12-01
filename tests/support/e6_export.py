@@ -122,6 +122,11 @@ def verify_manifest(
     files = manifest.get("files")
     if not isinstance(files, list):
         return [*problems, "the manifest lists no files"]
+    # D67 (D66-08): an entry listed twice is refused BEFORE anything is keyed
+    names = [str(e.get("path")) if isinstance(e, Mapping) else "" for e in files]
+    doubled = sorted({n for n in names if names.count(n) > 1})
+    if doubled:
+        return [*problems, *(f"listed more than once: {n}" for n in doubled)]
     root = root.resolve()
     listed: set[str] = set()
     for entry in files:

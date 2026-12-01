@@ -34,6 +34,15 @@ from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS
 MS = 1_000_000
 SENDERS = {"harness": 4100, "systemd": 1}  # tgid of each synthetic sender
 SUPERVISOR_PID = 4200  # the synthetic Supervisor's main process (start time 1)
+# D67 (D66-08): SYNTHETIC clock relations for an export (the real ones are
+# measured in the E-6 VM: BOOTTIME, REALTIME and the trace clock together)
+CLOCK_RELATIONS = {
+    "synthetic": True,
+    "boottime_ns": 1_000_000_000,
+    "realtime_ns": 1_700_000_000_000_000_000,
+    "trace_clock": "boot",
+    "trace_ns": 1_000_000_000,
+}
 STATS = (
     "entries: {n}\noverrun: 0\ncommit overrun: 0\nbytes: 0\noldest event ts: 0.0\n"
     "now ts: 0.0\ndropped events: 0\nread events: {n}\n"

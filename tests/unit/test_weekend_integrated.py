@@ -34,15 +34,20 @@ class Outcome:
     report: RunReport
     export: art.ExportResult | None
     problems: list[str]
+    assessment: art.ExportAssessment | None = None
 
     @property
     def accepted(self) -> bool:
-        """The whole synthetic pipeline: run PASS, export complete, verified."""
+        """The whole synthetic pipeline: run PASS, export complete, verified,
+        and (D67, D66-08) FORMAL: intact, complete and authentic against the
+        trusted digest."""
         return (
             self.report.verdict == e6.PASS
             and self.export is not None
             and self.export.status == "complete"
             and not self.problems
+            and self.assessment is not None
+            and self.assessment.formal
         )
 
 
@@ -80,9 +85,16 @@ def pipeline(
         directory=out,
         execution_sha=E_SHA,
         approval_commit=V_SHA,
+        clock_relations=fk.CLOCK_RELATIONS,
     )
     problems = art.verify_export(c.spec, out, execution_sha=E_SHA, approval_commit=V_SHA)
-    return c, Outcome(report, export, problems)
+    # the digest the export produced, handed over OUT OF BAND (a synthetic
+    # stand-in for the trusted record): tampering after this point is found
+    trusted = None if export.manifest is None else str(export.manifest["manifest_sha256"])
+    assessment = art.assess_export(
+        c.spec, out, execution_sha=E_SHA, approval_commit=V_SHA, expected_digest=trusted
+    )
+    return c, Outcome(report, export, problems, assessment)
 
 
 def _replace(c: fk.CoordinatedRun, case_id: str, **changes: Any) -> list[Any]:
