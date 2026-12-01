@@ -13,6 +13,7 @@ faults through ``e6_cases.FakeFaultAdapter``, and the unit faults
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +61,14 @@ class FakeE6World:
 
     def __post_init__(self) -> None:
         self.cg = dsw.ParentCgroups(self.sandbox)
+        self.kill_log: list[tuple[int, str]] = []  # (monotonic ns, target)
+        real_kill = self.cg.kill_checked
+
+        def kill_checked(target: str, ino: int) -> None:
+            self.kill_log.append((time.monotonic_ns(), target))
+            real_kill(target, ino)
+
+        self.cg.kill_checked = kill_checked  # type: ignore[method-assign]
         self._n = 0
         self._restarts = 0
         self.ds = self._open(init=True)
@@ -101,9 +110,15 @@ class FakeE6World:
         self.invocation = f"inv-{self._restarts + 1}"
         self.ds = self._open(init=False)
 
-    def register(self, stage: str = "attached") -> str:
-        receipt = b.new_id(ReceiptId)
-        attempt = b.new_id(AttemptId)
+    def register(
+        self,
+        stage: str = "attached",
+        *,
+        receipt: ReceiptId | None = None,
+        attempt: AttemptId | None = None,
+    ) -> str:
+        receipt = receipt if receipt is not None else b.new_id(ReceiptId)
+        attempt = attempt if attempt is not None else b.new_id(AttemptId)
         self.attempts[str(receipt)] = str(attempt)
         reserved = self.ds.reserve(receipt)
         self.sandbox.create(
@@ -199,7 +214,7 @@ class FakeKills:
     world: FakeE6World
 
     def kills(self, since_ns: int, until_ns: int) -> tuple[str, ...]:
-        return tuple(target for target, _ in self.world.cg.checked_kills)
+        return tuple(t for ns, t in self.world.kill_log if since_ns <= ns <= until_ns)
 
 
 @dataclass
@@ -266,3 +281,213 @@ def fake_adapters(world: FakeE6World, receipt: str, **kw: Any) -> Any:
 
 def target_of(receipt: str) -> str:
     return parent_name(ReceiptId(receipt))
+
+
+@dataclass
+class FakeRun:
+    """The bounded-lifecycle adapter (``e6_evidence.RunAdapter``) with an
+    observable emergency stop -- a FAKE of the caller's side of the
+    contract; the real one enforces outside the VM."""
+
+    clock: Any
+    calls: list[str] = field(default_factory=list)
+    fail: str = ""  # "arm", "limits", "cleanup", "disarm", "emergency", "slow"
+    fired: bool = False
+
+    def arm_emergency_stop(self, until: float) -> str:
+        self.calls.append("arm")
+        if self.fail == "arm":
+            raise TimeoutError("synthetic: the arm request timed out")
+        return "tok"
+
+    def apply_limits(self, bounds: Any, deadline: float) -> dict[str, int] | None:
+        self.calls.append("limits")
+        if self.fail == "limits":
+            return None
+        if self.fail == "slow":
+            self.clock.t = deadline + 1  # preparation overran the work budget
+        return {"max_processes": bounds.max_processes, "max_memory_bytes": bounds.max_memory_bytes}
+
+    def execute(
+        self, operation: str, payload: bytes, deadline: float, max_output_bytes: int
+    ) -> bytes:
+        self.calls.append(operation)
+        return b""
+
+    def cleanup(self, deadline: float) -> bool:
+        self.calls.append("cleanup")
+        if self.fail == "emergency":
+            self.fired = True  # the external stop intervened during the case
+        return self.fail != "cleanup"
+
+    def disarm_emergency_stop(self, token: str) -> bool:
+        self.calls.append("disarm")
+        return self.fail != "disarm"
+
+    def emergency_fired(self) -> bool:
+        return self.fired
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+@dataclass
+class CoordinatedRun:
+    world: FakeE6World
+    spec: Any
+    plan: list[Any]
+    adapters: Any
+    facts: dict[str, Any]
+    clock: FakeClock
+    run_adapter: FakeRun
+    receipts: dict[str, str]
+    writer: Any
+
+    def finish(self) -> None:
+        """The run ends: the collection is sealed and written, the
+        supervisor releases its record."""
+        self.writer.seal(self.spec.diag_scope)
+        self.writer.run_pending()
+        self.writer.close(1.0)
+        self.world.ds.close()
+
+
+def coordinated_run(where: Path, *, change_doc: Any = None, run_fail: str = "") -> CoordinatedRun:
+    """A synthetic run of three cases, one after the other on one fake
+    world: FC-05 (fault case), J-01 (deadline stop) and C-01 (closure),
+    under a diagnostic collection of every removal the run makes. Receipts
+    are assigned before the spec is approved; each case registers its own
+    receipt in its preparation, so the cases never overlap. The spec is
+    approved HERE, for the test only (never in ``e6_approved_runs``)."""
+    from agent_core_supervisor.diagnostic import DiagnosticWriter, RequiredObservation
+    from support import e6_evidence as e6
+    from support.e6_collect import CaseRequest
+    from support.e6_coordinator import PlannedCase
+    from support.e6_spec_fixture import good_facts, spec_doc
+
+    w = FakeE6World(where)
+    writer = DiagnosticWriter(w.path, dsw.DS_KEY, str(w.ds.record_id), start_thread=False)
+    w.ds.attach_diagnostic(writer)
+    ids = {c: (b.new_id(ReceiptId), b.new_id(AttemptId)) for c in ("FC-05", "J-01", "C-01")}
+    receipts = {c: str(r) for c, (r, _) in ids.items()}
+    fault, stop, closure = receipts["FC-05"], receipts["J-01"], receipts["C-01"]
+    fields_ = ["result", "start_ns", "return_ns"]
+    # the predetermined inventory: FC-05's parent is removed once closed and,
+    # at the next tick, seen absent (the product reports a changed outcome
+    # once: two operations); J-01's is removed once closed, then released
+    required: list[dict[str, Any]] = [
+        {
+            "kind": "removal",
+            "target": target_of(r),
+            "episode": r,
+            "site": s,
+            "count": n,
+            "fields": fields_,
+        }
+        for r, s, n in (
+            (fault, "closed_target", 2),
+            (stop, "closed_target", 1),
+            (stop, "release", 1),
+            (closure, "release", 1),
+        )
+    ]
+    bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
+    expect = {"FC-05": "fault_case", "J-01": "deadline_stop", "C-01": "closure"}
+    doc = spec_doc(
+        cases={
+            "FC-05": dict(bounds, category="fault_injection"),
+            "J-01": bounds,
+            "C-01": bounds,
+        },
+        manifest={
+            "record_id": str(w.ds.record_id),
+            "receipts": {
+                str(r): {"attempt_id": str(a), "case_id": c, "expect": expect[c]}
+                for c, (r, a) in ids.items()
+            },
+        },
+        diag_required=required,
+        traces_required=[],
+    )
+    if change_doc is not None:
+        change_doc(doc)
+    writer.begin(
+        doc["diag_scope"],
+        [RequiredObservation(**{**r, "fields": tuple(r["fields"])}) for r in required],
+        run_id=doc["run_id"],
+    )
+    spec = e6.load_run_spec(
+        doc, execution_sha=doc["execution_sha"], approved=frozenset({e6.spec_digest(doc)})
+    )
+
+    def register(case_id: str, stage: str) -> None:
+        receipt, attempt = ids[case_id]
+        w.register(stage, receipt=receipt, attempt=attempt)
+
+    def fc05(probe: Any) -> None:
+        w.boot.ms += 6_000
+        w.ds.tick()  # due; its cgroup is unreadable: the stop stays unconfirmed
+        probe()
+
+    def settle() -> None:
+        for _ in range(3):  # FC-05 readable again: its stop is confirmed and closed
+            w.boot.ms += 100
+            w.ds.tick()
+
+    def settle_then_register(case_id: str) -> None:
+        settle()
+        register(case_id, "attached")
+
+    def j01(probe: Any) -> None:
+        w.boot.ms += 6_000
+        w.ds.tick()
+        w.boot.ms += 100
+        w.ds.tick()
+        w.sandbox.containers[ids["J-01"][0]].state = SandboxState.STOPPED
+        w.ds.release(ids["J-01"][0])
+
+    def c01(probe: Any) -> None:
+        w.boot.ms += 60_000
+        w.ds.tick()
+        w.ds.release(ids["C-01"][0])
+
+    def request(case_id: str, state: str, probes: tuple[str, ...]) -> CaseRequest:
+        return CaseRequest(
+            run_id=doc["run_id"],
+            case_id=case_id,
+            receipt=receipts[case_id],
+            state=state,
+            target=target_of(receipts[case_id]),
+            boot_id="boot-a",
+            attempt_id=str(ids[case_id][1]),
+            probes=probes,
+        )
+
+    plan = [
+        PlannedCase(
+            request("FC-05", "ATTACHED", ("reserve",)),
+            fc05,
+            prepare=lambda: register("FC-05", "attached"),
+        ),
+        PlannedCase(
+            request("J-01", "ATTACHED", ()),
+            j01,
+            prepare=lambda: settle_then_register("J-01"),
+        ),
+        PlannedCase(
+            request("C-01", "CONFIRMED", ()),
+            c01,
+            prepare=lambda: register("C-01", "confirmed"),
+        ),
+    ]
+    clock = FakeClock()
+    run_adapter = FakeRun(clock, fail=run_fail)
+    adapters = fake_adapters(w, fault, run_adapter=run_adapter)
+    return CoordinatedRun(
+        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer
+    )

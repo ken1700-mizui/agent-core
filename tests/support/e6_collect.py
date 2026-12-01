@@ -27,6 +27,7 @@ it is never a partial PASS.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -143,6 +144,7 @@ def collect_case_execution(
     units: dict[str, str] = {}
     kills: tuple[str, ...] = ()
     invocation_before: str | None = None
+    started_ns = time.monotonic_ns()  # kills are observed from here: this case only
     try:
         if trace_needed:
             adapters.trace_source.start(str(request.window_id), TRACE_EVENTS)
@@ -189,7 +191,7 @@ def collect_case_execution(
             if stray or any(o.attempt_id != k for k, o in found.items()):
                 problems.append("P1 outcomes of another attempt were returned")
             p1 = {k: v for k, v in found.items() if k == request.attempt_id}
-        kills = tuple(adapters.kill_observer.kills(0, 2**63 - 1))
+        kills = tuple(adapters.kill_observer.kills(started_ns, time.monotonic_ns()))
     except Exception as exc:  # noqa: BLE001 -- an interrupted collection is reported
         problems.append(f"collection interrupted: {type(exc).__name__}: {exc}"[:300])
     finally:

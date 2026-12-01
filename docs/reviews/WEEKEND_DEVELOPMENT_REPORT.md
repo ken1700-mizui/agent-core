@@ -26,8 +26,8 @@
 | W6 | 実行しない環境の準備の script と設定の雛形 | 完了 | `54573c0` |
 | W7 | 最終の確認と、ブランチの通常の push 1 回 | 完了 | `0852563`（push 済み） |
 | W8 | E-6 の要件の対応表（完全な一覧） | 完了 | `6391af0` |
-| W9 | adapter から CaseExecution を組み立てる harness | 完了 | 次の更新で記入 |
-| W10 | run 全体の調整役（coordinator） | 未着手 | — |
+| W9 | adapter から CaseExecution を組み立てる harness | 完了 | `77810a9` |
+| W10 | run 全体の調整役（coordinator） | 完了 | 次の更新で記入 |
 | W11 | 証拠の書き出しの統合 | 未着手 | — |
 | W12 | 統合した合成の検証と、push | 未着手 | — |
 
@@ -146,3 +146,26 @@
   - FC-08 は W9 の偽物では P1 の journal を作らない（D65 の一つの実行の FC-08 は `test_d65_corrections_b.py` にある）。
 - **依存：** W2、W3、`e6_cases`、`supervisor_world`。
 - **次の作業：** W10（run 全体の調整役）。
+
+## W10：run 全体の調整役
+
+- **要件：** 指示の 6 章。
+- **実装：** `tests/support/e6_coordinator.py` の `run_e6`。
+  1. 仕様が承認の文書のままか（`verify_unchanged`。違えば何も動かさない）。
+  2. 計画と manifest の照合を**受付の単位**で：manifest の各受付をちょうど 1 回、manifest の外はなし、同じケースと受付の重複なし、同じ trace の窓の識別の重複なし。重複と外のものは実行しない。計画にない受付は `missing`。
+  3. 計画のケースとライフサイクルが要る adapter をすべて確かめる（欠ければ run 全体が BLOCKED、何も実行しない）。
+  4. 各ケースを既存の上限のあるライフサイクル（`bounded_run`：保護が先、検証した後始末）の中で、`prepare` → 証拠の収集（W9）。時間の予算の使い切り、腕・上限・後始末・解除の失敗、外部の緊急の停止の発動を、ケースごとの結果にする。緊急の停止が発動したケースは `emergency`（`emergency_stop_is_not_evidence` により FAIL。Supervisor が期限を守った証拠にならない）。緊急の停止の状態を adapter が言えなければ問題。
+  5. `finish`（run を終える：収集の封、Supervisor が記録を手放す）。生きた記録は判定しない。
+  6. `RunEvidence` を作り `accept_e6` を呼ぶ。
+  7. 報告：すべての結果（collected・blocked・failed・duplicate・unexpected・missing・emergency）を行に残す。一つでも成功以外があれば PASS にしない（失敗・重複・外・緊急は FAIL、欠け・blocker は UNCONFIRMED）。
+- **偽の合成の run：** `tests/support/e6_fakes.py` の `coordinated_run`（FC-05・J-01・C-01 を一つの偽の世界で順に。受付は承認の前に割り当て、各ケースの `prepare` で登録するので重ならない。診断の収集を付け、承認する必要な一覧に、製品が出す削除の観測の数を書く：FC-05 の親は閉じた後の削除と、次の tick の不在の観測の 2 回）。`FakeRun`（ライフサイクルの adapter の偽物。緊急の停止を観測できる）。偽の kill の観測は時刻の窓つき（このケースの間の kill だけ）。
+- **変更したファイル：** `tests/support/e6_coordinator.py`、`tests/support/e6_fakes.py`、`tests/support/e6_collect.py`（kill の観測をこのケースの時間の窓に限る）、`tests/unit/test_weekend_coordinator.py`。
+- **試験：** `pytest tests/unit/test_weekend_coordinator.py` → 18 成功（全体の PASS、adapter の欠けで何も動かない、変えた仕様、計画にないケース、重複、manifest の外、ライフサイクルの 6 つの失敗、緊急の停止、一つの失敗が他に隠れない、報告がすべての結果を持つ、D65 の 2 つの隙の再現）。
+- **見つけた D65 の隙（凍結した基準 `0bf3778` は変えない。後の統合の審査の対象）：**
+  1. **受付の単位の照合がない**（`tests/support/e6_cases.py:793`、`accept_e6` の `executed = {x.case_id for x in evidence.executions}`）。ケースの識別でだけ照合するため、同じケースの別の受付が評価されずに残る。fault_case の母集団の判定は再生だけで PASS になる。**反例：** FC-05 の 2 つ目の受付が停止を確かめられないまま（KILL_REQUESTED）で、実行の証拠がない → `accept_e6` は PASS。再現：`test_weekend_coordinator.py::test_d65_gap_an_unevaluated_receipt_of_an_executed_case`。調整役は `missing` を報告し、UNCONFIRMED にする。
+  2. **trace の窓の識別の重複**（同 `:781`、`windows = {w.window_id: w for w in evidence.traces}`）。同じ識別の窓は後のものだけが判定される。**反例：** 不完全な窓のあとに完全な窓（同じ識別）→ `accept_e6` は PASS、順を逆にすると PASS にならない。再現：`::test_d65_gap_a_duplicate_trace_window_id_hides_an_incomplete_one`。調整役は同じ窓の識別を持つ計画を `duplicate` にする。
+  3. **（保守的、安全の側）** `evaluate_case` の「別の cgroup の kill」（同 `:598`）は、受付の target 以外のすべての kill を不合格にする。複数の受付が同じ時間に止まる run では、正当な別の受付の kill でも FAIL になる（偽の不合格）。調整役のケースは重ならないように順に行うことで避けた。安全の欠陥ではないが、統合の審査で範囲を決める必要がある。
+  - 行番号は `0bf3778` と同じ（上の命令で確認）。
+- **限界：** 合成の `drive` は偽の世界を直接動かし、`BoundedRun.call`（実の adapter の実行）を通らない。受付の試みは本物の操作で、受け入れられた試みは本物の予約を作る（承認されていない受付が記録に入る）。そのため、母集団のケース（J・C）では試みを行わない。実の E-6 では、試みの受付も承認の一覧に入れる設計が要る（未決定、阻害として記録）。
+- **依存：** W9、D65 の `bounded_run`・`accept_e6`。
+- **次の作業：** W11（証拠の書き出しの統合）。
