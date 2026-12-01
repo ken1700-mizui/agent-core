@@ -20,8 +20,8 @@
 |---|---|---|---|
 | W1 | 再開の記録と、環境の要件（提案） | 完了 | `33f3cd5` |
 | W2 | E-6 の adapter の interface と、明示の blocker | 完了 | `ef37077` |
-| W3 | tracefs の文字の解析（TraceCollector へ） | 完了 | 次の更新で記入 |
-| W4 | 能力の発見の解析器（事前の確認の事実へ） | 未着手 | — |
+| W3 | tracefs の文字の解析（TraceCollector へ） | 完了 | `a823b97` |
+| W4 | 能力の発見の解析器（事前の確認の事実へ） | 完了 | 次の更新で記入 |
 | W5 | 証拠の書き出しの manifest | 未着手 | — |
 | W6 | 実行しない環境の準備の script と設定の雛形 | 未着手 | — |
 | W7 | 最終の確認と、ブランチの通常の push 1 回 | 未着手 | — |
@@ -55,3 +55,13 @@
 - **限界（未確認）：** E-6 のカーネルでの各 tracepoint の欄の名前（既定値は公開の形式から。`fields` で差し替える）。`read events` の意味（消費した数か）と `entries` との関係は、E-6 のカーネルで確認が要る。tracefs そのものは読んでいない。
 - **依存：** W2（`RawTrace`）、`e6_trace`、`e5_signal_trace`。
 - **次の作業：** W4（能力の発見の解析器）。
+
+## W4：能力の発見の解析器
+
+- **要件：** D65 14 章（能力の発見の interface）。16 章（環境の要件のうち、ファイルから読めるもの）。
+- **実装：** `tests/support/e6_capabilities.py`。明示の `root` の下の普通のファイル（symlink は読まない）と、adapter が返す文字（`systemctl show`、`docker info` の JSON）から、PF-01〜05 の事実と、OS・PID 1 の事実を作る。読めない項目は事実に入れない（`judge_preflight` で UNCONFIRMED、推測しない）。PF-06〜15 は測定か adapter が要り、ファイルからは発見できないと明示（`NOT_DISCOVERABLE`）。命令は実行しない。
+- **変更したファイル：** `tests/support/e6_capabilities.py`、`tests/unit/test_weekend_capabilities.py`。
+- **試験：** 偽の root の木だけで 7 成功（正しい事実は PF-01〜05 が PASS、cgroup v1・AppArmor の無効や complain・tracepoint の欠け・userns なし・RestartUSec の違いは FAIL、欠けたファイルと symlink は UNCONFIRMED）。この機械の `/` は読んでいない。ruff、mypy 合格。
+- **限界：** 発見は適格の確認ではない（承認された仕様の下で `judge_qualification` に出所とともに渡す）。`cgroup.kill` の有無は委任された cgroup の下のファイルの存在で見ている。実の Ubuntu 24.04 での各ファイルの形は確認していない。
+- **依存：** `e6_evidence`（`REQUIRED_UNIT_SETTINGS`、`judge_preflight`）。
+- **次の作業：** W5（証拠の書き出しの manifest）。
