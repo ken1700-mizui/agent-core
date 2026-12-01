@@ -12,6 +12,8 @@ a missing, unexpected or contradictory observation is never PASS.
 
 from __future__ import annotations
 
+import hmac
+import os
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -398,6 +400,22 @@ class DiagnosticSource:
     # D70 §15B: the approved spec's explicit approval of an EMPTY inventory
     # (an absent inventory is never approved-empty)
     approved_empty: bool = False
+
+    def evidence_identity(self) -> dict[str, Any]:
+        """W13: what this diagnostic evidence IS, independent of where its
+        files are and of the key (neither is part of the digest): the main
+        record and collection it belongs to, its run, its approved inventory
+        and whether that inventory is approved empty. Its CONTENT is
+        authenticated by the records' MAC chains, heads and seal
+        (``verify``); its location must be the run's own evidence record
+        (``accept_e6``)."""
+        return {
+            "record_id": self.record_id,
+            "scope": self.scope,
+            "run_id": self.run_id,
+            "required": list(self.required),
+            "approved_empty": self.approved_empty,
+        }
 
     def verify(self) -> DiagnosticVerdict:
         return verify_diagnostic(
@@ -1310,6 +1328,24 @@ def journal_outcome(
     return reasons, missing, P1Outcome(attempt, str(attempt_state), reservation_state)
 
 
+def contained_diagnostic(source: Any, evidence: RunEvidence) -> str | None:
+    """W13: a diagnostic source is evidence of THIS run only when it is the
+    run's own evidence record (the same absolute path, not a link) read with
+    the run's key; its content is then authenticated by ``verify``. A
+    problem text otherwise (FAIL: another location is unauthorized)."""
+    if not isinstance(source, DiagnosticSource):
+        return None
+    mine: object = source.record_path
+    if not isinstance(mine, Path):
+        return "the diagnostic source names no record path"
+    if os.path.abspath(mine) != os.path.abspath(evidence.record_path) or os.path.islink(mine):
+        return "the diagnostic source is not the run's evidence record (unauthorized path)"
+    key: object = source.key
+    if not (isinstance(key, bytes) and hmac.compare_digest(key, evidence.key)):
+        return "the diagnostic source is not read with the run's record key"
+    return None
+
+
 def _bind_independent(
     ix: Any, case_id: str, observed: list[Observation], measurements: list[Observation]
 ) -> tuple[list[str], list[str]]:
@@ -1517,6 +1553,10 @@ def reconcile_instances(
                 f"instance {owner.instance_id}: a receipt-independent case has no receipt"
             )
             continue
+        located = contained_diagnostic(x.diagnostic, evidence)
+        if located is not None:
+            reasons.append(f"case {x.case_id}: {located}")
+            continue
         executed.setdefault(owner.instance_id, []).append(x.receipt)
         accepted.append(x)
 
@@ -1543,6 +1583,9 @@ def reconcile_instances(
         else:
             seen_ind.add(iid)
             b_reasons, b_missing = _bind_independent(ix, target.case_id, ind_obs, measurements)
+            located = contained_diagnostic(getattr(ix, "evidence", None), evidence)
+            if located is not None:
+                b_reasons.append(f"instance {iid}: {located}")
             reasons.extend(b_reasons)
             missing.extend(b_missing)
             if not b_reasons and not b_missing:

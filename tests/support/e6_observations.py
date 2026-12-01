@@ -76,6 +76,12 @@ def canonical(value: Any, *, max_items: int = MAX_ITEMS, max_depth: int = MAX_DE
             return {"bytes_sha256": hashlib.sha256(bytes(v)).hexdigest(), "len": len(v)}
         if isinstance(v, PurePath):
             return {"path": str(v)}
+        identity = getattr(type(v), "evidence_identity", None)
+        if callable(identity):
+            # W13: evidence whose LOCATION is not part of what it is (e.g. a
+            # diagnostic source): its stable identity; where it is, and the
+            # key that authenticates it, are checked by acceptance instead
+            return {"type": type(v).__name__, "identity": walk(identity(v), depth + 1)}
         if is_dataclass(v) and not isinstance(v, type):
             return {
                 "type": type(v).__name__,

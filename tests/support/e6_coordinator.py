@@ -98,6 +98,11 @@ UNSAFE = "unsafe"
 EMERGENCY = "emergency"
 INCOMPLETE_RECOVERY = "incomplete_recovery"
 HALTING = frozenset({UNSAFE, EMERGENCY, INCOMPLETE_RECOVERY})
+# W13: a judged case whose evidence is complete only after the finalization
+# (the diagnostic collection is sealed and written there): its row is judged
+# by the final acceptance alone, which runs after the finalization
+DEFERRED = "DEFERRED"
+JUDGED_AFTER_FINALIZATION = frozenset({"DIAG-01"})
 
 
 @dataclass(frozen=True)
@@ -674,14 +679,17 @@ def _judge_one(
             ),
             None,
         )
-    verdict = judge_independent(
-        execution,
-        inst.criteria,
-        run_id=spec.run_id,
-        environment_id=spec.qualification.environment_id,
-        diagnostic_binding=(spec.manifest.record_id, spec.diag_scope),
-        provenance=provenance,
-    )
+    if inst.case_id in JUDGED_AFTER_FINALIZATION:
+        verdict = Verdict(DEFERRED, ("judged by the final acceptance, after the finalization",))
+    else:
+        verdict = judge_independent(
+            execution,
+            inst.criteria,
+            run_id=spec.run_id,
+            environment_id=spec.qualification.environment_id,
+            diagnostic_binding=(spec.manifest.record_id, spec.diag_scope),
+            provenance=provenance,
+        )
     return (
         CaseOutcome(
             inst.case_id,
@@ -909,7 +917,7 @@ def _report(
         o
         for o in outcomes
         if o.status in ("missing", "blocked", "unexecuted")
-        or (o.status == "judged" and o.verdict != PASS and o.verdict != FAIL)
+        or (o.status == "judged" and o.verdict not in (PASS, FAIL, DEFERRED))
     ]
     reasons = [f"{o.case_id}/{o.receipt}: {o.status}" for o in failing + open_]
     if acceptance.result != PASS:
