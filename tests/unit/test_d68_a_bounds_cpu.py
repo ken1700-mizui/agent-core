@@ -12,13 +12,11 @@ from typing import Any
 import pytest
 
 from support import e6_cases as cases
+from support import e6_cpu_fixture as cpu_fixture
 from support import e6_evidence as e6
 from support import e6_harness as harness
 from support.e6_independent import (
     CpuCounters,
-    CpuEvidence,
-    CpuTrial,
-    IndependentExecution,
     judge_cpu,
 )
 from support.e6_spec_fixture import spec_doc
@@ -108,52 +106,37 @@ def test_d68_a3_changed_run_bounds_are_detected() -> None:
 
 
 # ---------------------------------------------------------------- A4 CPU evidence contract
+# D70 (D69-05): the fixtures are DISTINCT measurements -- each trial its own
+# measurement id, window and counter readings on one counter series, in
+# chronological order (the D68 fixtures reported one measurement twice).
 
-CRITERIA: dict[str, Any] = {
-    "cpus": 1,
-    "workload_id": "synthetic-cpu-hog",
-    "window_ns": 1_000_000_000,
-    "tolerance": 0.05,
-    "trials": 2,
-    "synthetic": True,
-}
-
-
-def _trial(usage_s: float = 0.95, throttled: int = 5, **kw: Any) -> CpuTrial:
-    base: dict[str, Any] = {
-        "workload_id": "synthetic-cpu-hog",
-        "window_start_ns": 0,
-        "window_end_ns": 1_000_000_000,
-        "before": CpuCounters(1_000, 100, 10, 1_000),
-        "after": CpuCounters(1_000 + int(usage_s * 1e6), 110, 10 + throttled, 51_000),
-    }
-    return CpuTrial(**{**base, **kw})
-
-
-def _cpu(**kw: Any) -> CpuEvidence:
-    base: dict[str, Any] = {
-        "run_id": "run-1",
-        "environment_id": "env-synthetic",
-        "provenance": "synthetic cpu.stat of the sandbox cgroup",
-        "quota_us": 100_000,
-        "period_us": 100_000,
-        "uncertainty_ns": 1_000_000,
-        "trials": (_trial(), _trial()),
-    }
-    return CpuEvidence(**{**base, **kw})
+# the fixture: ``support.e6_cpu_fixture`` (shared with the D70 tests)
+CRITERIA = cpu_fixture.CRITERIA
+_trial = cpu_fixture.trial
+_cpu = cpu_fixture.cpu
+cpu_run = cpu_fixture.cpu_run
 
 
 def _judge(e: Any, criteria: dict[str, Any] = CRITERIA) -> e6.Verdict:
-    return judge_cpu(e, criteria, run_id="run-1", environment_id="env-synthetic")
+    return judge_cpu(
+        e, criteria, run_id="run-1", environment_id="env-synthetic", provenance="synthetic"
+    )
 
 
 def test_d68_a4_a_complete_contract_passes_only_as_synthetic() -> None:
     verdict = _judge(_cpu())
     assert verdict.result == e6.PASS
-    assert verdict.values == {"configured": True, "enforcement_observed": True, "synthetic": True}
+    assert verdict.values == {
+        "configured": True,
+        "enforcement_observed": True,
+        "provenance": "synthetic",
+        "kernel_semantics": "unqualified",
+    }
 
 
-@pytest.mark.parametrize("absent", ["cpus", "workload_id", "window_ns", "tolerance", "trials"])
+@pytest.mark.parametrize(
+    "absent", ["cpus", "workload_id", "window_ns", "tolerance", "trials", "max_uncertainty_ns"]
+)
 def test_d68_a4_without_approved_criteria_it_is_blocked(absent: str) -> None:
     criteria = {k: v for k, v in CRITERIA.items() if k != absent}
     verdict = _judge(_cpu(), criteria)
@@ -170,17 +153,20 @@ def test_d68_a4_without_approved_criteria_it_is_blocked(absent: str) -> None:
         (_cpu(uncertainty_ns=-1), e6.FAIL),
         (_cpu(quota_us=None), e6.UNCONFIRMED),  # no configured restriction observed
         (_cpu(quota_us=200_000), e6.FAIL),  # configured, not the approved limit
-        (_cpu(trials=(_trial(),)), e6.UNCONFIRMED),  # fewer trials than approved
-        (_cpu(trials=(_trial(), _trial(workload_id="other"))), e6.FAIL),
-        (_cpu(trials=(_trial(), _trial(window_end_ns=2_000_000_000))), e6.FAIL),
-        (_cpu(trials=(_trial(), _trial(usage_s=1.2))), e6.FAIL),  # above limit + tolerance
+        (_cpu(trials=(_trial(0),)), e6.UNCONFIRMED),  # fewer trials than approved
+        (_cpu(trials=(_trial(0), _trial(1, workload_id="other"))), e6.FAIL),
         (
-            _cpu(trials=(_trial(), _trial(after=CpuCounters(0, 110, 15, 51_000)))),
+            _cpu(trials=(_trial(0), _trial(1, window_end_ns=4_000_000_000))),
+            e6.FAIL,  # not the approved window
+        ),
+        (_cpu(trials=(_trial(0), _trial(1, usage_s=1.2))), e6.FAIL),  # above limit + tolerance
+        (
+            _cpu(trials=(_trial(0), _trial(1, after=CpuCounters(0, 130, 35, 151_000)))),
             e6.FAIL,  # a counter went backwards
         ),
-        (_cpu(trials=(_trial(), _trial(throttled=20))), e6.FAIL),  # more than periods
-        (_cpu(trials=(_trial(), _trial(throttled=0))), e6.UNCONFIRMED),  # not shown
-        (_cpu(trials=(_trial(), _trial(window_start_ns=True))), e6.FAIL),
+        (_cpu(trials=(_trial(0), _trial(1, throttled=20))), e6.FAIL),  # more than periods
+        (_cpu(trials=(_trial(0), _trial(1, throttled=0))), e6.UNCONFIRMED),  # not shown
+        (_cpu(trials=(_trial(0), _trial(1, window_start_ns=True))), e6.FAIL),
         ("CPU 1", e6.UNCONFIRMED),
     ],
 )
@@ -191,36 +177,16 @@ def test_d68_a4_invalid_or_incomplete_evidence(evidence: Any, result: str) -> No
 def test_d68_a4_invalid_approved_criteria_fail() -> None:
     assert _judge(_cpu(), {**CRITERIA, "tolerance": -0.1}).result == e6.FAIL
     assert _judge(_cpu(), {**CRITERIA, "trials": 0}).result == e6.FAIL
-
-
-def _with_cpu(doc: dict[str, Any], criteria: dict[str, Any] | None) -> None:
-    doc["cases"]["RES-CPU"] = doc["cases"]["ISO-NNP"]
-    instance: dict[str, Any] = {
-        "instance_id": "i-cpu",
-        "case_id": "RES-CPU",
-        "category": "independent",
-    }
-    if criteria is not None:
-        instance["criteria"] = criteria
-    doc["population"]["instances"].append(instance)
+    assert _judge(_cpu(), {**CRITERIA, "max_uncertainty_ns": -1}).result == e6.FAIL
 
 
 @pytest.mark.parametrize("criteria", [CRITERIA, None])
 def test_d68_a4_accept_never_qualifies_cpu_without_approved_real_criteria(
     tmp_path: Path, criteria: dict[str, Any] | None
 ) -> None:
-    spec, evidence, _ = harness.population_run(
-        tmp_path / "ds", change_doc=lambda d: _with_cpu(d, criteria)
-    )
-    cpu = IndependentExecution(
-        spec.run_id,
-        "i-cpu",
-        "RES-CPU",
-        _cpu(run_id=spec.run_id, environment_id=spec.qualification.environment_id),
-    )
-    verdict = cases.accept_e6(
-        spec, dataclasses.replace(evidence, independents=(*evidence.independents, cpu))
-    )
+    spec, evidence = cpu_run(tmp_path / "ds", criteria)
+    verdict = cases.accept_e6(spec, evidence, trust=harness.SYNTHETIC_TRUST)
     assert verdict.result == e6.UNCONFIRMED
-    expected = "synthetic criteria never qualify" if criteria else "blocked"
+    # D70: the provenance is the trust source's, not the criteria label
+    expected = "only under formal acceptance" if criteria else "blocked"
     assert any(expected in r for r in verdict.reasons), verdict.reasons

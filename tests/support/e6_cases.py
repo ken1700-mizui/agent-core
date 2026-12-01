@@ -40,6 +40,15 @@ from support.e6_evidence import (
     load_record,
     termination_from_trace,
 )
+from support.e6_observations import (
+    Binding,
+    CollectorTrust,
+    Observation,
+    ObservationError,
+    digest,
+    phase_at,
+    verify_stream,
+)
 from support.e6_trace import STOP_SIGNALS, TraceCollector
 
 EXPECTATION = {
@@ -386,6 +395,9 @@ class DiagnosticSource:
     scope: str
     run_id: str
     required: tuple[RequiredObservation, ...]
+    # D70 §15B: the approved spec's explicit approval of an EMPTY inventory
+    # (an absent inventory is never approved-empty)
+    approved_empty: bool = False
 
     def verify(self) -> DiagnosticVerdict:
         return verify_diagnostic(
@@ -394,6 +406,7 @@ class DiagnosticSource:
             self.record_id,
             self.scope,
             required=self.required,
+            approved_empty=self.approved_empty,
             run_id=self.run_id,
         )
 
@@ -893,18 +906,22 @@ class RunEvidence:
     facts: Mapping[str, Any]
     executions: tuple[CaseExecution, ...]
     traces: tuple[TraceWindow, ...] = ()
-    # D68: what the harness observed of each approved allocation, and the
-    # receipt-independent executions (``e6_independent.IndependentExecution``)
+    # D68: the legacy, UNAUTHENTICATED allocation observations (refused by
+    # the current contract, D70) and the receipt-independent executions
+    # (``e6_independent.IndependentExecution``)
     allocations: tuple[AllocationObservation, ...] = ()
     independents: tuple[Any, ...] = ()
+    # D70: the trusted collector's sealed observation stream
+    # (``e6_observations.Observation``); its key is never part of the evidence
+    observations: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
 class AllocationObservation:
-    """D68-A1: what the harness observed of one approved allocation: the
-    operation, whether it was refused, and the main record's positions
-    before and after it. The LINK of a receipt to the slot is never taken
-    from here: it is derived from the authenticated record."""
+    """D68-A1 (superseded by D70): a caller-built claim of one allocation.
+    It is NOT evidence under the current contract: D69-02 showed that such a
+    claim can be built from the approved labels. Kept so that a legacy
+    claim is recognised and refused."""
 
     run_id: str
     slot_id: str
@@ -1029,17 +1046,344 @@ def link_allocations(
     return links, reasons
 
 
-def reconcile_instances(
-    spec: RunSpec, evidence: RunEvidence, events: list[dict[str, Any]]
-) -> tuple[list[str], list[str], list[CaseExecution], dict[str, Mapping[str, Any]], list[Any]]:
-    """D68-A2: the three-category population reconciled against the
-    authenticated record, BEFORE anything is keyed by an identity.
-    (contrary, missing, executions to judge, the effective receipt
-    population for ``judge_population``, independent executions to judge)."""
+# ---------------------------------------------------------------- D70 current contract
+
+# D69-10: the four uses of this code are kept apart. Historical record
+# interpretation is ``load_record``/``judge_population``. A RunSpec WITHOUT an
+# approved population is evaluated by the D67 rules only as a LEGACY
+# synthetic/regression evaluation; with one, by the CURRENT contract
+# (population, run bounds, trusted observations). Neither is formal E-6
+# acceptance: ``accept_e6`` always reports ``qualifying: False``; only
+# ``e6_trust.formal_acceptance`` can qualify, and it needs a trusted launcher
+# that does not exist (``E6_NO_TRUSTED_LAUNCHER``). The mode is derived from
+# the approved spec and the trust source, never chosen by the caller.
+LEGACY = "legacy_synthetic"
+CURRENT = "current"
+# a slot's approved side effect and what it may leave in the record
+_ALLOWED_EFFECTS: Mapping[str, frozenset[str]] = {
+    "none": frozenset(),
+    "reservation": frozenset({"reservation"}),
+    "receipt": frozenset({"reservation", "receipt"}),
+}
+# required evidence that the contract derives itself (record positions are
+# part of every observation; the P1 outcome is read from the journal; the
+# basis is judged by the case on the record)
+_DERIVED_EVIDENCE = frozenset({"record_positions", "p1_outcome_unknown", "basis"})
+
+
+def binding_of(spec: RunSpec) -> Binding:
+    q = spec.qualification
+    return Binding(
+        spec.run_id,
+        q.environment_id,
+        q.environment_config_digest,
+        spec.digest,
+        str(spec.manifest.record_id),
+    )
+
+
+def _record_effects(events: list[dict[str, Any]], lo: int, hi: int) -> set[str]:
+    """What the record shows an operation created in [lo, hi)."""
+    out: set[str] = set()
+    for receipt in _new_receipts(events, lo, hi):
+        kinds = {e.get("kind") for e in events[lo:hi] if e.get("receipt_id") == receipt}
+        if "reserve" in kinds:
+            out.add("reservation")
+        if "register" in kinds:
+            out.add("receipt")
+    return out
+
+
+def _phase_receipts(spec: RunSpec, slot: Any, links: Mapping[str, str]) -> list[str]:
+    assert spec.population is not None
+    inst = spec.population.instances[slot.instance_id]
+    own = [
+        links[s.slot_id]
+        for s in spec.population.slots_of(inst.instance_id)
+        if s.side_effects == "receipt" and s.slot_id in links and s.slot_id != slot.slot_id
+    ]
+    return [*inst.receipts, *own]
+
+
+_RESERVATION_END = frozenset({"RELEASED", "EXPIRED_UNSEEN", "KILLED"})
+
+
+def _check_cleanup(
+    a: Any,
+    op: Observation,
+    receipt: str,
+    events: list[dict[str, Any]],
+    cleanups: list[Observation],
+) -> tuple[list[str], list[str]]:
+    """The cleanup obligation of an admitted slot: ONE trusted cleanup
+    observation after the operation, naming the approved cleanup and the
+    receipt; a reservation end must also be in the record in its window."""
+    mine = [c for c in cleanups if c.slot_id == a.slot_id]
+    if not mine:
+        return [], [f"slot {a.slot_id}: no cleanup evidence"]
+    if len(mine) > 1:
+        return [f"slot {a.slot_id}: its cleanup is observed more than once"], []
+    (c,) = mine
+    if c.seq < op.seq or c.record_before < op.record_after:
+        return [f"slot {a.slot_id}: the cleanup is observed before its operation"], []
+    if c.payload.get("cleanup") != a.cleanup or c.payload.get("receipt") != receipt:
+        return [f"slot {a.slot_id}: cleanup {c.payload.get('cleanup')}, approved {a.cleanup}"], []
+    if c.status != "completed":
+        return [], [f"slot {a.slot_id}: the cleanup is {c.status}"]
+    if a.cleanup == "reservation_end" and not any(
+        e.get("receipt_id") == receipt
+        and (
+            e.get("kind") == "unreserve"
+            or (e.get("kind") in ("state", "reserve_state") and e.get("state") in _RESERVATION_END)
+        )
+        for e in events[c.record_before : c.record_after]
+    ):
+        return [f"slot {a.slot_id}: the reservation end is not in the record"], []
+    return [], []
+
+
+def check_operations(
+    spec: RunSpec,
+    events: list[dict[str, Any]],
+    links: Mapping[str, str],
+    ops: list[Observation],
+    cleanups: list[Observation],
+) -> tuple[list[str], list[str], dict[str, Observation]]:
+    """D69-02: every operation observation bound to its approved slot: the
+    instance, the ACTUAL operation, the phase DERIVED from the authenticated
+    record, its status, the receipt and episode it created (the record's
+    link), the side effects the record shows (never more than approved, and
+    all reported), the cleanup and the required evidence. A refusal is
+    proven only by a trusted observation of the refusal with nothing new in
+    the record; an empty window alone is no evidence."""
     pop = spec.population
     assert pop is not None
     reasons: list[str] = []
     missing: list[str] = []
+    observed: dict[str, Observation] = {}
+    by_slot: dict[str, list[Observation]] = {}
+    for o in ops:
+        by_slot.setdefault(o.slot_id, []).append(o)
+    for slot_id, found in sorted(by_slot.items()):
+        a = pop.allocations.get(slot_id)
+        if a is None:
+            reasons.append(f"slot {slot_id}: not an approved allocation")
+            continue
+        if len(found) > 1:
+            reasons.append(f"slot {slot_id} is observed more than once")
+            continue
+        (o,) = found
+        if o.instance_id != a.instance_id:
+            reasons.append(f"slot {slot_id}: observed for another instance")
+            continue
+        if o.operation != a.operation:
+            reasons.append(
+                f"slot {slot_id}: the operation was {o.operation}, approved {a.operation}"
+            )
+            continue
+        new = _new_receipts(events, o.record_before, o.record_after)
+        linked = links.get(slot_id)
+        if o.status in ("not_started", "interrupted", "unknown"):
+            missing.append(f"slot {slot_id}: the operation is {o.status}")
+            if o.status == "not_started" and (new or linked is not None):
+                reasons.append(f"slot {slot_id}: not started, yet the record changed")
+            continue
+        phase = phase_at(events, o.record_before, _phase_receipts(spec, a, links))
+        if phase is None:
+            missing.append(f"slot {slot_id}: the record does not establish its phase")
+        elif phase != a.phase:
+            reasons.append(f"slot {slot_id}: observed in phase {phase}, approved {a.phase}")
+            continue
+        effects = _record_effects(events, o.record_before, o.record_after)
+        reported_raw = o.payload.get("side_effects", [])
+        reported = (
+            {str(r) for r in reported_raw} if isinstance(reported_raw, (list, tuple)) else None
+        )
+        if reported is None:
+            reasons.append(f"slot {slot_id}: the reported side effects are malformed")
+            continue
+        if o.status == "refused":
+            if new or effects or reported:
+                reasons.append(
+                    f"slot {slot_id}: refused, yet {sorted(new) or sorted(reported)} appeared"
+                )
+            if linked is not None:
+                reasons.append(f"slot {slot_id}: refused, yet the record links {linked}")
+        else:
+            if linked is None:
+                reasons.append(f"slot {slot_id}: an admission the record does not link")
+            elif linked not in new:
+                reasons.append(
+                    f"slot {slot_id}: its receipt was not created in the observed window"
+                )
+            elif o.payload.get("receipt") != linked or o.payload.get("episode") != linked:
+                reasons.append(
+                    f"slot {slot_id}: the observed receipt or episode is not the linked one"
+                )
+            allowed = _ALLOWED_EFFECTS[a.side_effects]
+            beyond = sorted((effects | reported) - allowed)
+            if beyond:
+                reasons.append(
+                    f"slot {slot_id}: side effects {beyond} beyond the approved {a.side_effects}"
+                )
+            hidden = sorted(effects - reported)
+            if hidden:
+                reasons.append(f"slot {slot_id}: the collector did not report {hidden}")
+            if a.cleanup != "none" and linked is not None:
+                c_reasons, c_missing = _check_cleanup(a, o, linked, events, cleanups)
+                reasons.extend(c_reasons)
+                missing.extend(c_missing)
+        collected = o.payload.get("evidence", [])
+        absent = [
+            n
+            for n in a.required_evidence
+            if n not in _DERIVED_EVIDENCE
+            and not (isinstance(collected, (list, tuple)) and n in collected)
+        ]
+        if absent:
+            missing.append(f"slot {slot_id}: required evidence {absent} was not collected")
+        observed[slot_id] = o
+    return reasons, missing, observed
+
+
+def _as_count(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def journal_outcome(
+    attempt: str, p1_observations: list[Observation], after_seq: int
+) -> tuple[list[str], list[str], P1Outcome | None]:
+    """D69-03: the attempt's P1 outcome from the journal, ORDER-INDEPENDENT:
+    every reading names its journal entry (``journal_seq``) and the
+    attempt's last entry at that time (``attempt_head``). One entry read as
+    two states is a contradiction; a RELEASED reservation never becomes
+    anything else; the outcome is the LAST entry, and only if a final
+    reading taken after every operation saw the attempt's head -- a later,
+    unobserved entry (e.g. a hidden RELEASED) leaves it unknown. Supplied
+    ``P1Outcome`` objects are compared with it, never used instead of it."""
+    mine = [o for o in p1_observations if o.payload.get("attempt_id") == attempt]
+    if not mine:
+        return [], [f"attempt {attempt}: no observation of P1's journal"], None
+    reasons: list[str] = []
+    missing: list[str] = []
+    by_seq: dict[int, tuple[Any, Any]] = {}
+    heads: list[int] = []
+    for o in mine:
+        p = o.payload
+        seq, head = _as_count(p.get("journal_seq")), _as_count(p.get("attempt_head"))
+        if seq is None or head is None or seq > head:
+            reasons.append(f"attempt {attempt}: a malformed journal reading ({o.invocation_id})")
+            continue
+        heads.append(head)
+        state = (p.get("attempt_state"), p.get("reservation_state"))
+        if seq in by_seq and by_seq[seq] != state:
+            reasons.append(
+                f"attempt {attempt}: journal entry {seq} is observed as both "
+                f"{by_seq[seq]} and {state}"
+            )
+        by_seq.setdefault(seq, state)
+    if reasons:
+        return reasons, missing, None
+    ordered = sorted(by_seq.items())
+    released_at: int | None = None
+    for seq, (_, reservation) in ordered:
+        if released_at is not None and reservation != "RELEASED":
+            reasons.append(
+                f"attempt {attempt}: the reservation is {reservation} at entry {seq} after "
+                f"it was RELEASED at entry {released_at}"
+            )
+        if reservation == "RELEASED" and released_at is None:
+            released_at = seq
+    last_seq, (attempt_state, reservation_state) = ordered[-1]
+    head = max(heads)
+    if last_seq < head:
+        missing.append(f"attempt {attempt}: journal entry {head} is not observed")
+    finals = [o for o in mine if o.payload.get("final") is True]
+    if not finals:
+        missing.append(f"attempt {attempt}: no final reading of the journal")
+    elif max(o.seq for o in finals) < after_seq:
+        missing.append(f"attempt {attempt}: the final reading precedes an operation")
+    elif max(o.payload["journal_seq"] for o in finals) != head:
+        missing.append(f"attempt {attempt}: the final reading did not see the attempt's head")
+    if reasons:
+        return reasons, missing, None
+    return reasons, missing, P1Outcome(attempt, str(attempt_state), reservation_state)
+
+
+def _bind_independent(
+    ix: Any, case_id: str, observed: list[Observation], measurements: list[Observation]
+) -> tuple[list[str], list[str]]:
+    """D69-06: a receipt-independent execution is evidence only when ONE
+    trusted observation of its instance names its case, saw the collection
+    complete and carries the digest of exactly this evidence; for RES-CPU,
+    every trial is one distinct trusted measurement and every measurement of
+    the instance is reported. Provenance only: the judges validate the
+    data."""
+    from support.e6_independent import CpuEvidence  # no import cycle at load
+
+    iid = str(getattr(ix, "instance_id", ""))
+    reasons: list[str] = []
+    missing: list[str] = []
+    mine = [o for o in observed if o.instance_id == iid]
+    if not mine:
+        return reasons, [f"instance {iid}: no trusted observation of its execution"]
+    if len(mine) > 1:
+        return [f"instance {iid} is observed more than once"], missing
+    (o,) = mine
+    if o.payload.get("case_id") != case_id:
+        reasons.append(f"instance {iid}: the observation is of another case")
+    try:
+        bound = digest(ix.evidence)
+    except ObservationError as exc:
+        return [*reasons, f"instance {iid}: the evidence cannot be bound ({exc})"], missing
+    if o.payload.get("evidence_digest") != bound:
+        reasons.append(f"instance {iid}: the evidence is not the observed evidence")
+    if o.status != "completed" or o.payload.get("complete") is not True:
+        missing.append(f"instance {iid}: the observed collection is not complete")
+    own = [m for m in measurements if m.instance_id == iid]
+    if case_id == "RES-CPU" and isinstance(ix.evidence, CpuEvidence):
+        by_id = {m.invocation_id: m for m in own}
+        reported: list[str] = []
+        for t in ix.evidence.trials:
+            mid = str(getattr(t, "measurement_id", ""))
+            reported.append(mid)
+            m = by_id.get(mid)
+            if m is None:
+                reasons.append(f"instance {iid}: trial {mid!r} is not a trusted measurement")
+            elif m.payload.get("trial_digest") != digest(t):
+                reasons.append(f"instance {iid}: trial {mid} is not its measurement")
+        for m in own:
+            if m.invocation_id not in reported:
+                reasons.append(f"instance {iid}: measurement {m.invocation_id} is not reported")
+    elif own:
+        reasons.append(f"instance {iid}: measurements of a case that takes none")
+    return reasons, missing
+
+
+def reconcile_instances(
+    spec: RunSpec,
+    evidence: RunEvidence,
+    events: list[dict[str, Any]],
+    trust: CollectorTrust | None = None,
+) -> tuple[list[str], list[str], list[CaseExecution], dict[str, Mapping[str, Any]], list[Any]]:
+    """D68-A2, D70: the three-category population reconciled against the
+    authenticated record and the TRUSTED observation stream, BEFORE anything
+    is keyed by an identity. (contrary, missing, executions to judge, the
+    effective receipt population for ``judge_population``, independent
+    executions to judge)."""
+    pop = spec.population
+    assert pop is not None
+    reasons: list[str] = []
+    missing: list[str] = []
+    if evidence.allocations:
+        reasons.append("an unauthenticated allocation claim is not evidence (D70)")
+    stream = verify_stream(evidence.observations, trust, binding_of(spec), len(events))
+    reasons.extend(stream.contrary)
+    missing.extend(stream.missing)
+    ops = [o for o in stream.valid if o.kind == "operation"]
+    journal = [o for o in stream.valid if o.kind == "p1_outcome"]
+    ind_obs = [o for o in stream.valid if o.kind == "independent"]
+    measurements = [o for o in stream.valid if o.kind == "cpu_trial"]
     for window_id in _duplicates([w.window_id for w in evidence.traces]):
         reasons.append(f"trace window id {window_id} is present more than once")
     for x in evidence.executions:
@@ -1051,8 +1395,6 @@ def reconcile_instances(
         _duplicates([str(getattr(i, "instance_id", "")) for i in evidence.independents])
     )
     reasons.extend(f"instance {i} is executed more than once" for i in sorted(doubled_ind))
-    doubled_obs = set(_duplicates([o.slot_id for o in evidence.allocations]))
-    reasons.extend(f"slot {s} is observed more than once" for s in sorted(doubled_obs))
 
     links, link_reasons = link_allocations(spec, events)
     reasons.extend(link_reasons)
@@ -1075,40 +1417,37 @@ def reconcile_instances(
             if a.population_expect != wanted:
                 reasons.append(f"slot {slot}: expectation is not its case's {wanted}")
 
-    observed: dict[str, AllocationObservation] = {}
-    for o in evidence.allocations:
-        if o.slot_id in doubled_obs:
-            continue
-        approved = pop.allocations.get(o.slot_id)
-        if o.run_id != spec.run_id:
-            reasons.append(f"slot {o.slot_id}: an observation of another run")
-            continue
-        if approved is None:
-            reasons.append(f"slot {o.slot_id}: not an approved allocation")
-            continue
-        if (o.operation, o.phase) != (approved.operation, approved.phase):
-            reasons.append(f"slot {o.slot_id}: not its approved operation and phase")
-            continue
-        if not 0 <= o.record_before <= o.record_after <= len(events):
-            reasons.append(f"slot {o.slot_id}: record positions not of this record")
-            continue
-        new = _new_receipts(events, o.record_before, o.record_after)
-        linked = links.get(o.slot_id)
-        if o.refused:
-            if new:
-                reasons.append(f"slot {o.slot_id}: refused, yet {sorted(new)} appeared")
-            if linked is not None:
-                reasons.append(f"slot {o.slot_id}: refused, yet the record links {linked}")
-        elif linked is None:
-            reasons.append(f"slot {o.slot_id}: an admission the record does not link")
-        elif linked not in new:
-            reasons.append(f"slot {o.slot_id}: its receipt was not created in the observed window")
-        observed[o.slot_id] = o
+    cleanups = [o for o in stream.valid if o.kind == "cleanup"]
+    for c in cleanups:
+        if c.slot_id not in pop.allocations:
+            reasons.append(f"slot {c.slot_id}: a cleanup of no approved allocation")
+    op_reasons, op_missing, observed = check_operations(spec, events, links, ops, cleanups)
+    reasons.extend(op_reasons)
+    missing.extend(op_missing)
 
-    p1_of: dict[str, P1Outcome] = {}
+    # D69-03: one outcome per attempt, from the journal, whatever the order
+    last_operation = max((o.seq for o in ops), default=-1)
+    attempts = {a.bind_value for a in pop.allocations.values() if a.cleanup == "cost_retained"}
+    attempts |= {attempt for x in evidence.executions for attempt in x.p1}
+    outcome_of: dict[str, P1Outcome | None] = {}
+    for attempt in sorted(attempts):
+        j_reasons, j_missing, outcome = journal_outcome(attempt, journal, last_operation)
+        reasons.extend(j_reasons)
+        missing.extend(j_missing)
+        outcome_of[attempt] = outcome
     for x in evidence.executions:
-        for attempt, held in x.p1.items():
-            p1_of.setdefault(attempt, held)
+        for attempt, held in sorted(x.p1.items()):
+            final = outcome_of.get(attempt)
+            if final is not None and (
+                held.attempt_id,
+                held.attempt_state,
+                held.reservation_state,
+            ) != (final.attempt_id, final.attempt_state, final.reservation_state):
+                reasons.append(
+                    f"case {x.case_id}: the supplied P1 outcome of {attempt} "
+                    "contradicts the journal"
+                )
+
     for a in pop.allocations.values():
         linked, seen = links.get(a.slot_id), observed.get(a.slot_id)
         if a.expect == "refused":
@@ -1116,7 +1455,7 @@ def reconcile_instances(
                 missing.append(f"slot {a.slot_id}: no evidence of its refusal")
             continue
         if linked is None:
-            if seen is not None and seen.refused:
+            if seen is not None and seen.status == "refused":
                 if a.mode == "mandatory":
                     reasons.append(f"slot {a.slot_id}: the mandatory allocation was refused")
             elif a.mode == "mandatory":
@@ -1127,7 +1466,7 @@ def reconcile_instances(
         if seen is None:
             missing.append(f"slot {a.slot_id}: no observation of the admission")
         if a.cleanup == "cost_retained":
-            outcome = p1_of.get(a.bind_value)
+            outcome = outcome_of.get(a.bind_value)
             if outcome is None:
                 missing.append(f"slot {a.slot_id}: no P1 outcome of its attempt")
             elif outcome.reservation_state != "UNKNOWN":
@@ -1137,6 +1476,9 @@ def reconcile_instances(
             elif outcome.attempt_state != "OUTCOME_UNKNOWN":
                 reasons.append(f"slot {a.slot_id}: the attempt is {outcome.attempt_state}")
 
+    # D69-01: every receipt an approved allocation created that needs a case
+    # judgment is executed exactly once; a reservation-only allocation is
+    # judged by the population, never as a case execution
     accepted: list[CaseExecution] = []
     executed: dict[str, list[str]] = {}
     for x in evidence.executions:
@@ -1154,15 +1496,20 @@ def reconcile_instances(
                 reasons.append(f"instance {owner.instance_id}: {x.receipt} is not its receipt")
                 continue
         elif owner.category == "dynamic":
-            own = {
-                links.get(s.slot_id)
-                for s in pop.slots_of(owner.instance_id)
-                if s.side_effects == "receipt"
+            created = {
+                links[s.slot_id]: s for s in pop.slots_of(owner.instance_id) if s.slot_id in links
             }
-            if x.receipt not in own:
+            made_by = created.get(x.receipt)
+            if made_by is None:
                 reasons.append(
                     f"instance {owner.instance_id}: {x.receipt} is not the receipt its "
                     "approved allocation created"
+                )
+                continue
+            if made_by.side_effects != "receipt":
+                reasons.append(
+                    f"instance {owner.instance_id}: {x.receipt} is a reservation-only "
+                    "allocation, not a case execution"
                 )
                 continue
         else:
@@ -1175,6 +1522,13 @@ def reconcile_instances(
 
     independents: list[Any] = []
     seen_ind: set[str] = set()
+    approved_ind = {i.instance_id for i in pop.instances.values() if i.category == "independent"}
+    for o in ind_obs:
+        if o.instance_id not in approved_ind:
+            reasons.append(f"instance {o.instance_id}: an observation of no approved instance")
+    for m in measurements:
+        if m.instance_id not in approved_ind:
+            reasons.append(f"instance {m.instance_id}: a measurement of no approved instance")
     for ix in evidence.independents:
         iid = str(getattr(ix, "instance_id", ""))
         if iid in doubled_ind:
@@ -1188,7 +1542,11 @@ def reconcile_instances(
             reasons.append(f"instance {iid}: not its approved case")
         else:
             seen_ind.add(iid)
-            independents.append(ix)
+            b_reasons, b_missing = _bind_independent(ix, target.case_id, ind_obs, measurements)
+            reasons.extend(b_reasons)
+            missing.extend(b_missing)
+            if not b_reasons and not b_missing:
+                independents.append(ix)
     for inst in pop.instances.values():
         done = executed.get(inst.instance_id, [])
         if inst.category == "fixed":
@@ -1196,32 +1554,78 @@ def reconcile_instances(
                 if r not in done and r not in doubled_receipts:
                     missing.append(f"case {inst.case_id} was not executed (receipt {r})")
         elif inst.category == "dynamic":
-            if not done:
+            needed = [
+                links[s.slot_id]
+                for s in pop.slots_of(inst.instance_id)
+                if s.side_effects == "receipt" and s.slot_id in links
+            ]
+            if not needed:
                 missing.append(
                     f"case {inst.case_id} was not executed (instance {inst.instance_id})"
                 )
+            for r in needed:
+                if r not in done and r not in doubled_receipts:
+                    missing.append(
+                        f"case {inst.case_id} was not executed (receipt {r} of instance "
+                        f"{inst.instance_id})"
+                    )
         elif inst.instance_id not in seen_ind and inst.instance_id not in doubled_ind:
             missing.append(f"case {inst.case_id} was not executed (instance {inst.instance_id})")
     return reasons, missing, accepted, effective, independents
 
 
-def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
-    """D64-07: the ONE acceptance entry point of an E-6 run. Everything is
-    derived here: the spec is still its approved document; the measurements
-    qualify against it; the main record is authenticated and bound to its
-    manifest; every receipt passes its population expectation (J1/J2 with
-    the APPROVED uncertainty, closures by their own evidence, fault cases by
-    their replay); the diagnostic collection verifies against the approved
-    inventory; every required trace window is present, bound and complete;
-    every case of the spec is executed and passes on derived evidence; and
-    every manifest expectation is the one its case defines. Missing evidence
-    -- an adapter that does not exist yet included -- is never PASS."""
+def _needs_diagnostic(spec: RunSpec) -> list[str]:
+    """§15B: the cases whose mandatory observations an approved-EMPTY
+    diagnostic inventory would hide (removal evidence, stop and closure
+    replays, reservation ends, the diagnostic case itself)."""
+    by_case = {c.case_id: c for c in CASES}
+    needs: set[str] = set()
+    for entry in spec.manifest.receipts.values():
+        case = by_case.get(str(entry.get("case_id")))
+        if case is not None and ("removal" in case.evidence or case.group in ("J", "C")):
+            needs.add(case.case_id)
+    if spec.population is not None:
+        for a in spec.population.allocations.values():
+            if a.cleanup == "reservation_end":
+                needs.add(spec.population.instances[a.instance_id].case_id)
+        needs |= {i.case_id for i in spec.population.instances.values() if i.case_id == "DIAG-01"}
+    return sorted(needs)
+
+
+def accept_e6(
+    spec: RunSpec, evidence: RunEvidence, *, trust: CollectorTrust | None = None
+) -> Verdict:
+    """See ``_accept``: never formal acceptance (``qualifying`` False)."""
+    return _accept(spec, evidence, trust, formal=False)
+
+
+def _accept(
+    spec: RunSpec, evidence: RunEvidence, trust: CollectorTrust | None, *, formal: bool
+) -> Verdict:
+    """D64-07, D70: the ONE acceptance entry point of an E-6 run's evidence.
+    Everything is derived here: the spec is still its approved document; the
+    measurements qualify against it; the main record is authenticated and
+    bound to its manifest; the population (and, under the current contract,
+    the trusted observation stream from ``trust``) is reconciled; every
+    receipt passes its population expectation; the diagnostic collection
+    verifies against the approved inventory; every required trace window is
+    present, bound and complete; every case is executed and passes on
+    derived evidence. Missing evidence is never PASS. ``values`` names the
+    mode (D69-10). ``formal`` is set ONLY by ``e6_trust.formal_acceptance``
+    after it verified the launch grant; ``accept_e6`` never sets it, and a
+    trust source's own claim of real provenance qualifies nothing."""
+    current = spec.population is not None
+    values: dict[str, Any] = {
+        "mode": CURRENT if current else LEGACY,
+        "provenance": trust.provenance if trust is not None else None,
+        "qualifying": False,
+    }
     reasons: list[str] = []
     missing: list[str] = []
     try:
         spec.verify_unchanged()
     except BoundsError as exc:
-        return Verdict(FAIL, (str(exc),))
+        return Verdict(FAIL, (str(exc),), values)
     qualification = judge_qualification(evidence.facts, spec)
     for item, v in sorted(qualification.items()):
         if v.result == FAIL:
@@ -1235,10 +1639,10 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
     try:
         events = load_record(evidence.record_path, evidence.key, spec.manifest)
     except EvidenceError as exc:
-        return Verdict(FAIL, (*reasons, f"main record: {exc}"))
+        return Verdict(FAIL, (*reasons, f"main record: {exc}"), values)
     by_case = {c.case_id: c for c in CASES}
     independents: list[Any] = []
-    if spec.population is None:
+    if not current:
         contrary, absent, accepted = reconcile_population(
             frozenset(spec.cases),
             spec.manifest.receipts,
@@ -1247,12 +1651,16 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
             evidence.traces,
         )
         effective: Mapping[str, Mapping[str, Any]] = spec.manifest.receipts
-        if evidence.allocations or evidence.independents:
-            contrary.append("allocations or independent executions without an approved population")
+        if evidence.allocations or evidence.independents or evidence.observations:
+            contrary.append(
+                "allocations, observations or independent executions without an approved population"
+            )
     else:
         contrary, absent, accepted, effective, independents = reconcile_instances(
-            spec, evidence, events
+            spec, evidence, events, trust
         )
+        if spec.run_bounds is None:
+            absent.append("the current contract needs approved run bounds")
     reasons.extend(contrary)
     missing.extend(absent)
     for receipt, entry in spec.manifest.receipts.items():
@@ -1277,6 +1685,13 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
                 missing.append(f"population {receipt}: {'; '.join(v.reasons[:3])}")
     else:
         missing.append("J1 cannot be judged: no qualified uncertainty")
+    if spec.diag_approved_empty:
+        hidden = _needs_diagnostic(spec)
+        if hidden:
+            reasons.append(
+                f"an approved-empty diagnostic inventory cannot override the mandatory "
+                f"observations of {', '.join(hidden)}"
+            )
     diag = DiagnosticSource(
         evidence.record_path,
         evidence.key,
@@ -1284,6 +1699,7 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
         spec.diag_scope,
         spec.run_id,
         spec.diag_required,
+        spec.diag_approved_empty,
     ).verify()
     if not diag.complete:
         missing.append("diagnostic: " + "; ".join(diag.problems[:3]))
@@ -1291,6 +1707,7 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
         from support.e6_independent import judge_independent  # Type C (D68)
 
         assert spec.population is not None
+        provenance = trust.provenance if trust is not None else "unknown"
         for ix in independents:
             inst = spec.population.instances[ix.instance_id]
             v = judge_independent(
@@ -1299,9 +1716,17 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
                 run_id=spec.run_id,
                 environment_id=spec.qualification.environment_id,
                 diagnostic_binding=(spec.manifest.record_id, spec.diag_scope),
+                provenance=provenance,
             )
-            if v.result == PASS and (v.values or {}).get("synthetic"):
-                v = Verdict(UNCONFIRMED, ("synthetic criteria never qualify",))
+            if (
+                v.result == PASS
+                and ix.case_id == "RES-CPU"
+                and not (formal and provenance == "real")
+            ):
+                v = Verdict(
+                    UNCONFIRMED,
+                    ("CPU evidence qualifies only under formal acceptance of real provenance",),
+                )
             if v.result == FAIL:
                 reasons.append(f"case {ix.case_id}: {'; '.join(v.reasons[:3])}")
             elif v.result != PASS:
@@ -1336,7 +1761,7 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
         elif v.result != PASS:
             missing.append(f"case {x.case_id}: {'; '.join(v.reasons[:3])}")
     if reasons:
-        return Verdict(FAIL, tuple(reasons + missing))
+        return Verdict(FAIL, tuple(reasons + missing), values)
     if missing:
-        return Verdict(UNCONFIRMED, tuple(missing))
-    return Verdict(PASS)
+        return Verdict(UNCONFIRMED, tuple(missing), values)
+    return Verdict(PASS, (), values)

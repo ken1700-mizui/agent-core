@@ -23,6 +23,12 @@ from support import builders as b
 from support import e6_evidence as e6
 from support import supervisor_world as dsw
 from support.e6_cases import CaseExecution, P1Outcome, Probe, RunEvidence, TraceWindow
+from support.e6_observations import (
+    CollectorTrust,
+    Observation,
+    TrustedCollector,
+    digest,
+)
 from support.e6_spec_fixture import good_facts, spec_doc
 from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS, CpuStats, TraceCollector, TraceEvent
 
@@ -97,9 +103,9 @@ class SyntheticRun:
     def path(self) -> Path:
         return self.where / "deadline-supervisor.log"
 
-    def register(self, *, start: bool) -> str:
+    def register(self, *, start: bool, attempt_id: str | None = None) -> str:
         receipt = b.new_id(ReceiptId)
-        attempt = b.new_id(AttemptId)
+        attempt = AttemptId(attempt_id) if attempt_id is not None else b.new_id(AttemptId)
         self.attempts[str(receipt)] = str(attempt)
         reserved = self.ds.reserve(receipt)
         self.sandbox.create(
@@ -354,24 +360,183 @@ def run_bounds_doc(**kw: Any) -> dict[str, Any]:
     }
 
 
-def _attempt_probe(ds: Supervisor, slot: str) -> tuple[bool, int, int]:
-    before = len(ds.record_entries())
-    try:
+# D70: the SYNTHETIC trust source of the synthetic runs' collector (a test
+# key: never a real collector's, which only the trusted launcher would hold)
+SYNTHETIC_TRUST = CollectorTrust("collector-synthetic", b"synthetic-collector-key-d70", "synthetic")
+
+
+def collector(
+    spec: e6.RunSpec, clock: Any, trust: CollectorTrust = SYNTHETIC_TRUST
+) -> TrustedCollector:
+    """The synthetic trusted collector of one approved run."""
+    from support.e6_cases import binding_of
+
+    return TrustedCollector(trust, binding_of(spec), clock)
+
+
+def _attempt_probe(col: TrustedCollector, ds: Supervisor, slot: str, slot_id: str) -> Observation:
+    """One probe, observed by the collection path itself around the actual
+    call (never built from the approved slot's labels)."""
+
+    def reserve() -> dict[str, Any]:
         ds.reserve(ReceiptId(slot))
-        refused = False
-    except DsRefusedError:
-        refused = True
-    return refused, before, len(ds.record_entries())
+        return {
+            "receipt": slot,
+            "episode": slot,
+            "side_effects": ["reservation"],
+            "evidence": ["record_positions"],
+        }
+
+    return col.call(
+        invocation_id=f"inv-{slot_id}",
+        instance_id="i-j01",
+        slot_id=slot_id,
+        operation="reserve",
+        record_len=lambda: len(ds.record_entries()),
+        action=reserve,
+        refusals=(DsRefusedError,),
+    )
+
+
+def observe_independent(col: TrustedCollector, ix: Any, *, complete: bool = True) -> None:
+    """The collection path's observation of one receipt-independent
+    execution (and, for CPU evidence, of each trial as its own measurement)."""
+    for t in getattr(ix.evidence, "trials", ()) or ():
+        col.observe(
+            "cpu_trial",
+            invocation_id=t.measurement_id,
+            status="completed",
+            instance_id=ix.instance_id,
+            payload={"trial_digest": digest(t)},
+        )
+    col.observe(
+        "independent",
+        invocation_id=f"inv-{ix.instance_id}",
+        status="completed",
+        instance_id=ix.instance_id,
+        payload={
+            "case_id": ix.case_id,
+            "evidence_digest": digest(ix.evidence),
+            "complete": complete,
+        },
+    )
+
+
+FC08_SLOT_EVIDENCE = ["p1_outcome_unknown", "basis"]
+
+
+def dynamic_population(attempts: list[str]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """D70: one FC-08 dynamic instance with one mandatory attempt-bound
+    ``sandbox_run`` slot per approved attempt (each creates ONE receipt
+    that needs its own case judgment)."""
+    instance = {
+        "instance_id": "i-fc08",
+        "case_id": "FC-08",
+        "category": "dynamic",
+        "max_allocations": len(attempts),
+    }
+    slots = [
+        {
+            "slot_id": f"s-fc08-{k}",
+            "instance_id": "i-fc08",
+            "bind": {"attempt_id": attempt},
+            "operation": "sandbox_run",
+            "phase": "execution",
+            "expect": "admitted",
+            "mode": "mandatory",
+            "side_effects": "receipt",
+            "population_expect": "fault_case",
+            "cleanup": "cost_retained",
+            "required_evidence": list(FC08_SLOT_EVIDENCE),
+        }
+        for k, attempt in enumerate(attempts)
+    ]
+    return instance, slots
+
+
+def _fc08_executions(
+    run: SyntheticRun, col: TrustedCollector, spec: e6.RunSpec, attempts: list[str]
+) -> list[tuple[str, CaseExecution]]:
+    """The FC-08 operations of ``population_run`` (see there)."""
+    from support.e6_cases import FakeFaultAdapter
+
+    made: list[tuple[str, str]] = []
+    for k, attempt in enumerate(attempts):
+        holder: dict[str, str] = {}
+
+        def sandbox_run(attempt: str = attempt, holder: dict[str, str] = holder) -> dict[str, Any]:
+            receipt = run.register(start=False, attempt_id=attempt)
+            holder["receipt"] = receipt
+            return {
+                "receipt": receipt,
+                "episode": receipt,
+                "side_effects": ["reservation", "receipt"],
+                "evidence": ["record_positions"],
+            }
+
+        col.call(
+            invocation_id=f"inv-s-fc08-{k}",
+            instance_id="i-fc08",
+            slot_id=f"s-fc08-{k}",
+            operation="sandbox_run",
+            record_len=lambda: len(run.ds.record_entries()),
+            action=sandbox_run,
+            refusals=(DsRefusedError,),
+        )
+        made.append((attempt, holder["receipt"]))
+    if not made:
+        return []
+    for _, receipt in made:
+        FakeFaultAdapter(run.cg, run.sandbox).apply(
+            "remove_parent", parent_name(ReceiptId(receipt))
+        )
+    run.boot.ms += 6_000
+    run.ds.tick()
+    probed = probe(run.ds)
+    out: list[tuple[str, CaseExecution]] = []
+    for k, (attempt, receipt) in enumerate(made):
+        col.observe(
+            "cleanup",
+            invocation_id=f"inv-s-fc08-{k}-cleanup",
+            status="completed",
+            instance_id="i-fc08",
+            slot_id=f"s-fc08-{k}",
+            record_before=len(run.ds.record_entries()),
+            record_after=len(run.ds.record_entries()),
+            payload={"cleanup": "cost_retained", "receipt": receipt},
+        )
+        out.append(
+            (
+                attempt,
+                CaseExecution(
+                    spec.run_id,
+                    "FC-08",
+                    receipt,
+                    "CONFIRMED",
+                    probes=(probed,),
+                    p1={attempt: P1Outcome(attempt, "OUTCOME_UNKNOWN", "UNKNOWN")},
+                    instance_id="i-fc08",
+                ),
+            )
+        )
+    return out
 
 
 def population_run(
-    where: Path, *, change_doc: Any = None
+    where: Path, *, change_doc: Any = None, observe: Any = None, dynamic: int = 0
 ) -> tuple[e6.RunSpec, RunEvidence, SyntheticRun]:
     """D68: one complete synthetic run of the three-category population
     over the real supervisor (fake cgroups): the J-01 stop with a probe
     REFUSED during it, the C-01 closure, a probe ADMITTED after the stop was
-    confirmed (its reservation then released), and an ISO-NNP judged case."""
-    from support.e6_cases import AllocationObservation
+    confirmed (its reservation then released), and an ISO-NNP judged case.
+
+    D70: every observation is the synthetic trusted collector's. With
+    ``dynamic`` = N, an FC-08 dynamic instance with N approved attempts is
+    added (mixed fixed and dynamic): each ``sandbox_run`` creates a CONFIRMED
+    receipt whose parent the fake fault adapter removes; the supervisor
+    cannot confirm the stop (KILL_UNCONFIRMED); the collector reads P1's
+    outcome (synthetic: OUTCOME_UNKNOWN with the cost UNKNOWN) and each
+    receipt is executed once."""
     from support.e6_independent import IndependentExecution
 
     run = SyntheticRun(where)
@@ -398,8 +563,12 @@ def population_run(
         )
     ]
     bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
+    fc08_attempts = [str(b.new_id(AttemptId)) for _ in range(dynamic)]
+    doc_cases: dict[str, Any] = {"J-01": bounds, "C-01": bounds, "ISO-NNP": bounds}
+    if dynamic:
+        doc_cases["FC-08"] = dict(spec_doc()["cases"]["FC-01"])
     doc = spec_doc(
-        cases={"J-01": bounds, "C-01": bounds, "ISO-NNP": bounds},
+        cases=doc_cases,
         manifest={
             "record_id": record_id,
             "receipts": {
@@ -426,8 +595,16 @@ def population_run(
         ),
         run_bounds=run_bounds_doc(),
     )
+    if dynamic:
+        instance, slots = dynamic_population(fc08_attempts)
+        doc["population"]["instances"].append(instance)
+        doc["population"]["allocations"].extend(slots)
     if change_doc is not None:
         change_doc(doc)
+    spec = e6.load_run_spec(
+        doc, execution_sha=doc["execution_sha"], approved=frozenset({e6.spec_digest(doc)})
+    )
+    col = collector(spec, lambda: run.boot.ms * MS)
     from agent_core_supervisor.diagnostic import RequiredObservation
 
     writer.begin(
@@ -437,15 +614,27 @@ def population_run(
     )
     run.boot.ms += 6_000
     run.ds.tick()
-    refused, r_before, r_after = _attempt_probe(run.ds, refused_slot)  # during the stop
+    _attempt_probe(col, run.ds, refused_slot, "s-refused")  # during the stop
     run.boot.ms += 100
     run.ds.tick()
     run.sandbox.containers[ReceiptId(stop)].state = SandboxState.STOPPED
     run.ds.release(ReceiptId(stop))
     run.ds.release(ReceiptId(closure))
-    admitted, a_before, a_after = _attempt_probe(run.ds, admitted_slot)  # after confirmation
+    _attempt_probe(col, run.ds, admitted_slot, "s-admitted")  # after confirmation
+    c_before = len(run.ds.record_entries())
     run.boot.ms += 60_000  # its start window passes: the supervisor ends the reservation
     run.ds.tick()
+    col.observe(
+        "cleanup",
+        invocation_id="inv-s-admitted-cleanup",
+        status="completed",
+        instance_id="i-j01",
+        slot_id="s-admitted",
+        record_before=c_before,
+        record_after=len(run.ds.record_entries()),
+        payload={"cleanup": "reservation_end", "receipt": admitted_slot},
+    )
+    fc08 = _fc08_executions(run, col, spec, fc08_attempts)
     writer.seal(doc["diag_scope"])
     writer.run_pending()
     writer.close(1.0)
@@ -455,10 +644,25 @@ def population_run(
         if e.get("receipt_id") == stop and "cg_ino" in e
     )
     run.ds.close()
-    spec = e6.load_run_spec(
-        doc, execution_sha=doc["execution_sha"], approved=frozenset({e6.spec_digest(doc)})
-    )
     run_id = doc["run_id"]
+    iso = IndependentExecution(run_id, "i-iso-nnp", "ISO-NNP", {"NoNewPrivs": "1"})
+    observe_independent(col, iso)
+    for attempt, _ in fc08:
+        col.observe(
+            "p1_outcome",
+            invocation_id=f"inv-journal-{attempt}",
+            status="completed",
+            payload={
+                "attempt_id": attempt,
+                "journal_seq": 1,
+                "attempt_head": 1,
+                "attempt_state": "OUTCOME_UNKNOWN",
+                "reservation_state": "UNKNOWN",
+                "final": True,
+            },
+        )
+    extra: tuple[Any, ...] = tuple(observe(col, spec)) if observe is not None else ()
+    col.seal()
     evidence = RunEvidence(
         run.path,
         dsw.DS_KEY,
@@ -466,16 +670,71 @@ def population_run(
         (
             CaseExecution(run_id, "J-01", stop, "ATTACHED", instance_id="i-j01"),
             CaseExecution(run_id, "C-01", closure, "CONFIRMED", instance_id="i-c01"),
+            *(x for _, x in fc08),
         ),
         (complete_window(run_id, stop, int(cg_ino)),),
-        allocations=(
-            AllocationObservation(
-                run_id, "s-refused", "reserve", "during_stop", refused, r_before, r_after
-            ),
-            AllocationObservation(
-                run_id, "s-admitted", "reserve", "after_confirmation", admitted, a_before, a_after
-            ),
-        ),
-        independents=(IndependentExecution(run_id, "i-iso-nnp", "ISO-NNP", {"NoNewPrivs": "1"}),),
+        independents=(iso, *extra),
+        observations=tuple(col.stream),
+    )
+    return spec, evidence, run
+
+
+def dynamic_only_run(
+    where: Path, *, dynamic: int = 1, approved_empty: bool = True, change_doc: Any = None
+) -> tuple[e6.RunSpec, RunEvidence, SyntheticRun]:
+    """D70 §15B: a run of ONLY the FC-08 dynamic instance (no fixed
+    receipt, no receipt-independent case), under a diagnostic collection
+    whose EMPTY inventory the spec approves explicitly
+    (``diag_approved_empty``; with ``approved_empty`` False the approval is
+    absent). The collection is begun and sealed for this run and record."""
+    run = SyntheticRun(where)
+    record_id = str(run.ds.record_id)
+    writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
+    run.ds.attach_diagnostic(writer)
+    attempts = [str(b.new_id(AttemptId)) for _ in range(dynamic)]
+    instance, slots = dynamic_population(attempts)
+    doc = spec_doc(
+        cases={"FC-08": dict(spec_doc()["cases"]["FC-01"])},
+        manifest={"record_id": record_id, "receipts": {}},
+        diag_required=[],
+        traces_required=[],
+        population={"instances": [instance], "allocations": slots},
+        run_bounds=run_bounds_doc(),
+    )
+    if approved_empty:
+        doc["diag_approved_empty"] = True
+    if change_doc is not None:
+        change_doc(doc)
+    spec = e6.load_run_spec(
+        doc, execution_sha=doc["execution_sha"], approved=frozenset({e6.spec_digest(doc)})
+    )
+    col = collector(spec, lambda: run.boot.ms * MS)
+    writer.begin(doc["diag_scope"], [], run_id=doc["run_id"])
+    fc08 = _fc08_executions(run, col, spec, attempts)
+    writer.seal(doc["diag_scope"])
+    writer.run_pending()
+    writer.close(1.0)
+    run.ds.close()
+    for attempt, _ in fc08:
+        col.observe(
+            "p1_outcome",
+            invocation_id=f"inv-journal-{attempt}",
+            status="completed",
+            payload={
+                "attempt_id": attempt,
+                "journal_seq": 1,
+                "attempt_head": 1,
+                "attempt_state": "OUTCOME_UNKNOWN",
+                "reservation_state": "UNKNOWN",
+                "final": True,
+            },
+        )
+    col.seal()
+    evidence = RunEvidence(
+        run.path,
+        dsw.DS_KEY,
+        good_facts(doc),
+        tuple(x for _, x in fc08),
+        observations=tuple(col.stream),
     )
     return spec, evidence, run
