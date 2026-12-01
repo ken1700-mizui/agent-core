@@ -243,6 +243,12 @@ class FakeProber:
         """D67 (D66-10 A): the main record's position (its event count)."""
         return len(self.world.ds.record_entries())
 
+    def window(self, lo: int, hi: int) -> dict[str, list[str]]:
+        """D70: what the record shows in [lo, hi) (read from the record)."""
+        from support.e6_probes import record_window
+
+        return record_window(self.world.ds.record_entries(), lo, hi)
+
     def probe(self, operation: str, slot: str | None = None) -> Probe:
         """An admission attempt; an admitted reservation uses ``slot`` (an
         approved receipt id) -- without one it is a NEW, unapproved id."""
@@ -285,6 +291,19 @@ class FakeP1:
         return {
             a: self.outcomes_by_attempt[a] for a in attempt_ids if a in self.outcomes_by_attempt
         }
+
+    def readings(self, attempt_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """D70: one journal reading per attempt (synthetic: entry 1 of 1)."""
+        return [
+            {
+                "attempt_id": a,
+                "journal_seq": 1,
+                "attempt_head": 1,
+                "attempt_state": o.attempt_state,
+                "reservation_state": o.reservation_state,
+            }
+            for a, o in self.outcomes(attempt_ids).items()
+        ]
 
 
 @dataclass
@@ -490,7 +509,13 @@ def coordinated_run(
             (closure, "release", 1),
         )
     ]
-    bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
+    # D70: every adapter call is a metered gate step: SYNTHETIC budgets
+    bounds = dict(
+        spec_doc()["cases"]["FC-01"],
+        category="non_destructive",
+        max_operations=64,
+        max_output_bytes=1 << 20,
+    )
     expect = {
         "FC-05": "fault_case",
         "J-01": "deadline_stop",

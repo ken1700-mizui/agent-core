@@ -49,18 +49,18 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from pathlib import Path
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from pathlib import Path, PurePath
 from typing import Any
 
-from support.e6_adapters import AdapterSet
+from support.e6_adapters import AdapterSet, _Unavailable
 from support.e6_cases import (
     CASES,
-    AllocationObservation,
     CaseExecution,
     DiagnosticSource,
     RunEvidence,
     accept_e6,
+    binding_of,
 )
 from support.e6_collect import (
     RECOVERY_UNVERIFIED,
@@ -85,8 +85,10 @@ from support.e6_evidence import (
     bounded_run,
     emergency_stop_is_not_evidence,
 )
+from support.e6_harness import observe_independent
 from support.e6_independent import IndependentExecution, judge_independent
 from support.e6_judged import PlannedJudgment
+from support.e6_observations import CollectorTrust, ObservationError, TrustedCollector
 from support.e6_probes import AllocationProber
 
 BLOCKED = "BLOCKED"
@@ -107,6 +109,9 @@ class PlannedCase:
     # D68: a DYNAMIC instance's receipt, resolved from its approved attempt
     # after the operation (the harness's view; acceptance re-derives it)
     resolve: Callable[[str], str | None] | None = None
+    # D70 (D69-02): the operation the drive ACTUALLY performs (set where the
+    # drive is defined, never copied from the approved slot)
+    operation: str = ""
 
 
 @dataclass(frozen=True)
@@ -135,6 +140,7 @@ class RunReport:
     extra: Mapping[str, Any] = field(default_factory=dict)
     disposition: str = CLEAN  # D67: the run's safety disposition
     halted_after: str | None = None  # D67: the case after which nothing ran
+    evidence: Any = None  # D70: the RunEvidence judged (original evidence, for the export)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -203,45 +209,196 @@ def _emergency_fired(adapter: Any, token: str | None) -> bool | None:
     return answer if isinstance(answer, bool) else None
 
 
+# D70 (D69-07): bounded, deterministic accounting of a step's output: an
+# unsupported, cyclic or too deep structure is refused, and the count stops
+# as soon as the bound is passed -- nothing is serialized without limit
+MAX_OUTPUT_DEPTH = 16
+MAX_OUTPUT_ITEMS = 10_000
+
+
+def output_size(value: Any, limit: int) -> int:
+    """The bytes ``value`` counts against an output bound: bytes and text
+    by length (text in UTF-8), numbers and booleans by a fixed small size,
+    containers and dataclasses by their keys and items. Raises
+    ``ContractViolationError`` on an unsupported type, a structure deeper
+    than ``MAX_OUTPUT_DEPTH`` (cycles included), more than
+    ``MAX_OUTPUT_ITEMS`` items, or a total above ``limit``."""
+    total = 0
+    items = 0
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        v, depth = stack.pop()
+        items += 1
+        if items > MAX_OUTPUT_ITEMS:
+            raise ContractViolationError("the output has too many items")
+        if depth > MAX_OUTPUT_DEPTH:
+            raise ContractViolationError("the output is too deep (or cyclic)")
+        if v is None:
+            size = 0
+        elif isinstance(v, bool):
+            size = 1
+        elif isinstance(v, int):
+            size = (v.bit_length() + 7) // 8 + 1
+        elif isinstance(v, float):
+            size = 8
+        elif isinstance(v, (bytes, bytearray, memoryview)):
+            size = len(v)
+        elif isinstance(v, str):
+            size = len(v) if len(v) > limit else len(v.encode())
+        elif isinstance(v, PurePath):
+            size = len(str(v))
+        elif isinstance(v, Mapping):
+            size = 2
+            for k, item in v.items():
+                stack.append((k, depth + 1))
+                stack.append((item, depth + 1))
+        elif isinstance(v, (list, tuple, set, frozenset)):
+            size = 2
+            stack.extend((item, depth + 1) for item in v)
+        elif is_dataclass(v) and not isinstance(v, type):
+            size = 2
+            stack.extend((getattr(v, f.name), depth + 1) for f in fields(v))
+        else:
+            raise ContractViolationError(f"an unsupported output type {type(v).__name__}")
+        total += size
+        if total > limit:
+            raise ContractViolationError("the output is larger than its bound")
+    return total
+
+
 @dataclass
 class _Gate:
-    """D66-05: every coordinator-invoked step on the case's budget."""
+    """D66-05, D70 (D69-07): every coordinator-invoked step, and every
+    adapter call made inside a case (``_Metered``), on the case's budget.
+    BEFORE each step: the approved operation count, the case's time and the
+    run's absolute limit. After the return: a late return and the output
+    (bounded accounting) are DETECTED -- that is not enforcement; the
+    external protection is."""
 
     run: BoundedRun
     clock: Callable[[], float]
+    run_limit: float  # the absolute time no work of this phase may pass
 
     def step(self, name: str, fn: Callable[[], Any], weight: int = 1) -> Any:
         bounds = self.run.bounds
         if self.run.operations + weight > bounds.max_operations:
             raise BoundExceededError(f"operations: {name} would exceed the approved count")
-        if self.run.left() <= 0:
+        if self.run.left() <= 0 or self.clock() >= self.run_limit:
             raise BoundExceededError(f"duration: no time left for {name}")
         self.run.operations += weight
         out = fn()
-        if self.clock() > self.run.work_end:
+        if self.clock() > min(self.run.work_end, self.run_limit):
             raise ContractViolationError(
                 f"{name} returned after its deadline (detected after the return; "
                 "the external protection is the enforcement)"
             )
-        size = len(out) if isinstance(out, (bytes, str)) else 0
-        if size > bounds.max_output_bytes - self.run.output_bytes:
-            raise ContractViolationError(f"{name} returned more than its output bound")
+        size = output_size(out, bounds.max_output_bytes - self.run.output_bytes)
         self.run.output_bytes += size
         return out
+
+
+# recovery and its verification are never refused by the work budget
+_UNMETERED = frozenset({"restore", "is_active"})
+
+
+class _Metered:
+    """D70 (D69-07): an adapter whose every call is a gate step (counted,
+    checked before, accounted after)."""
+
+    def __init__(self, inner: Any, gate: _Gate, label: str) -> None:
+        self._inner, self._gate, self._label = inner, gate, label
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if name in _UNMETERED or not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            return self._gate.step(f"{self._label}.{name}", lambda: attr(*args, **kwargs))
+
+        return call
+
+
+def _metered(adapters: AdapterSet, gate: _Gate) -> AdapterSet:
+    """Every available adapter but the run adapter behind the gate (an
+    unavailable one stays as it is, so it is still reported missing)."""
+    changes = {
+        f.name: _Metered(getattr(adapters, f.name), gate, f.name)
+        for f in fields(adapters)
+        if f.name != "run_adapter" and not isinstance(getattr(adapters, f.name), _Unavailable)
+    }
+    return replace(adapters, **changes)
+
+
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
+def _dispose(
+    failure: BaseException | None, token: str | None, tracked: _Tracked
+) -> tuple[str, list[str]]:
+    """D70 (D69-04): the ONE safety disposition of a protected lifecycle
+    (cases, receipt-independent executions, finalization). The emergency
+    state of the lifecycle's own token is established FIRST, whatever
+    happened; only then a clean-up or protection failure (unsafe), an
+    unknown emergency state (unsafe), and only last an ordinary failure."""
+    reasons: list[str] = []
+    fired = _emergency_fired(tracked.inner, token)
+    if failure is not None:
+        reasons.append(_describe(failure))
+    if fired:
+        verdict = emergency_stop_is_not_evidence("harness_emergency_stop")
+        return EMERGENCY, [*verdict.reasons, *reasons]
+    if isinstance(failure, (CleanupIncompleteError, ProtectionStateUnknownError)):
+        return UNSAFE, reasons
+    if fired is None:
+        return UNSAFE, [*reasons, "the emergency-stop state is unknown"]
+    if failure is not None:
+        return ORDINARY, reasons
+    return CLEAN, reasons
+
+
+def _protected(
+    bounds: RunBounds,
+    tracked: _Tracked,
+    clock: Callable[[], float],
+    run_limit: float,
+    body: Callable[[_Gate], Any],
+) -> tuple[Any, str, list[str], str | None]:
+    """One protected lifecycle and its disposition: (the body's result or
+    None, disposition, reasons, the token it armed)."""
+    before = len(tracked.tokens)
+    result: Any = None
+    failure: BaseException | None = None
+    try:
+        with bounded_run(bounds, tracked, clock) as run:
+            result = body(_Gate(run, clock, run_limit))
+    except Exception as exc:  # noqa: BLE001 -- disposed below, never swallowed
+        failure = exc
+    token = tracked.tokens[-1] if len(tracked.tokens) > before else None
+    disposition, reasons = _dispose(failure, token, tracked)
+    return result, disposition, reasons, token
+
+
+def _key(r: CaseRequest) -> tuple[str, str]:
+    """A planned execution's identity: its receipt, or (dynamic) its
+    approved attempt."""
+    return (r.instance_id, r.receipt or f"attempt:{r.attempt_id}")
 
 
 def _reconcile(
     spec: RunSpec, plan: Sequence[PlannedCase], judged: Sequence[PlannedJudgment]
 ) -> tuple[list[PlannedCase], list[PlannedJudgment], list[CaseOutcome]]:
-    """D68: the plan against the APPROVED population, before anything runs:
-    each entry names its approved instance; a fixed instance's receipts and
-    a dynamic instance's attempt exactly once; receipt-independent instances
-    through ``judged`` exactly once. Duplicates and unexpected entries never
-    run; unplanned instances are reported missing."""
+    """D68, D70: the plan against the APPROVED population, before anything
+    runs: each entry names its approved instance; each fixed receipt and
+    EACH approved receipt-creating attempt of a dynamic instance exactly
+    once (D69-01); receipt-independent instances through ``judged`` exactly
+    once. Duplicates and unexpected entries never run; unplanned instances
+    and attempts are reported missing."""
     assert spec.population is not None
     pop = spec.population
     outcomes: list[CaseOutcome] = []
-    keys = Counter((p.request.instance_id, p.request.receipt) for p in plan)
+    keys = Counter(_key(p.request) for p in plan)
     windows = Counter(p.request.window_id for p in plan if p.request.window_id is not None)
     runnable: list[PlannedCase] = []
     for p in plan:
@@ -252,7 +409,7 @@ def _reconcile(
             if inst is not None
             else set()
         )
-        if keys[(r.instance_id, r.receipt)] > 1:
+        if keys[_key(r)] > 1:
             outcomes.append(CaseOutcome(r.case_id, r.receipt, "duplicate", ("planned twice",)))
         elif r.window_id is not None and windows[r.window_id] > 1:
             outcomes.append(
@@ -273,7 +430,7 @@ def _reconcile(
             )
         else:
             runnable.append(p)
-    planned = {(p.request.instance_id, p.request.receipt) for p in plan}
+    planned = {_key(p.request) for p in plan}
     counts = Counter(j.instance_id for j in judged)
     runnable_judged: list[PlannedJudgment] = []
     for j in judged:
@@ -294,10 +451,15 @@ def _reconcile(
                         CaseOutcome(inst.case_id, receipt, "missing", ("never planned",))
                     )
         elif inst.category == "dynamic":
-            if (inst.instance_id, "") not in planned:
-                outcomes.append(
-                    CaseOutcome(inst.case_id, inst.instance_id, "missing", ("never planned",))
-                )
+            for a in pop.slots_of(inst.instance_id):
+                if a.side_effects == "receipt" and (
+                    (inst.instance_id, f"attempt:{a.bind_value}") not in planned
+                ):
+                    outcomes.append(
+                        CaseOutcome(
+                            inst.case_id, f"attempt:{a.bind_value}", "missing", ("never planned",)
+                        )
+                    )
         elif counts[inst.instance_id] == 0:
             outcomes.append(
                 CaseOutcome(inst.case_id, inst.instance_id, "missing", ("never planned",))
@@ -316,13 +478,18 @@ def run_e6(
     clock: Callable[[], float],
     finish: Callable[[], None],
     judged: Sequence[PlannedJudgment] = (),
+    trust: CollectorTrust | None = None,
 ) -> RunReport:
     """One synthetic run, start to report. D68: the run's deadline, its
     preparation budget and its finalization bound come ONLY from the
     approved RunSpec (``run_bounds``); a spec without them, or without an
-    approved population, is refused. ``finish`` ends the run (the
-    supervisor releases its record, collections are sealed) inside the
-    approved finalization bound, before any evidence is judged."""
+    approved population, is refused. D70: the run needs the trust source of
+    its collector (``trust``, handed over by the launcher -- synthetic in
+    the tests); without one nothing runs. ONE absolute deadline is fixed at
+    the start (start + ``total_s``); every phase is derived from it with
+    the finalization reserved; nothing re-arms beyond it. ``finish`` ends
+    the run (the supervisor releases its record, collections are sealed)
+    inside the approved finalization bound, before any evidence is judged."""
     start = clock()
     try:
         spec.verify_unchanged()
@@ -332,8 +499,14 @@ def run_e6(
         return RunReport(
             spec.run_id, spec.digest, FAIL, ("no approved run bounds or population",), ()
         )
+    if trust is None:
+        return RunReport(
+            spec.run_id, spec.digest, FAIL, ("no trusted collector was granted: nothing runs",), ()
+        )
     bounds_of_run = spec.run_bounds
     finalize = bounds_of_run.finalization
+    run_end = start + bounds_of_run.total_s  # D69-07: immutable, absolute
+    work_limit = run_end - finalize.max_duration_s  # the finalization is reserved
     runnable, runnable_judged, outcomes = _reconcile(spec, plan, judged)
     by_id = {c.case_id: c for c in CASES}
     needed: set[str] = {"run_adapter"}
@@ -358,17 +531,22 @@ def run_e6(
         return RunReport(
             spec.run_id, spec.digest, FAIL, ("the run's preparation exceeded its budget",), ()
         )
+    collector = TrustedCollector(trust, binding_of(spec), lambda: int(clock() * 1e9))
     diagnostic = DiagnosticSource(
-        record_path, key, spec.manifest.record_id, spec.diag_scope, spec.run_id, spec.diag_required
+        record_path,
+        key,
+        spec.manifest.record_id,
+        spec.diag_scope,
+        spec.run_id,
+        spec.diag_required,
+        spec.diag_approved_empty,
     )
     tracked = _Tracked(adapters.run_adapter)
     guarded = replace(adapters, run_adapter=tracked)
-    observations: list[AllocationObservation] = []
     used_slots: set[str] = set()
-    # D66-05, D68-A3: one run deadline, the APPROVED total
-    run_end = start + bounds_of_run.total_s
     executions: list[CaseExecution] = []
     independents: list[IndependentExecution] = []
+    cost_attempts: list[str] = []
     disposition, halted_after = CLEAN, None
     for p in runnable:
         r = p.request
@@ -376,29 +554,14 @@ def run_e6(
             outcomes.append(_unexecuted(r, f"the run halted after {halted_after} ({disposition})"))
             continue
         bounds = spec.cases.get(r.case_id)
-        if (
-            bounds is not None
-            and clock() + bounds.max_duration_s > run_end - finalize.max_duration_s
-        ):
+        if bounds is not None and clock() + bounds.max_duration_s > work_limit:
             outcomes.append(_unexecuted(r, "it cannot fit the run's deadline"))
             continue
-        slots = tuple(
-            a for a in spec.population.slots_of(r.instance_id) if a.bind_kind == "receipt_id"
-        )
-        prober = AllocationProber(
-            adapters.admission_prober, spec.run_id, slots, observations, used_slots
-        )
         outcome = _run_one(
-            spec,
-            p,
-            by_id,
-            replace(guarded, admission_prober=prober),
-            tracked,
-            clock,
-            diagnostic if p.diagnostic else None,
-        )
+            spec, p, by_id, guarded, tracked, clock, collector, used_slots, work_limit,
+            diagnostic if p.diagnostic else None, cost_attempts,
+        )  # fmt: skip
         outcomes.append(outcome)
-        _observe_dynamic(spec, r, outcome, observations)
         if outcome.disposition in HALTING:
             disposition, halted_after = str(outcome.disposition), f"{r.case_id}/{r.receipt}"
         elif outcome.disposition == ORDINARY and disposition == CLEAN:
@@ -418,87 +581,106 @@ def run_e6(
             )
             continue
         case_id = spec.population.instances[j.instance_id].case_id
-        if clock() + spec.cases[case_id].max_duration_s > run_end - finalize.max_duration_s:
+        if clock() + spec.cases[case_id].max_duration_s > work_limit:
             outcomes.append(
                 CaseOutcome(case_id, "-", "unexecuted", ("not started: it cannot fit",))
             )
             continue
-        outcome, execution = _judge_one(spec, j, tracked, clock)
+        outcome, execution = _judge_one(
+            spec, j, tracked, clock, collector, work_limit, trust.provenance
+        )
         outcomes.append(outcome)
         if execution is not None:
             independents.append(execution)
         if outcome.disposition in HALTING:
             disposition, halted_after = str(outcome.disposition), j.instance_id
-    final, final_disposition = _finalize(finish, finalize, tracked, clock)
+        elif outcome.disposition == ORDINARY and disposition == CLEAN:
+            disposition = ORDINARY
+    _final_readings(adapters.p1_journal_reader, cost_attempts, collector)
+    final, final_disposition = _finalize(finish, finalize, tracked, clock, run_end)
     if final_disposition in HALTING and disposition not in HALTING:
-        disposition = final_disposition
-    if final is not None:
-        return _report(spec, outcomes, final, disposition, halted_after)
-    acceptance = accept_e6(
-        spec,
-        RunEvidence(
-            record_path,
-            key,
-            facts,
-            tuple(executions),
-            tuple(w for x in executions for w in x.traces),
-            allocations=tuple(observations),
-            independents=tuple(independents),
-        ),
+        disposition, halted_after = final_disposition, "finalization"
+    elif final_disposition == ORDINARY and disposition == CLEAN:
+        disposition = ORDINARY
+    collector.seal()
+    evidence = RunEvidence(
+        record_path,
+        key,
+        facts,
+        tuple(executions),
+        tuple(w for x in executions for w in x.traces),
+        independents=tuple(independents),
+        observations=tuple(collector.stream),
     )
-    return _report(spec, outcomes, acceptance, disposition, halted_after)
+    if final is not None:
+        return _report(spec, outcomes, final, disposition, halted_after, evidence)
+    acceptance = accept_e6(spec, evidence, trust=trust)
+    return _report(spec, outcomes, acceptance, disposition, halted_after, evidence)
 
 
-def _observe_dynamic(
-    spec: RunSpec, r: CaseRequest, outcome: CaseOutcome, observations: list[AllocationObservation]
-) -> None:
-    """The observation of a dynamic instance's approved operation (the
-    harness's view: record positions and whether a receipt was created)."""
-    assert spec.population is not None
-    if r.receipt or outcome.collection is None or outcome.collection.allocation is None:
-        return
-    before, after, created = outcome.collection.allocation
-    for a in spec.population.slots_of(r.instance_id):
-        if a.side_effects == "receipt" and a.bind_value == r.attempt_id:
-            observations.append(
-                AllocationObservation(
-                    spec.run_id, a.slot_id, a.operation, a.phase, created is None, before, after
-                )
-            )
+def _readings(reader: Any, attempts: Sequence[str]) -> list[Mapping[str, Any]]:
+    read = getattr(reader, "readings", None)
+    if read is None or not attempts:
+        return []  # no journal reading: acceptance reports the P1 outcome missing
+    return list(read(list(attempts)))
+
+
+def _final_readings(reader: Any, attempts: Sequence[str], collector: TrustedCollector) -> None:
+    """D70 (D69-03): the FINAL reading of P1's journal for every attempt
+    with a cost obligation, after every operation of the run."""
+    for n, reading in enumerate(_readings(reader, attempts)):
+        collector.observe(
+            "p1_outcome",
+            invocation_id=f"inv-journal-final-{n}-{reading.get('attempt_id')}",
+            status="completed",
+            payload={**dict(reading), "final": True},
+        )
 
 
 def _judge_one(
-    spec: RunSpec, j: PlannedJudgment, tracked: _Tracked, clock: Callable[[], float]
+    spec: RunSpec,
+    j: PlannedJudgment,
+    tracked: _Tracked,
+    clock: Callable[[], float],
+    collector: TrustedCollector,
+    work_limit: float,
+    provenance: str,
 ) -> tuple[CaseOutcome, IndependentExecution | None]:
     """One receipt-independent execution: its original evidence collected
-    through the gate inside its protected lifecycle. The row's verdict is
-    the local judge's; the run's acceptance judges it again in accept_e6."""
+    through the gate inside its protected lifecycle, disposed by the ONE
+    safety path (D69-04: an emergency is never hidden by a collection
+    failure). The trusted collector observes the evidence it collected; the
+    row's verdict is the local judge's, the run's acceptance judges again."""
     assert spec.population is not None
     inst = spec.population.instances[j.instance_id]
     bounds = spec.cases[inst.case_id]
-    facts: Any = None
-    before = len(tracked.tokens)
-    try:
-        with bounded_run(bounds, tracked, clock) as run:
-            facts = _Gate(run, clock).step("collect", j.collect)
-    except (CleanupIncompleteError, ProtectionStateUnknownError) as exc:
-        return CaseOutcome(inst.case_id, "-", "failed", (str(exc),), disposition=UNSAFE), None
-    except Exception as exc:  # noqa: BLE001 -- the evidence was not collected
-        failed = (f"{type(exc).__name__}: {exc}"[:300],)
-        return CaseOutcome(inst.case_id, "-", "failed", failed, disposition=ORDINARY), None
-    token = tracked.tokens[-1] if len(tracked.tokens) > before else None
-    fired = _emergency_fired(tracked.inner, token)
-    if fired or fired is None:
-        why = "the external stop fired" if fired else "the emergency-stop state is unknown"
-        disposition = EMERGENCY if fired else UNSAFE
-        return CaseOutcome(inst.case_id, "-", "failed", (why,), disposition=disposition), None
+    facts, disposition, reasons, token = _protected(
+        bounds, tracked, clock, work_limit, lambda gate: gate.step("collect", j.collect)
+    )
+    if disposition != CLEAN:
+        return (
+            CaseOutcome(
+                inst.case_id, "-", "failed", tuple(reasons), disposition=disposition, token=token
+            ),
+            None,
+        )
     execution = IndependentExecution(spec.run_id, inst.instance_id, inst.case_id, facts)
+    try:
+        observe_independent(collector, execution)
+    except ObservationError as exc:
+        return (
+            CaseOutcome(
+                inst.case_id, "-", "failed", (f"not observable: {exc}",), disposition=ORDINARY
+            ),
+            None,
+        )
     verdict = judge_independent(
         execution,
         inst.criteria,
         run_id=spec.run_id,
         environment_id=spec.qualification.environment_id,
         diagnostic_binding=(spec.manifest.record_id, spec.diag_scope),
+        provenance=provenance,
     )
     return (
         CaseOutcome(
@@ -520,25 +702,48 @@ def _unexecuted(r: CaseRequest, why: str) -> CaseOutcome:
 
 
 def _finalize(
-    finish: Callable[[], None], bounds: RunBounds, tracked: _Tracked, clock: Callable[[], float]
+    finish: Callable[[], None],
+    bounds: RunBounds,
+    tracked: _Tracked,
+    clock: Callable[[], float],
+    run_end: float,
 ) -> tuple[Verdict | None, str]:
-    """The sealing, inside its own protected lifecycle. (a verdict that
+    """The sealing, inside its own protected lifecycle that ends by the
+    run's deadline. D70 (D69-07): it is never STARTED when it cannot end by
+    the deadline (no protection is armed beyond it; whatever is left is the
+    external protection's); such a run is never PASS. (a verdict that
     replaces the acceptance when the run did not finish, its disposition)."""
-    before = len(tracked.tokens)
-    try:
-        with bounded_run(bounds, tracked, clock) as run:
-            _Gate(run, clock).step("finish", finish)
-    except (CleanupIncompleteError, ProtectionStateUnknownError) as exc:
-        return Verdict(UNCONFIRMED, (f"the run did not finish safely: {exc}",)), UNSAFE
-    except Exception as exc:  # noqa: BLE001 -- an unfinished run is reported, never judged
-        return Verdict(UNCONFIRMED, (f"the run did not finish: {type(exc).__name__}",)), ORDINARY
-    token = tracked.tokens[-1] if len(tracked.tokens) > before else None
-    fired = _emergency_fired(tracked.inner, token)
-    if fired:
-        return Verdict(FAIL, ("the external stop fired during the finalization",)), EMERGENCY
-    if fired is None:
-        return Verdict(UNCONFIRMED, ("the finalization's emergency state is unknown",)), UNSAFE
+    if clock() + bounds.max_duration_s > run_end:
+        return (
+            Verdict(FAIL, ("the finalization cannot end by the run's deadline: not started",)),
+            UNSAFE,
+        )
+    _, disposition, reasons, _ = _protected(
+        bounds, tracked, clock, run_end, lambda gate: gate.step("finish", finish)
+    )
+    if disposition == EMERGENCY:
+        return Verdict(
+            FAIL, ("the external stop fired during the finalization", *reasons)
+        ), EMERGENCY
+    if disposition == UNSAFE:
+        return Verdict(
+            UNCONFIRMED, (f"the run did not finish safely: {'; '.join(reasons)}",)
+        ), UNSAFE
+    if disposition == ORDINARY:
+        return Verdict(UNCONFIRMED, (f"the run did not finish: {'; '.join(reasons)}",)), ORDINARY
     return None, CLEAN
+
+
+def _slot_of(spec: RunSpec, r: CaseRequest) -> Any:
+    assert spec.population is not None
+    return next(
+        (
+            a
+            for a in spec.population.slots_of(r.instance_id)
+            if a.side_effects == "receipt" and a.bind_value == r.attempt_id
+        ),
+        None,
+    )
 
 
 def _run_one(
@@ -548,58 +753,85 @@ def _run_one(
     adapters: AdapterSet,
     tracked: _Tracked,
     clock: Callable[[], float],
+    collector: TrustedCollector,
+    used_slots: set[str],
+    work_limit: float,
     diagnostic: DiagnosticSource | None,
+    cost_attempts: list[str],
 ) -> CaseOutcome:
+    """One receipt case in its protected lifecycle: preparation, the
+    approved operation (a DYNAMIC one observed by the trusted collector
+    when it completes), the probes through the approved slots, the
+    collection with recovery, the clean-up observations -- every adapter
+    call through the gate -- and the ONE safety disposition."""
+    assert spec.population is not None
     r = p.request
     case = by_id.get(r.case_id)
     bounds = spec.cases.get(r.case_id)
     if case is None or bounds is None:
         return CaseOutcome(r.case_id, r.receipt, "unexpected", ("no definition or bounds",))
-    collection: CollectionResult | None = None
-    reasons: list[str] = []
-    cleanup: bool | None = None
-    disposition = CLEAN
-    before = len(tracked.tokens)
-    try:
-        with bounded_run(bounds, adapters.run_adapter, clock) as run:
-            gate = _Gate(run, clock)
-            if p.prepare is not None:
-                gate.step("prepare", p.prepare)
-            weight = max(1, len(r.probes))
+    slots = tuple(a for a in spec.population.slots_of(r.instance_id) if a.bind_kind == "receipt_id")
+    holder: dict[str, Any] = {}
 
-            def drive(probe: Callable[[], None]) -> None:
-                gate.step("drive", lambda: p.drive(lambda: gate.step("probe", probe, weight)))
-
-            collection = collect_case_execution(
-                case, r, adapters, drive=drive, diagnostic=diagnostic, resolve_receipt=p.resolve
-            )
-        cleanup = True
-    except CleanupIncompleteError as exc:
-        reasons.append(f"CleanupIncompleteError: {exc}")
-        cleanup, disposition = False, UNSAFE
-    except ProtectionStateUnknownError as exc:
-        reasons.append(f"ProtectionStateUnknownError: {exc}")
-        cleanup, disposition = True, UNSAFE
-    except Exception as exc:  # noqa: BLE001 -- clean-up and disarm verified: ordinary
-        reasons.append(f"{type(exc).__name__}: {exc}"[:300])
-        cleanup, disposition = True, ORDINARY
-    token = tracked.tokens[-1] if len(tracked.tokens) > before else None
-    fired = _emergency_fired(tracked.inner, token)
-    if fired:
-        verdict = emergency_stop_is_not_evidence("harness_emergency_stop")
-        return CaseOutcome(
-            r.case_id,
-            r.receipt,
-            "emergency",
-            verdict.reasons,
-            collection,
-            cleanup,
-            EMERGENCY,
-            token,
+    def body(gate: _Gate) -> CollectionResult:
+        metered = _metered(adapters, gate)
+        prober = AllocationProber(
+            metered.admission_prober, spec.run_id, slots, collector, used_slots
         )
-    if fired is None:
-        reasons.append("the emergency-stop state of this case is unknown")
-        disposition = UNSAFE
+        holder["prober"] = prober
+        if p.prepare is not None:
+            gate.step("prepare", p.prepare)
+        dynamic = _slot_of(spec, r) if not r.receipt else None
+        pending = {"before": prober.head() if dynamic is not None else 0}
+
+        def flush() -> None:  # the dynamic operation has completed: observe it once
+            if dynamic is None or "op" in holder:
+                return
+            after = prober.head()
+            created = p.resolve(str(r.attempt_id)) if p.resolve is not None else None
+            seen = prober.window(pending["before"], after)
+            holder["op"] = collector.observe(
+                "operation",
+                invocation_id=f"inv-{dynamic.slot_id}",
+                status="admitted" if created else "unknown",
+                instance_id=r.instance_id,
+                slot_id=dynamic.slot_id,
+                operation=p.operation,
+                record_before=pending["before"],
+                record_after=after,
+                payload={
+                    "receipt": created,
+                    "episode": created,
+                    "side_effects": seen["effects"],
+                    "evidence": ["record_positions"],
+                },
+            )
+
+        def drive(probe: Callable[[], None]) -> None:
+            def probed() -> None:
+                flush()
+                gate.step("probe", probe)
+
+            gate.step("drive", lambda: p.drive(probed))
+            flush()
+
+        result = collect_case_execution(
+            case,
+            r,
+            replace(metered, admission_prober=prober),
+            drive=drive,
+            diagnostic=diagnostic,
+            resolve_receipt=p.resolve,
+        )
+        _observe_cleanups(spec, r, result, prober, holder.get("op"), collector, cost_attempts)
+        return result
+
+    collection, disposition, reasons, token = _protected(bounds, tracked, clock, work_limit, body)
+    cleanup = disposition != UNSAFE or not any("CleanupIncompleteError" in x for x in reasons)
+    if disposition == EMERGENCY:
+        return CaseOutcome(
+            r.case_id, r.receipt, "emergency", tuple(reasons), collection, cleanup, EMERGENCY, token
+        )
     if collection is not None and collection.recovery == RECOVERY_UNVERIFIED:
         reasons.append("a side effect of the collection was not shown undone")
         if disposition != UNSAFE:
@@ -616,12 +848,56 @@ def _run_one(
     return CaseOutcome(r.case_id, r.receipt, "collected", (), collection, cleanup, CLEAN, token)
 
 
+def _observe_cleanups(
+    spec: RunSpec,
+    r: CaseRequest,
+    result: CollectionResult,
+    prober: AllocationProber,
+    op: Any,
+    collector: TrustedCollector,
+    cost_attempts: list[str],
+) -> None:
+    """D70 (D69-02): the clean-up of every admitted allocation of this
+    case, as the collection path SAW it: a reservation that ended in the
+    record since the admission, or a cost reservation P1's journal still
+    holds (read from the journal). Never the approved label."""
+    assert spec.population is not None
+    approved = {a.slot_id: a for a in spec.population.slots_of(r.instance_id)}
+    admitted = [*prober.admitted, *([op] if op is not None and op.status == "admitted" else [])]
+    for obs in admitted:
+        slot = approved.get(obs.slot_id)
+        receipt = obs.payload.get("receipt")
+        if slot is None or slot.cleanup == "none" or not receipt:
+            continue
+        before, after = obs.record_after, prober.head()
+        kind: str | None = None
+        status = "unknown"
+        if receipt in prober.window(before, after)["ended"]:
+            kind, status = "reservation_end", "completed"
+        elif slot.bind_kind == "attempt_id":
+            cost_attempts.append(slot.bind_value)
+            held = result.execution.p1.get(slot.bind_value) if result.execution else None
+            if held is not None and held.reservation_state == "UNKNOWN":
+                kind, status = "cost_retained", "completed"
+        collector.observe(
+            "cleanup",
+            invocation_id=f"inv-{obs.slot_id}-cleanup",
+            status=status,
+            instance_id=r.instance_id,
+            slot_id=obs.slot_id,
+            record_before=before,
+            record_after=after,
+            payload={"cleanup": kind, "receipt": receipt},
+        )
+
+
 def _report(
     spec: RunSpec,
     outcomes: list[CaseOutcome],
     acceptance: Verdict,
     disposition: str = CLEAN,
     halted_after: str | None = None,
+    evidence: Any = None,
 ) -> RunReport:
     failing = [
         o
@@ -656,4 +932,5 @@ def _report(
         acceptance,
         disposition=disposition,
         halted_after=halted_after,
+        evidence=evidence,
     )

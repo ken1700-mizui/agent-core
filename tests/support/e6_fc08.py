@@ -121,6 +121,12 @@ class DsProber:
     def head(self) -> int:
         return len(self.ds.record_entries())
 
+    def window(self, lo: int, hi: int) -> dict[str, list[str]]:
+        """D70: what the record shows in [lo, hi) (read from the record)."""
+        from support.e6_probes import record_window
+
+        return record_window(self.ds.record_entries(), lo, hi)
+
     def probe(self, operation: str, slot: str | None = None) -> Probe:
         seq = self.head()
         try:
@@ -140,6 +146,33 @@ class JournalP1:
         known = {str(a) for a in self.st.sm.state.attempts}
         wanted = [AttemptId(a) for a in attempt_ids if a in known]
         return harness.p1_outcomes(self.st, wanted)
+
+    def readings(self, attempt_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """D70 (D69-03): what P1's journal holds for each attempt WITH its
+        position: the cost reservation's last ledger entry (``journal_seq``)
+        and the attempt's last entry at the time of reading
+        (``attempt_head``), read from the journal itself."""
+        from support import ledger_world as lw
+
+        out: list[dict[str, Any]] = []
+        for a in attempt_ids:
+            attempt = self.st.sm.state.attempts.get(AttemptId(a))
+            if attempt is None:
+                continue
+            reservation = lw.rsv(attempt)
+            entries = self.st.journal.ledger_entries(reservation)
+            view = self.st.journal.reservation(reservation)
+            seq = max((int(e.entry_seq) for e in entries), default=0)
+            out.append(
+                {
+                    "attempt_id": a,
+                    "journal_seq": seq,
+                    "attempt_head": seq,
+                    "attempt_state": attempt.state.value,
+                    "reservation_state": None if view is None else view.state.value,
+                }
+            )
+        return out
 
 
 @dataclass
@@ -228,7 +261,13 @@ def fc08_run(where: Path, *, change_doc: Any = None, run_fail: str = "") -> FC08
         }
         for site in ("closed_target", "release")
     ]
-    bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
+    # D70: every adapter call is a metered gate step: SYNTHETIC budgets
+    bounds = dict(
+        spec_doc()["cases"]["FC-01"],
+        category="non_destructive",
+        max_operations=64,
+        max_output_bytes=1 << 20,
+    )
     doc = spec_doc(
         cases={"C-01": bounds, "FC-08": dict(bounds, category="fault_injection")},
         manifest={
@@ -356,6 +395,7 @@ def fc08_run(where: Path, *, change_doc: Any = None, run_fail: str = "") -> FC08
             ),
             fc08_drive(w),
             resolve=w.receipt_of,
+            operation="sandbox_run",  # what fc08_drive actually performs
         ),
     ]
     clock = FakeClock()

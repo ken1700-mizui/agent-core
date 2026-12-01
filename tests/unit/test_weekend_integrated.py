@@ -24,6 +24,7 @@ from support import e6_fakes as fk
 from support import supervisor_world as dsw
 from support.e6_adapters import AdapterSet
 from support.e6_coordinator import BLOCKED, RunReport, run_e6
+from support.e6_harness import SYNTHETIC_TRUST
 
 E_SHA, V_SHA = "e" * 40, "f" * 40
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,6 +71,7 @@ def pipeline(
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
     )
     if report.verdict == BLOCKED or not report.outcomes:
         return c, Outcome(report, None, ["nothing ran"])
@@ -158,6 +160,7 @@ def test_altered_run_spec(tmp_path: Path) -> None:
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
     )
     assert report.verdict == e6.FAIL
     assert report.outcomes == ()

@@ -272,28 +272,63 @@ def judge_probes(
     return Verdict(PASS)
 
 
+def record_window(entries: Sequence[Mapping[str, Any]], lo: int, hi: int) -> dict[str, list[str]]:
+    """D70: what the main record shows in [lo, hi) -- the receipts that
+    first appear there, the side effects they made (``reservation`` for a
+    reserve, ``receipt`` for a registration) and the receipts whose
+    reservation ended there. Read by the collection path itself, never
+    taken from the approved slot."""
+    seen = {str(e.get("receipt_id")) for e in entries[:lo] if e.get("receipt_id")}
+    created: list[str] = []
+    effects: set[str] = set()
+    ended: list[str] = []
+    for e in entries[lo:hi]:
+        receipt = e.get("receipt_id")
+        if not receipt:
+            continue
+        receipt = str(receipt)
+        if receipt not in seen:
+            seen.add(receipt)
+            created.append(receipt)
+        if receipt in created:
+            if e.get("kind") == "reserve":
+                effects.add("reservation")
+            elif e.get("kind") == "register":
+                effects.add("receipt")
+        ending = e.get("kind") == "unreserve" or (
+            e.get("kind") in ("state", "reserve_state")
+            and e.get("state") in ("RELEASED", "EXPIRED_UNSEEN", "KILLED")
+        )
+        if ending and receipt not in ended:
+            ended.append(receipt)
+    return {"created": created, "effects": sorted(effects), "ended": ended}
+
+
 @dataclass
 class AllocationProber:
-    """D68 (D66-10 A on the shared model): admission probes only through the
-    APPROVED allocation slots of the probing instance (``spec.population``).
-    Each probe consumes the next unused slot of its operation, passes the
-    slot's pre-approved receipt id (so even an unexpected admission is
-    identifiable) and records an ``AllocationObservation`` with the record
-    positions before and after it. No slot left: the probe is never made.
-    ``accept_e6`` re-derives every link from the authenticated record."""
+    """D68, D70 (D69-02): admission probes only through the APPROVED
+    allocation slots of the probing instance. Each probe consumes the next
+    unused slot of its operation and passes the slot's pre-approved receipt
+    id; the TRUSTED collector observes the actual call -- the record
+    positions around it, its status as it happened, the receipt and the
+    side effects the record shows (``window`` of the inner prober). No slot
+    left: the probe is never made. ``accept_e6`` re-derives every link from
+    the authenticated record and the observation's phase from the record."""
 
     inner: Any
     run_id: str
     slots: tuple[Any, ...]  # e6_evidence.Allocation, receipt-bound, of this instance
-    observations: list[Any]
+    collector: Any  # e6_observations.TrustedCollector
     used: set[str] = field(default_factory=set)
+    admitted: list[Any] = field(default_factory=list)  # the admitted observations
 
     def head(self) -> int:
         return int(self.inner.head())
 
-    def probe(self, operation: str, slot: str | None = None) -> Probe:
-        from support.e6_cases import AllocationObservation
+    def window(self, lo: int, hi: int) -> dict[str, list[str]]:
+        return dict(self.inner.window(lo, hi))
 
+    def probe(self, operation: str, slot: str | None = None) -> Probe:
         alloc = next(
             (a for a in self.slots if a.operation == operation and a.slot_id not in self.used),
             None,
@@ -304,11 +339,50 @@ class AllocationProber:
             )
         self.used.add(alloc.slot_id)
         before = self.head()
-        made: Probe = self.inner.probe(operation, slot=alloc.bind_value)
-        after = self.head()
-        self.observations.append(
-            AllocationObservation(
-                self.run_id, alloc.slot_id, operation, alloc.phase, made.refused, before, after
+        common = {
+            "invocation_id": f"inv-{alloc.slot_id}",
+            "instance_id": alloc.instance_id,
+            "slot_id": alloc.slot_id,
+            "operation": operation,
+            "record_before": before,
+        }
+        try:
+            made: Probe = self.inner.probe(operation, slot=alloc.bind_value)
+        except Exception as exc:
+            self.collector.observe(
+                "operation",
+                status="unknown",
+                record_after=self.head(),
+                payload={"error": type(exc).__name__},
+                **common,
             )
+            raise
+        after = self.head()
+        if made.refused:
+            self.collector.observe(
+                "operation",
+                status="refused",
+                record_after=after,
+                payload={
+                    "refusal": "refused",
+                    "side_effects": self.window(before, after)["effects"],
+                },
+                **common,
+            )
+            return made
+        seen = self.window(before, after)
+        created = seen["created"][0] if len(seen["created"]) == 1 else None
+        obs = self.collector.observe(
+            "operation",
+            status="admitted",
+            record_after=after,
+            payload={
+                "receipt": created,
+                "episode": created,
+                "side_effects": seen["effects"],
+                "evidence": ["record_positions"],
+            },
+            **common,
         )
+        self.admitted.append(obs)
         return made

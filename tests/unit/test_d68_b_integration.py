@@ -22,6 +22,7 @@ from support import e6_fakes as fk
 from support import e6_fc08 as f08
 from support import supervisor_world as dsw
 from support.e6_coordinator import RunReport, run_e6
+from support.e6_harness import SYNTHETIC_TRUST
 from support.e6_judged import PlannedJudgment
 
 E_SHA, V_SHA = "e" * 40, "f" * 40
@@ -37,6 +38,7 @@ def _fc08(run: f08.FC08Run, plan: Any = None, **kw: Any) -> RunReport:
         facts=run.facts,
         clock=run.clock,
         finish=run.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
         **kw,
     )
 
@@ -51,6 +53,7 @@ def _coord(c: fk.CoordinatedRun, plan: Any = None, **kw: Any) -> RunReport:
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
         **kw,
     )
 
@@ -95,11 +98,16 @@ def test_d68_b2_a_released_cost_hold_fails(tmp_path: Path) -> None:
     run = f08.fc08_run(tmp_path)
 
     class Released(f08.JournalP1):
+        """P1's journal holds the cost reservation RELEASED (both views)."""
+
         def outcomes(self, attempt_ids: Any) -> dict[str, cases.P1Outcome]:
             return {
                 a: dataclasses.replace(o, reservation_state="RELEASED")
                 for a, o in super().outcomes(attempt_ids).items()
             }
+
+        def readings(self, attempt_ids: Any) -> list[dict[str, Any]]:  # D70: positioned
+            return [{**r, "reservation_state": "RELEASED"} for r in super().readings(attempt_ids)]
 
     adapters = dataclasses.replace(run.adapters, p1_journal_reader=Released(run.world.st))
     report = _fc08(run, adapters=adapters)
@@ -137,8 +145,9 @@ def test_d68_b2_a_receipt_of_another_attempt_is_never_linked(tmp_path: Path) -> 
     report = _fc08(run)
     assert report.verdict == e6.FAIL
     assert _has(report.acceptance, "outside the approved manifest")
-    # the approved attempt created nothing, yet a receipt appeared in its window
-    assert _has(report.acceptance, "slot s-fc08: refused, yet")
+    # D70: the approved attempt created nothing: the collector saw the
+    # operation's outcome as unknown (never a refusal it did not observe)
+    assert _has(report.acceptance, "slot s-fc08: the operation is unknown")
 
 
 def test_d68_b2_a_missing_dynamic_execution_is_never_pass(tmp_path: Path) -> None:
@@ -319,6 +328,7 @@ def test_d68_b4_cpu_enforcement_stays_unqualified(tmp_path: Path) -> None:
         "tolerance": 0.05,
         "trials": 1,
         "synthetic": True,
+        "max_uncertainty_ns": 2_000_000,  # D70: the approved uncertainty limit
     }
     c = fk.coordinated_run(tmp_path / "ds", change_doc=_with_independent("RES-CPU", criteria))
     evidence = ind.CpuEvidence(
@@ -335,14 +345,17 @@ def test_d68_b4_cpu_enforcement_stays_unqualified(tmp_path: Path) -> None:
                 10**9,
                 ind.CpuCounters(0, 0, 0, 0),
                 ind.CpuCounters(900_000, 10, 3, 50_000),
+                measurement_id="m-0",  # D70: one identified measurement
+                counter_series="synthetic-cgroup@boot-a",
             ),
         ),
+        counter_series="synthetic-cgroup@boot-a",
     )
     report = _coord(c, judged=[PlannedJudgment("i-RES-CPU", lambda: evidence)])
     row = next(o for o in report.outcomes if o.case_id == "RES-CPU")
     assert row.verdict == e6.PASS  # the synthetic contract holds locally ...
     assert report.verdict == e6.UNCONFIRMED  # ... and never qualifies
-    assert _has(report.acceptance, "synthetic criteria never qualify")
+    assert _has(report.acceptance, "only under formal acceptance")  # D70
 
 
 # ---------------------------------------------------------------- B5 finalization

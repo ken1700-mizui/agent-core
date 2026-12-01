@@ -19,6 +19,7 @@ from support import e6_fakes as fk
 from support import e6_independent as shared
 from support import supervisor_world as dsw
 from support.e6_coordinator import run_e6
+from support.e6_harness import SYNTHETIC_TRUST
 from support.e6_judged import (
     JUDGED,
     CpuEvidence,
@@ -67,8 +68,11 @@ SHARED_CPU = shared.CpuEvidence(
             10**9,
             shared.CpuCounters(0, 0, 0, 0),
             shared.CpuCounters(900_000, 10, 2, 50_000),
+            measurement_id="m-0",  # D70: one identified measurement
+            counter_series="synthetic-cgroup@boot-a",
         ),
     ),
+    counter_series="synthetic-cgroup@boot-a",
 )
 
 
@@ -161,6 +165,7 @@ def _judged_run(tmp_path: Path, judged: list[PlannedJudgment], **kw: Any) -> Any
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
         judged=judged,
     )
     return c, report
@@ -206,6 +211,7 @@ def test_d66_10_c_an_unapproved_judged_case_is_never_run(tmp_path: Path) -> None
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
         judged=[PlannedJudgment("ISO-NNP", collect)],
     )
     assert ran == []

@@ -18,6 +18,7 @@ from support import supervisor_world as dsw
 from support.e6_collect import CaseRequest, collect_case_execution, recover
 from support.e6_coordinator import RunReport, run_e6
 from support.e6_evidence import FAIL, PASS
+from support.e6_harness import SYNTHETIC_TRUST
 from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS
 
 
@@ -31,6 +32,7 @@ def _run(c: fk.CoordinatedRun, plan: Any = None, adapters: Any = None) -> RunRep
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
     )
 
 
@@ -114,6 +116,9 @@ def test_d66_05_probes_beyond_the_approved_operations_are_refused(tmp_path: Path
         for inst in doc["population"]["instances"]:
             if inst["case_id"] == "FC-05":
                 inst["max_allocations"] = 10
+        # D70: every adapter call is metered; FC-05's synthetic budget is
+        # set so that ten probes cannot fit (the fixture's default is 64)
+        doc["cases"]["FC-05"]["max_operations"] = 20
 
     c = fk.coordinated_run(tmp_path / "ds", change_doc=generous)
     first = c.plan[0]

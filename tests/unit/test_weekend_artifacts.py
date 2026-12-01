@@ -16,6 +16,7 @@ from support import supervisor_world as dsw
 from support.e6_adapters import RawTrace
 from support.e6_collect import CollectionResult
 from support.e6_coordinator import CaseOutcome, RunReport, run_e6
+from support.e6_harness import SYNTHETIC_TRUST
 
 E_SHA, V_SHA = "e" * 40, "f" * 40
 
@@ -31,6 +32,7 @@ def _finished(tmp_path: Path, **kw: Any) -> tuple[fk.CoordinatedRun, RunReport]:
         facts=c.facts,
         clock=c.clock,
         finish=c.finish,
+        trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
     )
     return c, report
 
