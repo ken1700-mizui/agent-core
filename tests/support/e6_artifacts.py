@@ -45,21 +45,34 @@ import re
 import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass, fields, is_dataclass
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any
 
 from agent_core_supervisor.diagnostic import diag_head_path, diag_path
 from agent_core_supervisor.record import head_path
+from support.e6_cases import CaseExecution, DiagnosticSource
 from support.e6_coordinator import RunReport
 from support.e6_evidence import RunSpec
-from support.e6_export import ExportError, build_manifest, canonical, verify_manifest
+from support.e6_export import (
+    MANIFEST_VERSION,
+    ExportError,
+    build_manifest,
+    canonical,
+    verify_manifest,
+)
 
 REPORT = "report.json"
 FACTS = "facts.json"
 EXPORT = "export.json"
 LINKAGE = "linkage.json"
 CLOCKS = "clock.json"
+# D70 (D69-08): the original evidence acceptance needs, so that a replay
+# re-derives the verdict from it (never from the report)
+RUNSPEC = "runspec.json"
+OBSERVATIONS = "observations.json"
+EXECUTIONS = "executions.json"
+INDEPENDENTS = "independents.json"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -77,6 +90,9 @@ class ExportResult:
     directory: Path
     problems: tuple[str, ...]
     manifest: Mapping[str, Any] | None = None
+    # D70 (D69-09): every byte written (artifacts, manifest, envelope); the
+    # peak use is the same (each temporary file becomes its final file)
+    bytes_written: int = 0
 
 
 def safe_id(value: str) -> str:
@@ -98,12 +114,16 @@ def inventory(spec: RunSpec, *, max_bytes: int = 16 << 20) -> tuple[Artifact, ..
         Artifact(REPORT, "report", 1 << 20),
         Artifact(LINKAGE, "linkage", 1 << 20),
         Artifact(CLOCKS, "clock", 1 << 20),
+        # D70 (D69-08): the approved spec, the trusted observation stream and
+        # every execution's original evidence; the diagnostic collection is
+        # mandatory evidence even when its inventory is approved empty
+        Artifact(RUNSPEC, "runspec", 1 << 20),
+        Artifact(OBSERVATIONS, "observations", 4 << 20),
+        Artifact(EXECUTIONS, "executions", 4 << 20),
+        Artifact(INDEPENDENTS, "independents", 4 << 20),
+        Artifact("record/diagnostic.log", "diagnostic", max_bytes),
+        Artifact("record/diagnostic.head", "diagnostic_head", 64 << 10),
     ]
-    if spec.diag_required:
-        items += [
-            Artifact("record/diagnostic.log", "diagnostic", max_bytes),
-            Artifact("record/diagnostic.head", "diagnostic_head", 64 << 10),
-        ]
     for w in sorted(spec.traces_required):
         safe_id(w)
         items += [
@@ -282,6 +302,7 @@ def _trace_meta(raw: Any, request: Any) -> dict[str, Any]:
         "known_at_start": {k: [v.tgid, v.start_time] for k, v in request.known_at_start.items()},
         "known_at_end": {k: [v.tgid, v.start_time] for k, v in request.known_at_end.items()},
         "signal_results": {str(k): v for k, v in sorted(request.signal_results.items())},
+        "max_events": request.max_events,  # D70: needed to re-derive the window
     }
 
 
@@ -377,6 +398,155 @@ def export_run(
         os.close(root)
 
 
+def _encode(value: Any) -> Any:
+    """D70 (D69-08): original evidence as tagged JSON, for the replay. A
+    key (bytes) is never exported: a diagnostic source is exported without
+    its path and key (the replay binds them to the exported record and the
+    authority's key)."""
+    if isinstance(value, DiagnosticSource):
+        return {
+            "__type__": "DiagnosticSource",
+            "record_id": value.record_id,
+            "scope": value.scope,
+            "run_id": value.run_id,
+            "required": [_encode(r) for r in value.required],
+            "approved_empty": value.approved_empty,
+        }
+    if isinstance(value, (bytes, bytearray)):
+        raise ExportError("bytes are never exported (a key?)")
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, PurePath):
+        return {"__path__": str(value)}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            "__type__": type(value).__name__,
+            **{f.name: _encode(getattr(value, f.name)) for f in fields(value)},
+        }
+    if isinstance(value, Mapping):
+        return {"__map__": [[_encode(k), _encode(v)] for k, v in value.items()]}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [_encode(v) for v in value]
+        tag = "__set__" if isinstance(value, (set, frozenset)) else "__seq__"
+        return {tag: sorted(items, key=json.dumps) if tag == "__set__" else items}
+    raise ExportError(f"an unexportable value of type {type(value).__name__}")
+
+
+def _observation_doc(o: Any) -> dict[str, Any]:
+    return {f.name: _plain(getattr(o, f.name)) for f in fields(o)}
+
+
+def _execution_doc(x: CaseExecution) -> dict[str, Any]:
+    return {
+        "run_id": x.run_id,
+        "case_id": x.case_id,
+        "receipt": x.receipt,
+        "state": x.state,
+        "instance_id": x.instance_id,
+        "probes": _encode(x.probes),
+        "kills": _encode(x.kills),
+        "p1": _encode(dict(x.p1)),
+        "unit_results": _encode(dict(x.unit_results)),
+        "diagnostic": _encode(x.diagnostic),
+        "windows": [w.window_id for w in x.traces],
+    }
+
+
+def _blob(
+    item: Artifact,
+    spec: RunSpec,
+    report: RunReport,
+    facts: Mapping[str, Any],
+    execution_sha: str,
+    approval_commit: str,
+    clock_relations: Mapping[str, Any] | None,
+    traces: Mapping[str, Any],
+    sources: Mapping[str, Path],
+    limit: int,
+) -> bytes:
+    evidence = report.evidence
+    if item.kind in ("observations", "executions", "independents") and evidence is None:
+        raise ExportError("the run produced no evidence to export")
+    if item.kind == "report":
+        return json.dumps(report.as_dict(), sort_keys=True).encode()
+    if item.kind == "facts":
+        return json.dumps(dict(facts), sort_keys=True).encode()
+    if item.kind == "linkage":
+        return json.dumps(
+            _linkage(spec, report, facts, execution_sha, approval_commit), sort_keys=True
+        ).encode()
+    if item.kind == "clock":
+        if not clock_relations:
+            raise ExportError("no clock relations were recorded")
+        return json.dumps(dict(clock_relations), sort_keys=True).encode()
+    if item.kind == "runspec":
+        return json.dumps(_plain(spec.source), sort_keys=True).encode()
+    if item.kind == "observations":
+        return json.dumps([_observation_doc(o) for o in evidence.observations]).encode()
+    if item.kind == "executions":
+        return json.dumps([_execution_doc(x) for x in evidence.executions]).encode()
+    if item.kind == "independents":
+        return json.dumps(
+            [
+                {
+                    "run_id": ix.run_id,
+                    "instance_id": ix.instance_id,
+                    "case_id": ix.case_id,
+                    "evidence": _encode(ix.evidence),
+                }
+                for ix in evidence.independents
+            ]
+        ).encode()
+    if item.kind in ("trace", "trace_meta"):
+        window_id = PurePosixPath(item.name).stem
+        if window_id not in traces:
+            raise ExportError("the run collected no such window")
+        raw, request = traces[window_id]
+        if item.kind == "trace":
+            return str(raw.text).encode()
+        return json.dumps(_trace_meta(raw, request), sort_keys=True).encode()
+    return read_source(sources[item.kind], limit)
+
+
+def _envelope(
+    status: str, problems: list[str], manifest: Mapping[str, Any] | None, approval: str
+) -> bytes:
+    doc = {
+        "status": status,
+        "problems": problems,
+        "manifest": manifest,
+        "approval_commit": approval,
+    }
+    return json.dumps(doc, sort_keys=True).encode()
+
+
+def _predicted_manifest(
+    spec: RunSpec, blobs: Mapping[str, bytes], execution_sha: str
+) -> dict[str, Any]:
+    """The manifest the written files will have (same form as
+    ``build_manifest``), computed BEFORE anything is written."""
+    doc: dict[str, Any] = {
+        "v": MANIFEST_VERSION,
+        "run_id": spec.run_id,
+        "spec_digest": spec.digest,
+        "execution_sha": execution_sha,
+        "collection_id": spec.evidence["collection_id"],
+        "files": sorted(
+            (
+                {"path": n, "size": len(d), "sha256": hashlib.sha256(d).hexdigest()}
+                for n, d in blobs.items()
+            ),
+            key=lambda e: str(e["path"]),
+        ),
+    }
+    doc["manifest_sha256"] = hashlib.sha256(canonical(doc)).hexdigest()
+    return doc
+
+
+# the envelope written when nothing else fits: its size is fixed and small
+_MINIMAL = _envelope("incomplete", ["the export did not fit its byte budget"], None, "")
+
+
 def _fill(
     spec: RunSpec,
     report: RunReport,
@@ -390,72 +560,74 @@ def _fill(
     clock_relations: Mapping[str, Any] | None,
     total_max_bytes: int,
 ) -> ExportResult:
+    """D70 (D69-09): EVERY byte the export writes counts -- the artifacts,
+    the manifest inside the envelope and the envelope itself; a temporary
+    file is renamed into place, so the peak use is the final size. The
+    whole export is prepared and its envelope predicted BEFORE anything is
+    written; when it cannot fit, nothing but a fixed minimal 'incomplete'
+    envelope is written (and not even that when the budget is below it)."""
     problems: list[str] = []
     sources = sources_of(record_path)
     traces = _raw_traces(report)
-    remaining = total_max_bytes
-    exported: list[str] = []
+    blobs: dict[str, bytes] = {}
     for item in items:
         try:
-            limit = min(item.max_bytes, remaining)
-            if item.kind == "report":
-                data = json.dumps(report.as_dict(), sort_keys=True).encode()
-            elif item.kind == "facts":
-                data = json.dumps(dict(facts), sort_keys=True).encode()
-            elif item.kind == "linkage":
-                data = json.dumps(
-                    _linkage(spec, report, facts, execution_sha, approval_commit), sort_keys=True
-                ).encode()
-            elif item.kind == "clock":
-                if not clock_relations:
-                    raise ExportError("no clock relations were recorded")
-                data = json.dumps(dict(clock_relations), sort_keys=True).encode()
-            elif item.kind in ("trace", "trace_meta"):
-                window_id = PurePosixPath(item.name).stem
-                if window_id not in traces:
-                    raise ExportError("the run collected no such window")
-                raw, request = traces[window_id]
-                data = (
-                    raw.text.encode()
-                    if item.kind == "trace"
-                    else json.dumps(_trace_meta(raw, request), sort_keys=True).encode()
-                )
-            else:
-                data = read_source(sources[item.kind], limit)
+            data = _blob(
+                item, spec, report, facts, execution_sha, approval_commit,
+                clock_relations, traces, sources, item.max_bytes,
+            )  # fmt: skip
             if len(data) > item.max_bytes:
                 raise ExportError("larger than its bound")
-            if len(data) > remaining:
-                raise ExportError("over the export's total bound")
-            write_new(root, item.name, data)
-            remaining -= len(data)
-            exported.append(item.name)
+            blobs[item.name] = data
         except (OSError, ExportError) as exc:
             problems.append(f"{item.name}: {exc}"[:200])
-    manifest: dict[str, Any] | None = None
+    manifest = _predicted_manifest(spec, blobs, execution_sha) if blobs else None
+    status = "complete" if not problems and manifest is not None else "incomplete"
+    envelope = _envelope(status, problems, manifest, approval_commit)
+    planned = sum(len(d) for d in blobs.values()) + len(envelope)
+    if planned > total_max_bytes:
+        problems.append(
+            f"over the export's total bound: it needs {planned} bytes, "
+            f"its budget is {total_max_bytes}"
+        )
+        if len(_MINIMAL) <= total_max_bytes:
+            write_new(root, EXPORT, _MINIMAL)
+            return ExportResult("incomplete", directory, tuple(problems), None, len(_MINIMAL))
+        return ExportResult("incomplete", directory, tuple(problems), None, 0)
+    written = 0
+    for name, data in blobs.items():
+        try:
+            write_new(root, name, data)
+            written += len(data)
+        except (OSError, ExportError) as exc:
+            problems.append(f"{name}: {exc}"[:200])
     try:
-        manifest = build_manifest(
+        built = build_manifest(
             directory,
-            exported,
+            list(blobs),
             run_id=spec.run_id,
             spec_digest=spec.digest,
             execution_sha=execution_sha,
             collection_id=spec.evidence["collection_id"],
         )
+        if built != manifest:
+            problems.append("the written files are not the prepared ones")
+        manifest = built
     except ExportError as exc:
         problems.append(f"manifest: {exc}")
+        manifest = None
     status = "complete" if not problems and manifest is not None else "incomplete"
-    envelope = {
-        "status": status,
-        "problems": problems,
-        "manifest": manifest,
-        "approval_commit": approval_commit,
-    }
+    final = _envelope(status, problems, manifest, approval_commit)
+    if written + len(final) > total_max_bytes:  # only when a write failed after planning
+        final = _MINIMAL
+        status = "incomplete"
     try:
-        write_new(root, EXPORT, json.dumps(envelope, sort_keys=True).encode())
+        write_new(root, EXPORT, final)
+        written += len(final)
     except (OSError, ExportError) as exc:
         problems.append(f"{EXPORT}: {exc}"[:200])
         status = "incomplete"
-    return ExportResult(status, directory, tuple(problems), manifest)
+    return ExportResult(status, directory, tuple(problems), manifest, written)
 
 
 @dataclass(frozen=True)
