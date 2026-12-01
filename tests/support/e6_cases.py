@@ -30,6 +30,7 @@ from support.e6_evidence import (
     BoundsError,
     EvidenceError,
     Identity,
+    Manifest,
     RunSpec,
     Verdict,
     approved_uncertainty_ns,
@@ -415,6 +416,7 @@ class CaseExecution:
     traces: tuple[TraceWindow, ...] = ()
     p1: Mapping[str, P1Outcome] = field(default_factory=dict)
     unit_results: Mapping[str, str] = field(default_factory=dict)  # invocation -> Result
+    instance_id: str | None = None  # D68: its approved case instance (population specs)
 
 
 def _of(events: list[dict[str, Any]], receipt: str) -> tuple[dict[str, Any] | None, list[int]]:
@@ -891,6 +893,26 @@ class RunEvidence:
     facts: Mapping[str, Any]
     executions: tuple[CaseExecution, ...]
     traces: tuple[TraceWindow, ...] = ()
+    # D68: what the harness observed of each approved allocation, and the
+    # receipt-independent executions (``e6_independent.IndependentExecution``)
+    allocations: tuple[AllocationObservation, ...] = ()
+    independents: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class AllocationObservation:
+    """D68-A1: what the harness observed of one approved allocation: the
+    operation, whether it was refused, and the main record's positions
+    before and after it. The LINK of a receipt to the slot is never taken
+    from here: it is derived from the authenticated record."""
+
+    run_id: str
+    slot_id: str
+    operation: str
+    phase: str
+    refused: bool
+    record_before: int
+    record_after: int
 
 
 def _duplicates(values: list[str]) -> list[str]:
@@ -957,6 +979,232 @@ def reconcile_population(
     return reasons, missing, accepted
 
 
+def _new_receipts(events: list[dict[str, Any]], lo: int, hi: int) -> set[str]:
+    """Receipts that first appear in the record within [lo, hi)."""
+    seen = {str(e.get("receipt_id")) for e in events[:lo] if e.get("receipt_id")}
+    return {
+        str(e.get("receipt_id"))
+        for e in events[lo:hi]
+        if e.get("receipt_id") and str(e.get("receipt_id")) not in seen
+    }
+
+
+def link_allocations(
+    spec: RunSpec, events: list[dict[str, Any]]
+) -> tuple[dict[str, str], list[str]]:
+    """D68-A1: each approved slot's receipt, derived ONLY from the
+    authenticated main record: a receipt-bound slot by that receipt's
+    events, an attempt-bound slot by the registration naming the attempt.
+    (links slot -> receipt, contrary findings)."""
+    assert spec.population is not None
+    links: dict[str, str] = {}
+    reasons: list[str] = []
+    claimed: dict[str, str] = {}
+    for a in spec.population.allocations.values():
+        if a.bind_kind == "receipt_id":
+            found = (
+                {a.bind_value}
+                if any(e.get("receipt_id") == a.bind_value for e in events)
+                else set()
+            )
+        else:
+            found = {
+                str(e.get("receipt_id"))
+                for e in events
+                if e.get("kind") == "register" and e.get("attempt_id") == a.bind_value
+            }
+        if len(found) > 1:
+            reasons.append(f"slot {a.slot_id} was consumed more than once")
+            continue
+        if not found:
+            continue
+        (receipt,) = found
+        if receipt in spec.manifest.receipts:
+            reasons.append(f"slot {a.slot_id} claims the fixed receipt {receipt}")
+        elif receipt in claimed:
+            reasons.append(f"receipt {receipt} is claimed by {claimed[receipt]} and {a.slot_id}")
+        else:
+            claimed[receipt] = a.slot_id
+            links[a.slot_id] = receipt
+    return links, reasons
+
+
+def reconcile_instances(
+    spec: RunSpec, evidence: RunEvidence, events: list[dict[str, Any]]
+) -> tuple[list[str], list[str], list[CaseExecution], dict[str, Mapping[str, Any]], list[Any]]:
+    """D68-A2: the three-category population reconciled against the
+    authenticated record, BEFORE anything is keyed by an identity.
+    (contrary, missing, executions to judge, the effective receipt
+    population for ``judge_population``, independent executions to judge)."""
+    pop = spec.population
+    assert pop is not None
+    reasons: list[str] = []
+    missing: list[str] = []
+    for window_id in _duplicates([w.window_id for w in evidence.traces]):
+        reasons.append(f"trace window id {window_id} is present more than once")
+    for x in evidence.executions:
+        for window_id in _duplicates([w.window_id for w in x.traces]):
+            reasons.append(f"trace window id {window_id} is present more than once in {x.receipt}")
+    doubled_receipts = set(_duplicates([x.receipt for x in evidence.executions]))
+    reasons.extend(f"receipt {r} is executed more than once" for r in sorted(doubled_receipts))
+    doubled_ind = set(
+        _duplicates([str(getattr(i, "instance_id", "")) for i in evidence.independents])
+    )
+    reasons.extend(f"instance {i} is executed more than once" for i in sorted(doubled_ind))
+    doubled_obs = set(_duplicates([o.slot_id for o in evidence.allocations]))
+    reasons.extend(f"slot {s} is observed more than once" for s in sorted(doubled_obs))
+
+    links, link_reasons = link_allocations(spec, events)
+    reasons.extend(link_reasons)
+    effective: dict[str, Mapping[str, Any]] = dict(spec.manifest.receipts)
+    by_case = {c.case_id: c for c in CASES}
+    for slot, receipt in links.items():
+        a = pop.allocations[slot]
+        inst = pop.instances[a.instance_id]
+        if a.expect == "refused":
+            reasons.append(f"slot {slot}: new work was admitted ({receipt})")
+            effective[receipt] = {"case_id": inst.case_id, "expect": "reservation_only"}
+            continue
+        entry: dict[str, Any] = {"case_id": inst.case_id, "expect": a.population_expect}
+        if a.bind_kind == "attempt_id":
+            entry["attempt_id"] = a.bind_value
+        effective[receipt] = entry
+        if a.side_effects == "receipt":
+            case = by_case.get(inst.case_id)
+            wanted = EXPECTATION.get(case.group) if case is not None else None
+            if a.population_expect != wanted:
+                reasons.append(f"slot {slot}: expectation is not its case's {wanted}")
+
+    observed: dict[str, AllocationObservation] = {}
+    for o in evidence.allocations:
+        if o.slot_id in doubled_obs:
+            continue
+        approved = pop.allocations.get(o.slot_id)
+        if o.run_id != spec.run_id:
+            reasons.append(f"slot {o.slot_id}: an observation of another run")
+            continue
+        if approved is None:
+            reasons.append(f"slot {o.slot_id}: not an approved allocation")
+            continue
+        if (o.operation, o.phase) != (approved.operation, approved.phase):
+            reasons.append(f"slot {o.slot_id}: not its approved operation and phase")
+            continue
+        if not 0 <= o.record_before <= o.record_after <= len(events):
+            reasons.append(f"slot {o.slot_id}: record positions not of this record")
+            continue
+        new = _new_receipts(events, o.record_before, o.record_after)
+        linked = links.get(o.slot_id)
+        if o.refused:
+            if new:
+                reasons.append(f"slot {o.slot_id}: refused, yet {sorted(new)} appeared")
+            if linked is not None:
+                reasons.append(f"slot {o.slot_id}: refused, yet the record links {linked}")
+        elif linked is None:
+            reasons.append(f"slot {o.slot_id}: an admission the record does not link")
+        elif linked not in new:
+            reasons.append(f"slot {o.slot_id}: its receipt was not created in the observed window")
+        observed[o.slot_id] = o
+
+    p1_of: dict[str, P1Outcome] = {}
+    for x in evidence.executions:
+        for attempt, held in x.p1.items():
+            p1_of.setdefault(attempt, held)
+    for a in pop.allocations.values():
+        linked, seen = links.get(a.slot_id), observed.get(a.slot_id)
+        if a.expect == "refused":
+            if linked is None and seen is None:
+                missing.append(f"slot {a.slot_id}: no evidence of its refusal")
+            continue
+        if linked is None:
+            if seen is not None and seen.refused:
+                if a.mode == "mandatory":
+                    reasons.append(f"slot {a.slot_id}: the mandatory allocation was refused")
+            elif a.mode == "mandatory":
+                missing.append(f"slot {a.slot_id}: the mandatory allocation was not made")
+            else:
+                missing.append(f"slot {a.slot_id}: no evidence for the unused conditional slot")
+            continue
+        if seen is None:
+            missing.append(f"slot {a.slot_id}: no observation of the admission")
+        if a.cleanup == "cost_retained":
+            outcome = p1_of.get(a.bind_value)
+            if outcome is None:
+                missing.append(f"slot {a.slot_id}: no P1 outcome of its attempt")
+            elif outcome.reservation_state != "UNKNOWN":
+                reasons.append(
+                    f"slot {a.slot_id}: the cost reservation was {outcome.reservation_state}"
+                )
+            elif outcome.attempt_state != "OUTCOME_UNKNOWN":
+                reasons.append(f"slot {a.slot_id}: the attempt is {outcome.attempt_state}")
+
+    accepted: list[CaseExecution] = []
+    executed: dict[str, list[str]] = {}
+    for x in evidence.executions:
+        if x.receipt in doubled_receipts:
+            continue
+        owner = pop.instances.get(x.instance_id or "")
+        if x.run_id != spec.run_id:
+            reasons.append(f"case {x.case_id}: the execution is not bound to the approved run")
+            continue
+        if owner is None or owner.case_id != x.case_id:
+            reasons.append(f"case {x.case_id}: not an execution of an approved instance")
+            continue
+        if owner.category == "fixed":
+            if x.receipt not in owner.receipts:
+                reasons.append(f"instance {owner.instance_id}: {x.receipt} is not its receipt")
+                continue
+        elif owner.category == "dynamic":
+            own = {
+                links.get(s.slot_id)
+                for s in pop.slots_of(owner.instance_id)
+                if s.side_effects == "receipt"
+            }
+            if x.receipt not in own:
+                reasons.append(
+                    f"instance {owner.instance_id}: {x.receipt} is not the receipt its "
+                    "approved allocation created"
+                )
+                continue
+        else:
+            reasons.append(
+                f"instance {owner.instance_id}: a receipt-independent case has no receipt"
+            )
+            continue
+        executed.setdefault(owner.instance_id, []).append(x.receipt)
+        accepted.append(x)
+
+    independents: list[Any] = []
+    seen_ind: set[str] = set()
+    for ix in evidence.independents:
+        iid = str(getattr(ix, "instance_id", ""))
+        if iid in doubled_ind:
+            continue
+        target = pop.instances.get(iid)
+        if getattr(ix, "run_id", None) != spec.run_id:
+            reasons.append(f"instance {iid}: an execution of another run")
+        elif target is None or target.category != "independent":
+            reasons.append(f"instance {iid}: not an approved receipt-independent instance")
+        elif getattr(ix, "case_id", None) != target.case_id:
+            reasons.append(f"instance {iid}: not its approved case")
+        else:
+            seen_ind.add(iid)
+            independents.append(ix)
+    for inst in pop.instances.values():
+        done = executed.get(inst.instance_id, [])
+        if inst.category == "fixed":
+            for r in inst.receipts:
+                if r not in done and r not in doubled_receipts:
+                    missing.append(f"case {inst.case_id} was not executed (receipt {r})")
+        elif inst.category == "dynamic":
+            if not done:
+                missing.append(
+                    f"case {inst.case_id} was not executed (instance {inst.instance_id})"
+                )
+        elif inst.instance_id not in seen_ind and inst.instance_id not in doubled_ind:
+            missing.append(f"case {inst.case_id} was not executed (instance {inst.instance_id})")
+    return reasons, missing, accepted, effective, independents
+
+
 def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
     """D64-07: the ONE acceptance entry point of an E-6 run. Everything is
     derived here: the spec is still its approved document; the measurements
@@ -989,6 +1237,24 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
     except EvidenceError as exc:
         return Verdict(FAIL, (*reasons, f"main record: {exc}"))
     by_case = {c.case_id: c for c in CASES}
+    independents: list[Any] = []
+    if spec.population is None:
+        contrary, absent, accepted = reconcile_population(
+            frozenset(spec.cases),
+            spec.manifest.receipts,
+            spec.run_id,
+            evidence.executions,
+            evidence.traces,
+        )
+        effective: Mapping[str, Mapping[str, Any]] = spec.manifest.receipts
+        if evidence.allocations or evidence.independents:
+            contrary.append("allocations or independent executions without an approved population")
+    else:
+        contrary, absent, accepted, effective, independents = reconcile_instances(
+            spec, evidence, events
+        )
+    reasons.extend(contrary)
+    missing.extend(absent)
     for receipt, entry in spec.manifest.receipts.items():
         case = by_case.get(str(entry.get("case_id")))
         if case is None:
@@ -999,7 +1265,11 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
                 f"{EXPECTATION.get(case.group)}"
             )
     if uncertainty is not None:
-        population = judge_population(events, spec.manifest, uncertainty_ns=uncertainty)
+        population = judge_population(
+            events,
+            Manifest(record_id=spec.manifest.record_id, receipts=effective),
+            uncertainty_ns=uncertainty,
+        )
         for receipt, v in sorted(population.items()):
             if v.result == FAIL:
                 reasons.append(f"population {receipt}: {'; '.join(v.reasons[:3])}")
@@ -1017,15 +1287,25 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
     ).verify()
     if not diag.complete:
         missing.append("diagnostic: " + "; ".join(diag.problems[:3]))
-    contrary, absent, accepted = reconcile_population(
-        frozenset(spec.cases),
-        spec.manifest.receipts,
-        spec.run_id,
-        evidence.executions,
-        evidence.traces,
-    )
-    reasons.extend(contrary)
-    missing.extend(absent)
+    if independents:
+        from support.e6_independent import judge_independent  # Type C (D68)
+
+        assert spec.population is not None
+        for ix in independents:
+            inst = spec.population.instances[ix.instance_id]
+            v = judge_independent(
+                ix,
+                inst.criteria,
+                run_id=spec.run_id,
+                environment_id=spec.qualification.environment_id,
+                diagnostic_binding=(spec.manifest.record_id, spec.diag_scope),
+            )
+            if v.result == PASS and (v.values or {}).get("synthetic"):
+                v = Verdict(UNCONFIRMED, ("synthetic criteria never qualify",))
+            if v.result == FAIL:
+                reasons.append(f"case {ix.case_id}: {'; '.join(v.reasons[:3])}")
+            elif v.result != PASS:
+                missing.append(f"case {ix.case_id}: {'; '.join(v.reasons[:3])}")
     windows: dict[str, TraceWindow] = {}
     for trace in evidence.traces:
         windows.setdefault(trace.window_id, trace)  # duplicates already FAIL above
@@ -1050,7 +1330,7 @@ def accept_e6(spec: RunSpec, evidence: RunEvidence) -> Verdict:
         bound = CaseExecution(
             **{**x.__dict__, "traces": tuple(w for w in evidence.traces if w.receipt == x.receipt)}
         )
-        v = evaluate_case(defined, bound, events, approved=spec.manifest.receipts)
+        v = evaluate_case(defined, bound, events, approved=effective)
         if v.result == FAIL:
             reasons.append(f"case {x.case_id}: {'; '.join(v.reasons[:3])}")
         elif v.result != PASS:

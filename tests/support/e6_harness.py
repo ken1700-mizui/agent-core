@@ -278,3 +278,204 @@ def stop_window(
         known,
         supervisor_members=frozenset({(200, 0)}),
     )
+
+
+def population_doc(
+    *,
+    stop: str,
+    closure: str,
+    refused_slot: str,
+    admitted_slot: str,
+    attempts: dict[str, str],
+) -> dict[str, Any]:
+    """D68: the approved population of ``population_run``: two fixed
+    instances (J-01, C-01), a conditional refused probe slot during the stop
+    and a conditional admitted reservation slot after confirmation (both on
+    J-01's instance), and one receipt-independent instance (ISO-NNP)."""
+    probe: dict[str, Any] = {
+        "instance_id": "i-j01",
+        "operation": "reserve",
+        "mode": "conditional",
+        "required_evidence": ["record_positions"],
+    }
+    return {
+        "instances": [
+            {
+                "instance_id": "i-j01",
+                "case_id": "J-01",
+                "category": "fixed",
+                "receipts": [stop],
+                "max_allocations": 2,
+            },
+            {
+                "instance_id": "i-c01",
+                "case_id": "C-01",
+                "category": "fixed",
+                "receipts": [closure],
+                "max_allocations": 0,
+            },
+            {"instance_id": "i-iso-nnp", "case_id": "ISO-NNP", "category": "independent"},
+        ],
+        "allocations": [
+            {
+                **probe,
+                "slot_id": "s-refused",
+                "bind": {"receipt_id": refused_slot},
+                "phase": "during_stop",
+                "expect": "refused",
+                "side_effects": "none",
+                "population_expect": None,
+                "cleanup": "none",
+            },
+            {
+                **probe,
+                "slot_id": "s-admitted",
+                "bind": {"receipt_id": admitted_slot},
+                "phase": "after_confirmation",
+                "expect": "admitted",
+                "side_effects": "reservation",
+                "population_expect": "reservation_only",
+                "cleanup": "reservation_end",
+            },
+        ],
+    }
+
+
+def run_bounds_doc(**kw: Any) -> dict[str, Any]:
+    """D68-A3: SYNTHETIC run bounds (explicitly synthetic numbers)."""
+    final = {k: v for k, v in spec_doc()["cases"]["FC-01"].items()}
+    final["category"] = "non_destructive"
+    return {
+        "total_s": 600.0,
+        "preparation_s": 10.0,
+        "external_protection": "required",
+        "finalization": final,
+        **kw,
+    }
+
+
+def _attempt_probe(ds: Supervisor, slot: str) -> tuple[bool, int, int]:
+    before = len(ds.record_entries())
+    try:
+        ds.reserve(ReceiptId(slot))
+        refused = False
+    except DsRefusedError:
+        refused = True
+    return refused, before, len(ds.record_entries())
+
+
+def population_run(
+    where: Path, *, change_doc: Any = None
+) -> tuple[e6.RunSpec, RunEvidence, SyntheticRun]:
+    """D68: one complete synthetic run of the three-category population
+    over the real supervisor (fake cgroups): the J-01 stop with a probe
+    REFUSED during it, the C-01 closure, a probe ADMITTED after the stop was
+    confirmed (its reservation then released), and an ISO-NNP judged case."""
+    from support.e6_cases import AllocationObservation
+    from support.e6_independent import IndependentExecution
+
+    run = SyntheticRun(where)
+    record_id = str(run.ds.record_id)
+    writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
+    run.ds.attach_diagnostic(writer)
+    stop = run.register(start=True)
+    closure = run.register(start=False)
+    refused_slot, admitted_slot = str(b.new_id(ReceiptId)), str(b.new_id(ReceiptId))
+    required: list[dict[str, Any]] = [
+        {
+            "kind": "removal",
+            "target": parent_name(ReceiptId(r)),
+            "episode": r,
+            "site": site,
+            "fields": ["result", "start_ns", "return_ns"],
+        }
+        for r, site in (
+            (stop, "closed_target"),
+            (stop, "release"),
+            (closure, "release"),
+            (closure, "closed_target"),
+            (admitted_slot, "window_passed"),
+        )
+    ]
+    bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
+    doc = spec_doc(
+        cases={"J-01": bounds, "C-01": bounds, "ISO-NNP": bounds},
+        manifest={
+            "record_id": record_id,
+            "receipts": {
+                stop: {
+                    "attempt_id": run.attempts[stop],
+                    "case_id": "J-01",
+                    "expect": "deadline_stop",
+                },
+                closure: {
+                    "attempt_id": run.attempts[closure],
+                    "case_id": "C-01",
+                    "expect": "closure",
+                },
+            },
+        },
+        diag_required=required,
+        traces_required=[f"w-{stop}"],
+        population=population_doc(
+            stop=stop,
+            closure=closure,
+            refused_slot=refused_slot,
+            admitted_slot=admitted_slot,
+            attempts=run.attempts,
+        ),
+        run_bounds=run_bounds_doc(),
+    )
+    if change_doc is not None:
+        change_doc(doc)
+    from agent_core_supervisor.diagnostic import RequiredObservation
+
+    writer.begin(
+        doc["diag_scope"],
+        [RequiredObservation(**{**r, "fields": tuple(r.get("fields", ()))}) for r in required],
+        run_id=doc["run_id"],
+    )
+    run.boot.ms += 6_000
+    run.ds.tick()
+    refused, r_before, r_after = _attempt_probe(run.ds, refused_slot)  # during the stop
+    run.boot.ms += 100
+    run.ds.tick()
+    run.sandbox.containers[ReceiptId(stop)].state = SandboxState.STOPPED
+    run.ds.release(ReceiptId(stop))
+    run.ds.release(ReceiptId(closure))
+    admitted, a_before, a_after = _attempt_probe(run.ds, admitted_slot)  # after confirmation
+    run.boot.ms += 60_000  # its start window passes: the supervisor ends the reservation
+    run.ds.tick()
+    writer.seal(doc["diag_scope"])
+    writer.run_pending()
+    writer.close(1.0)
+    cg_ino = next(
+        e["cg_ino"]
+        for e in run.ds.record_entries()
+        if e.get("receipt_id") == stop and "cg_ino" in e
+    )
+    run.ds.close()
+    spec = e6.load_run_spec(
+        doc, execution_sha=doc["execution_sha"], approved=frozenset({e6.spec_digest(doc)})
+    )
+    run_id = doc["run_id"]
+    evidence = RunEvidence(
+        run.path,
+        dsw.DS_KEY,
+        good_facts(doc),
+        (
+            CaseExecution(run_id, "J-01", stop, "ATTACHED", instance_id="i-j01"),
+            CaseExecution(run_id, "C-01", closure, "CONFIRMED", instance_id="i-c01"),
+        ),
+        (complete_window(run_id, stop, int(cg_ino)),),
+        allocations=(
+            AllocationObservation(
+                run_id, "s-refused", "reserve", "during_stop", refused, r_before, r_after
+            ),
+            AllocationObservation(
+                run_id, "s-admitted", "reserve", "after_confirmation", admitted, a_before, a_after
+            ),
+        ),
+        independents=(IndependentExecution(run_id, "i-iso-nnp", "ISO-NNP", {"NoNewPrivs": "1"}),),
+    )
+    return spec, evidence, run
