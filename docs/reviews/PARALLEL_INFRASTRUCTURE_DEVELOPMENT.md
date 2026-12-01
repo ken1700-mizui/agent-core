@@ -1,4 +1,4 @@
-# 並行の開発：W13〜W18（基盤、環境の準備、将来の実装の準備）
+# 並行の開発：W13〜W23（基盤、環境の準備、将来の実装の準備と設計）
 
 > 文書の状態：**DRAFT**（仮。独立の審査を受けていない）　作成：2026-12-01　根拠：オーナーの指示「Parallel Development Sprint W13–W18」（Codex が一時的に使えない間）
 >
@@ -89,6 +89,32 @@
 - **実装**：`docs/design/phase-2/BATCH3_PHASE3A_PREPARATION.md`（残る WP2-09・10・12・13・14・15 の依存、SG-1・E-6 への実の依存、今進められるもの・待つもの、入力・出力・試験、提案する順序、Phase 3A の覚え書き：提供者の接続口、承認と取り消し、支出の制御、認証情報の隔離、網の制御、偽の提供者での評価、統合の前提）。
 - **しないこと**：ROADMAP と受入の条件の変更、Phase 3 の製品の実装、実のモデルの API の呼び出し。
 
+## W19〜W23：将来の設計の sprint（文書だけ）
+
+根拠：オーナーの指示「Forward Design Sprint W19–W23」。開始の HEAD は `bedc4f03202c1adf75fa1dc143922352e6d5c860`（指示の値と一致を確認）。設計と準備だけで、SG-1 を迂回せず、Batch 3 と Phase 3 の製品の実装を始めていない。W18 の推奨を承認済みとして扱っていない。
+
+| WP | 成果 | コミット |
+|---|---|---|
+| W19 | `docs/design/phase-2/specs/WP2-09_TOOLS_SPEC.md`（マニフェストの2案、能力の表、ToolSelector の入出力、提案と認可の分離、RunGrant・Permit の統合、Sandbox だけの実行、時間と出力の上限、失敗と拒否の分類、Journal と証拠、試験 T09-01〜12） | `19eef4f` |
+| W20 | `docs/design/phase-2/specs/WP2-10_VERIFICATION_SPEC.md`（`VerificationPlan`、決定的な状態の遷移の表、失敗の分類、費用と時間、試験 T10-01〜14） | `19eef4f` |
+| W21 | `docs/design/phase-2/specs/WP2-12_13_14_EVALUATION_SPEC.md`（Runner の構成要素と流れ、Classifier の表、再現性の digest、Baseline A・B の案と登録の検査、`condition_deviations`、Fake の方針、FeatureComparator、`MemoryPort`、合成の例、試験 T12・T13・T14） | `d69a507` |
+| W22 | `docs/design/phase-3/PHASE_3A_PREPARATION_SPEC.md`（3A の要件の追跡 3A-01〜16・TG・SG・OA、L1 の層、Attempt の流れと `ModelPort` の結果の対応、承認と取り消し、Spend Ledger、ExactApproval、照合、月の境、管理用の通信、封をしたリクエスト、認証情報の隔離、失敗の行列 F-01〜22、試験 T3A-01〜14） | `7e921b9` |
+| W23 | `docs/design/phase-2/FORWARD_IMPLEMENTATION_PREPARATION.md`（WP2-09〜15 と 3A の引き継ぎ、英文の指示の下書き 7 つ。各指示は条件の成立まで実行を拒む）とこの節 | この節のコミット |
+
+**読んだ正本（変えていない）：** `PHASE_2_IMPLEMENTATION_PLAN.md`（WP2-09〜15、2.5 節、複雑さの表）、`PHASE_2_EVALUATION_CONTRACT.md`（2・4・5・6・7・8 章）、`D_EVALUATION_COST.md`（16 章）、`ROADMAP.md`（0.2、3A、3B）、`E_INTEGRATION.md`（3.1、4.5、7.2〜7.4、10.3、11、30、31、34、35、38、39、41、42 章）、`B2_MEMORY.md`（8 章）、`RESOLUTION_MATRIX.md`（A-P3〜P5）、`BATCH3_PHASE3A_PREPARATION.md`（W18）。
+
+**調べた接続口（読んだだけ）：** `types/evaluation.py`（`TaskSpec`、`ConfigSpec`、`ClassificationRules`、`ExperimentBudget`、`ExperimentSpec`、`TrialRecord` の検証器、`TrialCost`、`CostReconciliation`、`ScoreRecord`）、`ports/evaluation.py`、`ports/experiment.py`、`adapters/experiment_home.py`、`adapters/sqlite_results.py`、`adapters/task_catalog_files.py`、`types/catalog.py`（`DevTask`）、`stats/engine.py`、`adapters/fake_model.py`、`ports/model.py`、`types/model.py`（`ModelRequest`、`Usage`、`ModelResponse`）、`types/model_errors.py`、`types/safety.py`（Permit、Receipt、`DispatchAuthorization`）、`types/ledger.py`（`StopScope`、`RevokeAccess`、`RevokeApproval`）、`safety/sag.py`、`runtime/agent_loop.py`、`runtime/verification.py`、ツールの登録と実行の関門（W19 の2章）。
+
+**提案した契約（どれも承認なし）：** `ToolCandidate`・`ToolSelector.select`、`VerificationPlan`・`VerificationResult`、`BenchmarkRunner.run(spec, mode)`・`TrialPlan`・`ExperimentOutcome`・Classifier の表、`ConfigRegistry.register` の検査、`ConditionDeviation`、`FeatureComparator.build`・`FeatureChange`、`MemoryPort.query`、`SealedRequest`、L1 の結果の対応表。
+
+**見つけた食い違いと欠け（黙って決めていない）：** W19 の C-1〜C-4、W20 の V-1〜V-3、W21 の R-1〜R-12（特に R-1：dev の Task Catalog に `frozen.json` がなく `CANDIDATE`、R-2：`ConfigSpec` に安全の機能を表す項目がない、R-3：`sandbox_profile_hash` が `None` を許す）、W22 の P-1〜P-5（特に P-1：E 3.1 の本文の「接続と TLS を関門の外で済ませる」が 35.2 で取り下げ済みのまま）。
+
+**前提（実装の前）：** D71、環境の段階、E-6 の受入、SG-1、オーナーの承認、O-11 の2回の独立審査、Phase 2 の完了、D1 の補足・D5・I10 の承認、外部の確認（A-P3、A-P4 ほか）。
+
+**変えたファイル：** 新規 5 件（上の表）とこの文書。製品のコード、試験、ROADMAP、受入の条件、`OWNER_DECISIONS.md`、`docs/STATUS.md`、証拠のリポジトリは変えていない（`docs/STATUS.md` は W13〜W18 と同じく、仮のブランチでは更新せず、この記録に進捗を書く）。
+
+**しなかったこと：** 製品の実行時の変更、試験の基盤の拡張、Batch 3・Phase 3 の実装、信頼しないコードの実行、モデルの API の呼び出し、支出、VM の作成、Docker・systemd・tracefs の操作、E-5・E-6 の実行、CI、依存と権限の追加、validation と holdout への接続、承認された実の run の digest の追加、SG-1 の受入、Phase 2 の完了、D71 の自己受入。
+
 ## 確認（対象を絞った手元の確認。非 root、Docker・systemd・tracefs・ネットワークなし）
 
 | 命令 | 結果 |
@@ -98,6 +124,7 @@
 | `AGENTCORE_E6=1 AGENTCORE_E6_RUN_SPEC=/dev/null pytest -m e6 tests/unit/test_e6_real_env.py` | 3 件とも fixture で `E6_NO_TRUSTED_LAUNCHER` により止まる（pytest の表示は 3 errors。実行の主体は自身を承認できない） |
 | `uv run --offline ruff check .`、`ruff format --check .`、`uv run --offline mypy`、`PYTHONPATH=src uv run --offline lint-imports` | 合格（384 ファイル、10 契約） |
 | `python3 -I tools/secret_scan.py --mode index` / `--mode commit --rev HEAD`（各コミット） | 0 件 |
+| W19〜W23（文書だけ。各コミットの前に実行し、合格を確かめてからコミット）：ruff check、ruff format --check、mypy、lint-imports、secret scan（index と commit）、新しい文書が参照するパスと識別子の存在の確認 | すべて合格（384 ファイル、10 契約、秘密 0 件）。存在しないパスは新規の提案のファイルと未作成の `frozen.json` だけ。pytest は実行していない（文書だけの変更で、製品のコードと試験は変えていない） |
 
 全件の pytest は実行していない（指示により広い全件の実行はしない）。W17 の最初のコミット（`88df9d8`）は ruff・mypy の指摘 3 件を残したまま入り、`55897da` で訂正した（試験の主張は変えていない）。
 
@@ -113,3 +140,4 @@
 2. Confirm on the remote: A = `66c9ce0`, B = `1bfe01f` (frozen D71 targets, never changed from this branch), and `dev/parallel-infrastructure-development` at this record's commit.
 3. Do not merge or rebase. After D71, integrate only on the owner's instruction, by `git cherry-pick -x`: W13 (`8494cd0`) touches shared support files (`e6_observations`, `e6_cases`) and the B coordinator; W14–W17 are B-side additions.
 4. Targeted checks: the command in the verification table above, plus ruff, mypy, lint-imports and the secret scan.
+5. W19–W23 (documentation only): the specifications are listed in the W19–W23 section and indexed by `docs/design/phase-2/FORWARD_IMPLEMENTATION_PREPARATION.md`. They are DRAFT proposals: nothing in them is approved, and each copy-ready instruction in section 6 of that file refuses to run until its gates and owner approvals are recorded. Do not implement WP2-09..15 or Phase 3A from them without that.
