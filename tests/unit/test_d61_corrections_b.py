@@ -208,23 +208,14 @@ def _config(**kw: Any) -> dict[str, Any]:
     }
 
 
-def _approval(config: dict[str, Any]) -> e6.Approval:
-    return e6.Approval(config["case_id"], config["category"], e6.config_digest(config))
-
-
-def test_r09_an_approval_is_bound_to_its_case_category_and_configuration() -> None:
-    config = _config()
-    assert e6.require_bounds(config, _approval(config)).max_operations == 5
-    with pytest.raises(e6.BoundsError):
-        e6.require_bounds(config, None)
-    with pytest.raises(e6.BoundsError):
-        e6.require_bounds(_config(max_operations=6), _approval(config))  # changed after approval
-    other = _config(case_id="FC-02")
-    with pytest.raises(e6.BoundsError):
-        e6.require_bounds(other, _approval(config))
-    unknown = _config(category="anything")
-    with pytest.raises(e6.BoundsError):
-        e6.require_bounds(unknown, _approval(unknown))
+def test_r09_bounds_are_exact_and_categories_known() -> None:
+    # D63 (D62-04): the case/category/configuration binding moved into the
+    # one approved RunSpec (test_d63_corrections_b); the bounds themselves
+    # are still validated exactly here.
+    assert e6._validate_bounds(_config()).max_operations == 5
+    for bad in ({"category": "anything"}, {"max_operations": 0}, {"extra": 1}):
+        with pytest.raises(e6.BoundsError):
+            e6._validate_bounds(_config(**bad))
 
 
 class Adapter:
@@ -238,60 +229,72 @@ class Adapter:
         self.limits, self.token, self.cleanup_ok = limits, token, cleanup
         self.calls: list[str] = []
 
-    def apply_limits(self, bounds: e6.RunBounds) -> bool:
-        self.calls.append("limits")
-        return self.limits
-
     def arm_emergency_stop(self, deadline_s: float) -> str:
         self.calls.append("arm")
         return self.token
 
-    def disarm_emergency_stop(self, token: str) -> None:
-        self.calls.append("disarm")
+    def apply_limits(self, bounds: e6.RunBounds) -> dict[str, int] | None:
+        self.calls.append("limits")
+        if not self.limits:
+            return None
+        return {"max_processes": bounds.max_processes, "max_memory_bytes": bounds.max_memory_bytes}
 
-    def cleanup(self) -> bool:
+    def execute(self, operation: str, payload: bytes, timeout_s: float) -> bytes:
+        self.calls.append(operation)
+        return b"x" * 1000 if operation == "big" else b"ok"
+
+    def cleanup(self, deadline_s: float) -> bool:
         self.calls.append("cleanup")
         return self.cleanup_ok
 
+    def disarm_emergency_stop(self, token: str) -> bool:
+        self.calls.append("disarm")
+        return True
+
 
 def test_r09_the_run_enforces_its_bounds_and_always_cleans_up() -> None:
-    config = _config()
-    bounds = e6.require_bounds(config, _approval(config))
+    bounds = e6._validate_bounds(_config())
     now = {"t": 0.0}
     adapter = Adapter()
 
-    def ten_steps() -> None:
+    def ten_calls() -> None:
         with e6.bounded_run(bounds, adapter, lambda: now["t"]) as run:
             for _ in range(10):
-                run.step()
+                run.call("op")
 
     with pytest.raises(e6.BoundExceededError):
-        ten_steps()
-    assert adapter.calls == ["limits", "arm", "disarm", "cleanup"]
+        ten_calls()
+    # D63 (D62-05): protection first, clean-up verified BEFORE disarming
+    assert adapter.calls == ["arm", "limits", *["op"] * 5, "cleanup", "disarm"]
     adapter = Adapter()
 
-    def late_step() -> None:
+    def late_call() -> None:
         with e6.bounded_run(bounds, adapter, lambda: now["t"]) as run:
             now["t"] = 11.0
-            run.step()
+            run.call("op")
 
     with pytest.raises(e6.BoundExceededError):
-        late_step()
-    with (
-        pytest.raises(e6.BoundExceededError),
-        e6.bounded_run(bounds, Adapter(), lambda: 0.0) as run,
-    ):
-        run.output(5000)
+        late_call()
+    assert "op" not in adapter.calls  # past the duration: the call is never made
+    now["t"] = 0.0
+
+    def big_calls() -> None:
+        with e6.bounded_run(bounds, Adapter(), lambda: 0.0) as run:
+            for _ in range(5):
+                run.call("big")
+
+    with pytest.raises(e6.BoundExceededError):
+        big_calls()
 
 
 @pytest.mark.parametrize("adapter", [Adapter(limits=False), Adapter(token="")])
 def test_r09_nothing_runs_without_limits_and_an_external_stop(adapter: Adapter) -> None:
-    config = _config()
-    bounds = e6.require_bounds(config, _approval(config))
+    bounds = e6._validate_bounds(_config())
     ran = []
     with pytest.raises(e6.BoundsError), e6.bounded_run(bounds, adapter, lambda: 0.0):
         ran.append(True)
     assert ran == []
+    assert "cleanup" in adapter.calls  # D63: clean-up after a failed preparation too
 
 
 def test_r09_a_generic_ok_never_passes_preflight() -> None:
@@ -433,18 +436,20 @@ def test_r11_only_an_approved_digest_authenticates(tmp_path: Path) -> None:
         "</testsuite></testsuites>"
     )
     commit = "a" * 40
-    assert nv1.authenticate(xml, commit=commit, selection="x", approved_sha256=set()) is None
+    meta = {"commit": commit, "selection": "x", "environment_id": "env-1", "config_digest": "c1"}
+    assert nv1.authenticate(xml, **meta, approved=set()) is None
     import hashlib
 
     digest = hashlib.sha256(xml.read_bytes()).hexdigest()
-    found = nv1.authenticate(xml, commit=commit, selection="x", approved_sha256={digest})
+    found = nv1.authenticate(xml, **meta, approved={(digest, commit, "x", "env-1", "c1")})
     assert found is not None
     case = nv1.Case("tests/unit/test_a.py::t", "FAILED", "AREA_UNSAFE")
+    here = {"environment_id": "env-1", "config_digest": "c1"}
     changed = nv1.decide(
-        [case], found, current_commit="b" * 40, changed_paths={"tests/conftest.py"}
+        [case], found, current_commit="b" * 40, changed_paths={"tests/conftest.py"}, **here
     )
     assert changed[0].status == nv1.TARGETED
-    same = nv1.decide([case], found, current_commit="b" * 40, changed_paths={"docs/x.md"})
+    same = nv1.decide([case], found, current_commit="b" * 40, changed_paths={"docs/x.md"}, **here)
     assert same[0].status == nv1.REUSABLE
     assert case.outcome == "FAILED"  # the historical result is never changed
 
@@ -488,14 +493,17 @@ def test_fault_cases_on_the_fake_adapter(tmp_path: Path, case_id: str, state: st
     w.ds.tick()
     events = w.ds.record_entries()
     killed_other = any(t != target for t, _ in w.cg.checked_kills)
-    verdict = cases.evaluate_case(
-        case,
-        state,
-        events,
-        receipt,
-        refused_while_unconfirmed=refused,
-        killed_other_cgroup=killed_other,
-    )
+    kw: dict[str, Any] = {
+        "refused_while_unconfirmed": refused,
+        "killed_other_cgroup": killed_other,
+    }
+    if "removal" in case.evidence:
+        # D63 (D62-08): without the removal evidence the case is not PASS
+        bare = cases.evaluate_case(case, state, events, receipt, **kw)
+        assert bare.result == e6.UNCONFIRMED, bare
+        # the diagnostic judge's verdict (its own tests: test_d63_corrections_a)
+        kw["evidence"] = {"removal": e6.Verdict(e6.PASS)}
+    verdict = cases.evaluate_case(case, state, events, receipt, **kw)
     assert verdict.result == e6.PASS, verdict
     adapter.restore(case.fault, target)
 
@@ -515,6 +523,7 @@ def test_reservation_stage_case_on_the_fake_adapter(tmp_path: Path) -> None:
         str(receipt),
         refused_while_unconfirmed=refused,
         killed_other_cgroup=False,
+        evidence={"refusal": refused},
     )
     assert verdict.result == e6.PASS, verdict
 
@@ -528,13 +537,18 @@ def test_sv_unit_restart_on_the_fake_adapter(tmp_path: Path) -> None:
     again = w.open(init=False, instance_id="ds-2")  # a new invocation
     w.boot.ms += 20_000
     again.tick()
+    events = again.record_entries()
+    change = cases.invocation_change(events, receipt)  # from the record itself
+    assert change is not None
+    assert change[0] != change[1]
     verdict = cases.evaluate_case(
         _case("SV-01"),
         "ATTACHED",
-        again.record_entries(),
+        events,
         receipt,
         refused_while_unconfirmed=None,
         killed_other_cgroup=False,
+        evidence={"invocation": change},
     )
     assert verdict.result == e6.PASS, verdict
 
@@ -619,6 +633,7 @@ def _collector() -> TraceCollector:
 
 def test_trace_completeness_membership_and_attribution() -> None:
     c = _collector()
+    c.window = (0, 100)
     c.tgid_of = {501: 500}
     for ev in (
         TraceEvent(0, 10, 100, "sched:sched_process_fork", {"parent_pid": 100, "child_pid": 101}),
@@ -630,11 +645,12 @@ def test_trace_completeness_membership_and_attribution() -> None:
         c.add(ev)
     c.stats = {0: CpuStats(3, 0, 0, 3), 1: CpuStats(2, 0, 0, 2)}
     assert c.complete().result == e6.PASS
-    created, exits = c.members({100})
-    assert created == {101}
+    created, exits, consistent = c.lifetimes({(100, 0)})
+    assert created == {(101, 10)}  # D63 (D62-08): an identity is (pid, start)
+    assert consistent
     assert (
         e6.termination_from_trace(
-            window_complete=True, members_at_start={100}, created=created, exits=exits
+            window_complete=True, members_at_start={(100, 0)}, created=created, exits=exits
         ).result
         == e6.PASS
     )
@@ -651,6 +667,7 @@ def test_trace_completeness_membership_and_attribution() -> None:
 @pytest.mark.parametrize("change", ["loss", "cpu_missing", "overflow", "mismatch", "cpu_offline"])
 def test_an_incomplete_trace_window_is_never_complete(change: str) -> None:
     c = _collector()
+    c.window = (0, 100)
     c.add(TraceEvent(0, 1, 1, "sched:sched_process_exit", {}))
     c.stats = {0: CpuStats(1, 0, 0, 1), 1: CpuStats(0, 0, 0, 0)}
     if change == "loss":
@@ -670,18 +687,36 @@ def test_an_incomplete_trace_window_is_never_complete(change: str) -> None:
 
 def test_the_run_is_accepted_only_whole() -> None:
     p = e6.Verdict(e6.PASS)
+    w = frozenset({"w"})
     full = cases.accept_run(
-        {"FC-01"}, {"FC-01": p}, population={"r": p}, diagnostic=p, traces={"w": p}
+        {"FC-01"},
+        {"FC-01": p},
+        population={"r": p},
+        diagnostic=p,
+        traces={"w": p},
+        required_traces=w,
     )
     assert full.result == e6.PASS
     assert (
         cases.accept_run(
-            {"FC-01", "FC-02"}, {"FC-01": p}, population={"r": p}, diagnostic=p, traces={}
+            {"FC-01", "FC-02"},
+            {"FC-01": p},
+            population={"r": p},
+            diagnostic=p,
+            traces={"w": p},
+            required_traces=w,
         ).result
         != e6.PASS
     )
     assert (
-        cases.accept_run({"FC-01"}, {"FC-01": p}, population={}, diagnostic=p, traces={}).result
+        cases.accept_run(
+            {"FC-01"},
+            {"FC-01": p},
+            population={},
+            diagnostic=p,
+            traces={"w": p},
+            required_traces=w,
+        ).result
         != e6.PASS
     )
     assert (
@@ -690,7 +725,8 @@ def test_the_run_is_accepted_only_whole() -> None:
             {"FC-01": p},
             population={"r": p},
             diagnostic=e6.Verdict(e6.UNCONFIRMED),
-            traces={},
+            traces={"w": p},
+            required_traces=w,
         ).result
         != e6.PASS
     )

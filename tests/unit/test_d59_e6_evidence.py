@@ -76,7 +76,7 @@ def _intent(ns: int = B_MS * MS) -> dict[str, Any]:
         "receipt_id": "r1",
         "reserved": False,
         "members": [],
-        "intent": {"intent_ns": ns, "boot_id": "boot-a"},
+        "intent": {"intent_ns": ns, "boot_id": "boot-a", "first_attempt_proven": True},
     }
 
 
@@ -177,17 +177,22 @@ def test_j3_only_classifies_historical_records() -> None:
 
 
 def test_trace_termination_needs_every_member_including_new_ones() -> None:
+    # D63 (D62-08): members are lifetime identities (pid, start)
+    one, two, three = (1, 0), (2, 0), (3, 5)
     complete = e6.termination_from_trace(
-        window_complete=True, members_at_start={1, 2}, created={3}, exits={1: 10, 2: 20, 3: 30}
+        window_complete=True,
+        members_at_start={one, two},
+        created={three},
+        exits={one: 10, two: 20, three: 30},
     )
     assert complete.result == e6.PASS
     assert complete.values["u_term_ns"] == 30
     missing_child = e6.termination_from_trace(
-        window_complete=True, members_at_start={1, 2}, created={3}, exits={1: 10, 2: 20}
+        window_complete=True, members_at_start={one, two}, created={three}, exits={one: 10, two: 20}
     )
     assert missing_child.result == e6.UNCONFIRMED
     incomplete = e6.termination_from_trace(
-        window_complete=False, members_at_start={1}, created=set(), exits={1: 10}
+        window_complete=False, members_at_start={one}, created=set(), exits={one: 10}
     )
     assert incomplete.result == e6.UNCONFIRMED
 
@@ -272,6 +277,36 @@ def test_noexec_passes_only_on_eacces_after_a_checked_copy(rc: str, err: str, re
     assert e6.judge_noexec(out).result == result
 
 
+# D63 (D62-11): negatives D61 dropped from the D59 parameter lists, restored
+# in the current output format (the others are covered by test_r10_*).
+NOT_TMPFS = "/dev/sda1 /tmp ext4 rw,noexec,size=16384k 0 0"
+
+
+@pytest.mark.parametrize(
+    ("judge", "out", "result"),
+    [
+        ("tmpfs", "", e6.UNCONFIRMED),
+        ("noexec", "", e6.UNCONFIRMED),
+        ("tmpfs", f"mount={NOT_TMPFS}\nprobe=ok\nresult=enospc\nwritten_mib=16\n", e6.FAIL),
+        (
+            "noexec",
+            f"mount={TMPFS}\nprep=copy_mismatch\nmode=755\nexec_rc=126\n"
+            "exec_err=Permission denied\n",
+            e6.FAIL,
+        ),
+        (
+            "noexec",
+            f"mount={NOT_TMPFS}\nprep=copied_equal\nmode=755\nexec_rc=126\n"
+            "exec_err=Permission denied\n",
+            e6.FAIL,
+        ),
+    ],
+)
+def test_dq8_restored_negatives(judge: str, out: str, result: str) -> None:
+    verdict = e6.judge_tmpfs_limit(out, limit_mib=16) if judge == "tmpfs" else e6.judge_noexec(out)
+    assert verdict.result == result
+
+
 # ---------------------------------------------------------------- preflight
 
 
@@ -303,32 +338,33 @@ def _bounds(**kw: Any) -> dict[str, Any]:
     }
 
 
-def _ok(config: dict[str, Any]) -> e6.Approval:
-    return e6.Approval(config["case_id"], config["category"], e6.config_digest(config))
-
-
 def test_bounds_are_accepted_only_when_complete_and_finite() -> None:
-    config = _bounds()
-    assert e6.require_bounds(config, _ok(config)).max_processes == 64
+    # D63 (D62-04): the approval binding moved into the RunSpec
+    # (test_d63_corrections_b); the bounds are validated exactly here.
+    assert e6._validate_bounds(_bounds()).max_processes == 64
     for bad in (
         {"max_operations": 0},
         {"max_duration_s": float("inf")},
         {"max_memory_bytes": True},
     ):
-        changed = _bounds(**bad)
         with pytest.raises(e6.BoundsError):
-            e6.require_bounds(changed, _ok(changed))
+            e6._validate_bounds(_bounds(**bad))
     partial = _bounds()
     del partial["max_output_bytes"]
     with pytest.raises(e6.BoundsError):
-        e6.require_bounds(partial, _ok(partial))
+        e6._validate_bounds(partial)
 
 
-def test_a_destructive_category_needs_its_own_approval() -> None:
-    config = _bounds(category="fault_injection")
+def test_a_destructive_category_is_a_known_one() -> None:
+    assert e6._validate_bounds(_bounds(category="fault_injection")).category == "fault_injection"
     with pytest.raises(e6.BoundsError):
-        e6.require_bounds(config, _ok(_bounds()))  # approved as non-destructive
-    assert e6.require_bounds(config, _ok(config)).category == "fault_injection"
+        e6._validate_bounds(_bounds(category="anything"))
+
+
+# D63 (D62-11): restored after D61 removed it.
+@pytest.mark.parametrize("by", ["harness_emergency_stop", "vm_destroyed"])
+def test_an_emergency_stop_is_never_the_supervisor_meeting_its_deadline(by: str) -> None:
+    assert e6.emergency_stop_is_not_evidence(by).result == e6.FAIL
 
 
 # ---------------------------------------------------------------- NV-1
@@ -368,7 +404,14 @@ def test_the_inventory_must_be_exactly_the_historical_one(tmp_path: Path) -> Non
 
 def test_without_per_id_evidence_all_388_are_targeted(tmp_path: Path) -> None:
     cases = nv1.load_inventory(_inventory(tmp_path))
-    decisions = nv1.decide(cases, None, current_commit="c" * 40, changed_paths=set())
+    decisions = nv1.decide(
+        cases,
+        None,
+        current_commit="c" * 40,
+        changed_paths=set(),
+        environment_id="env-1",
+        config_digest="c1",
+    )
     assert len(decisions) == 388
     assert all(d.status == nv1.TARGETED for d in decisions)
 
@@ -380,14 +423,17 @@ def test_reuse_needs_the_exact_id_a_pass_and_no_change(tmp_path: Path) -> None:
         cases[1].nodeid: "skipped",  # a skip is not a pass
         cases[2].nodeid.split("[")[0]: "passed",  # the function, not the parameterized ID
     }
-    evidence = nv1.Evidence("a" * 40, "-m 'not privileged' as runner", results, "d" * 64)
-    same = nv1.decide(cases, evidence, current_commit="a" * 40, changed_paths=set())
+    evidence = nv1.Evidence(
+        "a" * 40, "-m 'not privileged' as runner", "env-1", "c1", results, "d" * 64
+    )
+    here = {"environment_id": "env-1", "config_digest": "c1"}
+    same = nv1.decide(cases, evidence, current_commit="a" * 40, changed_paths=set(), **here)
     assert [d.status for d in same] == [nv1.REUSABLE, nv1.TARGETED, nv1.TARGETED, nv1.TARGETED]
     later = nv1.decide(
-        cases, evidence, current_commit="b" * 40, changed_paths={"src/agent_core/x.py"}
+        cases, evidence, current_commit="b" * 40, changed_paths={"src/agent_core/x.py"}, **here
     )
     assert later[0].status == nv1.TARGETED  # product code changed since
-    unknown = nv1.decide(cases, evidence, current_commit="b" * 40, changed_paths=None)
+    unknown = nv1.decide(cases, evidence, current_commit="b" * 40, changed_paths=None, **here)
     assert unknown[0].status == nv1.TARGETED
 
 

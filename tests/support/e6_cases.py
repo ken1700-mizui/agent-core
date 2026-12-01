@@ -239,6 +239,70 @@ class FakeFaultAdapter:
         self.cg.fail_populated.discard(target)
 
 
+def _evidence_problem(
+    name: str, mine: list[dict[str, Any]], evidence: Mapping[str, Any]
+) -> str | None:
+    """D62-08: the case-specific evidence, never a caller's bare success flag."""
+    if name == "basis":
+        decided = [
+            e
+            for e in mine
+            if e.get("state") in ("KILL_REQUESTED", "KILLED", "KILL_UNCONFIRMED", "EXPIRED_UNSEEN")
+        ]
+        if not decided or any(not isinstance(e.get("basis"), dict) for e in decided):
+            return "no decision with its basis"
+        return None
+    if name == "supporting":
+        ok = any(
+            isinstance((e.get("basis") or {}).get("ended"), dict)
+            or "supporting" in (e.get("basis") or {})
+            for e in mine
+        )
+        return None if ok else "no supporting facts"
+    value = evidence.get(name)
+    if value is None:
+        return f"no {name} evidence"
+    if name in ("removal", "stop_sender"):
+        return None if getattr(value, "result", None) == PASS else f"{name} evidence does not pass"
+    if name in ("refusal", "refusal_after_restart"):
+        return None if value is True else f"{name} not shown"
+    if name == "invocation":
+        ok = (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and all(isinstance(v, str) and v for v in value)
+            and value[0] != value[1]
+        )
+        return None if ok else "the invocation did not change"
+    if name == "watchdog_result":
+        return None if value == "watchdog" else "the stop was not the watchdog's"
+    if name == "p1_outcome_unknown":
+        ok = (
+            isinstance(value, Mapping)
+            and value.get("state") == "OUTCOME_UNKNOWN"
+            and value.get("cost_reserved") is True
+        )
+        return None if ok else "P1 did not keep OUTCOME_UNKNOWN with the cost reserved"
+    return f"no judge for {name} evidence"
+
+
+def invocation_change(events: list[dict[str, Any]], receipt: str) -> tuple[str, str] | None:
+    """SV-01..04: the unit invocation recorded when the receipt was reserved
+    or registered, and the invocation in the basis of its LAST decision --
+    both from the authenticated record, never a caller's claim. None when
+    either is not recorded."""
+    first = None
+    for e in events:
+        if e.get("receipt_id") == receipt and e.get("kind") in ("reserve", "register"):
+            first = e.get("invocation")
+            break
+    decisions = [e for e in events if e.get("receipt_id") == receipt and e.get("kind") == "state"]
+    later = (decisions[-1].get("basis") or {}).get("invocation") if decisions else None
+    if isinstance(first, str) and first and isinstance(later, str) and later:
+        return first, later
+    return None
+
+
 def evaluate_case(
     case: CaseDef,
     state: str,
@@ -247,11 +311,12 @@ def evaluate_case(
     *,
     refused_while_unconfirmed: bool | None,
     killed_other_cgroup: bool,
-    p1_outcome: str | None = None,
+    evidence: Mapping[str, Any] | None = None,
 ) -> Verdict:
-    """The case's expectation for ``state``, and the invariants of every
-    case: no KILLED without a valid basis, no kill of another cgroup, new
-    work refused while a stop is unconfirmed, P1 kept OUTCOME_UNKNOWN."""
+    """The case's expectation for ``state``, EVERY piece of its required
+    evidence, and the invariants of every case: no KILLED without a valid
+    basis, no kill of another cgroup, new work refused while a stop is
+    unconfirmed. Missing evidence is UNCONFIRMED; contrary evidence FAILS."""
     expected = case.expected.get(state)
     if expected is None:
         return Verdict(UNCONFIRMED, (f"{case.case_id} is not defined for {state}",))
@@ -267,20 +332,30 @@ def evaluate_case(
     if final not in expected:
         reasons.append(f"final state {final} not in {sorted(expected)}")
     for e in mine:
-        if e.get("state") == "KILLED":
-            basis = e.get("basis") or {}
-            if basis.get("confirmation_basis") not in VALID_CONFIRMATIONS:
-                reasons.append("a KILLED without a valid confirmation basis")
+        basis = e.get("basis") or {}
+        if (
+            e.get("state") == "KILLED"
+            and basis.get("confirmation_basis") not in VALID_CONFIRMATIONS
+        ):
+            reasons.append("a KILLED without a valid confirmation basis")
     if case.forbid_kill_of_other_cgroup and killed_other_cgroup:
         reasons.append("a cgroup other than the recorded one was killed")
+    missing: list[str] = []
     if any(e.get("state") in ("KILL_REQUESTED", "KILL_UNCONFIRMED") for e in mine):
         if refused_while_unconfirmed is None:
-            return Verdict(UNCONFIRMED, ("admission during the stop was not probed",))
-        if not refused_while_unconfirmed:
+            missing.append("admission during the stop was not probed")
+        elif not refused_while_unconfirmed:
             reasons.append("new work was admitted while a stop was unconfirmed")
-    if "p1_outcome_unknown" in case.evidence and p1_outcome != "OUTCOME_UNKNOWN":
-        reasons.append("P1 did not keep OUTCOME_UNKNOWN")
-    return Verdict(FAIL, tuple(reasons)) if reasons else Verdict(PASS)
+    for name in case.evidence:
+        problem = _evidence_problem(name, mine, evidence or {})
+        if problem is None:
+            continue
+        (missing if problem.startswith("no ") else reasons).append(problem)
+    if reasons:
+        return Verdict(FAIL, tuple(reasons))
+    if missing:
+        return Verdict(UNCONFIRMED, tuple(missing))
+    return Verdict(PASS)
 
 
 # ---------------------------------------------------------------- cross-UID inbox
@@ -381,10 +456,12 @@ def accept_run(
     population: Mapping[str, Verdict],
     diagnostic: Verdict,
     traces: Mapping[str, Verdict],
+    required_traces: frozenset[str],
 ) -> Verdict:
     """The E-6 run as a whole: every required case present and PASS, the
-    whole receipt population PASS, the diagnostic collection complete, the
-    trace windows complete. Nothing missing is ever skipped."""
+    receipt population PASS, the diagnostic collection complete, and every
+    REQUIRED trace window present and complete (D62-08); nothing missing
+    is skipped."""
     reasons: list[str] = []
     missing = sorted(required_cases - set(results))
     if missing:
@@ -399,8 +476,14 @@ def accept_run(
         reasons.append("the receipt population does not pass")
     if diagnostic.result != PASS:
         reasons.append("the diagnostic collection is not complete")
+    absent = sorted(required_traces - set(traces))
+    if absent:
+        reasons.append(f"{len(absent)} required trace window(s) missing")
+    unexpected = sorted(set(traces) - required_traces)
+    if unexpected:
+        reasons.append(f"{len(unexpected)} trace window(s) outside the approved set")
     if any(v.result != PASS for v in traces.values()):
         reasons.append("a trace window is not complete")
     if not reasons:
         return Verdict(PASS)
-    return Verdict(FAIL if bad or extra else UNCONFIRMED, tuple(reasons))
+    return Verdict(FAIL if bad or extra or unexpected else UNCONFIRMED, tuple(reasons))

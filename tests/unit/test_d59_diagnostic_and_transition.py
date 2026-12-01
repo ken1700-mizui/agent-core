@@ -309,7 +309,7 @@ def test_the_check_is_not_ready_while_a_supervisor_holds_the_record(tmp_path: Pa
         )
     finally:
         os.close(fd)
-    assert not report.ready
+    assert report.clear is False  # D63 (D62-11): never the vacuous `not ready`
     assert "no exclusion" in report.reasons[0]
 
 
@@ -347,7 +347,8 @@ def test_an_open_historical_entry_is_not_ready_and_nothing_is_written(tmp_path: 
     _historical(path, boot, "CONFIRMED")
     before = path.read_bytes()
     report = check_transition(path, KEY, _cgroups(), layout="systemd", boot=boot)
-    assert not report.ready
+    assert report.clear is False
+    assert any("may still run" in r for r in report.reasons), report.reasons
     assert len(report.open_entries) == 1
     assert path.read_bytes() == before
 
@@ -368,7 +369,7 @@ def test_a_label_alone_is_not_enough_the_cgroups_are_read(tmp_path: Path) -> Non
     cg: Any = _cgroups()
     cg.extra[f"docker-{container_id_of(ReceiptId(receipt))}.scope"] = True  # a process is there
     report = check_transition(path, KEY, cg, layout="systemd", boot=boot)
-    assert not report.ready
+    assert report.clear is False
     assert any("POPULATED" in r.upper() or "process" in r for r in report.reasons)
 
 
@@ -379,7 +380,9 @@ def test_an_expired_unseen_entry_before_its_stored_deadline_is_still_open(
     boot = Boot()
     _historical(path, boot, "EXPIRED_UNSEEN")
     cg: Any = _cgroups()
-    assert not check_transition(path, KEY, cg, layout="systemd", boot=boot).ready
+    early = check_transition(path, KEY, cg, layout="systemd", boot=boot)
+    assert early.clear is False
+    assert any("may still run" in r for r in early.reasons), early.reasons
     boot.ms += 7_000  # its stored deadline: a late start could no longer run
     assert check_transition(path, KEY, cg, layout="systemd", boot=boot).clear
 
@@ -389,7 +392,8 @@ def test_a_partial_last_line_is_not_ready(tmp_path: Path) -> None:
     with path.open("ab") as f:
         f.write(b'{"seq": 1, "prev"')
     report = check_transition(path, KEY, _cgroups(), layout="systemd", boot=Boot())
-    assert not report.ready
+    assert report.clear is False
+    assert any("partial line" in r for r in report.reasons), report.reasons
 
 
 @pytest.mark.parametrize("state", [None, "KILL_REQUESTED", "KILL_UNCONFIRMED", "ATTACHED"])
@@ -397,5 +401,7 @@ def test_unfinished_historical_states_are_open(tmp_path: Path, state: str | None
     path, _ = _record(tmp_path)
     boot = Boot()
     _historical(path, boot, state)
-    assert not check_transition(path, KEY, _cgroups(), layout="systemd", boot=boot).ready
+    report = check_transition(path, KEY, _cgroups(), layout="systemd", boot=boot)
+    assert report.clear is False
+    assert any("may still run" in r for r in report.reasons), report.reasons
     assert S.KILLED.value not in (state or "")

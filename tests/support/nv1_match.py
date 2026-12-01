@@ -87,22 +87,38 @@ class Evidence:
     flag saying "authentic" is not authentication)."""
 
     commit: str
-    selection: str  # the -m expression, the user and the environment it ran as
+    selection: str  # the -m expression and the user it ran as
+    environment_id: str  # the environment it ran in
+    config_digest: str  # the pytest/dependency configuration it ran with
     results: dict[str, str]  # per collected node ID
     junit_sha256: str
 
 
+ApprovedTuple = tuple[str, str, str, str, str]
+"""(artifact sha256, commit, selection, environment id, config digest)."""
+
+
 def authenticate(
-    junit: Path, *, commit: str, selection: str, approved_sha256: set[str]
+    junit: Path,
+    *,
+    commit: str,
+    selection: str,
+    environment_id: str,
+    config_digest: str,
+    approved: set[ApprovedTuple],
 ) -> Evidence | None:
-    """The run's JUnit file, accepted only when its digest is one the owner
-    approved for that commit and selection (its provenance -- the artifact
-    digest and run metadata -- established elsewhere, before approval)."""
+    """D62-09: the run's JUnit file, accepted only when the WHOLE tuple --
+    the artifact digest bound to the commit, selection, environment and
+    configuration it is claimed to come from -- is one the owner approved.
+    An approved digest under another commit, selection, environment or
+    configuration is not evidence (no substitution of metadata)."""
     data = junit.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    if digest not in approved_sha256 or len(commit) != 40 or not selection:
+    if len(commit) != 40 or not (selection and environment_id and config_digest):
         return None
-    return Evidence(commit, selection, junit_results(junit), digest)
+    if (digest, commit, selection, environment_id, config_digest) not in approved:
+        return None
+    return Evidence(commit, selection, environment_id, config_digest, junit_results(junit), digest)
 
 
 @dataclass(frozen=True)
@@ -131,15 +147,23 @@ def decide(
     *,
     current_commit: str,
     changed_paths: set[str] | None,
+    environment_id: str | None,
+    config_digest: str | None,
 ) -> list[Decision]:
     """``changed_paths``: every file changed from the evidence's commit to
-    ``current_commit`` (None: unknown -> every case TARGETED)."""
+    ``current_commit`` (None: unknown -> every case TARGETED). D62-09: the
+    current environment and configuration must be the evidence's (None:
+    unknown -> every case TARGETED)."""
     out: list[Decision] = []
     for case in cases:
         test_file = case.nodeid.split("::", 1)[0]
         result = None if evidence is None else evidence.results.get(case.nodeid)
         if evidence is None:
             out.append(Decision(case.nodeid, TARGETED, "no authenticated per-ID evidence"))
+        elif environment_id is None or environment_id != evidence.environment_id:
+            out.append(Decision(case.nodeid, TARGETED, "another or an unknown environment"))
+        elif config_digest is None or config_digest != evidence.config_digest:
+            out.append(Decision(case.nodeid, TARGETED, "another or an unknown configuration"))
         elif result is None:
             out.append(Decision(case.nodeid, TARGETED, "not among the collected node IDs"))
         elif result != "passed":
