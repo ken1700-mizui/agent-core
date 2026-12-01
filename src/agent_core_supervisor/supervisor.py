@@ -226,6 +226,11 @@ class Supervisor:
         self._events = 0  # index of the next event in record_entries()
         self._attempts: dict[str, dict[str, Any]] = {}  # D58-02: kill attempts (this instance)
         self._removals: dict[str, str] = {}  # last reported removal outcome per target
+        # D63 (D62-01): receipts this instance registered or reserved itself.
+        # Only for them is this instance's memory a complete history of
+        # what was seen and attempted: an earlier instance may have observed
+        # members or attempted a kill it could not persist (its record broke).
+        self._local: set[str] = set()
         # D41: systemd's id of this start of the unit ($INVOCATION_ID); a new
         # one only after the unit was stopped (its whole cgroup killed)
         self._invocation = invocation
@@ -345,7 +350,11 @@ class Supervisor:
                 entry["init_recorded"] = True
             if "intent" in event and "_first_intent" not in entry:
                 # D61 (D60-R03): the first durable attempt intent of an episode
-                entry["_first_intent"] = {"seq": index, "ns": event["intent"].get("intent_ns")}
+                entry["_first_intent"] = {
+                    "seq": index,
+                    "ns": event["intent"].get("intent_ns"),
+                    "proven": event["intent"].get("first_attempt_proven") is True,
+                }
         else:
             t = self._targets[event["receipt_id"]]
             before = t.get("state")
@@ -493,6 +502,7 @@ class Supervisor:
             if made.status != EMPTY or made.owned is not True or made.ino is None:
                 self._remove_parent(target, site="reserve_unidentified", receipt=receipt)
                 raise DsRefusedError(DsRefusal.UNAVAILABLE, "the new parent cannot be identified")
+            self._local.add(receipt)
             self._write(
                 {
                     "kind": "reserve",
@@ -629,6 +639,12 @@ class Supervisor:
                 },
             )
         if members and entry.get("init_recorded"):
+            if entry.get("receipt_id") not in self._local and not entry.get("_listed_here"):
+                # D63 (D62-01): restored from the record and never listed by
+                # this instance: a member seen by an earlier instance may
+                # never have been persisted, so the recorded init does not
+                # show that EVERY member ended
+                return None, "none", {**support, "member_history": "incomplete_after_restart"}
             return True, "namespace_init", support
         return None, "none", support
 
@@ -691,11 +707,16 @@ class Supervisor:
         start = episode["start_seq"]
         start_ref = start if start is not None else {"not_observed": "record_unavailable"}
         intent = episode.get("intent")
-        first = (
-            {"first_intent_seq": intent["seq"], "first_intent_ns": intent["ns"]}
-            if intent is not None and intent.get("seq") is not None
-            else {"first_intent": {"not_observed": "no_durable_intent_recorded"}}
-        )
+        if intent is None or intent.get("seq") is None:
+            first: dict[str, Any] = {"first_intent": {"not_observed": "no_durable_intent_recorded"}}
+        elif not intent.get("proven"):
+            # D63 (D62-01): an earlier, unrecorded attempt was possible
+            first = {
+                "first_intent": {"not_observed": "earlier_attempt_possible"},
+                "earliest_recorded_intent_seq": intent["seq"],
+            }
+        else:
+            first = {"first_intent_seq": intent["seq"], "first_intent_ns": intent["ns"]}
         if episode["request_seq"] == "none":
             return {
                 "request": {"not_applicable": "no_stop_request"},
@@ -826,6 +847,7 @@ class Supervisor:
         except (CgroupError, OSError):
             self._cycle_errors += 1
             return None
+        entry["_listed_here"] = True  # D63: a complete list read by THIS instance
         known = {(p, s) for p, s in entry.get("members") or []}
         new = [[p, s] for p, s in found if (p, s) not in known]
         inits = []
@@ -863,7 +885,13 @@ class Supervisor:
                 "reserved": reserved,
                 "members": new,
                 **({"inits": inits} if inits else {}),
-                "intent": {"intent_ns": self._stamp(), "boot_id": (self._boot_now() or ("",))[0]},
+                "intent": {
+                    "intent_ns": self._stamp(),
+                    "boot_id": (self._boot_now() or ("",))[0],
+                    # D63 (D62-01): the first attempt of the episode only when
+                    # this instance has watched the receipt from its start
+                    "first_attempt_proven": receipt in self._local,
+                },
             },
             durable=False,
         )
@@ -926,6 +954,7 @@ class Supervisor:
                         DsRefusal.STATE_MISMATCH, "the target exists before its start"
                     )
             at_ns = self._registration_ns(boot_id, now)
+            self._local.add(receipt)
             b_ns = at_ns + (reg.deadline_ms + reg.grace_ms) * 1_000_000
             self._write(
                 {

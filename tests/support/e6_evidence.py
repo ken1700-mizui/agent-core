@@ -31,7 +31,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Protocol
 
-from agent_core_supervisor.diagnostic import verify_diagnostic
+from agent_core_supervisor.diagnostic import RequiredObservation, verify_diagnostic
 from agent_core_supervisor.record import SupervisorRecord
 
 PASS, FAIL, UNCONFIRMED, NOT_APPLICABLE = "PASS", "FAIL", "UNCONFIRMED", "NOT_APPLICABLE"
@@ -563,9 +563,13 @@ def judge_diagnostic(
     key: bytes,
     record_id: str,
     scope: str,
-    required: set[tuple[str, str]],
+    required: list[RequiredObservation],
+    *,
+    run_id: str,
 ) -> Verdict:
-    verdict = verify_diagnostic(record_path, key, record_id, scope, required=required)
+    verdict = verify_diagnostic(
+        record_path, key, record_id, scope, required=required, run_id=run_id
+    )
     if verdict.complete:
         return Verdict(PASS, (), {"rows": len(verdict.rows)})
     return Verdict(UNCONFIRMED, verdict.problems)

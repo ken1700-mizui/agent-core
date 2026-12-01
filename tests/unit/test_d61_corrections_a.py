@@ -23,6 +23,7 @@ from agent_core.types.supervisor import TargetState as S
 from agent_core_broker.fake import FakeSandbox, container_id_of, fake_pid, program_ref
 from agent_core_supervisor.diagnostic import (
     DiagnosticWriter,
+    RequiredObservation,
     diag_head_path,
     diag_path,
     verify_diagnostic,
@@ -214,7 +215,7 @@ def test_r02_a_malformed_diagnostic_file_never_stops_the_supervisor(
     os.chmod(diag_path(path), 0o600)
     writer = DiagnosticWriter(path, KEY, record_id, start_thread=False)  # no exception
     assert writer.failed is not None
-    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=set(), approved_empty=True)
+    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=[], approved_empty=True)
     assert not verdict.complete
     sandbox = FakeSandbox()
     cg = dsw.ParentCgroups(sandbox)
@@ -230,11 +231,11 @@ def test_r02_a_malformed_diagnostic_file_never_stops_the_supervisor(
 def test_r02_a_malformed_head_is_incomplete_evidence_not_an_error(tmp_path: Path) -> None:
     path, record_id = _record(tmp_path)
     w = DiagnosticWriter(path, KEY, record_id, start_thread=False)
-    w.begin("s1", required=set())
+    w.begin("s1", required=[])
     w.seal("s1")
     w.run_pending()
     diag_head_path(path).write_text("[1, 2, 3]")
-    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=set(), approved_empty=True)
+    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=[], approved_empty=True)
     assert not verdict.complete
     assert "no valid head" in verdict.problems
 
@@ -400,31 +401,35 @@ def test_r07_a_scope_with_no_required_inventory_is_never_complete(tmp_path: Path
     w.seal("s1")
     w.run_pending()
     assert not verify_diagnostic(path, KEY, record_id, "s1").complete
-    assert not verify_diagnostic(path, KEY, record_id, "s1", required=set()).complete
+    assert not verify_diagnostic(path, KEY, record_id, "s1", required=[]).complete
 
 
 def test_r07_an_approved_empty_scope_differs_from_missing_evidence(tmp_path: Path) -> None:
     path, record_id = _record(tmp_path)
     w = DiagnosticWriter(path, KEY, record_id, start_thread=False)
-    w.begin("empty", required=set())
+    w.begin("empty", required=[])
     w.seal("empty")
-    w.begin("one", required={("removal", "r-1")})
+    w.begin("one", required=[RequiredObservation("removal", "r-1", None)])
     w.seal("one")  # the required removal was never observed (lost before submit)
     w.run_pending()
     assert verify_diagnostic(
-        path, KEY, record_id, "empty", required=set(), approved_empty=True
+        path, KEY, record_id, "empty", required=[], approved_empty=True
     ).complete
-    missing = verify_diagnostic(path, KEY, record_id, "one", required={("removal", "r-1")})
+    missing = verify_diagnostic(
+        path, KEY, record_id, "one", required=[RequiredObservation("removal", "r-1", None)]
+    )
     assert not missing.complete
-    assert any("required observation" in p for p in missing.problems)
-    other = verify_diagnostic(path, KEY, record_id, "one", required={("removal", "r-2")})
+    assert any("missing removal of r-1" in p for p in missing.problems)
+    other = verify_diagnostic(
+        path, KEY, record_id, "one", required=[RequiredObservation("removal", "r-2", None)]
+    )
     assert any("not bound to this required inventory" in p for p in other.problems)
 
 
 def test_r07_a_cut_line_after_a_complete_collection_makes_it_incomplete(tmp_path: Path) -> None:
     path, record_id = _record(tmp_path)
     w = DiagnosticWriter(path, KEY, record_id, start_thread=False)
-    required = {("removal", "r-0")}
+    required = [RequiredObservation("removal", "r-0", None)]
     w.begin("s1", required=required)
     w.submit("removal", target="r-0")
     w.seal("s1")
@@ -453,13 +458,13 @@ def test_r08_a_row_is_sized_before_it_is_queued(tmp_path: Path) -> None:
 def test_r08_pending_seals_are_bounded(tmp_path: Path) -> None:
     path, record_id = _record(tmp_path)
     w = DiagnosticWriter(path, KEY, record_id, start_thread=False, max_seals=2)
-    w.begin("s1", required=set())
+    w.begin("s1", required=[])
     assert w.seal("s1")
     assert w.seal("s2")
     assert not w.seal("s3")
     assert w.seal_overflow == 1
     w.run_pending()
-    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=set(), approved_empty=True)
+    verdict = verify_diagnostic(path, KEY, record_id, "s1", required=[], approved_empty=True)
     assert any("seal_overflow" in p for p in verdict.problems)
 
 

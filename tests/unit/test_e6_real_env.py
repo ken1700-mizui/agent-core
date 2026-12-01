@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_core_supervisor.diagnostic import RequiredObservation
 from support import e6_evidence as e6
 
 pytestmark = pytest.mark.e6
@@ -67,13 +68,16 @@ def test_e6_every_approved_receipt_passes_j1_and_j2() -> None:
 
 
 def test_e6_diagnostic_collection_is_complete() -> None:
-    required = {tuple(x) for x in json.loads(_required("AGENTCORE_E6_DIAG_REQUIRED"))}
+    required = [
+        RequiredObservation(**x) for x in json.loads(_required("AGENTCORE_E6_DIAG_REQUIRED"))
+    ]
     verdict = e6.judge_diagnostic(
         Path(_required("AGENTCORE_E6_DS_RECORD")),
         _key(),
         _manifest().record_id,
         _required("AGENTCORE_E6_DIAG_SCOPE"),
         required,
+        run_id=_required("AGENTCORE_E6_RUN_ID"),
     )
     assert verdict.result == e6.PASS, verdict.reasons
 

@@ -62,6 +62,7 @@ import queue
 import secrets
 import stat
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,10 +99,39 @@ def _hash(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def inventory_digest(required: Iterable[tuple[str, str]]) -> str:
-    """The digest a collection's ``begin`` carries for its required inventory."""
-    items = sorted({(str(kind), str(key)) for kind, key in required})
-    return _hash(json.dumps(items).encode())
+SUPPLEMENTARY = frozenset({"persisted"})  # rows a collection may hold beyond its inventory
+
+
+@dataclass(frozen=True)
+class RequiredObservation:
+    """D63 (D62-06): one required operation: its kind, target and episode
+    (the receipt, or None for an operation outside any episode), the site
+    that performs it, how many separate operations are expected, and the
+    supporting fields each must carry (present, not null)."""
+
+    kind: str
+    target: str
+    episode: str | None
+    site: str | None = None
+    count: int = 1
+    fields: tuple[str, ...] = ()
+
+    def doc(self) -> list[Any]:
+        return [self.kind, self.target, self.episode, self.site, self.count, sorted(self.fields)]
+
+    def matches(self, row: dict[str, Any]) -> bool:
+        return (
+            row.get("kind") == self.kind
+            and row.get("target") == self.target
+            and row.get("receipt_id", row.get("episode")) == self.episode
+            and (self.site is None or row.get("site") == self.site)
+        )
+
+
+def inventory_digest(required: Iterable[RequiredObservation], run_id: str) -> str:
+    """The digest a collection's ``begin`` carries: its run and its inventory."""
+    items = sorted(json.dumps(r.doc(), sort_keys=True) for r in required)
+    return _hash(json.dumps({"run_id": run_id, "required": items}).encode())
 
 
 class DiagnosticError(Exception):
@@ -182,13 +212,23 @@ class DiagnosticWriter:
                 self._pending_overflow += 1
             return n
 
-    def begin(self, scope: str, required: Iterable[tuple[str, str]] | None = None) -> int:
-        """The start of collection ``scope``, bound to its required inventory."""
+    def begin(
+        self,
+        scope: str,
+        required: Iterable[RequiredObservation] | None = None,
+        *,
+        run_id: str = "",
+    ) -> int:
+        """The start of collection ``scope``, bound to its run and inventory."""
         if required is None:
             return self.submit("begin", scope=scope, inventory={"not_observed": "none_given"})
         items = list(required)
         return self.submit(
-            "begin", scope=scope, inventory=inventory_digest(items), required=len(set(items))
+            "begin",
+            scope=scope,
+            run_id=run_id,
+            inventory=inventory_digest(items, run_id),
+            required=sum(r.count for r in items),
         )
 
     def seal(self, scope: str) -> bool:
@@ -203,30 +243,33 @@ class DiagnosticWriter:
             return True
 
     def flush(self, timeout: float = 5.0) -> bool:
-        """True when everything queued was handled within ``timeout``."""
+        """True when everything queued was handled within ``timeout`` -- one
+        absolute deadline for the whole call (D62-07)."""
+        deadline = time.monotonic() + timeout
         if self._thread is None:
-            self.run_pending()
-            return True
+            return self.run_pending(deadline)
         done = threading.Event()
         try:
-            self._queue.put(done, timeout=timeout)
+            self._queue.put(done, timeout=max(0.0, deadline - time.monotonic()))
         except queue.Full:
             return False
-        return done.wait(timeout)
+        return done.wait(max(0.0, deadline - time.monotonic()))
 
     def close(self, timeout: float = 2.0) -> bool:
         """Stop the writer and close the file; True when both happened within
         ``timeout`` (else the writer is marked failed and the file is left to
         the writer, never closed under it)."""
+        deadline = time.monotonic() + timeout
         with self._lock:
             self._closed = True
         self._stopping.set()
         if self._thread is not None:
-            self._thread.join(timeout)
+            self._thread.join(max(0.0, deadline - time.monotonic()))
             if self._thread.is_alive():
+                # D62-07: the writer closes its own file when it stops
                 self.failed = self.failed or "close: the writer did not stop in time"
                 return False
-        if not self._io.acquire(timeout=timeout):
+        if not self._io.acquire(timeout=max(0.0, deadline - time.monotonic())):
             self.failed = self.failed or "close: the writer holds the file"
             return False
         try:
@@ -239,25 +282,34 @@ class DiagnosticWriter:
 
     # ------------------------------------------------------------ the writer
 
-    def run_pending(self) -> None:
-        """Handle what is queued now (the thread's loop; tests without a thread)."""
+    def run_pending(self, deadline: float | None = None) -> bool:
+        """Handle what is queued now; False when ``deadline`` (monotonic)
+        passed first (tests without a thread, and the thread's last pass)."""
         while True:
+            if deadline is not None and time.monotonic() > deadline:
+                return False
             try:
                 item = self._queue.get_nowait()
             except queue.Empty:
                 self._write_seals(None)
-                return
+                return True
             self._handle(item)
 
     def _run(self) -> None:
-        while not self._stopping.is_set():
-            try:
-                item = self._queue.get(timeout=0.05)
-            except queue.Empty:
-                self._write_seals(None)
-                continue
-            self._handle(item)
-        self.run_pending()  # what was queued before the stop
+        try:
+            while not self._stopping.is_set():
+                try:
+                    item = self._queue.get(timeout=0.05)
+                except queue.Empty:
+                    self._write_seals(None)
+                    continue
+                self._handle(item)
+            self.run_pending()  # what was queued before the stop
+        finally:
+            with self._io:  # D62-07: the writer always gives back its file
+                if self._fd >= 0:
+                    os.close(self._fd)
+                    self._fd = -1
 
     def _write_seals(self, before_n: int | None) -> None:
         while True:
@@ -470,25 +522,22 @@ class DiagnosticVerdict:
     rows: tuple[dict[str, Any], ...]
 
 
-def _key_of(row: dict[str, Any]) -> tuple[str, str]:
-    return str(row.get("kind")), str(row.get("target", row.get("receipt_id", "")))
-
-
 def verify_diagnostic(
     record_path: Path,
     key: bytes,
     record_id: str,
     scope: str,
     *,
-    required: Iterable[tuple[str, str]] | None = None,
+    required: Iterable[RequiredObservation] | None = None,
     approved_empty: bool = False,
+    run_id: str = "",
 ) -> DiagnosticVerdict:
     """L3: the rows of collection ``scope`` and whether they are COMPLETE
     (D58-05, D60-R07). ``required``: the predetermined inventory of
     (kind, target) observations the collection must hold. Anything that
     cannot be proven is incomplete; this never raises."""
     try:
-        return _verify(record_path, key, record_id, scope, required, approved_empty)
+        return _verify(record_path, key, record_id, scope, required, approved_empty, run_id)
     except Exception as exc:  # noqa: BLE001 -- D60-R02: malformed evidence is incomplete
         return DiagnosticVerdict(False, (f"unreadable: {type(exc).__name__}: {exc}"[:300],), ())
 
@@ -498,8 +547,9 @@ def _verify(
     key: bytes,
     record_id: str,
     scope: str,
-    required: Iterable[tuple[str, str]] | None,
+    required: Iterable[RequiredObservation] | None,
     approved_empty: bool,
+    run_id: str,
 ) -> DiagnosticVerdict:
     problems: list[str] = []
     try:
@@ -530,12 +580,12 @@ def _verify(
     if problems:
         return DiagnosticVerdict(False, tuple(problems), tuple(rows))
     assert required is not None  # noqa: S101 (checked above)
-    wanted = {(str(k), str(v)) for k, v in required}
+    wanted = list(required)
     first, last = begins[0], seals[0]
     if last < first:
         return DiagnosticVerdict(False, ("the seal comes before the begin",), tuple(rows))
     begin, seal = rows[first], rows[last]
-    if begin.get("inventory") != inventory_digest(wanted):
+    if begin.get("inventory") != inventory_digest(wanted, run_id) or begin.get("run_id") != run_id:
         problems.append("the collection was not bound to this required inventory")
     if not wanted and not approved_empty:
         problems.append("an empty inventory that is not approved to be empty")
@@ -553,8 +603,24 @@ def _verify(
         problems.append("the diagnostic file was exhausted")
     if any(r.get("kind") in ("overflow", "oversize", "exhausted") for r in inside):
         problems.append("an overflow, oversize or exhausted row inside the scope")
-    present = {_key_of(r) for r in inside}
-    missing = sorted(wanted - present)
-    if missing:
-        problems.append(f"{len(missing)} required observation(s) missing")
+    observations = [r for r in inside[1:-1] if r.get("kind") not in ("seal",)]
+    claimed: set[int] = set()
+    for need in wanted:
+        found = [i for i, r in enumerate(observations) if need.matches(r)]
+        claimed.update(found)
+        if len(found) < need.count:
+            problems.append(f"missing {need.kind} of {need.target}: {len(found)}/{need.count}")
+        elif len(found) > need.count:
+            problems.append(f"unexplained duplicate {need.kind} of {need.target}")
+        for i in found:
+            lacking = [f for f in need.fields if observations[i].get(f) is None]
+            if lacking:
+                problems.append(f"{need.kind} of {need.target} lacks {', '.join(lacking)}")
+    extras = [
+        r
+        for i, r in enumerate(observations)
+        if i not in claimed and r.get("kind") not in SUPPLEMENTARY
+    ]
+    if extras:
+        problems.append(f"{len(extras)} observation(s) outside the approved inventory")
     return DiagnosticVerdict(not problems, tuple(problems), tuple(inside))

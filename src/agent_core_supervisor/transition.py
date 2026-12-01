@@ -29,10 +29,11 @@ from __future__ import annotations
 
 import os
 import secrets
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from agent_core.types.supervisor import TargetState as S
 from agent_core_supervisor.cgroups import ABSENT, EMPTY, CgroupError, CgroupPort
@@ -43,6 +44,8 @@ from agent_core_supervisor.record import (
     acquire_lock,
 )
 from agent_core_supervisor.supervisor import Supervisor
+
+T = TypeVar("T")
 
 # A1 parents that a running supervisor would still remove (cleanup pending)
 _CLEANUP_STATES = (S.RELEASED, S.KILLED)
@@ -76,22 +79,32 @@ class TransitionReport:
 class TransitionAuthorization:
     lease_id: str
     record_id: str
+    nonce: str
+
+
+class TransitionError(Exception):
+    pass
 
 
 class TransitionLease:
-    """D61 (D60-R01): exclusion established BEFORE the inspection and kept
-    until ``release``: while it is held no supervisor can open the record,
-    so no reserve, register or start can be admitted -- neither new nor in
-    flight (a supervisor admits work only with its record open). The switch
-    and its confirmation must happen while it is held; ``authorize`` is only
-    given while it is held and the inspection under it was clear."""
+    """D61 (D60-R01), D63 (D62-02): exclusion established BEFORE the
+    inspection and kept until ``release``. ``inspect``, ``authorize``,
+    ``consume`` and ``release`` are serialized by one mutex: an authorization
+    is a one-time nonce of THIS lease, given only while it is held after a
+    clear inspection; ``consume`` runs the permitted operation while still
+    holding both the mutex and the lease, so a release waits for it and a
+    stale, replayed, released or foreign authorization permits nothing.
+    This is the local contract only: a real deployment procedure (stopping
+    the service, installing, starting) is not implemented or authorized."""
 
     def __init__(self, record_path: Path, key: bytes) -> None:
         self._path, self._key = record_path, key
+        self._mutex = threading.Lock()
         self._fd: int | None = acquire_lock(record_path)  # raises when held
         self.lease_id = secrets.token_hex(8)
         self._last: TransitionReport | None = None
         self._record_id: str | None = None
+        self._issued: set[str] = set()
 
     @property
     def held(self) -> bool:
@@ -100,35 +113,56 @@ class TransitionLease:
     def inspect(
         self, cgroups: CgroupPort, *, layout: str, boot: Callable[[], tuple[str, int]]
     ) -> TransitionReport:
-        if self._fd is None:
-            return TransitionReport(False, ("the lease was released: no exclusion",))
-        try:
-            record_id, entries, partial = SupervisorRecord.inspect_locked(self._path, self._key)
-        except (SupervisorRecordError, OSError, ValueError) as exc:
-            self._last = TransitionReport(False, (f"the record does not verify: {exc}",))
+        with self._mutex:
+            if self._fd is None:
+                return TransitionReport(False, ("the lease was released: no exclusion",))
+            self._issued.clear()  # a new inspection voids earlier authorizations
+            try:
+                record_id, entries, partial = SupervisorRecord.inspect_locked(self._path, self._key)
+            except (SupervisorRecordError, OSError, ValueError) as exc:
+                self._last = TransitionReport(False, (f"the record does not verify: {exc}",))
+                return self._last
+            self._record_id = record_id
+            report = _inspect(entries, partial, cgroups, layout=layout, boot=boot)
+            self._last = TransitionReport(
+                report.clear,
+                report.reasons,
+                report.open_entries,
+                clear=report.clear,
+                lease_id=self.lease_id,
+            )
             return self._last
-        self._record_id = record_id
-        report = _inspect(entries, partial, cgroups, layout=layout, boot=boot)
-        self._last = TransitionReport(
-            report.clear and self.held,
-            report.reasons,
-            report.open_entries,
-            clear=report.clear,
-            lease_id=self.lease_id,
-        )
-        return self._last
 
     def authorize(self) -> TransitionAuthorization | None:
-        """The permission to switch, valid only while this lease is held."""
-        last = self._last
-        if not self.held or last is None or not last.ready or self._record_id is None:
-            return None
-        return TransitionAuthorization(self.lease_id, self._record_id)
+        with self._mutex:
+            last = self._last
+            if self._fd is None or last is None or not last.ready or self._record_id is None:
+                return None
+            nonce = secrets.token_hex(16)
+            self._issued.add(nonce)
+            return TransitionAuthorization(self.lease_id, self._record_id, nonce)
+
+    def consume(self, authorization: TransitionAuthorization, operation: Callable[[], T]) -> T:
+        """Run ``operation`` under this held lease, once per authorization."""
+        with self._mutex:
+            if self._fd is None:
+                raise TransitionError("the lease was released")
+            if (
+                authorization.lease_id != self.lease_id
+                or authorization.record_id != self._record_id
+            ):
+                raise TransitionError("an authorization of another lease or record")
+            if authorization.nonce not in self._issued:
+                raise TransitionError("a stale, replayed or unknown authorization")
+            self._issued.discard(authorization.nonce)
+            return operation()
 
     def release(self) -> None:
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+        with self._mutex:
+            self._issued.clear()
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
 
     def __enter__(self) -> TransitionLease:
         return self

@@ -21,6 +21,7 @@ from agent_core.types.supervisor import TargetState as S
 from agent_core_broker.fake import FakeSandbox, container_id_of, fake_pid, program_ref
 from agent_core_supervisor.diagnostic import (
     DiagnosticWriter,
+    RequiredObservation,
     diag_head_path,
     diag_path,
     verify_diagnostic,
@@ -47,9 +48,10 @@ def _writer(path: Path, record_id: str, **kw: Any) -> DiagnosticWriter:
     return DiagnosticWriter(path, KEY, record_id, start_thread=False, **kw)
 
 
-def _required(rows: int) -> set[tuple[str, str]]:
-    """D61 (D60-R07): every collection is bound to its required inventory."""
-    return {("removal", f"r-{i}") for i in range(rows)}
+def _required(rows: int) -> list[RequiredObservation]:
+    """D61 (D60-R07), D63 (D62-06): every collection is bound to its
+    operation-level inventory."""
+    return [RequiredObservation("removal", f"r-{i}", None) for i in range(rows)]
 
 
 def _collect(w: DiagnosticWriter, scope: str, rows: int) -> None:
@@ -271,7 +273,15 @@ def test_removals_go_to_the_diagnostic_record(tmp_path: Path) -> None:
     w = _writer(path, record_id)
     ds.attach_diagnostic(w)
     receipt = _attached(ds, sandbox)
-    required = {("removal", parent_name(receipt))}
+    required = [
+        RequiredObservation(
+            "removal",
+            parent_name(receipt),
+            str(receipt),
+            site="release",
+            fields=("result", "start_ns", "return_ns", "boot_id"),
+        )
+    ]
     w.begin("s1", required=required)
     sandbox.containers[receipt].state = type(sandbox.containers[receipt].state)("STOPPED")
     ds.release(receipt)
