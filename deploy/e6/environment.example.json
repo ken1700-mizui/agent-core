@@ -1,0 +1,19 @@
+{
+  "environment_id": "<environment id, assigned at approval>",
+  "os": {"id": "ubuntu", "version_id": "24.04"},
+  "users": {"p1": "<p1 user>", "p2": "<p2 user>", "ds": "<ds user>"},
+  "cgroup": {"delegated": "<delegated cgroup under /sys/fs/cgroup>", "v1_mounts_allowed": false},
+  "apparmor": {"profile": "<profile name>", "mode": "enforce"},
+  "docker": {"userns_remap": "<remap user>", "cgroup_driver": "cgroupfs", "version": "<fixed version>"},
+  "limits": {
+    "vm_cpus": 0,
+    "vm_memory_bytes": 0,
+    "max_pids": 0,
+    "disk_bytes": 0,
+    "egress": "deny"
+  },
+  "trace": {"tracefs": "/sys/kernel/tracing", "instance": "<instance name>", "record_tgid": true},
+  "emergency_stop": {"mechanism": "<external, outside the VM>", "max_run_s": 0},
+  "vm_lifetime": {"destroy_after_run": true, "procedure_sha256": "<sha256 of the destruction procedure>"},
+  "evidence": {"storage": "<approved storage>", "approval_ref": "<owner approval reference>"}
+}

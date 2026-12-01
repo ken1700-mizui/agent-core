@@ -22,8 +22,8 @@
 | W2 | E-6 の adapter の interface と、明示の blocker | 完了 | `ef37077` |
 | W3 | tracefs の文字の解析（TraceCollector へ） | 完了 | `a823b97` |
 | W4 | 能力の発見の解析器（事前の確認の事実へ） | 完了 | `76a9a0b` |
-| W5 | 証拠の書き出しの manifest | 完了 | 次の更新で記入 |
-| W6 | 実行しない環境の準備の script と設定の雛形 | 未着手 | — |
+| W5 | 証拠の書き出しの manifest | 完了 | `dbef804` |
+| W6 | 実行しない環境の準備の script と設定の雛形 | 完了 | 次の更新で記入 |
 | W7 | 最終の確認と、ブランチの通常の push 1 回 | 未着手 | — |
 
 ## W1：再開の記録と、環境の要件
@@ -75,3 +75,16 @@
 - **限界：** 保管先と保管の承認（PF-10 の `storage_approval_ref`）は環境と承認が要る。鍵の受け渡しは別の承認。
 - **依存：** `tools/secret_scan.py`。
 - **次の作業：** W6（実行しない環境の準備の script と設定の雛形）。
+
+## W6：実行しない環境の準備の script と設定の雛形
+
+- **要件：** D65 14 章（環境の設定の雛形、実行しない環境の準備の script）。16 章（要件の整理、用意しない）。
+- **実装：**
+  - `deploy/e6/environment.example.json`：雛形（`<...>` と 0 の上限はすべて仮の値）。
+  - `tests/support/e6_environment.py`：`load_environment`（形と、固定の要件：Ubuntu 24.04、cgroup v1 なし、AppArmor enforce、cgroupfs、egress の拒否、record-tgid、VM の破棄、P1・P2・DS が別の利用者）、`require_real`（仮の値が一つでもあれば拒否）、`config_digest`（RunSpec の `qualification.environment.config_digest` に結び付ける値）。
+  - `tools/e6/prepare_vm.sh`：既定は計画の表示だけ（dry run）。`--apply` でも、root・Ubuntu 24.04・オーナーの承認の参照・仮の値のない設定のどれかが欠ければ拒否し、すべてそろっても「実装していない」で終わる（各段階は承認された環境の事実が要るため、検証できない命令を書いていない）。
+- **変更したファイル：** `deploy/e6/environment.example.json`、`tests/support/e6_environment.py`、`tests/unit/test_weekend_environment.py`、`tools/e6/prepare_vm.sh`。
+- **試験：** 12 成功（雛形は読めるが実の環境にならない、固定の要件の違反、digest の安定、script は `bash -n` の構文の確認と静的な検査だけ）。**script は一度も実行していない。** ruff、mypy 合格。
+- **限界：** 準備の各段階の実の命令は未実装（環境の承認と事実が要る）。費用と能力は未確認。
+- **依存：** なし（`e6_evidence` の RunSpec が `config_digest` を使う）。
+- **次の作業：** W7（最終の確認と、ブランチの push）。
