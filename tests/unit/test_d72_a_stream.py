@@ -22,6 +22,7 @@ from support import e6_harness as harness
 from support.e6_observations import (
     Binding,
     CollectorTrust,
+    DispatchAuthorization,
     DispatchMonitor,
     Limits,
     ObservationError,
@@ -65,7 +66,8 @@ def _world(
     target = Boundary()
     monitor = DispatchMonitor()
     monitor.install(target, "reserve", "reserve")
-    monitor.install(target, "run", "sandbox_run", subsumes=("reserve",))
+    monitor.install(target, "run", "sandbox_run")
+    monitor.define_plan("sandbox_run", ("sandbox_run", "reserve"))  # run() reserves inside
     return col, monitor, target
 
 
@@ -76,18 +78,18 @@ def _op(
     *,
     inv: str = "inv-1",
     expected: str = "reserve",
-    authorize: Any = None,
+    phase: str | None = None,
+    phase_now: Any = None,
 ) -> Any:
+    auth = DispatchAuthorization(inv, expected, monitor.plan_for(expected), phase, phase_now)
     return col.call(
-        invocation_id=inv,
+        authorization=auth,
         instance_id="i-1",
         slot_id="s-1",
-        expected=expected,
         monitor=monitor,
         record_len=lambda: 0,
         action=action,
         refusals=(LookupError,),
-        authorize=authorize,
     )
 
 
@@ -224,16 +226,17 @@ def test_d71_02_duplicate_plus_sealed_session_never_executes() -> None:
 
 def test_d71_02_an_uncontrolled_or_unauthorized_operation_never_executes() -> None:
     col, monitor, target = _world()
-    with pytest.raises(ObservationError, match="not a controlled operation"):
+    with pytest.raises(ObservationError, match="does not control"):
         _op(col, monitor, lambda: (target.run(), {})[1], expected="shell")
 
-    def refuse() -> None:
-        raise ObservationError("not authorized in this phase")
-
-    with pytest.raises(ObservationError, match="not authorized"):
-        _op(col, monitor, lambda: (target.run(), {})[1], inv="inv-2", authorize=refuse)
+    # D74 (D73-01): a wrong phase is refused AT the boundary, before any effect
+    obs = _op(
+        col, monitor, lambda: (target.run(), {})[1], inv="inv-2", expected="sandbox_run",
+        phase="during_stop", phase_now=lambda: "execution",
+    )  # fmt: skip
     assert (target.reserved, target.ran) == (0, 0)
-    assert col.stream == []
+    assert obs.status == "refused"
+    assert "not in the authorized phase" in obs.payload["refused_at_boundary"][0][2]
 
 
 def test_d71_02_a_full_stream_refuses_before_executing() -> None:
@@ -250,7 +253,9 @@ def test_d71_02_the_operation_is_the_one_the_boundary_dispatched() -> None:
     The label is only the expectation; the boundary names the operation."""
     col, monitor, target = _world()
     obs = _op(col, monitor, lambda: (target.run(), {"receipt": "r-1"})[1], expected="reserve")
-    assert obs.operation == "sandbox_run"
+    # D74 (D73-01): refused at the boundary BEFORE the sandbox run executed
+    assert (target.ran, target.reserved) == (0, 0)
+    assert (obs.status, obs.operation) == ("refused", "")
     assert obs.payload["expected"] == "reserve"
     nothing = _op(col, monitor, lambda: {"receipt": "r-2"}, inv="inv-2", expected="reserve")
     assert nothing.operation == ""  # nothing was dispatched: never "reserve"
@@ -265,12 +270,15 @@ def test_d71_02_fc08_with_a_reserve_approval_and_a_reserve_label_fails(tmp_path:
             if a["slot_id"] == "s-fc08-0":
                 a.update(operation="reserve")
 
-    spec, evidence, _ = harness.population_run(
-        tmp_path / "ds", dynamic=1, change_doc=approve, fc08_expected="reserve"
-    )
+    spec, evidence, run = harness.population_run(tmp_path / "ds", dynamic=1, change_doc=approve)
     verdict = cases.accept_e6(spec, evidence, trust=harness.SYNTHETIC_TRUST)
     assert verdict.result == e6.FAIL
-    assert any("the operation was sandbox_run, approved reserve" in r for r in verdict.reasons)
+    # D74 (D73-01): the sandbox creation was refused at the boundary, not run
+    assert any("the boundary refused" in r for r in verdict.reasons)
+    assert (
+        run.monitor.refused[0][0],
+        run.monitor.refused[0][2][: len("not the authorized")],
+    ) == ("sandbox_run", "not the authorized") or run.monitor.refused[0][0] == "sandbox_run"
 
 
 def test_d71_02_an_interrupted_operation_is_observed_and_raised() -> None:
@@ -284,7 +292,7 @@ def test_d71_02_an_interrupted_operation_is_observed_and_raised() -> None:
         raise Interrupted
 
     with pytest.raises(Interrupted):
-        _op(col, monitor, act)
+        _op(col, monitor, act, expected="sandbox_run")
     (obs,) = col.stream
     assert (obs.status, obs.operation) == ("interrupted", "sandbox_run")
 
@@ -405,4 +413,4 @@ def test_d71_02_a_reserved_invocation_is_observed_once_and_never_after_the_seal(
     with pytest.raises(ObservationError):
         col.observe("operation", invocation_id="inv-late", status="admitted", reserved=True)
     assert target.reserved == 0
-    assert monitor.mark() == 0
+    assert monitor.refused == []

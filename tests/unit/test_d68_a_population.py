@@ -403,7 +403,8 @@ def test_d68_a_an_unapproved_allocation_fails(tmp_path: Path) -> None:
     verdict = _accept(tmp_path, change_doc=_drop_admitted)
     assert verdict.result == e6.FAIL
     assert _has(verdict, "not an approved allocation")
-    assert _has(verdict, "outside the approved manifest")  # the generated receipt is judged
+    # D74 (D73-01): refused at the boundary: no receipt is generated any more,
+    # so "outside the approved manifest" no longer arises (test_d74_a_boundary)
 
 
 def _obs(tmp_path: Path) -> tuple[e6.RunSpec, cases.RunEvidence]:

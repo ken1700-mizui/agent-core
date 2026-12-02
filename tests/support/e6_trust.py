@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib
 import os
 import stat
 from collections.abc import Callable, Mapping
@@ -138,24 +139,55 @@ class SyntheticLauncher:
         *,
         ledger: ExportLedger,
         run_id: str,
-        export_digest: str,
-        verified_inputs: Mapping[str, str],
-        replay: Callable[[str], tuple[RunEvidence, Verdict]],
+        input_root: Path,
+        export_dir: Path,
+        record_key: bytes,
+        collector: CollectorTrust,
     ) -> VerifiedRun:
-        """D72 (D71-08): the authority's ONE verified bundle of a run. It
-        checks its own grant, that the export digest is the one IT retained
-        for ``run_id``, that the inputs verified before use
-        (``read_verified``) are exactly the granted ones, then runs the
-        independent replay of THAT export (``replay``) and binds what the
-        replay reconstructed -- the evidence and the complete verdict -- and
-        the collector session of the stream to all of it under the anchor.
-        Raises ``TrustError``; nothing partial is returned."""
+        """D72 (D71-08), D74 (D73-05): the authority's ONE verified bundle of
+        a run, made from what the authority ITSELF verified:
+
+        - its own grant, and the collector (key, provenance, session) is the
+          granted one;
+        - every granted input READ by the authority from ``input_root``
+          (``read_verified``: one descriptor, the granted digest);
+        - the export digest IT retained for ``run_id`` (the ledger), and the
+          FIXED independent replay implementation (``REPLAY_MODULE``) run on
+          the export at ``export_dir`` against that digest; the replay's
+          reconstructed evidence and its complete whole-run verdict are what
+          the bundle binds.
+
+        No digest mapping, replay callback or verdict is accepted from a
+        caller. Without the replay implementation (it lives with the export
+        code) the bundle is REFUSED, never fabricated. Raises ``TrustError``;
+        nothing partial is returned. The anchor is SYNTHETIC."""
         verify_grant(grant, self._anchor)
-        if not ledger.check(run_id, export_digest):
-            raise TrustError("the export digest is not the one the authority retained")
-        if dict(verified_inputs) != dict(grant.inputs):
-            raise TrustError("the verified inputs are not the granted inputs")
-        evidence, verdict = replay(export_digest)
+        if (grant.collector_id, grant.collector_key_sha256, grant.provenance) != (
+            collector.collector_id,
+            _sha(collector.key),
+            collector.provenance,
+        ) or grant.collector_session != collector.session_id:
+            raise TrustError("the collector is not the granted one")
+        verified = {name: _sha(read_verified(input_root, name, grant)) for name in grant.inputs}
+        retained = ledger.retained(run_id)
+        if retained is None:
+            raise TrustError("the authority retained no export digest for this run")
+        replay_export = _replay_implementation()
+        replay = replay_export(
+            export_dir,
+            approved_spec_digest=grant.spec_digest,
+            execution_sha=grant.execution_sha,
+            approval_commit=grant.approval_commit,
+            expected_digest=retained,
+            key=record_key,
+            trust=collector,
+        )
+        a = replay.assessment
+        if not (a.integrity and a.completeness and a.authenticity):
+            raise TrustError("the export is not the retained, intact and complete one")
+        evidence = getattr(replay, "evidence", None)
+        if replay.verdict is None or evidence is None:
+            raise TrustError("the independent replay did not reconstruct the run")
         sessions = {getattr(o, "session_id", None) for o in evidence.observations}
         if sessions != {grant.collector_session}:
             raise TrustError("the evidence is not of the granted collection session")
@@ -163,9 +195,29 @@ class SyntheticLauncher:
             bound = digest(evidence)
         except ObservationError as exc:
             raise TrustError(f"the evidence cannot be bound: {exc}") from exc
-        unsigned = VerifiedRun(grant, run_id, export_digest, bound, evidence, verdict, "")
+        fields_ = (grant, run_id, retained, bound, evidence, replay.verdict)
+        unsigned = VerifiedRun(*fields_, inputs=MappingProxyType(verified))
         mac = hmac.new(self._anchor.key, _BUNDLE_DOMAIN + unsigned.body(), "sha256").hexdigest()
-        return VerifiedRun(grant, run_id, export_digest, bound, evidence, verdict, mac)
+        return VerifiedRun(*fields_, inputs=MappingProxyType(verified), mac=mac)
+
+
+# D74 (D73-05): the ONE independent replay implementation the authority runs
+# (with the export code, on the B side); resolved when a bundle is made, so
+# the shared module has no import cycle and a branch without it refuses
+REPLAY_MODULE = "support.e6_replay"
+
+
+def _replay_implementation() -> Callable[..., Any]:
+    try:
+        module = importlib.import_module(REPLAY_MODULE)
+    except ModuleNotFoundError as exc:
+        raise TrustError(
+            "no independent replay implementation: a verified bundle is refused"
+        ) from exc
+    found: Any = getattr(module, "replay_export", None)
+    if not callable(found):
+        raise TrustError("no independent replay implementation: a verified bundle is refused")
+    return found  # type: ignore[no-any-return]
 
 
 @dataclass(frozen=True)
@@ -185,6 +237,8 @@ class VerifiedRun:
     evidence_digest: str
     evidence: RunEvidence = field(compare=False)
     replay: Verdict = field(compare=False)
+    # D74 (D73-05): the inputs the authority READ and verified (name -> SHA-256)
+    inputs: Mapping[str, str] = field(default_factory=dict)
     mac: str = ""
 
     def body(self) -> bytes:
@@ -193,6 +247,7 @@ class VerifiedRun:
                 "grant": self.grant.body().decode(),
                 "grant_mac": self.grant.mac,
                 "run_id": self.run_id,
+                "inputs": dict(self.inputs),
                 "export_digest": self.export_digest,
                 "evidence_digest": self.evidence_digest,
                 "replay": [self.replay.result, list(self.replay.reasons)],
@@ -260,6 +315,9 @@ class ExportLedger:
         kept = self._digests.get(run_id)
         return kept is not None and hmac.compare_digest(kept, export_digest)
 
+    def retained(self, run_id: str) -> str | None:
+        return self._digests.get(run_id)
+
 
 def formal_acceptance(
     spec: RunSpec,
@@ -312,6 +370,8 @@ def formal_acceptance(
         collector.session_id,
     ):
         return Verdict(FAIL, ("the collector is not the granted one",), values)
+    if dict(bundle.inputs) != dict(grant.inputs):
+        return Verdict(FAIL, ("the bundle's verified inputs are not the granted ones",), values)
     if spec.population is None or spec.run_bounds is None:
         return Verdict(FAIL, ("a legacy specification is never formally accepted",), values)
     if not ledger.check(spec.run_id, bundle.export_digest):

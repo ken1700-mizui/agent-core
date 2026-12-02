@@ -144,7 +144,12 @@ def test_d69_01_a_receipt_beyond_the_approved_slots_fails(tmp_path: Path) -> Non
     verdict = _accept(spec, evidence)
     assert verdict.result == e6.FAIL
     assert _has(verdict, "not an approved allocation")
-    assert _has(verdict, "outside the approved manifest")
+    # D74 (D73-01): the unapproved dispatch is refused at the boundary, so no
+    # receipt outside the manifest is created any more (prevented, not found)
+    (op,) = [o for o in evidence.observations if o.slot_id == "s-fc08-1"]
+    assert op.status == "refused"
+    assert op.payload["dispatched"] == []
+    assert op.payload["refused_at_boundary"]
 
 
 def test_d69_01_a_reservation_only_allocation_is_not_a_case_execution(dyn: Any) -> None:
@@ -194,7 +199,8 @@ def test_d69_02_an_operation_approved_as_another_fails(tmp_path: Path) -> None:
     )
     verdict = _accept(spec, evidence)
     assert verdict.result == e6.FAIL
-    assert _has(verdict, "the operation was sandbox_run, approved reserve")
+    # D74 (D73-01): the sandbox creation is refused AT the boundary, before it ran
+    assert _has(verdict, "the boundary refused")
 
 
 def test_d69_02_the_phase_is_derived_from_the_record(tmp_path: Path) -> None:
@@ -203,7 +209,8 @@ def test_d69_02_the_phase_is_derived_from_the_record(tmp_path: Path) -> None:
     )
     verdict = _accept(spec, evidence)
     assert verdict.result == e6.FAIL
-    assert _has(verdict, "observed in phase execution, approved during_stop")
+    # D74 (D73-01): the wrong phase is refused at the boundary, before dispatch
+    assert _has(verdict, "not in the authorized phase during_stop")
 
 
 def test_d69_02_after_restart_cannot_be_established_and_is_never_assumed(tmp_path: Path) -> None:
@@ -212,7 +219,8 @@ def test_d69_02_after_restart_cannot_be_established_and_is_never_assumed(tmp_pat
     )
     verdict = _accept(spec, evidence)
     assert verdict.result == e6.FAIL  # derived during_stop, approved after_restart
-    assert _has(verdict, "observed in phase during_stop")
+    # D74 (D73-01): refused at the boundary, before the reservation was made
+    assert _has(verdict, "not in the authorized phase after_restart")
 
 
 def test_d69_02_an_invented_refusal_fails(dyn: Any) -> None:
