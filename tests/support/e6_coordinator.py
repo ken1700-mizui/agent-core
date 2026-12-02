@@ -88,7 +88,9 @@ from support.e6_evidence import (
 from support.e6_harness import observe_independent
 from support.e6_independent import IndependentExecution, judge_independent
 from support.e6_judged import PlannedJudgment
+from support.e6_lifecycle import observe_lifecycle, observe_run
 from support.e6_observations import CollectorTrust, ObservationError, TrustedCollector
+from support.e6_p1_journal import P1EvidenceError, reading_of, reconstruct
 from support.e6_probes import AllocationProber
 
 BLOCKED = "BLOCKED"
@@ -98,6 +100,12 @@ UNSAFE = "unsafe"
 EMERGENCY = "emergency"
 INCOMPLETE_RECOVERY = "incomplete_recovery"
 HALTING = frozenset({UNSAFE, EMERGENCY, INCOMPLETE_RECOVERY})
+# W13 (8494cd0), D72 (D71-07): a judged case whose evidence is complete only
+# after the finalization (the diagnostic collection is sealed there): its
+# row is judged by the final acceptance alone, and its evidence -- with the
+# completed collection's content -- is observed only after the finalization
+DEFERRED = "DEFERRED"
+JUDGED_AFTER_FINALIZATION = frozenset({"DIAG-01"})
 
 
 @dataclass(frozen=True)
@@ -109,9 +117,6 @@ class PlannedCase:
     # D68: a DYNAMIC instance's receipt, resolved from its approved attempt
     # after the operation (the harness's view; acceptance re-derives it)
     resolve: Callable[[str], str | None] | None = None
-    # D70 (D69-02): the operation the drive ACTUALLY performs (set where the
-    # drive is defined, never copied from the approved slot)
-    operation: str = ""
 
 
 @dataclass(frozen=True)
@@ -325,7 +330,8 @@ def _metered(adapters: AdapterSet, gate: _Gate) -> AdapterSet:
     changes = {
         f.name: _Metered(getattr(adapters, f.name), gate, f.name)
         for f in fields(adapters)
-        if f.name != "run_adapter" and not isinstance(getattr(adapters, f.name), _Unavailable)
+        if f.name not in ("run_adapter", "dispatch_monitor")  # never metered: observation only
+        and not isinstance(getattr(adapters, f.name), _Unavailable)
     }
     return replace(adapters, **changes)
 
@@ -364,10 +370,17 @@ def _protected(
     clock: Callable[[], float],
     run_limit: float,
     body: Callable[[_Gate], Any],
+    *,
+    collector: TrustedCollector | None = None,
+    name: str = "",
+    phase: str = "case",
 ) -> tuple[Any, str, list[str], str | None]:
     """One protected lifecycle and its disposition: (the body's result or
-    None, disposition, reasons, the token it armed)."""
+    None, disposition, reasons, the token it armed). D72 (D71-05): with a
+    ``collector``, the lifecycle and its disposition are observed as
+    original evidence for the whole-run verdict."""
     before = len(tracked.tokens)
+    started = int(clock() * 1e9)
     result: Any = None
     failure: BaseException | None = None
     try:
@@ -377,6 +390,17 @@ def _protected(
         failure = exc
     token = tracked.tokens[-1] if len(tracked.tokens) > before else None
     disposition, reasons = _dispose(failure, token, tracked)
+    if collector is not None:
+        try:
+            observe_lifecycle(
+                collector, name, phase=phase, disposition=disposition, token=token,
+                emergency=_emergency_fired(tracked.inner, token), started_ns=started,
+                reasons=reasons,
+            )  # fmt: skip
+        except ObservationError as exc:  # recorded; never a clean lifecycle
+            reasons.append(f"the lifecycle was not observed: {exc}")
+            if disposition == CLEAN:
+                disposition = ORDINARY
     return result, disposition, reasons, token
 
 
@@ -514,6 +538,8 @@ def run_e6(
         case = by_id.get(p.request.case_id)
         if case is not None:
             needed |= case_adapters(case)
+        if not p.request.receipt:  # D72 (D71-02): a dynamic operation's boundary
+            needed.add("dispatch_monitor")
     missing = tuple(sorted(needed & set(adapters.missing())))
     if missing:
         blocked = [
@@ -532,6 +558,11 @@ def run_e6(
             spec.run_id, spec.digest, FAIL, ("the run's preparation exceeded its budget",), ()
         )
     collector = TrustedCollector(trust, binding_of(spec), lambda: int(clock() * 1e9))
+    # D72 (D71-05): the approved bounds and the clock relation, observed
+    observe_run(
+        collector, start_s=start, total_s=bounds_of_run.total_s,
+        finalization_s=finalize.max_duration_s,
+    )  # fmt: skip
     diagnostic = DiagnosticSource(
         record_path,
         key,
@@ -596,8 +627,19 @@ def run_e6(
             disposition, halted_after = str(outcome.disposition), j.instance_id
         elif outcome.disposition == ORDINARY and disposition == CLEAN:
             disposition = ORDINARY
-    _final_readings(adapters.p1_journal_reader, cost_attempts, collector)
-    final, final_disposition = _finalize(finish, finalize, tracked, clock, run_end)
+    # D72 (D71-04): the final reading of P1's journal is part of the
+    # protected, reserved finalization (never outside it)
+    final, final_disposition, snapshots = _finalize(
+        finish, finalize, tracked, clock, run_end,
+        collector=collector,
+        read_final=lambda: _final_readings(
+            adapters.p1_journal_reader, cost_attempts, collector, record_path.parent
+        ),
+        halted=disposition in HALTING,
+    )  # fmt: skip
+    for ix in independents:  # W13/D72: observed once the collection is complete
+        if ix.case_id in JUDGED_AFTER_FINALIZATION and final is None:
+            observe_independent(collector, ix)
     if final_disposition in HALTING and disposition not in HALTING:
         disposition, halted_after = final_disposition, "finalization"
     elif final_disposition == ORDINARY and disposition == CLEAN:
@@ -611,6 +653,7 @@ def run_e6(
         tuple(w for x in executions for w in x.traces),
         independents=tuple(independents),
         observations=tuple(collector.stream),
+        p1_snapshots=snapshots,
     )
     if final is not None:
         return _report(spec, outcomes, final, disposition, halted_after, evidence)
@@ -618,23 +661,28 @@ def run_e6(
     return _report(spec, outcomes, acceptance, disposition, halted_after, evidence)
 
 
-def _readings(reader: Any, attempts: Sequence[str]) -> list[Mapping[str, Any]]:
-    read = getattr(reader, "readings", None)
-    if read is None or not attempts:
-        return []  # no journal reading: acceptance reports the P1 outcome missing
-    return list(read(list(attempts)))
-
-
-def _final_readings(reader: Any, attempts: Sequence[str], collector: TrustedCollector) -> None:
-    """D70 (D69-03): the FINAL reading of P1's journal for every attempt
-    with a cost obligation, after every operation of the run."""
-    for n, reading in enumerate(_readings(reader, attempts)):
+def _final_readings(
+    reader: Any, attempts: Sequence[str], collector: TrustedCollector, where: Path
+) -> tuple[Any, ...]:
+    """D70 (D69-03), D72 (D71-06): the FINAL reading of P1's journal for
+    every attempt with a cost obligation, after every operation of the run:
+    one read-only snapshot of the journal (``reader.snapshot``), each
+    attempt's outcome rebuilt from it and observed with both positions.
+    Raises on any failure (the finalization disposes of it)."""
+    if not attempts:
+        return ()
+    take = getattr(reader, "snapshot", None)
+    if take is None:
+        raise P1EvidenceError("the P1 journal reader takes no snapshot")
+    snap = take(where / "p1-journal-final.db")
+    for n, attempt in enumerate(dict.fromkeys(attempts)):
         collector.observe(
             "p1_outcome",
-            invocation_id=f"inv-journal-final-{n}-{reading.get('attempt_id')}",
+            invocation_id=f"inv-journal-final-{n}-{attempt}",
             status="completed",
-            payload={**dict(reading), "final": True},
+            payload=reading_of(reconstruct(snap, attempt), final=True),
         )
+    return (snap,)
 
 
 def _judge_one(
@@ -655,8 +703,9 @@ def _judge_one(
     inst = spec.population.instances[j.instance_id]
     bounds = spec.cases[inst.case_id]
     facts, disposition, reasons, token = _protected(
-        bounds, tracked, clock, work_limit, lambda gate: gate.step("collect", j.collect)
-    )
+        bounds, tracked, clock, work_limit, lambda gate: gate.step("collect", j.collect),
+        collector=collector, name=f"judged:{inst.instance_id}", phase="judged",
+    )  # fmt: skip
     if disposition != CLEAN:
         return (
             CaseOutcome(
@@ -665,6 +714,14 @@ def _judge_one(
             None,
         )
     execution = IndependentExecution(spec.run_id, inst.instance_id, inst.case_id, facts)
+    if inst.case_id in JUDGED_AFTER_FINALIZATION:
+        return (
+            CaseOutcome(
+                inst.case_id, "-", "judged", ("observed and judged after the finalization",),
+                disposition=CLEAN, token=token, verdict=DEFERRED,
+            ),
+            execution,
+        )  # fmt: skip
     try:
         observe_independent(collector, execution)
     except ObservationError as exc:
@@ -707,31 +764,72 @@ def _finalize(
     tracked: _Tracked,
     clock: Callable[[], float],
     run_end: float,
-) -> tuple[Verdict | None, str]:
-    """The sealing, inside its own protected lifecycle that ends by the
-    run's deadline. D70 (D69-07): it is never STARTED when it cannot end by
-    the deadline (no protection is armed beyond it; whatever is left is the
-    external protection's); such a run is never PASS. (a verdict that
-    replaces the acceptance when the run did not finish, its disposition)."""
+    *,
+    collector: TrustedCollector,
+    read_final: Callable[[], tuple[Any, ...]],
+    halted: bool,
+) -> tuple[Verdict | None, str, tuple[Any, ...]]:
+    """The final reading of P1's journal and the sealing, inside ONE
+    protected lifecycle that ends by the run's deadline (D72, D71-04: the
+    reading is on the finalization's operation, output and time budget, its
+    emergency token and the common disposition). It is never STARTED when it
+    cannot end by the deadline. A failed reading never prevents the safe
+    finishing: it is recorded (the evidence is then incomplete) and the
+    run still finishes; nothing is read in a halted run. (a verdict that
+    replaces the acceptance when the run did not finish, its disposition,
+    the journal snapshots)."""
     if clock() + bounds.max_duration_s > run_end:
         return (
             Verdict(FAIL, ("the finalization cannot end by the run's deadline: not started",)),
             UNSAFE,
+            (),
         )
+    held: dict[str, Any] = {"snapshots": ()}
+    reading_problem: list[str] = []
+
+    def body(gate: _Gate) -> None:
+        started = int(clock() * 1e9)
+        status, note = "not_started", ["the run halted: nothing is read"]
+        if not halted:
+            try:
+                held["snapshots"] = gate.step("p1_final_reading", read_final)
+                status, note = "completed", []
+            except Exception as exc:  # noqa: BLE001 -- recorded, the run still finishes
+                status, note = "unknown", [f"the final reading failed: {_describe(exc)}"]
+                reading_problem.extend(note)
+        observe_lifecycle(
+            collector, "final_reading", phase="final_reading",
+            disposition=CLEAN if status == "completed" else ORDINARY, token=None,
+            emergency=None, started_ns=started, reasons=note, status=status,
+        )  # fmt: skip
+        gate.step("finish", finish)
+
     _, disposition, reasons, _ = _protected(
-        bounds, tracked, clock, run_end, lambda gate: gate.step("finish", finish)
-    )
+        bounds, tracked, clock, run_end, body,
+        collector=collector, name="finalization", phase="finalization",
+    )  # fmt: skip
+    snapshots = tuple(held["snapshots"])
     if disposition == EMERGENCY:
-        return Verdict(
-            FAIL, ("the external stop fired during the finalization", *reasons)
-        ), EMERGENCY
+        return (
+            Verdict(FAIL, ("the external stop fired during the finalization", *reasons)),
+            EMERGENCY,
+            snapshots,
+        )
     if disposition == UNSAFE:
-        return Verdict(
-            UNCONFIRMED, (f"the run did not finish safely: {'; '.join(reasons)}",)
-        ), UNSAFE
+        return (
+            Verdict(UNCONFIRMED, (f"the run did not finish safely: {'; '.join(reasons)}",)),
+            UNSAFE,
+            snapshots,
+        )
     if disposition == ORDINARY:
-        return Verdict(UNCONFIRMED, (f"the run did not finish: {'; '.join(reasons)}",)), ORDINARY
-    return None, CLEAN
+        return (
+            Verdict(UNCONFIRMED, (f"the run did not finish: {'; '.join(reasons)}",)),
+            ORDINARY,
+            snapshots,
+        )
+    if reading_problem:  # finished safely; the evidence is incomplete: acceptance says so
+        return None, ORDINARY, snapshots
+    return None, CLEAN, snapshots
 
 
 def _slot_of(spec: RunSpec, r: CaseRequest) -> Any:
@@ -782,7 +880,18 @@ def _run_one(
         if p.prepare is not None:
             gate.step("prepare", p.prepare)
         dynamic = _slot_of(spec, r) if not r.receipt else None
-        pending = {"before": prober.head() if dynamic is not None else 0}
+        pending = {"before": prober.head() if dynamic is not None else 0, "mark": 0}
+        monitor = adapters.dispatch_monitor
+        if dynamic is not None:
+            # D72 (D71-02): BEFORE the drive dispatches anything -- the
+            # session active and unsealed, the invocation reserved, the
+            # approved operation one the controlled boundary knows
+            if dynamic.operation not in monitor.operations:
+                raise ContractViolationError(
+                    f"{dynamic.operation!r} is not an operation of the controlled boundary"
+                )
+            collector.reserve(f"inv-{dynamic.slot_id}")
+            pending["mark"] = monitor.mark()
 
         def flush() -> None:  # the dynamic operation has completed: observe it once
             if dynamic is None or "op" in holder:
@@ -790,13 +899,15 @@ def _run_one(
             after = prober.head()
             created = p.resolve(str(r.attempt_id)) if p.resolve is not None else None
             seen = prober.window(pending["before"], after)
+            dispatched = monitor.identify(pending["mark"])  # what the boundary saw
+            extra = {} if dispatched == dynamic.operation else {"expected": dynamic.operation}
             holder["op"] = collector.observe(
                 "operation",
                 invocation_id=f"inv-{dynamic.slot_id}",
                 status="admitted" if created else "unknown",
                 instance_id=r.instance_id,
                 slot_id=dynamic.slot_id,
-                operation=p.operation,
+                operation=dispatched,
                 record_before=pending["before"],
                 record_after=after,
                 payload={
@@ -804,7 +915,9 @@ def _run_one(
                     "episode": created,
                     "side_effects": seen["effects"],
                     "evidence": ["record_positions"],
+                    **extra,
                 },
+                reserved=True,
             )
 
         def drive(probe: Callable[[], None]) -> None:
@@ -826,7 +939,10 @@ def _run_one(
         _observe_cleanups(spec, r, result, prober, holder.get("op"), collector, cost_attempts)
         return result
 
-    collection, disposition, reasons, token = _protected(bounds, tracked, clock, work_limit, body)
+    collection, disposition, reasons, token = _protected(
+        bounds, tracked, clock, work_limit, body,
+        collector=collector, name=f"case:{r.case_id}/{r.receipt or r.attempt_id}",
+    )  # fmt: skip
     cleanup = disposition != UNSAFE or not any("CleanupIncompleteError" in x for x in reasons)
     if disposition == EMERGENCY:
         return CaseOutcome(
@@ -909,7 +1025,7 @@ def _report(
         o
         for o in outcomes
         if o.status in ("missing", "blocked", "unexecuted")
-        or (o.status == "judged" and o.verdict != PASS and o.verdict != FAIL)
+        or (o.status == "judged" and o.verdict not in (PASS, FAIL, DEFERRED))
     ]
     reasons = [f"{o.case_id}/{o.receipt}: {o.status}" for o in failing + open_]
     if acceptance.result != PASS:

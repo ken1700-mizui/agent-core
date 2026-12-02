@@ -35,6 +35,7 @@ from agent_core_supervisor.diagnostic import RequiredObservation
 from support import e6_cases as cases
 from support import e6_evidence as e6
 from support import e6_independent as ind
+from support import e6_lifecycle as lifecycle
 from support.e6_adapters import RawTrace
 from support.e6_artifacts import (
     CLOCKS,
@@ -42,6 +43,7 @@ from support.e6_artifacts import (
     FACTS,
     INDEPENDENTS,
     OBSERVATIONS,
+    P1_SNAPSHOT,
     REPORT,
     RUNSPEC,
     ExportAssessment,
@@ -49,7 +51,8 @@ from support.e6_artifacts import (
     read_source,
 )
 from support.e6_export import ExportError
-from support.e6_observations import CollectorTrust, Observation
+from support.e6_observations import CollectorTrust, Observation, verify_stream
+from support.e6_p1_journal import P1EvidenceError, from_dump
 from support.e6_tracefs import parse_raw
 
 _TYPES: dict[str, Any] = {
@@ -167,6 +170,40 @@ def _window(directory: Path, window_id: str) -> cases.TraceWindow:
     )
 
 
+def _snapshots(directory: Path, work: Path, observations: Any) -> tuple[Any, ...]:
+    """D72 (D71-06): the exported snapshot of P1's journal, copied privately;
+    its identity is its bytes and the tenant the final readings name."""
+    source = directory / P1_SNAPSHOT
+    if not source.exists():
+        return ()
+    text = read_source(source, 64 << 20)
+    if not text:  # exported explicitly empty: no snapshot was taken
+        return ()
+    tenants = {
+        o.payload.get("tenant_id")
+        for o in observations
+        if o.kind == "p1_outcome" and o.payload.get("final") is True
+    }
+    if len(tenants) != 1:
+        raise ReplayError("the final readings do not name one tenant")
+    return (from_dump(text, work / "p1-journal-final.db", str(next(iter(tenants)))),)
+
+
+def _lifecycle(spec: Any, observations: Any, trust: CollectorTrust, clocks: Any) -> e6.Verdict:
+    """The lifecycle verdict from AUTHENTICATED observations only, with the
+    exported clock file required to be the observed relation."""
+    stream = verify_stream(observations, trust, cases.binding_of(spec), 1 << 62)
+    if stream.contrary:
+        return e6.Verdict(e6.FAIL, ("the lifecycle evidence is not authentic", *stream.contrary))
+    if stream.missing:
+        return e6.Verdict(e6.UNCONFIRMED, stream.missing)
+    run = [o for o in stream.valid if o.kind == "lifecycle" and o.payload.get("phase") == "run"]
+    observed = clocks.get("observed") if isinstance(clocks, Mapping) else None
+    if len(run) == 1 and observed != dict(run[0].payload):
+        return e6.Verdict(e6.FAIL, ("the exported clock relation is not the observed one",))
+    return lifecycle.lifecycle_verdict(spec, stream.valid)
+
+
 def replay_export(
     directory: Path,
     *,
@@ -239,7 +276,8 @@ def replay_export(
             for d in _json(directory, INDEPENDENTS)
         )
         facts = _json(directory, FACTS)
-        _json(directory, CLOCKS)  # present and readable (completeness checked above)
+        clocks = _json(directory, CLOCKS)
+        snapshots = _snapshots(directory, work, observations)
         evidence = cases.RunEvidence(
             record_path,
             key,
@@ -248,9 +286,16 @@ def replay_export(
             tuple(windows.values()),
             independents=independents,
             observations=observations,
+            p1_snapshots=snapshots,
         )
-        verdict = cases.accept_e6(spec, evidence, trust=trust)
-    except (ReplayError, ExportError, KeyError, TypeError, ValueError) as exc:
+        case_verdict = cases.accept_e6(spec, evidence, trust=trust)
+        # D72 (D71-05): the WHOLE-RUN verdict from the original evidence --
+        # the authenticated lifecycle observations, the approved bounds and
+        # the validated clock relation -- never from the submitted report
+        verdict = lifecycle.whole_run_verdict(
+            case_verdict, _lifecycle(spec, observations, trust, clocks)
+        )
+    except (ReplayError, ExportError, P1EvidenceError, KeyError, TypeError, ValueError) as exc:
         return Replay(assessment, None, assessment.execution_verdict, (f"not replayed: {exc}",))
     finally:
         shutil.rmtree(work)  # the replay's private copy of the records

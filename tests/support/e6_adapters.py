@@ -85,6 +85,7 @@ _NEEDS = {
     "kill_observer": "tracefs or an audit of cgroup.kill writes in the E-6 VM",
     "run_adapter": "the external emergency stop and the VM's limits (e6_evidence.RunAdapter)",
     "fault_adapter": "root fault injection in the E-6 VM (e6_cases.FaultAdapter)",
+    "dispatch_monitor": "the controlled dispatch boundaries of the E-6 VM (D72, D71-02)",
 }
 
 
@@ -163,6 +164,17 @@ class UnavailableRunAdapter(_Unavailable):
         raise self._missing()
 
 
+class UnavailableDispatchMonitor(_Unavailable):
+    name = "dispatch_monitor"
+    operations: frozenset[str] = frozenset()
+
+    def mark(self) -> int:
+        raise AdapterMissingError(self.name, _NEEDS[self.name])
+
+    def identify(self, since: int) -> str:
+        raise AdapterMissingError(self.name, _NEEDS[self.name])
+
+
 class UnavailableFaultAdapter(_Unavailable):
     name = "fault_adapter"
 
@@ -185,6 +197,8 @@ class AdapterSet:
     kill_observer: Any = field(default_factory=UnavailableKillObserver)
     run_adapter: Any = field(default_factory=UnavailableRunAdapter)
     fault_adapter: Any = field(default_factory=UnavailableFaultAdapter)
+    # D72 (D71-02): the controlled dispatch boundary (e6_observations.DispatchMonitor)
+    dispatch_monitor: Any = field(default_factory=lambda: UnavailableDispatchMonitor())
 
     def missing(self) -> list[str]:
         """The adapters that are still blockers, by name."""

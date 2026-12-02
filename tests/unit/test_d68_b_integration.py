@@ -112,7 +112,8 @@ def test_d68_b2_a_released_cost_hold_fails(tmp_path: Path) -> None:
     adapters = dataclasses.replace(run.adapters, p1_journal_reader=Released(run.world.st))
     report = _fc08(run, adapters=adapters)
     assert report.verdict == e6.FAIL
-    assert _has(report.acceptance, "cost reservation was RELEASED")
+    # D72 (D71-06): checked against P1's own journal snapshot
+    assert _has(report.acceptance, "contradicts the journal")
 
 
 def test_d68_b2_a_substituted_receipt_fails(tmp_path: Path) -> None:

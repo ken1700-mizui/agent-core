@@ -33,6 +33,7 @@ from support import e6_harness as harness
 from support import sandbox_world as sw
 from support import supervisor_world as dsw
 from support.e6_cases import FakeFaultAdapter, P1Outcome, Probe
+from support.e6_observations import DispatchMonitor
 
 MS = 1_000_000
 
@@ -56,6 +57,7 @@ class FC08World:
     broker: Any
     attempt: Any
     writer: Any = None
+    monitor: Any = field(default_factory=lambda: DispatchMonitor())
 
     def receipt_of(self, attempt_id: str) -> str | None:
         """The receipt the supervisor registered for ``attempt_id``."""
@@ -77,7 +79,12 @@ def fc08_world(where: Path) -> FC08World:
     broker = bw.make_broker(where / "p2", sandbox=fake, supervisor=ds)
     attempt = sw.consumed(st, program="hang")
     fake.pid_of = lambda receipt: None  # type: ignore[assignment,method-assign]
-    return FC08World(where, st, fake, cg, boot, ds, broker, attempt)
+    world = FC08World(where, st, fake, cg, boot, ds, broker, attempt)
+    # D72 (D71-02): the controlled dispatch boundaries, set up once by the
+    # trusted side: a supervisor reservation; a sandbox start (it reserves first)
+    world.monitor.install(ds, "reserve", "reserve")
+    world.monitor.install(fake, "start", "sandbox_run", subsumes=("reserve",))
+    return world
 
 
 @dataclass
@@ -147,32 +154,28 @@ class JournalP1:
         wanted = [AttemptId(a) for a in attempt_ids if a in known]
         return harness.p1_outcomes(self.st, wanted)
 
-    def readings(self, attempt_ids: Sequence[str]) -> list[dict[str, Any]]:
-        """D70 (D69-03): what P1's journal holds for each attempt WITH its
-        position: the cost reservation's last ledger entry (``journal_seq``)
-        and the attempt's last entry at the time of reading
-        (``attempt_head``), read from the journal itself."""
-        from support import ledger_world as lw
+    def snapshot(self, dest: Path) -> Any:
+        """D72 (D71-06): a read-only snapshot of P1's journal file."""
+        from support import builders as bb
+        from support.e6_p1_journal import take_snapshot
 
-        out: list[dict[str, Any]] = []
-        for a in attempt_ids:
-            attempt = self.st.sm.state.attempts.get(AttemptId(a))
-            if attempt is None:
-                continue
-            reservation = lw.rsv(attempt)
-            entries = self.st.journal.ledger_entries(reservation)
-            view = self.st.journal.reservation(reservation)
-            seq = max((int(e.entry_seq) for e in entries), default=0)
-            out.append(
-                {
-                    "attempt_id": a,
-                    "journal_seq": seq,
-                    "attempt_head": seq,
-                    "attempt_state": attempt.state.value,
-                    "reservation_state": None if view is None else view.state.value,
-                }
-            )
-        return out
+        return take_snapshot(self.st.path, dest, str(bb.TENANT))
+
+    def readings(self, attempt_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """D72 (D71-06): each attempt's reading REBUILT from a snapshot of
+        P1's journal, with the attempt's own journal head and the cost
+        ledger's position kept apart (D70 duplicated the ledger position
+        as the attempt head)."""
+        import tempfile
+
+        from support.e6_p1_journal import reading_of, reconstruct
+
+        with tempfile.TemporaryDirectory(prefix="e6-p1-read-") as d:
+            snap = self.snapshot(Path(d) / "journal.db")
+            known = {str(a) for a in self.st.sm.state.attempts}
+            return [
+                reading_of(reconstruct(snap, a), final=False) for a in attempt_ids if a in known
+            ]
 
 
 @dataclass
@@ -410,7 +413,6 @@ def fc08_run(
             ),
             fc08_drive(w),
             resolve=w.receipt_of,
-            operation="sandbox_run",  # what fc08_drive actually performs
         ),
     ]
     if standalone:
@@ -423,6 +425,7 @@ def fc08_run(
         p1_journal_reader=JournalP1(w.st),
         kill_observer=CgKills(w.cg),
         run_adapter=run_adapter,
+        dispatch_monitor=w.monitor,
     )
     return FC08Run(
         w, spec, plan, adapters, good_facts(doc), clock, run_adapter, str(closure), probe_slot

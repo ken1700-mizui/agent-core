@@ -190,7 +190,12 @@ def test_15c_fc08_alone_passes_with_an_approved_empty_inventory(tmp_path: Path) 
     readings = [o for o in report.evidence.observations if o.kind == "p1_outcome"]
     assert len(readings) == 1
     assert readings[0].payload["final"] is True
-    assert readings[0].payload["journal_seq"] == readings[0].payload["attempt_head"] > 0
+    # D72 (D71-06): two identities -- the attempt's journal head and the
+    # cost ledger's position (D70 asserted they were equal: the defect)
+    assert readings[0].payload["journal_seq"] > 0
+    assert readings[0].payload["attempt_head"] > 0
+    assert readings[0].payload["journal_seq"] != readings[0].payload["attempt_head"]
+    assert len(report.evidence.p1_snapshots) == 1
     replay = _export_and_replay(run.spec, report, run.record_path, run.facts, tmp_path / "out")
     assert replay.verdict is not None
     assert replay.verdict.result == e6.PASS, replay.verdict.reasons
@@ -224,16 +229,18 @@ def test_15c_a_released_cost_hold_fails_alone(tmp_path: Path) -> None:
     adapters = dataclasses.replace(run.adapters, p1_journal_reader=Released(run.world.st))
     report = _fc08(run, adapters=adapters)
     assert report.verdict == e6.FAIL
-    assert _has(report.acceptance, "cost reservation was RELEASED")
+    # D72 (D71-06): the final reading is P1's journal itself; a reader's
+    # claim of RELEASED contradicts it (a real release: test_d72_a_p1)
+    assert _has(report.acceptance, "contradicts the journal")
 
 
 def test_15c_without_a_journal_reading_the_outcome_is_never_pass(tmp_path: Path) -> None:
     run = f08.fc08_run(tmp_path / "run", standalone=True)
 
     class Unpositioned(f08.JournalP1):
-        """Outcomes without journal positions (no ``readings``)."""
+        """D72 (D71-06): no snapshot of P1's journal can be taken."""
 
-        readings = None  # type: ignore[assignment]
+        snapshot = None  # type: ignore[assignment]
 
     adapters = dataclasses.replace(run.adapters, p1_journal_reader=Unpositioned(run.world.st))
     report = _fc08(run, adapters=adapters)

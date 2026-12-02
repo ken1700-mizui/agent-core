@@ -141,7 +141,12 @@ def test_d69_08_the_replay_never_trusts_the_report(exported: Any) -> None:
     """The authority's trust source is another collector's: the replay
     FAILS although the report says PASS."""
     c, _, out, ledger = exported
-    other = CollectorTrust(SYNTHETIC_TRUST.collector_id, b"another-synthetic-key-d70", "synthetic")
+    other = CollectorTrust(
+        SYNTHETIC_TRUST.collector_id,
+        b"another-synthetic-key-d70",
+        "synthetic",
+        SYNTHETIC_TRUST.session_id,
+    )
     replay = _replay(c, out, ledger, trust=other)
     assert replay.verdict is not None
     assert replay.verdict.result == e6.FAIL

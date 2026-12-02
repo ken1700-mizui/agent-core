@@ -67,6 +67,7 @@ FACTS = "facts.json"
 EXPORT = "export.json"
 LINKAGE = "linkage.json"
 CLOCKS = "clock.json"
+P1_SNAPSHOT = "p1/journal-final.sql"
 # D70 (D69-08): the original evidence acceptance needs, so that a replay
 # re-derives the verdict from it (never from the report)
 RUNSPEC = "runspec.json"
@@ -124,6 +125,10 @@ def inventory(spec: RunSpec, *, max_bytes: int = 16 << 20) -> tuple[Artifact, ..
         Artifact("record/diagnostic.log", "diagnostic", max_bytes),
         Artifact("record/diagnostic.head", "diagnostic_head", 64 << 10),
     ]
+    pop = spec.population
+    if pop is not None and any(a.cleanup == "cost_retained" for a in pop.allocations.values()):
+        # D72 (D71-06): P1's journal snapshot of the final reading
+        items.append(Artifact(P1_SNAPSHOT, "p1_snapshot", 64 << 20))
     for w in sorted(spec.traces_required):
         safe_id(w)
         items += [
@@ -478,7 +483,29 @@ def _blob(
     if item.kind == "clock":
         if not clock_relations:
             raise ExportError("no clock relations were recorded")
-        return json.dumps(dict(clock_relations), sort_keys=True).encode()
+        # D72 (D71-05): the clock relation the trusted collector OBSERVED
+        # (the replay validates it); the caller's declaration is kept beside it
+        observed = [
+            o.payload
+            for o in (evidence.observations if evidence is not None else ())
+            if o.kind == "lifecycle" and o.payload.get("phase") == "run"
+        ]
+        if len(observed) != 1:
+            raise ExportError("the run's clock relation was not observed once")
+        doc = {**dict(clock_relations), "observed": dict(observed[0])}
+        return json.dumps(doc, sort_keys=True).encode()
+    if item.kind == "p1_snapshot":
+        snaps: tuple[Any, ...] = evidence.p1_snapshots if evidence is not None else ()
+        if not snaps:  # e.g. a halted run: explicitly empty, the replay says it is missing
+            return b""
+        if len(snaps) != 1:
+            raise ExportError("the run has more than one snapshot of P1's journal")
+        from support.e6_p1_journal import dump  # text: the export never holds a binary file
+
+        text = dump(snaps[0].path)
+        if len(text) > limit:
+            raise ExportError("the snapshot of P1's journal is larger than its bound")
+        return text
     if item.kind == "runspec":
         return json.dumps(_plain(spec.source), sort_keys=True).encode()
     if item.kind == "observations":
