@@ -41,6 +41,7 @@ dispatch boundary saw (``DispatchMonitor``), never the caller's label.
 
 from __future__ import annotations
 
+import enum
 import hashlib
 import hmac
 import itertools
@@ -101,18 +102,47 @@ class ObservationError(Exception):
 # "\x00s:<key>" and an integer key is "\x00i:<n>", so no plain mapping can
 # produce a tag, an integer key or another type's form (version 2; version 1
 # forms are not reinterpreted -- the MAC domain changed with it).
+#
+# D76 (D75-C 06): the SUPPORTED types and their semantics are explicit
+# (``CANONICAL_TYPES``). Exactly these are accepted; anything else --
+# including an enum, a subclass of a scalar type and any object that is not
+# one of these -- is refused. Two DECLARED equivalences are deliberate:
+# list and tuple are one JSON sequence, set and frozenset one unordered set
+# (the evidence is exported and replayed as JSON, which has neither
+# distinction; its digest must not change across that round trip). A
+# dataclass and an evidence identity are tagged with their MODULE-QUALIFIED
+# type name. Tagged forms are built here, never from a value of the input:
+# no internal value type exists that an input could carry.
 CANONICAL_VERSION = 2
 _TAG = "\x00t"
+CANONICAL_TYPES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "null": ("None",),
+        "boolean": ("bool",),
+        "integer": ("int",),  # exactly int: bool is its own type, enums are refused
+        "number": ("float",),  # finite only
+        "text": ("str",),  # exactly str
+        "sequence": ("list", "tuple"),  # DECLARED equivalent: one JSON array
+        "mapping": ("Mapping",),  # string or integer keys, escaped
+        "set": ("set", "frozenset"),  # DECLARED equivalent: one unordered set
+        "bytes": ("bytes", "bytearray"),  # only their length and SHA-256
+        "path": ("PurePath",),
+        "identity": ("evidence_identity",),  # module-qualified type name
+        "dataclass": ("dataclass instance",),  # module-qualified type name
+    }
+)
+
+
+def _qualified(t: type) -> str:
+    return f"{t.__module__}.{t.__qualname__}"
 
 
 def _key(k: Any, limits: Limits) -> str:
-    if isinstance(k, bool):
-        raise ObservationError("a mapping key is not a string or an integer")
-    if isinstance(k, int):
+    if type(k) is int:
         if k.bit_length() > limits.max_int_bits:  # before any conversion
             raise ObservationError("an integer key larger than its bound")
         return f"\x00i:{k}"
-    if isinstance(k, str):
+    if type(k) is str:
         if len(k) > limits.max_scalar_bytes:
             raise ObservationError("a text key larger than its bound")
         return f"\x00s:{k}" if k.startswith("\x00") else k
@@ -131,7 +161,8 @@ def canonical(
     D73-02: a scalar's size is checked before it is converted, and the total
     counts its JSON escaping and the structure's brackets, separators and
     keys, so the encoding never exceeds ``max_total_bytes``). Bytes are never
-    copied (only their SHA-256), so keys never leave."""
+    copied (only their SHA-256), so keys never leave. D76: only the types of
+    ``CANONICAL_TYPES`` are supported."""
     items_left = [limits.max_items if max_items is None else max_items]
     depth_limit = limits.max_depth if max_depth is None else max_depth
     size_left = [limits.max_total_bytes]
@@ -160,13 +191,15 @@ def canonical(
             out[name] = walk(item, depth + 1)
         return dict(sorted(out.items()))
 
-    def tagged(tag: str, entries: list[tuple[str, Any]], depth: int) -> dict[str, Any]:
-        out = mapping(entries, depth)
-        text(_TAG)
-        text(tag)
+    def tagged(tag: str, made: dict[str, Any]) -> dict[str, Any]:
+        """A tagged form from entries THIS function already made canonical
+        (their sizes spent); the fixed entry names and the tag are counted."""
         spend(2)
-        out[_TAG] = tag
-        return dict(sorted(out.items()))
+        for name in (*made, _TAG):
+            text(name)
+            spend(2)
+        text(tag)
+        return dict(sorted({**made, _TAG: tag}.items()))
 
     def walk(v: Any, depth: int) -> Any:
         if depth > depth_limit:
@@ -174,71 +207,56 @@ def canonical(
         items_left[0] -= 1
         if items_left[0] < 0:
             raise ObservationError("too many items")
-        if v is None or isinstance(v, bool):
+        t = type(v)
+        if v is None or t is bool:
             spend(5)
             return v
-        if isinstance(v, str):
+        if t is str:
             return text(v)
-        if isinstance(v, int):
+        if t is int:
             if v.bit_length() > limits.max_int_bits:
                 raise ObservationError("an integer larger than its bound")
             spend(len(str(v)))
             return v
-        if isinstance(v, float):
+        if t is float:
             if not math.isfinite(v):
                 raise ObservationError("a non-finite number")
             spend(len(json.dumps(v)))
             return v
-        if isinstance(v, _Fields):  # internal forms first (they are dataclasses)
-            return mapping(v.entries, depth)
-        if isinstance(v, _Raw):
-            return v.value
-        if isinstance(v, (bytes, bytearray)):
+        if isinstance(v, (enum.Enum, str, int, float)):  # an enum or a scalar subclass
+            raise ObservationError(f"an unsupported type {_qualified(t)}")
+        if t in (bytes, bytearray):
             if len(v) > limits.max_scalar_bytes:
                 raise ObservationError("bytes larger than their bound")
             sha = hashlib.sha256(bytes(v)).hexdigest()
-            spend(len(sha) + 2)  # a fixed-size digest, not a caller's scalar
-            return tagged("bytes", [("len", len(v)), ("sha256", _Raw(sha))], depth)
+            spend(len(str(len(v))) + len(sha) + 2)  # fixed-size facts, not a caller's scalar
+            return tagged("bytes", {"len": len(v), "sha256": sha})
         if isinstance(v, PurePath):
-            return tagged("path", [("value", str(v))], depth)
-        identity = getattr(type(v), "evidence_identity", None)
+            return tagged("path", {"value": text(str(v))})
+        identity = getattr(t, "evidence_identity", None)
         if callable(identity):
             # W13 (8494cd0): evidence whose LOCATION is not part of what it is
             # (a diagnostic source, a journal snapshot): its stable identity;
             # where it is, and the key that reads it, are checked by acceptance
-            return tagged("identity", [("type", type(v).__name__), ("value", identity(v))], depth)
+            made = {"type": text(_qualified(t)), "value": walk(identity(v), depth + 1)}
+            return tagged("identity", made)
         if is_dataclass(v) and not isinstance(v, type):
             inner = [(_key(f.name, limits), getattr(v, f.name)) for f in fields(v)]
-            return tagged(
-                "dataclass", [("type", type(v).__name__), ("fields", _Fields(inner))], depth
-            )
+            made = {"type": text(_qualified(t)), "fields": mapping(inner, depth + 1)}
+            return tagged("dataclass", made)
         if isinstance(v, Mapping):
             return mapping([(_key(k, limits), v[k]) for k in v], depth)
-        if isinstance(v, (list, tuple)):
+        if t in (list, tuple):
             spend(2 + len(v))
             return [walk(item, depth + 1) for item in v]
-        if isinstance(v, (set, frozenset)):
+        if t in (set, frozenset):
             spend(2 + len(v))
             items = [walk(item, depth + 1) for item in v]
             ordered = sorted(items, key=lambda i: json.dumps(i, sort_keys=True))
-            return tagged("set", [("items", _Raw(ordered))], depth)
-        raise ObservationError(f"an unsupported type {type(v).__name__}")
+            return tagged("set", {"items": ordered})
+        raise ObservationError(f"an unsupported type {_qualified(t)}")
 
     return walk(value, 0)
-
-
-@dataclass(frozen=True)
-class _Fields:
-    """Internal: already-escaped (key, value) entries of one mapping."""
-
-    entries: list[tuple[str, Any]]
-
-
-@dataclass(frozen=True)
-class _Raw:
-    """Internal: an already-canonical value (counted when it was made)."""
-
-    value: Any
 
 
 def encode(value: Any, *, max_items: int | None = None, limits: Limits = LIMITS) -> bytes:
@@ -346,7 +364,19 @@ class DispatchRefusedError(Exception):
     the real method ran (no side effect)."""
 
 
-@dataclass
+class _Use:
+    """D76 (D75C-03): the consumption state of ONE authorization, kept by
+    the monitor that opened it (never part of what was authorized)."""
+
+    __slots__ = ("events", "opened", "refused")
+
+    def __init__(self) -> None:
+        self.opened = False
+        self.events: list[tuple[str, str | None]] = []
+        self.refused: list[tuple[str, str | None, str]] = []
+
+
+@dataclass(frozen=True)
 class DispatchAuthorization:
     """D74 (D73-01): what ONE invocation may dispatch, consumed at the
     boundary: ``plan`` is the authorized operations IN ORDER, with their
@@ -354,7 +384,13 @@ class DispatchAuthorization:
     ``targets`` (position -> identity) the required target of a dispatch
     where it is known in advance; ``phase`` the approved phase, checked
     against the phase derived from the authenticated record (``phase_now``)
-    at every dispatch, before it happens."""
+    at every dispatch, before it happens.
+
+    D76 (D75C-03): IMMUTABLE once made (a frozen plan and a read-only copy
+    of the targets), opened at most ONCE -- whatever its invocation then
+    does (nothing, a refusal, a failure, an abandonment) -- and its
+    invocation id is owned by one authorization per monitor. ``events`` and
+    ``refused`` are read-only views of what the boundary recorded."""
 
     invocation_id: str
     operation: str  # the approved operation this plan realizes
@@ -362,14 +398,42 @@ class DispatchAuthorization:
     phase: str | None = None
     phase_now: Callable[[], str | None] | None = None
     targets: Mapping[int, str] = field(default_factory=dict)
-    events: list[tuple[str, str | None]] = field(default_factory=list)
-    refused: list[tuple[str, str | None, str]] = field(default_factory=list)
+    _use: _Use = field(default_factory=_Use, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not self.invocation_id or not self.plan or self.operation not in self.plan:
+        plan = tuple(self.plan)
+        object.__setattr__(self, "plan", plan)
+        targets = dict(self.targets)
+        object.__setattr__(self, "targets", MappingProxyType(targets))
+        if not self.invocation_id or not plan or self.operation not in plan:
             raise ObservationError("an authorization names its invocation and its plan")
         if (self.phase is None) != (self.phase_now is None):
             raise ObservationError("an approved phase needs the record-derived phase")
+        if not all(type(k) is int and 0 <= k < len(plan) for k in targets):
+            raise ObservationError("a target names a position outside the plan")
+
+    @property
+    def events(self) -> tuple[tuple[str, str | None], ...]:
+        return tuple(self._use.events)
+
+    @property
+    def refused(self) -> tuple[tuple[str, str | None, str], ...]:
+        return tuple(self._use.refused)
+
+    @property
+    def opened(self) -> bool:
+        return self._use.opened
+
+
+@dataclass(frozen=True)
+class _Open:
+    """The monitor's own snapshot of the open authorization."""
+
+    authorization: DispatchAuthorization
+    plan: tuple[str, ...]
+    targets: Mapping[int, str]
+    phase: str | None
+    phase_now: Callable[[], str | None] | None
 
 
 class DispatchMonitor:
@@ -380,12 +444,17 @@ class DispatchMonitor:
     plan (order and multiplicity kept -- nothing is collapsed or
     subsumed), the target where it is fixed, the record-derived phase. The
     authorization is consumed atomically at that point; anything else is
-    refused (``DispatchRefusedError``) without a side effect."""
+    refused (``DispatchRefusedError``) without a side effect.
+
+    D76 (D75C-03): the monitor dispatches from its OWN snapshot of the
+    authorization taken when it was opened; an authorization is opened at
+    most once (anywhere), and an invocation id at most once per monitor."""
 
     def __init__(self) -> None:
         self._installed: set[tuple[int, str]] = set()
         self._operations: set[str] = set()
-        self._active: DispatchAuthorization | None = None
+        self._active: _Open | None = None
+        self._used: set[str] = set()  # invocation ids ever opened here
         self.refused: list[tuple[str, str | None, str]] = []  # (operation, target, why)
         self._plans: dict[str, tuple[str, ...]] = {}
 
@@ -395,7 +464,7 @@ class DispatchMonitor:
 
     @property
     def active(self) -> DispatchAuthorization | None:
-        return self._active
+        return None if self._active is None else self._active.authorization
 
     def install(
         self,
@@ -433,52 +502,68 @@ class DispatchMonitor:
         return self._plans.get(operation, (operation,))
 
     def _consume(self, operation: str, identity: str | None) -> None:
-        a = self._active
+        o = self._active
         why = ""
-        if a is None:
+        if o is None:
             why = "no open authorization"
         else:
-            pos = len(a.events)
-            if pos >= len(a.plan):
+            pos = len(o.authorization._use.events)
+            if pos >= len(o.plan):
                 why = "the authorization is exhausted"
-            elif a.plan[pos] != operation:
-                why = f"{operation} is not the authorized {a.plan[pos]}"
-            elif pos in a.targets and identity != a.targets[pos]:
+            elif o.plan[pos] != operation:
+                why = f"{operation} is not the authorized {o.plan[pos]}"
+            elif pos in o.targets and identity != o.targets[pos]:
                 why = "not the authorized target"
-            elif a.phase_now is not None and a.phase_now() != a.phase:
-                why = f"not in the authorized phase {a.phase}"
+            elif o.phase_now is not None and o.phase_now() != o.phase:
+                why = f"not in the authorized phase {o.phase}"
         if why:
             self.refused.append((operation, identity, why))
-            if a is not None:
-                a.refused.append((operation, identity, why))
+            if o is not None:
+                o.authorization._use.refused.append((operation, identity, why))
             raise DispatchRefusedError(why)
-        assert a is not None
-        a.events.append((operation, identity))  # consumed before the real call
+        assert o is not None
+        o.authorization._use.events.append((operation, identity))  # consumed before the call
 
     def open(self, authorization: DispatchAuthorization) -> None:
+        if not isinstance(authorization, DispatchAuthorization):
+            raise ObservationError("not a dispatch authorization")
         if self._active is not None:
             raise ObservationError("another authorization is open")
+        if authorization._use.opened or authorization.invocation_id in self._used:
+            raise ObservationError(
+                f"the authorization of {authorization.invocation_id!r} was already opened"
+            )
         unknown = set(authorization.plan) - self._operations
         if unknown:
             raise ObservationError(f"{sorted(unknown)} are not controlled operations")
-        self._active = authorization
+        authorization._use.opened = True
+        self._used.add(authorization.invocation_id)
+        self._active = _Open(
+            authorization,
+            tuple(authorization.plan),
+            MappingProxyType(dict(authorization.targets)),
+            authorization.phase,
+            authorization.phase_now,
+        )
 
     def close(self) -> DispatchAuthorization:
-        a = self._active
-        if a is None:
+        o = self._active
+        if o is None:
             raise ObservationError("no authorization is open")
         self._active = None
-        return a
+        return o.authorization
 
     @contextmanager
     def authorized(self, authorization: DispatchAuthorization) -> Iterator[DispatchAuthorization]:
         """An explicitly authorized dispatch outside a collected operation
-        (fixture setup, a probe recorded as its own evidence)."""
+        (fixture setup, a probe recorded as its own evidence). Closed on
+        every exit path; never re-opened."""
         self.open(authorization)
         try:
             yield authorization
         finally:
-            self.close()
+            if self.active is authorization:
+                self.close()
 
 
 def identify(a: DispatchAuthorization) -> str:
@@ -506,7 +591,16 @@ class TrustedCollector:
     """The SYNTHETIC collection path: it numbers, binds and signs what it
     observes, refuses a reused invocation and anything after its seal. In a
     real run this is the trusted launcher's collector (not built:
-    ``E6_NO_TRUSTED_LAUNCHER``)."""
+    ``E6_NO_TRUSTED_LAUNCHER``).
+
+    D76 (D75C-04): capacity is CUMULATIVE. Every admitted invocation holds a
+    reservation -- one observation at its largest encoded size -- until its
+    observation is appended; the seal's room is always kept. A new
+    invocation is admitted only when the stream, every outstanding
+    reservation, it and the seal fit both the observation count and the
+    byte bounds. Only the invocation's own observation releases its
+    reservation (a failed attempt keeps it held and counted); one still
+    outstanding at the seal is recorded in the seal (``unobserved``)."""
 
     def __init__(
         self,
@@ -522,30 +616,38 @@ class TrustedCollector:
         self._chain = chain_start(trust.session_id)
         self._reserved: set[str] = set()
         self._bytes = 0  # D74 (D73-02): the encoded bytes of the stream so far
+        self._last_ns = 0  # D76 (D75C-06): the latest recording time appended
         self.stream: list[Observation] = []
 
+    @property
+    def outstanding(self) -> frozenset[str]:
+        """The admitted invocations whose observation is not yet appended."""
+        return frozenset(self._reserved)
+
     def _admit(self, invocation_id: str) -> None:
-        """D72 (D71-02): what must hold before anything is observed or
-        executed: the session is active (not sealed), the invocation is
-        named and unused (then reserved), and the stream has room for it and
-        its seal."""
+        """D72 (D71-02), D76 (D75C-04): what must hold before anything is
+        observed or executed: the session is active (not sealed), the
+        invocation is named and unused, and the stream has room for it, for
+        every outstanding reservation and for the seal; the invocation is
+        then reserved."""
         if self._sealed:
             raise ObservationError("the stream is sealed")
         if not invocation_id or invocation_id in self._invocations:
             raise ObservationError(f"invocation {invocation_id!r} is reused or unnamed")
-        if len(self.stream) + 2 > self._limits.max_stream_observations:
+        pending = len(self._reserved) + 1  # this one included
+        if len(self.stream) + pending + 1 > self._limits.max_stream_observations:
             raise ObservationError("the stream has no room for another observation")
-        # D74 (D73-02): room for this observation at its largest AND the seal
-        if self._bytes + 2 * self._limits.max_observation_bytes > self._limits.max_stream_bytes:
+        largest = self._limits.max_observation_bytes
+        if self._bytes + (pending + 1) * largest > self._limits.max_stream_bytes:
             raise ObservationError("the stream has no byte capacity for another observation")
         self._invocations.add(invocation_id)
+        self._reserved.add(invocation_id)
 
     def reserve(self, invocation_id: str) -> None:
         """D72 (D71-02): reserve an invocation BEFORE its operation is
         dispatched (session active and unsealed, unused, room in the
         stream); its observation is then made with ``reserved=True``."""
         self._admit(invocation_id)
-        self._reserved.add(invocation_id)
 
     @property
     def sealed(self) -> bool:
@@ -567,28 +669,29 @@ class TrustedCollector:
         completed_ns: int | None = None,
         reserved: bool = False,
     ) -> Observation:
+        """D76 (D75C-06): ``completed_ns`` is when the observation is
+        RECORDED -- the collector's now unless given, never in the future
+        and never before an earlier recording; ``started_ns`` (the
+        collector's now unless given) may lie in the past (a lifecycle's
+        original start), never after its completion."""
         if kind not in KINDS or kind == "seal" or status not in STATUSES:
             raise ObservationError("an unknown kind or status")
         if reserved:  # reserved before the dispatch: observed exactly once
             if self._sealed or invocation_id not in self._reserved:
                 raise ObservationError(f"invocation {invocation_id!r} was not reserved")
-            self._reserved.discard(invocation_id)
         else:
             self._admit(invocation_id)
         now = self._clock()
-        return self._append(
-            kind,
-            invocation_id,
-            instance_id,
-            slot_id,
-            operation,
-            status,
-            now if started_ns is None else started_ns,
-            now if completed_ns is None else completed_ns,
-            record_before,
-            record_after,
-            dict(payload or {}),
-        )
+        done = now if completed_ns is None else completed_ns
+        began = now if started_ns is None else started_ns
+        if not (_count(began) and _count(done) and began <= done <= now):
+            if not reserved:
+                self._reserved.discard(invocation_id)  # never dispatched: nothing to observe
+            raise ObservationError("an impossible time: after its recording or out of order")
+        return self._append_reserved(
+            kind, invocation_id, instance_id, slot_id, operation, status, began, done,
+            record_before, record_after, dict(payload or {}),
+        )  # fmt: skip
 
     def call(
         self,
@@ -603,14 +706,16 @@ class TrustedCollector:
     ) -> Observation:
         """Observe ONE actual operation from the collection path.
 
-        BEFORE the action (D72, D71-02; D74, D73-01/02): the session active
-        and unsealed, the invocation named, unused and reserved, room in the
-        stream for its observation at its largest and for the seal, and the
-        authorization's plan made of controlled operations -- a refusal
-        raises ``ObservationError`` and the action never runs. The
-        authorization is then OPEN on the boundary for the action only:
-        every dispatch is checked and consumed there before its side effect
-        (operation, order, multiplicity, target, record-derived phase).
+        BEFORE the action (D72, D71-02; D74, D73-01/02; D76, D75C-03/04):
+        the session active and unsealed, the invocation named, unused and
+        reserved (with every outstanding reservation and the seal still
+        fitting), and the authorization never opened before and its plan
+        made of controlled operations -- a refusal raises
+        ``ObservationError`` and the action never runs. The authorization is
+        then OPEN on the boundary for the action only and closed on EVERY
+        exit path: every dispatch is checked and consumed there before its
+        side effect (operation, order, multiplicity, target, record-derived
+        phase).
 
         The observation records what the boundary dispatched, in order
         (``dispatched``), any dispatch it refused, and the status as it
@@ -624,8 +729,14 @@ class TrustedCollector:
         invocation_id = authorization.invocation_id
         if not set(authorization.plan) <= monitor.operations:
             raise ObservationError("the plan names an operation the boundary does not control")
+        if authorization.opened:
+            raise ObservationError(f"the authorization of {invocation_id!r} was already opened")
         self._admit(invocation_id)
-        monitor.open(authorization)
+        try:
+            monitor.open(authorization)
+        except ObservationError:
+            self._reserved.discard(invocation_id)  # refused before anything ran
+            raise
         before, started = record_len(), self._clock()
 
         def finish(status: str, payload: Mapping[str, Any]) -> Observation:
@@ -643,16 +754,24 @@ class TrustedCollector:
             now = self._clock()
             args = ("operation", invocation_id, instance_id, slot_id, operation, status, started)
             try:
-                return self._append(*args, now, before, record_len(), body)
+                return self._append_reserved(*args, now, before, record_len(), body)
             except ObservationError as exc:  # the full facts do not fit: the outcome still does
                 small = {"evidence_error": f"not collected: {exc}"[:200]}
-                return self._append(*args, now, before, record_len(), small)
+                return self._append_reserved(*args, now, before, record_len(), small)
+
+        def end() -> None:
+            if monitor.active is authorization:
+                monitor.close()
+                return
+            if monitor.active is not None:
+                monitor.close()  # no authorization outlives this invocation
+            raise ObservationError("the invocation's authorization was closed before its end")
 
         try:
             try:
                 facts = action()
             finally:
-                monitor.close()
+                end()
         except DispatchRefusedError as exc:
             return finish("refused", {"refusal": "DispatchRefusedError", "reason": str(exc)})
         except refusals as exc:
@@ -672,18 +791,40 @@ class TrustedCollector:
     def seal(self) -> Observation:
         """D72 (D71-01): the seal authenticates the exact ordered stream: its
         count, its session and the running digest over every observation's
-        MAC (``chain``)."""
+        MAC (``chain``). D76 (D75C-04): an invocation still reserved is
+        recorded as ``unobserved`` (its count and up to 20 of its ids); such
+        a stream is never clean."""
         if self._sealed:
             raise ObservationError("the stream is already sealed")
         count = len(self.stream)
-        now = self._clock()
+        now = max(self._clock(), self._last_ns)
+        payload: dict[str, Any] = {
+            "count": count,
+            "chain": self._chain,
+            "session_id": self._trust.session_id,
+        }
+        if self._reserved:
+            lost = sorted(self._reserved)
+            payload["unobserved"] = [i[:200] for i in lost[:20]]
+            payload["unobserved_count"] = len(lost)
         obs = self._append(
             "seal", f"seal:{self._trust.collector_id}:{self._trust.session_id}", "", "", "",
-            "completed", now, now, 0, 0,
-            {"count": count, "chain": self._chain, "session_id": self._trust.session_id},
+            "completed", now, now, 0, 0, payload,
         )  # fmt: skip
         self._sealed = True
         return obs
+
+    def _append_reserved(self, kind: str, invocation_id: str, *rest: Any) -> Observation:
+        """Append the observation of a RESERVED invocation; its reservation
+        is released only when the observation is appended."""
+        if invocation_id not in self._reserved:
+            raise ObservationError(f"invocation {invocation_id!r} was not reserved")
+        self._reserved.discard(invocation_id)
+        try:
+            return self._append(kind, invocation_id, *rest)
+        except BaseException:
+            self._reserved.add(invocation_id)  # still held, still counted
+            raise
 
     def _append(
         self,
@@ -700,6 +841,8 @@ class TrustedCollector:
         payload: dict[str, Any],
     ) -> Observation:
         b = self._binding
+        if completed_ns < self._last_ns:
+            raise ObservationError("an impossible time: recorded before an earlier recording")
         fields_: dict[str, Any] = {
             "collector_id": self._trust.collector_id,
             "session_id": self._trust.session_id,
@@ -724,12 +867,14 @@ class TrustedCollector:
         }
         unsigned = Observation(**fields_)
         body = unsigned.body(self._limits)  # bounded: raises when over max_observation_bytes
-        seal_room = 0 if kind == "seal" else self._limits.max_observation_bytes
-        if self._bytes + len(body) + seal_room > self._limits.max_stream_bytes:
+        largest = self._limits.max_observation_bytes
+        held = 0 if kind == "seal" else (len(self._reserved) + 1) * largest  # others + the seal
+        if self._bytes + len(body) + held > self._limits.max_stream_bytes:
             raise ObservationError("the stream has no byte capacity for this observation")
         obs = Observation(**{**fields_, "mac": _mac(self._trust.key, body)})
         self._bytes += len(body)
         self._seq += 1
+        self._last_ns = completed_ns
         if kind != "seal":
             self._chain = chain_next(self._chain, obs.mac)
         self.stream.append(obs)
@@ -873,13 +1018,21 @@ def verify_stream(
         elif sealed_rows == counted and payload.get("chain") != sealed_chain:
             # as many rows as sealed, but not the sealed ones in the sealed order
             contrary.append("the seal does not authenticate this stream (another order or content)")
+        lost: object = payload.get("unobserved_count", 0)
+        if payload.get("unobserved") or lost != 0:  # D76 (D75C-04)
+            contrary.append(f"{lost!r} reserved invocations were never observed")
         if counted != sealed_rows or seal.seq != sealed_rows or counted != len(body):
             missing.append("the observation stream is incomplete (its seal does not count it)")
     if [o.seq for o in good] != list(range(len(good))):
         missing.append("the observation stream has a gap")
-    for a, b in itertools.pairwise(body):
-        if b.started_ns < a.started_ns:
-            contrary.append(f"observation {b.seq} starts before observation {a.seq}")
+    # D76 (D75C-06): the stream's chronological order is its RECORDING order
+    # (completed_ns, the seal included); a start may lie before an earlier
+    # recording (a lifecycle's original start) -- its interval is checked by
+    # the lifecycle contract, never assumed
+    ordered = [*body, *(s for s, _, _ in seals)]
+    for a, b in itertools.pairwise(ordered):
+        if b.completed_ns < a.completed_ns:
+            contrary.append(f"observation {b.seq} was recorded before observation {a.seq}")
     return StreamCheck(tuple(contrary), tuple(dict.fromkeys(missing)), tuple(body))
 
 

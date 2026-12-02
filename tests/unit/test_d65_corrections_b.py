@@ -1001,7 +1001,7 @@ def _fc08(tmp_path: Path) -> tuple[cases.CaseExecution, list[dict[str, Any]]]:
         sw.run_with(st, broker, attempt, stopped=lambda: True)
     boot.ms += 120_000
     ds.tick()
-    probed = harness.probe(ds)
+    probed = harness.probe(ds, monitor=harness.monitored(ds))
     events = ds.record_entries()
     receipt = next(e["receipt_id"] for e in events if e.get("kind") == "register")
     x = cases.CaseExecution(

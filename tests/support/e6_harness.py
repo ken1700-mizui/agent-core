@@ -9,6 +9,8 @@ harness needs the E-6 VM adapters, which do not exist.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,21 +50,38 @@ class Boot:
 _PROBES = iter(range(1, 1 << 30))
 
 
+class UnmonitoredDispatchError(Exception):
+    """D76 (D75-C 01d): a fixture dispatch without a controlled boundary."""
+
+
 def probe(ds: Supervisor, operation: str = "reserve", monitor: Any = None) -> Probe:
     """One admission attempt, as the harness observes it (a fresh receipt),
     with the record position it was made at. D74 (D73-01): through a
-    controlled boundary, explicitly authorized for one reservation."""
+    controlled boundary, explicitly authorized for one reservation. D76
+    (D75-C 01d): there is no unmonitored path -- without the world's
+    boundary the probe is never made."""
+    if monitor is None or "reserve" not in monitor.operations:
+        raise UnmonitoredDispatchError("a probe is made only through the world's boundary")
     refused = False
+    auth = DispatchAuthorization(f"probe-{next(_PROBES)}", "reserve", ("reserve",))
     try:
-        if monitor is None:
+        with monitor.authorized(auth):
             ds.reserve(b.new_id(ReceiptId))
-        else:
-            auth = DispatchAuthorization(f"probe-{next(_PROBES)}", "reserve", ("reserve",))
-            with monitor.authorized(auth):
-                ds.reserve(b.new_id(ReceiptId))
     except DsRefusedError:
         refused = True
     return Probe(operation, len(ds.record_entries()), str(ds._invocation), refused)
+
+
+def monitored(ds: Supervisor) -> DispatchMonitor:
+    """D76 (D75-C 01d): the controlled boundary of a bare supervisor world
+    (its reservation), installed once; every later reservation in that world
+    then needs an explicit authorization."""
+    found: DispatchMonitor | None = getattr(ds, "_e6_boundary", None)
+    if found is None:
+        found = DispatchMonitor()
+        found.install(ds, "reserve", "reserve", target_of=_first)
+        ds._e6_boundary = found  # type: ignore[attr-defined]
+    return found
 
 
 def kills_of(cg: Any) -> tuple[str, ...]:
@@ -122,13 +141,21 @@ class SyntheticRun:
     def path(self) -> Path:
         return self.where / "deadline-supervisor.log"
 
+    @contextmanager
+    def setup(self) -> Iterator[DispatchAuthorization]:
+        """D76 (D75-C 01d): the fixture's own setup dispatch, authorized
+        EXPLICITLY by the trusted side for one sandbox run (never implied
+        by an absent authorization)."""
+        auth = DispatchAuthorization(
+            f"setup-{next(_PROBES)}", "sandbox_run", ("reserve", "sandbox_run")
+        )
+        with self.monitor.authorized(auth):
+            yield auth
+
     def register(self, *, start: bool, attempt_id: str | None = None) -> str:
-        if self.monitor.active is None:  # fixture setup: explicitly authorized
-            setup = DispatchAuthorization(
-                f"setup-{next(_PROBES)}", "sandbox_run", ("reserve", "sandbox_run")
-            )
-            with self.monitor.authorized(setup):
-                return self._register(start=start, attempt_id=attempt_id)
+        """One registration through the boundary: under the authorization
+        that is open (a collected operation's or ``setup()``'s), refused at
+        the boundary otherwise."""
         return self._register(start=start, attempt_id=attempt_id)
 
     def _register(self, *, start: bool, attempt_id: str | None) -> str:
@@ -185,8 +212,10 @@ def synthetic_run(
     record_id = str(run.ds.record_id)
     writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
     run.ds.attach_diagnostic(writer)
-    stop = run.register(start=True)
-    closure = run.register(start=False)
+    with run.setup():
+        stop = run.register(start=True)
+    with run.setup():
+        closure = run.register(start=False)
     # the approved inventory: every removal operation the run must show --
     # the stopped target's parent removed once closed, then each release
     required: list[dict[str, Any]] = [
@@ -621,6 +650,19 @@ class SyntheticP1:
             made.append(str(attempt.attempt_id))
         return cls(st, made)
 
+    def close(self) -> None:
+        """D76: the world's journal connection is closed when the world is
+        done (Python 3.13 reported the connections these worlds left open
+        as ResourceWarning); a snapshot reads the file on its own."""
+        if not self.st.journal.closed:
+            self.st.journal.close()
+
+    def __enter__(self) -> SyntheticP1:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     @property
     def tenant_id(self) -> str:
         return str(b.TENANT)
@@ -676,8 +718,10 @@ def population_run(
     record_id = str(run.ds.record_id)
     writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
     run.ds.attach_diagnostic(writer)
-    stop = run.register(start=True)
-    closure = run.register(start=False)
+    with run.setup():
+        stop = run.register(start=True)
+    with run.setup():
+        closure = run.register(start=False)
     refused_slot, admitted_slot = str(b.new_id(ReceiptId)), str(b.new_id(ReceiptId))
     required: list[dict[str, Any]] = [
         {
@@ -782,6 +826,8 @@ def population_run(
     iso = IndependentExecution(run_id, "i-iso-nnp", "ISO-NNP", {"NoNewPrivs": "1"})
     observe_independent(col, iso)
     snapshots = _p1_readings(col, p1, fc08, where)
+    if p1 is not None:
+        p1.close()  # D76: the final reading was the world's last use
     extra: tuple[Any, ...] = tuple(observe(col, spec)) if observe is not None else ()
     col.seal()
     evidence = RunEvidence(
@@ -839,6 +885,8 @@ def dynamic_only_run(
     writer.close(1.0)
     run.ds.close()
     snapshots = _p1_readings(col, p1, fc08, where)
+    if p1 is not None:
+        p1.close()  # D76: the final reading was the world's last use
     col.seal()
     evidence = RunEvidence(
         run.path,

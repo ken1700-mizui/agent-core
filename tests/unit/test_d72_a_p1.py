@@ -12,6 +12,7 @@ import itertools
 import os
 import shutil
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +29,9 @@ BINDING = Binding("run-d72", "env", "c" * 64, "s" * 64, "rec")
 
 
 @pytest.fixture
-def p1(tmp_path: Path) -> tuple[harness.SyntheticP1, P1Snapshot]:
-    world = harness.SyntheticP1.make(tmp_path / "p1", 2)
-    return world, world.snapshot(tmp_path / "final.db")
+def p1(tmp_path: Path) -> Iterator[tuple[harness.SyntheticP1, P1Snapshot]]:
+    with harness.SyntheticP1.make(tmp_path / "p1", 2) as world:  # D76: closed after the test
+        yield world, world.snapshot(tmp_path / "final.db")
 
 
 def _outcome(
@@ -91,8 +92,8 @@ def test_d71_06_cross_run_and_cross_attempt_substitution(p1: Any, field: str) ->
 
 def test_d71_06_another_journal_is_not_this_attempts(tmp_path: Path, p1: Any) -> None:
     world, _ = p1
-    other = harness.SyntheticP1.make(tmp_path / "other", 1)
-    foreign = other.snapshot(tmp_path / "other.db")
+    with harness.SyntheticP1.make(tmp_path / "other", 1) as other:  # D76: closed
+        foreign = other.snapshot(tmp_path / "other.db")
     claim = {**reading_of(reconstruct(foreign, other.attempts[0]), final=True)}
     claim["attempt_id"] = world.attempts[0]
     reasons, _, outcome = _outcome(world.attempts[0], [claim], (foreign,))
@@ -119,6 +120,7 @@ def test_d71_06_missing_or_stale_final_records(tmp_path: Path) -> None:
         reasons, _, outcome = _outcome(world.attempts[0], order, (early, late))
         assert outcome is None  # the final reading names the STALE snapshot
         assert any("stale" in r for r in reasons), reasons
+    world.close()  # D76: the world's journal is closed when the test is done
 
 
 def test_d71_06_a_later_cost_release_is_the_outcome(tmp_path: Path) -> None:

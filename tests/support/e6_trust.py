@@ -33,7 +33,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import importlib
+import json
 import os
+import shutil
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -109,11 +111,84 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-class SyntheticLauncher:
-    """The authority side of the fixture: it alone holds the anchor."""
+# D76 (D75-C 05b): the granted input that IS the approved RunSpec; a grant
+# carries exactly this input (no unrelated granted input)
+RUNSPEC_INPUT = "runspec.json"
+GRANTED_INPUTS = frozenset({RUNSPEC_INPUT})
 
-    def __init__(self, anchor: OwnerAnchor) -> None:
+
+def runspec_input(spec: RunSpec) -> bytes:
+    """The approved RunSpec document as the authority grants it."""
+    from support.e6_evidence import _thaw
+
+    return json.dumps(_thaw(spec.source), sort_keys=True, separators=(",", ":")).encode()
+
+
+def sha256_file(path: Path) -> str:
+    """The SHA-256 of a regular file, read through one descriptor without
+    following a symlink; raises ``TrustError``."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        raise TrustError(f"{path.name} cannot be opened safely: {exc.strerror}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise TrustError(f"{path.name} is not a regular file")
+        h = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 16):
+            h.update(chunk)
+    finally:
+        os.close(fd)
+    return h.hexdigest()
+
+
+def _contents(root: Path) -> dict[str, str]:
+    """Every file under ``root`` (relative path -> SHA-256); a symlink or a
+    special file is refused."""
+    out: dict[str, str] = {}
+    for here, dirs, files in os.walk(root):
+        for name in (*dirs, *files):
+            if Path(here, name).is_symlink():
+                raise TrustError(f"{name} is a symbolic link in the retained evidence")
+        for name in files:
+            full = Path(here, name)
+            out[full.relative_to(root).as_posix()] = sha256_file(full)
+    return out
+
+
+class SyntheticLauncher:
+    """The authority side of the fixture: it alone holds the anchor.
+
+    D76 (D75-C 05a, D75C-02): it also OWNS what verification relies on --
+    the export ledger (``ledger``), the record key, the collector trust it
+    granted (kept per grant, never handed in again) and the replay
+    implementation (fixed when it is made) -- and the directory where the
+    evidence it verified is RETAINED for the lifetime of each bundle
+    (``evidence_root``; at most ``max_retained`` bundles, released
+    explicitly with ``release`` or all with ``close``)."""
+
+    def __init__(
+        self,
+        anchor: OwnerAnchor,
+        *,
+        record_key: bytes | None = None,
+        evidence_root: Path | None = None,
+        max_retained: int = 4,
+    ) -> None:
         self._anchor = anchor
+        self._record_key = record_key
+        self._root = evidence_root
+        self._max = max_retained
+        self._ledger = ExportLedger()
+        self._granted: dict[str, CollectorTrust] = {}  # grant MAC -> its collector
+        self._replay_module = REPLAY_MODULE
+        self._live: set[str] = set()  # retained evidence directories
+        self._made = 0
+
+    @property
+    def ledger(self) -> ExportLedger:
+        """The authority's own record of export digests."""
+        return self._ledger
 
     def grant(
         self, identity: TrustAnchor, collector: CollectorTrust, inputs: Mapping[str, bytes]
@@ -131,56 +206,92 @@ class SyntheticLauncher:
             collector.session_id,
         )
         mac = hmac.new(self._anchor.key, _GRANT_DOMAIN + unsigned.body(), "sha256").hexdigest()
+        self._granted[mac] = collector
         return LaunchGrant(**{**unsigned.__dict__, "mac": mac})
 
     def verify_run(
         self,
         grant: LaunchGrant,
         *,
-        ledger: ExportLedger,
         run_id: str,
         input_root: Path,
         export_dir: Path,
-        record_key: bytes,
-        collector: CollectorTrust,
     ) -> VerifiedRun:
-        """D72 (D71-08), D74 (D73-05): the authority's ONE verified bundle of
-        a run, made from what the authority ITSELF verified:
+        """D72 (D71-08), D74 (D73-05), D76 (D75C-02, D75-C 05): the
+        authority's ONE verified bundle of a run, made from what the
+        authority ITSELF verified and holds:
 
-        - its own grant, and the collector (key, provenance, session) is the
-          granted one;
-        - every granted input READ by the authority from ``input_root``
-          (``read_verified``: one descriptor, the granted digest);
-        - the export digest IT retained for ``run_id`` (the ledger), and the
-          FIXED independent replay implementation (``REPLAY_MODULE``) run on
-          the export at ``export_dir`` against that digest; the replay's
-          reconstructed evidence and its complete whole-run verdict are what
-          the bundle binds.
+        - its own grant, and the collector (key, provenance, session) IT
+          granted with it;
+        - the granted RunSpec input READ by the authority from
+          ``input_root`` (``read_verified``) and confirmed to BE the
+          approved spec (its digest, its code, its run); no other input;
+        - the export digest IT retained for ``run_id`` (its ledger), its
+          record key and its FIXED replay implementation, run on the export
+          at ``export_dir`` into a directory the authority owns;
+        - the reconstructed evidence of THAT spec and run, of the granted
+          session, bound by its canonical digest and by the CONTENT of
+          every retained file (record, snapshots), kept for the bundle's
+          lifetime.
 
-        No digest mapping, replay callback or verdict is accepted from a
-        caller. Without the replay implementation (it lives with the export
-        code) the bundle is REFUSED, never fabricated. Raises ``TrustError``;
-        nothing partial is returned. The anchor is SYNTHETIC."""
+        Nothing is accepted from a caller beyond the grant, the run, the
+        input directory and the export. Raises ``TrustError``; nothing
+        partial is returned or kept. The anchor is SYNTHETIC."""
         verify_grant(grant, self._anchor)
+        collector = self._granted.get(grant.mac)
+        if collector is None:
+            raise TrustError("the collector is not the granted one")
         if (grant.collector_id, grant.collector_key_sha256, grant.provenance) != (
             collector.collector_id,
             _sha(collector.key),
             collector.provenance,
         ) or grant.collector_session != collector.session_id:
             raise TrustError("the collector is not the granted one")
-        verified = {name: _sha(read_verified(input_root, name, grant)) for name in grant.inputs}
-        retained = ledger.retained(run_id)
+        if set(grant.inputs) != GRANTED_INPUTS:
+            raise TrustError(f"the grant does not carry exactly the RunSpec input {RUNSPEC_INPUT}")
+        verified: dict[str, str] = {}
+        spec_bytes = read_verified(input_root, RUNSPEC_INPUT, grant)
+        verified[RUNSPEC_INPUT] = _sha(spec_bytes)
+        _approved_spec(spec_bytes, grant, run_id)
+        retained = self._ledger.retained(run_id)
         if retained is None:
             raise TrustError("the authority retained no export digest for this run")
-        replay_export = _replay_implementation()
+        if self._record_key is None or self._root is None:
+            raise TrustError("the authority holds no record key or evidence store")
+        replay_export = _replay_implementation(self._replay_module)
+        if len(self._live) >= self._max:
+            raise TrustError(f"the authority retains {self._max} bundles: release one first")
+        self._made += 1
+        work = self._root / f"{self._made:06d}-{hashlib.sha256(run_id.encode()).hexdigest()[:16]}"
+        work.mkdir(mode=0o700)
+        self._live.add(str(work))
+        try:
+            return self._bundle(grant, collector, run_id, retained, verified, work, replay_export,
+                                export_dir)  # fmt: skip
+        except BaseException:
+            self._discard(work)
+            raise
+
+    def _bundle(
+        self,
+        grant: LaunchGrant,
+        collector: CollectorTrust,
+        run_id: str,
+        retained: str,
+        verified: dict[str, str],
+        work: Path,
+        replay_export: Callable[..., Any],
+        export_dir: Path,
+    ) -> VerifiedRun:
         replay = replay_export(
             export_dir,
             approved_spec_digest=grant.spec_digest,
             execution_sha=grant.execution_sha,
             approval_commit=grant.approval_commit,
             expected_digest=retained,
-            key=record_key,
+            key=self._record_key,
             trust=collector,
+            workdir=work,
         )
         a = replay.assessment
         if not (a.integrity and a.completeness and a.authenticity):
@@ -191,14 +302,71 @@ class SyntheticLauncher:
         sessions = {getattr(o, "session_id", None) for o in evidence.observations}
         if sessions != {grant.collector_session}:
             raise TrustError("the evidence is not of the granted collection session")
+        of = {(getattr(o, "spec_digest", None), getattr(o, "run_id", None))
+              for o in evidence.observations}  # fmt: skip
+        if of != {(grant.spec_digest, run_id)}:
+            raise TrustError("the evidence is not of the approved spec and run")
+        _inside(evidence, work)
+        for here, _, files in os.walk(work):
+            for name in files:
+                os.chmod(Path(here, name), 0o400)  # owner-read only: never written again
+        content = _contents(work)
         try:
             bound = digest(evidence)
         except ObservationError as exc:
             raise TrustError(f"the evidence cannot be bound: {exc}") from exc
         fields_ = (grant, run_id, retained, bound, evidence, replay.verdict)
-        unsigned = VerifiedRun(*fields_, inputs=MappingProxyType(verified))
+        extra: dict[str, Any] = {
+            "inputs": MappingProxyType(verified),
+            "evidence_dir": str(work),
+            "retained": MappingProxyType(content),
+        }
+        unsigned = VerifiedRun(*fields_, **extra)
         mac = hmac.new(self._anchor.key, _BUNDLE_DOMAIN + unsigned.body(), "sha256").hexdigest()
-        return VerifiedRun(*fields_, inputs=MappingProxyType(verified), mac=mac)
+        return VerifiedRun(*fields_, **extra, mac=mac)
+
+    def release(self, bundle: VerifiedRun) -> bool:
+        """End a bundle's lifetime: its retained evidence is removed (a
+        later acceptance of it fails). False when it was not retained."""
+        where = bundle.evidence_dir
+        if where not in self._live:
+            return False
+        self._discard(Path(where))
+        return True
+
+    def close(self) -> None:
+        """Release every retained bundle."""
+        for where in sorted(self._live):
+            self._discard(Path(where))
+
+    def _discard(self, work: Path) -> None:
+        self._live.discard(str(work))
+        if work.exists():
+            shutil.rmtree(work)
+
+
+def _approved_spec(data: bytes, grant: LaunchGrant, run_id: str) -> None:
+    """D76 (D75-C 05b): the granted RunSpec input is the APPROVED spec of
+    this grant (its canonical digest), for the granted code and this run."""
+    from support.e6_evidence import BoundsError, load_run_spec
+
+    try:
+        doc = json.loads(data)
+        spec = load_run_spec(
+            doc, execution_sha=grant.execution_sha, approved=frozenset({grant.spec_digest})
+        )
+    except (ValueError, TypeError, KeyError, RecursionError, BoundsError) as exc:
+        raise TrustError(f"the granted RunSpec is not the approved spec: {exc}") from exc
+    if spec.run_id != run_id:
+        raise TrustError("the granted RunSpec is of another run")
+
+
+def _inside(evidence: RunEvidence, work: Path) -> None:
+    """The evidence reads only what the authority retained."""
+    paths = [evidence.record_path, *(getattr(s, "path", None) for s in evidence.p1_snapshots)]
+    for path in paths:
+        if not isinstance(path, Path) or work not in path.parents:
+            raise TrustError("the evidence is not the evidence the authority retained")
 
 
 # D74 (D73-05): the ONE independent replay implementation the authority runs
@@ -207,9 +375,9 @@ class SyntheticLauncher:
 REPLAY_MODULE = "support.e6_replay"
 
 
-def _replay_implementation() -> Callable[..., Any]:
+def _replay_implementation(name: str) -> Callable[..., Any]:
     try:
-        module = importlib.import_module(REPLAY_MODULE)
+        module = importlib.import_module(name)
     except ModuleNotFoundError as exc:
         raise TrustError(
             "no independent replay implementation: a verified bundle is refused"
@@ -240,6 +408,10 @@ class VerifiedRun:
     # D74 (D73-05): the inputs the authority READ and verified (name -> SHA-256)
     inputs: Mapping[str, str] = field(default_factory=dict)
     mac: str = ""
+    # D76 (D75C-02): where the authority retains the verified evidence for
+    # the bundle's lifetime, and the CONTENT of every retained file
+    evidence_dir: str = ""
+    retained: Mapping[str, str] = field(default_factory=dict)
 
     def body(self) -> bytes:
         return encode(
@@ -251,6 +423,8 @@ class VerifiedRun:
                 "export_digest": self.export_digest,
                 "evidence_digest": self.evidence_digest,
                 "replay": [self.replay.result, list(self.replay.reasons)],
+                "evidence_dir": self.evidence_dir,
+                "retained": dict(self.retained),
             }
         )
 
@@ -380,11 +554,34 @@ def formal_acceptance(
         return Verdict(
             UNCONFIRMED, ("the independent replay is not complete", *bundle.replay.reasons), values
         )
-    if collector.provenance != "real":
-        return Verdict(UNCONFIRMED, ("synthetic provenance never qualifies",), values)
+    # D76 (D75C-02): the evidence used is the evidence verified -- still
+    # retained, unchanged in content, and the only thing it reads
+    problem = _retained_problem(bundle)
+    if problem:
+        return Verdict(FAIL, (f"the retained evidence: {problem}",), values)
     verdict = _accept(spec, bundle.evidence, collector, formal=True)
     if verdict.result != PASS:
         return Verdict(verdict.result, verdict.reasons, values)
+    if collector.provenance != "real":
+        return Verdict(UNCONFIRMED, ("synthetic provenance never qualifies",), values)
     if anchor.synthetic:  # always, today
         return Verdict(UNCONFIRMED, (E6_NO_TRUSTED_LAUNCHER,), values)
     return Verdict(PASS, (), {**values, "qualifying": True})  # pragma: no cover
+
+
+def _retained_problem(bundle: VerifiedRun) -> str:
+    """Why the bundle's retained evidence cannot be used ("" when it can)."""
+    where: object = bundle.evidence_dir
+    if not (isinstance(where, str) and where and bundle.retained):
+        return "the bundle retains no evidence"
+    work = Path(where)
+    if work.is_symlink() or not work.is_dir():
+        return "unavailable (released or removed)"
+    try:
+        _inside(bundle.evidence, work)
+        content = _contents(work)
+    except TrustError as exc:
+        return str(exc)
+    if content != dict(bundle.retained):
+        return "its content is not the verified content"
+    return ""

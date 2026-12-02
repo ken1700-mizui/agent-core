@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -234,9 +235,9 @@ def test_d73_02_uncollectable_facts_keep_the_actual_outcome() -> None:
 
 
 @pytest.fixture
-def p1(tmp_path: Path) -> tuple[Any, Any]:
-    world = harness.SyntheticP1.make(tmp_path / "p1", 1)
-    return world, world.snapshot(tmp_path / "final.db")
+def p1(tmp_path: Path) -> Iterator[tuple[Any, Any]]:
+    with harness.SyntheticP1.make(tmp_path / "p1", 1) as world:  # D76: closed after the test
+        yield world, world.snapshot(tmp_path / "final.db")
 
 
 def _doc(snap: Any) -> dict[str, Any]:
