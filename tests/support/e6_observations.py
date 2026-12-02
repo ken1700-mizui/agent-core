@@ -19,9 +19,24 @@ never evidence. The trust source here is SYNTHETIC (tests and the synthetic
 launcher fixture): ``provenance`` says so, and acceptance never lets a
 synthetic source qualify (``e6_trust.formal_acceptance``).
 
-Everything this module verifies is bounded: canonical forms have a depth
-and an item budget, and anything cyclic, too deep or of an unsupported type
-is refused (``ObservationError``), never serialized without limit.
+Everything this module verifies is bounded: canonical forms have a depth,
+an item, a scalar-size and a total-size budget, and anything cyclic, too
+deep, too large or of an unsupported type is refused (``ObservationError``),
+never serialized without limit (D72, D71-03: ``Limits``).
+
+D72 (D71-01): a stream belongs to ONE authority-approved collection session
+(``CollectorTrust.session_id``); every observation carries it, and the seal
+authenticates the EXACT ordered stream (a running digest over every
+observation's MAC, the count and the session). Rows or a seal of another
+session, and a removed, added, substituted, reordered or duplicated row, are
+never the sealed stream.
+
+D72 (D71-02): ``TrustedCollector.call`` checks everything it can BEFORE the
+action runs (session active and unsealed, invocation named and unused --
+then reserved --, the expected operation a controlled one, the caller's
+authorization, the stream's capacity); a refused call never executes its
+action. The operation an observation names is the one the CONTROLLED
+dispatch boundary saw (``DispatchMonitor``), never the caller's label.
 """
 
 from __future__ import annotations
@@ -31,6 +46,7 @@ import hmac
 import itertools
 import json
 import math
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import PurePath
@@ -43,6 +59,26 @@ PROVENANCES = frozenset({"synthetic", "real"})
 MAX_DEPTH = 24
 MAX_ITEMS = 20_000
 _DOMAIN = b"agent-core/e6-observation/v1\n"
+_CHAIN_DOMAIN = b"agent-core/e6-observation-chain/v1\n"
+
+
+@dataclass(frozen=True)
+class Limits:
+    """D72 (D71-03): the bounds of collection and verification. These are
+    SYNTHETIC local bounds for the fixtures and tests; they are not the
+    E-6 resource thresholds, which are not established."""
+
+    max_depth: int = MAX_DEPTH
+    max_items: int = MAX_ITEMS
+    max_scalar_bytes: int = 1 << 20  # one text, or the bytes of one hashed value: 1 MiB
+    max_int_bits: int = 128
+    max_total_bytes: int = 16 << 20  # one canonical form, all scalars and keys
+    max_observation_bytes: int = 256 << 10  # one encoded observation
+    max_stream_observations: int = 100_000
+    max_stream_bytes: int = 64 << 20
+
+
+LIMITS = Limits()
 
 
 class ObservationError(Exception):
@@ -53,29 +89,64 @@ class ObservationError(Exception):
 # ---------------------------------------------------------------- canonical, bounded
 
 
-def canonical(value: Any, *, max_items: int = MAX_ITEMS, max_depth: int = MAX_DEPTH) -> Any:
-    """A deterministic JSON form of ``value``, bounded in depth and items.
-    Bytes are never copied (only their SHA-256), so keys never leave."""
-    budget = [max_items]
+def canonical(
+    value: Any,
+    *,
+    max_items: int | None = None,
+    max_depth: int | None = None,
+    limits: Limits = LIMITS,
+) -> Any:
+    """A deterministic JSON form of ``value``, bounded in depth, items,
+    each scalar's size and the total size (D72, D71-03: every bound is
+    checked BEFORE the value is converted, so an oversized value is refused
+    without an unbounded serialization). Bytes are never copied (only their
+    SHA-256), so keys never leave."""
+    items_left = [limits.max_items if max_items is None else max_items]
+    depth_limit = limits.max_depth if max_depth is None else max_depth
+    size_left = [limits.max_total_bytes]
+
+    def spend(n: int) -> None:
+        size_left[0] -= n
+        if size_left[0] < 0:
+            raise ObservationError("larger than its total bound")
+
+    def text(v: str) -> str:
+        if len(v) > limits.max_scalar_bytes:  # a character is at least one byte
+            raise ObservationError("a text larger than its bound")
+        n = len(v.encode("utf-8", "surrogatepass"))
+        if n > limits.max_scalar_bytes:
+            raise ObservationError("a text larger than its bound")
+        spend(n + 2)
+        return v
 
     def walk(v: Any, depth: int) -> Any:
-        if depth > max_depth:
+        if depth > depth_limit:
             raise ObservationError("too deep (or cyclic)")
-        budget[0] -= 1
-        if budget[0] < 0:
+        items_left[0] -= 1
+        if items_left[0] < 0:
             raise ObservationError("too many items")
-        if v is None or isinstance(v, (bool, str)):
+        if v is None or isinstance(v, bool):
+            spend(5)
             return v
+        if isinstance(v, str):
+            return text(v)
         if isinstance(v, int):
+            if v.bit_length() > limits.max_int_bits:
+                raise ObservationError("an integer larger than its bound")
+            spend(40)
             return v
         if isinstance(v, float):
             if not math.isfinite(v):
                 raise ObservationError("a non-finite number")
+            spend(32)
             return v
         if isinstance(v, (bytes, bytearray)):
+            if len(v) > limits.max_scalar_bytes:
+                raise ObservationError("bytes larger than their bound")
+            spend(96)
             return {"bytes_sha256": hashlib.sha256(bytes(v)).hexdigest(), "len": len(v)}
         if isinstance(v, PurePath):
-            return {"path": str(v)}
+            return {"path": text(str(v))}
         if is_dataclass(v) and not isinstance(v, type):
             return {
                 "type": type(v).__name__,
@@ -86,7 +157,7 @@ def canonical(value: Any, *, max_items: int = MAX_ITEMS, max_depth: int = MAX_DE
             for k in v:
                 if not isinstance(k, str):
                     raise ObservationError("a mapping key is not a string")
-                out[k] = walk(v[k], depth + 1)
+                out[text(k)] = walk(v[k], depth + 1)
             return dict(sorted(out.items()))
         if isinstance(v, (list, tuple)):
             return [walk(item, depth + 1) for item in v]
@@ -98,9 +169,9 @@ def canonical(value: Any, *, max_items: int = MAX_ITEMS, max_depth: int = MAX_DE
     return walk(value, 0)
 
 
-def encode(value: Any, *, max_items: int = MAX_ITEMS) -> bytes:
+def encode(value: Any, *, max_items: int | None = None, limits: Limits = LIMITS) -> bytes:
     return json.dumps(
-        canonical(value, max_items=max_items), sort_keys=True, separators=(",", ":")
+        canonical(value, max_items=max_items, limits=limits), sort_keys=True, separators=(",", ":")
     ).encode()
 
 
@@ -120,11 +191,17 @@ class CollectorTrust:
     collector_id: str
     key: bytes = field(repr=False)
     provenance: str
+    # D72 (D71-01): the ONE collection session the authority approved for
+    # this collector in this run; a stream of any other session is not it
+    session_id: str
 
     def __post_init__(self) -> None:
         cid: object = self.collector_id
         if not (isinstance(cid, str) and cid):
             raise ObservationError("the collector is not named")
+        sid: object = self.session_id
+        if not (isinstance(sid, str) and sid):
+            raise ObservationError("no approved collection session")
         key: object = self.key
         if not (isinstance(key, bytes) and len(key) >= 16):
             raise ObservationError("the collector key is too short")
@@ -135,6 +212,7 @@ class CollectorTrust:
 @dataclass(frozen=True)
 class Observation:
     collector_id: str
+    session_id: str  # D72 (D71-01)
     seq: int
     run_id: str
     environment_id: str
@@ -154,23 +232,91 @@ class Observation:
     payload: Mapping[str, Any]
     mac: str
 
-    def body(self) -> bytes:
-        return encode({f.name: getattr(self, f.name) for f in fields(self) if f.name != "mac"})
+    def body(self, limits: Limits = LIMITS) -> bytes:
+        out = encode(
+            {f.name: getattr(self, f.name) for f in fields(self) if f.name != "mac"},
+            limits=limits,
+        )
+        if len(out) > limits.max_observation_bytes:
+            raise ObservationError("an observation larger than its bound")
+        return out
 
 
 def _mac(key: bytes, body: bytes) -> str:
     return hmac.new(key, _DOMAIN + body, hashlib.sha256).hexdigest()
 
 
-def authentic(o: Any, trust: CollectorTrust) -> bool:
+def authentic(o: Any, trust: CollectorTrust, limits: Limits = LIMITS) -> bool:
     if not isinstance(o, Observation) or o.collector_id != trust.collector_id:
         return False
     try:
-        body = o.body()
+        body = o.body(limits)
     except ObservationError:
         return False
     mac: object = o.mac
     return isinstance(mac, str) and hmac.compare_digest(mac, _mac(trust.key, body))
+
+
+def chain_start(session_id: str) -> str:
+    return hashlib.sha256(_CHAIN_DOMAIN + session_id.encode()).hexdigest()
+
+
+def chain_next(head: str, mac: str) -> str:
+    """D72 (D71-01): the running digest of the exact ordered stream."""
+    return hashlib.sha256(_CHAIN_DOMAIN + head.encode() + b"\n" + mac.encode()).hexdigest()
+
+
+class DispatchMonitor:
+    """D72 (D71-02): the CONTROLLED dispatch boundary. The trusted setup
+    installs it once on the methods that actually perform an operation (the
+    supervisor's ``reserve``, the sandbox's container creation, ...); each
+    call through them is recorded under the operation the boundary IS. What
+    an observation names as its operation is what this boundary saw between
+    the start and the end of the action -- never a caller's label. An
+    operation that subsumes another (a sandbox run reserves first) names
+    it in ``subsumes``."""
+
+    def __init__(self) -> None:
+        self._events: list[str] = []
+        self._installed: set[tuple[int, str]] = set()
+        self._subsumes: dict[str, frozenset[str]] = {}
+
+    @property
+    def operations(self) -> frozenset[str]:
+        return frozenset(self._subsumes)
+
+    def install(
+        self, target: Any, method: str, operation: str, *, subsumes: tuple[str, ...] = ()
+    ) -> None:
+        where = (id(target), method)
+        if where in self._installed:
+            raise ObservationError(f"{method} is already a monitored boundary")
+        if not operation:
+            raise ObservationError("a boundary names its operation")
+        real = getattr(target, method)
+        events = self._events
+
+        def boundary(*args: Any, **kwargs: Any) -> Any:
+            events.append(operation)  # recorded BEFORE the call: it was dispatched
+            return real(*args, **kwargs)
+
+        setattr(target, method, boundary)
+        self._installed.add(where)
+        self._subsumes[operation] = self._subsumes.get(operation, frozenset()) | frozenset(subsumes)
+
+    def mark(self) -> int:
+        return len(self._events)
+
+    def identify(self, since: int) -> str:
+        """The operation dispatched since ``since``: "" when none was, the
+        one operation (after subsumption), or the sorted ``+``-joined set
+        when several were (never one approved operation)."""
+        seen = set(self._events[since:])
+        covered = (
+            set().union(*(self._subsumes.get(op, frozenset()) for op in seen)) if seen else set()
+        )
+        left = sorted(seen - covered)
+        return "+".join(left)
 
 
 @dataclass(frozen=True)
@@ -190,12 +336,32 @@ class TrustedCollector:
     real run this is the trusted launcher's collector (not built:
     ``E6_NO_TRUSTED_LAUNCHER``)."""
 
-    def __init__(self, trust: CollectorTrust, binding: Binding, clock: Callable[[], int]) -> None:
-        self._trust, self._binding, self._clock = trust, binding, clock
+    def __init__(
+        self,
+        trust: CollectorTrust,
+        binding: Binding,
+        clock: Callable[[], int],
+        limits: Limits = LIMITS,
+    ) -> None:
+        self._trust, self._binding, self._clock, self._limits = trust, binding, clock, limits
         self._seq = 0
         self._invocations: set[str] = set()
         self._sealed = False
+        self._chain = chain_start(trust.session_id)
         self.stream: list[Observation] = []
+
+    def _admit(self, invocation_id: str) -> None:
+        """D72 (D71-02): what must hold before anything is observed or
+        executed: the session is active (not sealed), the invocation is
+        named and unused (then reserved), and the stream has room for it and
+        its seal."""
+        if self._sealed:
+            raise ObservationError("the stream is sealed")
+        if not invocation_id or invocation_id in self._invocations:
+            raise ObservationError(f"invocation {invocation_id!r} is reused or unnamed")
+        if len(self.stream) + 2 > self._limits.max_stream_observations:
+            raise ObservationError("the stream has no room for another observation")
+        self._invocations.add(invocation_id)
 
     def observe(
         self,
@@ -212,13 +378,9 @@ class TrustedCollector:
         started_ns: int | None = None,
         completed_ns: int | None = None,
     ) -> Observation:
-        if self._sealed:
-            raise ObservationError("the stream is sealed")
         if kind not in KINDS or kind == "seal" or status not in STATUSES:
             raise ObservationError("an unknown kind or status")
-        if not invocation_id or invocation_id in self._invocations:
-            raise ObservationError(f"invocation {invocation_id!r} is reused or unnamed")
-        self._invocations.add(invocation_id)
+        self._admit(invocation_id)
         now = self._clock()
         return self._append(
             kind,
@@ -240,67 +402,77 @@ class TrustedCollector:
         invocation_id: str,
         instance_id: str,
         slot_id: str,
-        operation: str,
+        expected: str,
+        monitor: DispatchMonitor,
         record_len: Callable[[], int],
         action: Callable[[], Mapping[str, Any]],
         refusals: tuple[type[BaseException], ...],
+        authorize: Callable[[], None] | None = None,
     ) -> Observation:
-        """Observe ONE actual operation from the collection path: the record
-        positions around it, its start and completion, and its status as it
-        happened (refused by an expected refusal, admitted with the facts
-        the action returns, unknown on anything else -- which is recorded
-        and then raised, never swallowed)."""
-        before, started = record_len(), self._clock()
+        """Observe ONE actual operation from the collection path.
+
+        D72 (D71-02): BEFORE the action -- the session active and unsealed,
+        the invocation named, unused and reserved, the expected operation
+        one the controlled boundary knows, the caller's authorization
+        (``authorize`` raises to refuse), the stream's capacity. A refusal
+        there raises ``ObservationError`` and the action never runs.
+
+        Then the record positions around it, its start and completion, the
+        operation the BOUNDARY saw (``monitor``; the expected one is kept in
+        the payload when it differs) and its status as it happened: refused
+        by an expected refusal, admitted with the facts the action returns,
+        interrupted by anything that is not an ``Exception``, unknown on any
+        other exception -- recorded and then raised, never swallowed. Facts
+        that cannot be collected within the bounds leave the outcome
+        recorded with ``evidence_error`` (the evidence is then incomplete)."""
+        if expected not in monitor.operations:
+            raise ObservationError(f"{expected!r} is not a controlled operation")
+        self._admit(invocation_id)
+        if authorize is not None:
+            authorize()  # nothing has run; a refusal leaves the action unexecuted
+        before, started, mark = record_len(), self._clock(), monitor.mark()
+
+        def finish(status: str, payload: Mapping[str, Any]) -> Observation:
+            operation = monitor.identify(mark)
+            extra = {} if operation == expected else {"expected": expected}
+            try:
+                body = dict(canonical({**payload, **extra}, limits=self._limits))
+            except ObservationError as exc:
+                body = {"evidence_error": str(exc), **extra}
+            now = self._clock()
+            return self._append(
+                "operation", invocation_id, instance_id, slot_id, operation, status,
+                started, now, before, record_len(), body,
+            )  # fmt: skip
+
         try:
-            facts = dict(action())
+            facts = action()
         except refusals as exc:
-            return self.observe(
-                "operation",
-                invocation_id=invocation_id,
-                status="refused",
-                instance_id=instance_id,
-                slot_id=slot_id,
-                operation=operation,
-                record_before=before,
-                record_after=record_len(),
-                payload={"refusal": type(exc).__name__},
-                started_ns=started,
-            )
+            return finish("refused", {"refusal": type(exc).__name__})
         except Exception as exc:
-            self.observe(
-                "operation",
-                invocation_id=invocation_id,
-                status="unknown",
-                instance_id=instance_id,
-                slot_id=slot_id,
-                operation=operation,
-                record_before=before,
-                record_after=record_len(),
-                payload={"error": type(exc).__name__},
-                started_ns=started,
-            )
+            finish("unknown", {"error": type(exc).__name__})
             raise
-        return self.observe(
-            "operation",
-            invocation_id=invocation_id,
-            status="admitted",
-            instance_id=instance_id,
-            slot_id=slot_id,
-            operation=operation,
-            record_before=before,
-            record_after=record_len(),
-            payload=facts,
-            started_ns=started,
-        )
+        except BaseException as exc:
+            finish("interrupted", {"error": type(exc).__name__})
+            raise
+        try:
+            collected: Mapping[str, Any] = dict(facts)
+        except Exception as exc:  # noqa: BLE001 -- recorded as incomplete evidence
+            collected = {"evidence_error": f"the facts are not a mapping: {type(exc).__name__}"}
+        return finish("admitted", collected)
 
     def seal(self) -> Observation:
+        """D72 (D71-01): the seal authenticates the exact ordered stream: its
+        count, its session and the running digest over every observation's
+        MAC (``chain``)."""
         if self._sealed:
             raise ObservationError("the stream is already sealed")
         count = len(self.stream)
         now = self._clock()
         obs = self._append(
-            "seal", f"seal:{self._trust.collector_id}", "", "", "", "completed",
-            now, now, 0, 0, {"count": count},
+            "seal", f"seal:{self._trust.collector_id}:{self._trust.session_id}", "", "", "",
+            "completed", now, now, 0, 0,
+            {"count": count, "chain": self._chain, "session_id": self._trust.session_id},
         )  # fmt: skip
         self._sealed = True
         return obs
@@ -322,6 +494,7 @@ class TrustedCollector:
         b = self._binding
         fields_: dict[str, Any] = {
             "collector_id": self._trust.collector_id,
+            "session_id": self._trust.session_id,
             "seq": self._seq,
             "run_id": b.run_id,
             "environment_id": b.environment_id,
@@ -338,12 +511,14 @@ class TrustedCollector:
             "completed_ns": completed_ns,
             "record_before": record_before,
             "record_after": record_after,
-            "payload": MappingProxyType(canonical(payload)),
+            "payload": MappingProxyType(canonical(payload, limits=self._limits)),
             "mac": "",
         }
         unsigned = Observation(**fields_)
-        obs = Observation(**{**fields_, "mac": _mac(self._trust.key, unsigned.body())})
+        obs = Observation(**{**fields_, "mac": _mac(self._trust.key, unsigned.body(self._limits))})
         self._seq += 1
+        if kind != "seal":
+            self._chain = chain_next(self._chain, obs.mac)
         self.stream.append(obs)
         return obs
 
@@ -379,26 +554,59 @@ def verify_stream(
     trust: CollectorTrust | None,
     binding: Binding,
     record_len: int,
+    limits: Limits = LIMITS,
 ) -> StreamCheck:
     """The collector's stream checked BEFORE any observation is used:
-    every observation authentic and bound to this run, environment,
-    configuration, approved spec and record; seq numbers unique and
-    contiguous up to ONE seal that counts them (a removed or added
-    observation is detected); invocations never reused; start times in
-    stream order; record positions within the record."""
+    every observation authentic, of the APPROVED collection session (D72,
+    D71-01) and bound to this run, environment, configuration, approved
+    spec and record; seq numbers unique and contiguous up to ONE final seal
+    of the same session that authenticates the exact ordered stream (count
+    and running MAC digest): a removed, added, substituted, reordered,
+    duplicated or mixed-in observation, or a seal of another population,
+    is detected. Invocations never reused; start times in stream order;
+    record positions within the record.
+
+    D72 (D71-03): the stream is consumed incrementally and never beyond
+    ``limits`` (observation count, each observation's and the whole
+    stream's encoded bytes); duplicates are found in linear time."""
     contrary: list[str] = []
     missing: list[str] = []
     if trust is None:
         return StreamCheck((), ("no trusted collector: the observations cannot be verified",), ())
-    items = list(observations)
     good: list[Observation] = []
-    for i, o in enumerate(items):
+    chain = chain_start(trust.session_id)
+    chained = 0  # this session's authentic rows, in the order received, before any seal
+    seals: list[tuple[Observation, str, int]] = []  # (seal, chain before it, rows before it)
+    after_seal = False
+    total = 0
+    for i, o in enumerate(observations):
+        if i >= limits.max_stream_observations:
+            contrary.append("the stream has more observations than its bound")
+            break
         if not isinstance(o, Observation):
             contrary.append(f"item {i} is not an observation")
             continue
-        if not authentic(o, trust):
+        try:
+            total += len(o.body(limits))
+        except ObservationError as exc:
+            contrary.append(f"item {i}: {exc}")
+            continue
+        if total > limits.max_stream_bytes:
+            contrary.append("the stream is larger than its bound")
+            break
+        if not authentic(o, trust, limits):
             contrary.append(f"observation {o.seq!r}: not authenticated by the trusted collector")
             continue
+        if o.session_id != trust.session_id:
+            contrary.append(f"observation {o.seq}: of another collection session")
+            continue
+        if o.kind == "seal":
+            seals.append((o, chain, chained))
+        else:
+            if seals:
+                after_seal = True
+            chain = chain_next(chain, o.mac)
+            chained += 1
         bound = (o.run_id, o.environment_id, o.config_digest, o.spec_digest, o.record_id)
         if bound != (
             binding.run_id,
@@ -426,28 +634,40 @@ def verify_stream(
             contrary.append(f"observation {o.seq}: times or record positions are inconsistent")
             continue
         good.append(o)
-    seqs = [o.seq for o in good]
-    doubled = {s for s in seqs if seqs.count(s) > 1}
+    seq_count = Counter(o.seq for o in good)
+    doubled = {s for s, n in seq_count.items() if n > 1}
     contrary.extend(f"observation seq {s} is present more than once" for s in sorted(doubled))
     good = [o for o in good if o.seq not in doubled]
-    invocations = [o.invocation_id for o in good]
-    reused = {i for i in invocations if invocations.count(i) > 1}
+    use = Counter(o.invocation_id for o in good)
+    reused = {i for i, n in use.items() if n > 1}
     contrary.extend(f"invocation {i} is reused" for i in sorted(reused))
     good = sorted((o for o in good if o.invocation_id not in reused), key=lambda o: o.seq)
-    seals = [o for o in good if o.kind == "seal"]
     body = [o for o in good if o.kind != "seal"]
     if len(seals) != 1:
         missing.append("the observation stream is not sealed exactly once")
     else:
-        (seal,) = seals
-        if seal.payload.get("count") != len(body) or seal.seq != len(body):
+        ((seal, sealed_chain, sealed_rows),) = seals
+        if after_seal:
+            contrary.append("observations follow the seal")
+        payload = seal.payload
+        counted: object = payload.get("count")
+        if payload.get("session_id") != trust.session_id:
+            contrary.append("the seal is of another collection session")
+        elif not _count(counted):
+            contrary.append("the seal does not count the stream")
+        elif sealed_rows > counted:  # type: ignore[operator]
+            contrary.append("the stream has observations its seal does not count")
+        elif sealed_rows == counted and payload.get("chain") != sealed_chain:
+            # as many rows as sealed, but not the sealed ones in the sealed order
+            contrary.append("the seal does not authenticate this stream (another order or content)")
+        if counted != sealed_rows or seal.seq != sealed_rows or counted != len(body):
             missing.append("the observation stream is incomplete (its seal does not count it)")
     if [o.seq for o in good] != list(range(len(good))):
         missing.append("the observation stream has a gap")
     for a, b in itertools.pairwise(body):
         if b.started_ns < a.started_ns:
             contrary.append(f"observation {b.seq} starts before observation {a.seq}")
-    return StreamCheck(tuple(contrary), tuple(missing), tuple(body))
+    return StreamCheck(tuple(contrary), tuple(dict.fromkeys(missing)), tuple(body))
 
 
 # ---------------------------------------------------------------- phase from the record
@@ -482,15 +702,19 @@ def phase_at(events: list[dict[str, Any]], position: int, receipts: Iterable[str
 
 def reseal(observations: Iterable[Observation], trust: CollectorTrust) -> tuple[Observation, ...]:
     """TEST ONLY: ``observations`` (their seal dropped) renumbered in the
-    given order and sealed again with the collector key -- the stream a
-    compromised collector could produce; used to show that the CONTRACT,
-    not only the stream's integrity, refuses removed, added or reordered
-    evidence."""
+    given order, re-chained and sealed again with the collector key -- the
+    stream a compromised collector could produce; used to show that the
+    CONTRACT, not only the stream's integrity, refuses removed, added or
+    reordered evidence."""
     items = list(observations)
     seals = [o for o in items if o.kind == "seal"]
     if not seals:
         raise ObservationError("no seal to reuse")
     body = [o for o in items if o.kind != "seal"]
     out = [resign(o, trust, seq=n) for n, o in enumerate(body)]
-    out.append(resign(seals[-1], trust, seq=len(body), payload={"count": len(body)}))
+    chain = chain_start(trust.session_id)
+    for o in out:
+        chain = chain_next(chain, o.mac)
+    payload = {"count": len(body), "chain": chain, "session_id": trust.session_id}
+    out.append(resign(seals[-1], trust, seq=len(body), payload=payload))
     return tuple(out)

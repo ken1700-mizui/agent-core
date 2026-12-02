@@ -348,11 +348,13 @@ def test_d69_02_an_unsealed_or_miscounted_stream_is_incomplete(dyn: Any) -> None
     verdict = _accept(spec, evidence, observations=tuple(body))
     assert verdict.result == e6.UNCONFIRMED
     assert _has(verdict, "not sealed")
-    miscount = resign(seal, TRUST, payload={"count": len(body) + 1})
+    miscount = resign(seal, TRUST, payload={**seal.payload, "count": len(body) + 1})
     verdict = _accept(spec, evidence, observations=(*body, miscount))
     assert verdict.result == e6.UNCONFIRMED
     assert _has(verdict, "incomplete")
-    other_key = CollectorTrust("collector-synthetic", b"another-synthetic-key-d70", "synthetic")
+    other_key = CollectorTrust(
+        "collector-synthetic", b"another-synthetic-key-d70", "synthetic", TRUST.session_id
+    )
     verdict = cases.accept_e6(spec, evidence, trust=other_key)
     assert verdict.result == e6.FAIL
     assert _has(verdict, "not authenticated")
@@ -521,7 +523,7 @@ def test_d69_10_the_current_contract_needs_run_bounds_and_a_trust_source(tmp_pat
 
 def test_d69_10_a_self_declared_real_trust_qualifies_nothing(tmp_path: Path) -> None:
     spec, evidence, _ = harness.population_run(tmp_path / "ds")
-    forged = CollectorTrust(TRUST.collector_id, TRUST.key, "real")
+    forged = CollectorTrust(TRUST.collector_id, TRUST.key, "real", TRUST.session_id)
     verdict = cases.accept_e6(spec, evidence, trust=forged)
     assert verdict.result == e6.PASS
     assert verdict.values["qualifying"] is False  # only formal acceptance qualifies

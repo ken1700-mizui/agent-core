@@ -25,6 +25,7 @@ from support import supervisor_world as dsw
 from support.e6_cases import CaseExecution, P1Outcome, Probe, RunEvidence, TraceWindow
 from support.e6_observations import (
     CollectorTrust,
+    DispatchMonitor,
     Observation,
     TrustedCollector,
     digest,
@@ -93,6 +94,12 @@ class SyntheticRun:
             invocation="inv-1",
             stamp=self.stamp,
         )
+        # D72 (D71-02): the controlled dispatch boundaries of this run, set
+        # up once by the trusted side: a supervisor reservation, and a
+        # sandbox container creation (which reserves first)
+        self.monitor = DispatchMonitor()
+        self.monitor.install(self.ds, "reserve", "reserve")
+        self.monitor.install(self.sandbox, "create", "sandbox_run", subsumes=("reserve",))
 
     def stamp(self) -> int:
         """The supervisor's stamp and boot clock are one clock (production)."""
@@ -362,7 +369,11 @@ def run_bounds_doc(**kw: Any) -> dict[str, Any]:
 
 # D70: the SYNTHETIC trust source of the synthetic runs' collector (a test
 # key: never a real collector's, which only the trusted launcher would hold)
-SYNTHETIC_TRUST = CollectorTrust("collector-synthetic", b"synthetic-collector-key-d70", "synthetic")
+# D72 (D71-01): the authority-approved collection session of the synthetic runs
+SYNTHETIC_SESSION = "session-synthetic-1"
+SYNTHETIC_TRUST = CollectorTrust(
+    "collector-synthetic", b"synthetic-collector-key-d70", "synthetic", SYNTHETIC_SESSION
+)
 
 
 def collector(
@@ -374,9 +385,13 @@ def collector(
     return TrustedCollector(trust, binding_of(spec), clock)
 
 
-def _attempt_probe(col: TrustedCollector, ds: Supervisor, slot: str, slot_id: str) -> Observation:
+def _attempt_probe(
+    col: TrustedCollector, run: SyntheticRun, slot: str, slot_id: str
+) -> Observation:
     """One probe, observed by the collection path itself around the actual
     call (never built from the approved slot's labels)."""
+
+    ds = run.ds
 
     def reserve() -> dict[str, Any]:
         ds.reserve(ReceiptId(slot))
@@ -391,7 +406,8 @@ def _attempt_probe(col: TrustedCollector, ds: Supervisor, slot: str, slot_id: st
         invocation_id=f"inv-{slot_id}",
         instance_id="i-j01",
         slot_id=slot_id,
-        operation="reserve",
+        expected="reserve",
+        monitor=run.monitor,
         record_len=lambda: len(ds.record_entries()),
         action=reserve,
         refusals=(DsRefusedError,),
@@ -455,7 +471,11 @@ def dynamic_population(attempts: list[str]) -> tuple[dict[str, Any], list[dict[s
 
 
 def _fc08_executions(
-    run: SyntheticRun, col: TrustedCollector, spec: e6.RunSpec, attempts: list[str]
+    run: SyntheticRun,
+    col: TrustedCollector,
+    spec: e6.RunSpec,
+    attempts: list[str],
+    expected: str = "sandbox_run",
 ) -> list[tuple[str, CaseExecution]]:
     """The FC-08 operations of ``population_run`` (see there)."""
     from support.e6_cases import FakeFaultAdapter
@@ -478,7 +498,8 @@ def _fc08_executions(
             invocation_id=f"inv-s-fc08-{k}",
             instance_id="i-fc08",
             slot_id=f"s-fc08-{k}",
-            operation="sandbox_run",
+            expected=expected,
+            monitor=run.monitor,
             record_len=lambda: len(run.ds.record_entries()),
             action=sandbox_run,
             refusals=(DsRefusedError,),
@@ -523,7 +544,12 @@ def _fc08_executions(
 
 
 def population_run(
-    where: Path, *, change_doc: Any = None, observe: Any = None, dynamic: int = 0
+    where: Path,
+    *,
+    change_doc: Any = None,
+    observe: Any = None,
+    dynamic: int = 0,
+    fc08_expected: str = "sandbox_run",
 ) -> tuple[e6.RunSpec, RunEvidence, SyntheticRun]:
     """D68: one complete synthetic run of the three-category population
     over the real supervisor (fake cgroups): the J-01 stop with a probe
@@ -614,13 +640,13 @@ def population_run(
     )
     run.boot.ms += 6_000
     run.ds.tick()
-    _attempt_probe(col, run.ds, refused_slot, "s-refused")  # during the stop
+    _attempt_probe(col, run, refused_slot, "s-refused")  # during the stop
     run.boot.ms += 100
     run.ds.tick()
     run.sandbox.containers[ReceiptId(stop)].state = SandboxState.STOPPED
     run.ds.release(ReceiptId(stop))
     run.ds.release(ReceiptId(closure))
-    _attempt_probe(col, run.ds, admitted_slot, "s-admitted")  # after confirmation
+    _attempt_probe(col, run, admitted_slot, "s-admitted")  # after confirmation
     c_before = len(run.ds.record_entries())
     run.boot.ms += 60_000  # its start window passes: the supervisor ends the reservation
     run.ds.tick()
@@ -634,7 +660,7 @@ def population_run(
         record_after=len(run.ds.record_entries()),
         payload={"cleanup": "reservation_end", "receipt": admitted_slot},
     )
-    fc08 = _fc08_executions(run, col, spec, fc08_attempts)
+    fc08 = _fc08_executions(run, col, spec, fc08_attempts, fc08_expected)
     writer.seal(doc["diag_scope"])
     writer.run_pending()
     writer.close(1.0)
