@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -131,6 +132,19 @@ def _private_copy(target: Path, data: bytes) -> None:
         os.close(fd)
 
 
+def _check_workdir(work: Path) -> None:
+    """D76 (D75C-02): the caller's work directory -- a real, empty,
+    owner-only directory (never a link) the replay alone writes into."""
+    try:
+        st = os.lstat(work)
+    except OSError as exc:
+        raise ReplayError(f"the work directory is not available: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o077:
+        raise ReplayError("the work directory is not an owner-only directory")
+    if any(work.iterdir()):
+        raise ReplayError("the work directory is not empty")
+
+
 def _freeze(value: Any) -> Any:
     return tuple(value) if isinstance(value, list) else value
 
@@ -215,9 +229,17 @@ def replay_export(
     expected_digest: str | None,
     key: bytes,
     trust: CollectorTrust,
+    workdir: Path | None = None,
 ) -> Replay:
     """Replay ``directory`` (see the module). ``approved_spec_digest``,
-    ``expected_digest``, ``key`` and ``trust`` come from the AUTHORITY."""
+    ``expected_digest``, ``key`` and ``trust`` come from the AUTHORITY.
+
+    D76 (D75C-02): the replay's private copies of the records and of P1's
+    snapshot are what its evidence points at. With ``workdir`` (an empty,
+    owner-only directory the CALLER owns and later removes) they are kept
+    there and the evidence is returned; without one they are removed when
+    the replay ends, and NO evidence is returned -- never a reference to
+    deleted files."""
     problems: list[str] = []
     runspec: Any = None
     try:
@@ -240,7 +262,10 @@ def replay_export(
             assessment, None, assessment.execution_verdict,
             ("not replayed: the export is not intact, complete and authentic",),
         )  # fmt: skip
-    work = Path(tempfile.mkdtemp(prefix="e6-replay-"))
+    owned = workdir is None
+    if workdir is not None:
+        _check_workdir(workdir)
+    work = Path(tempfile.mkdtemp(prefix="e6-replay-")) if workdir is None else workdir
     try:
         for exported, local in _RECORD.items():
             _private_copy(work / local, read_source(directory / exported, 256 << 20))
@@ -300,7 +325,10 @@ def replay_export(
     except (ReplayError, ExportError, P1EvidenceError, KeyError, TypeError, ValueError) as exc:
         return Replay(assessment, None, assessment.execution_verdict, (f"not replayed: {exc}",))
     finally:
-        shutil.rmtree(work)  # the replay's private copy of the records
+        if owned:
+            shutil.rmtree(work)  # the replay's private copy of the records
+    # its files are gone when the replay owned them: nothing may point at them
+    kept: cases.RunEvidence | None = None if owned else evidence
     reported: str | None = None
     try:
         report = _json(directory, REPORT)
@@ -310,4 +338,4 @@ def replay_export(
         problems.append(str(exc))
     if reported != verdict.result:
         problems.append(f"the report says {reported}, the replay {verdict.result}")
-    return Replay(assessment, verdict, reported, tuple(problems), evidence)
+    return Replay(assessment, verdict, reported, tuple(problems), kept)

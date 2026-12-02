@@ -191,10 +191,17 @@ def test_d66_10_a_an_unexpected_admission_fails_the_run(tmp_path: Path) -> None:
     report = _run(c, plan=[dataclasses.replace(first, drive=early), *c.plan[1:]])
     assert report.verdict == FAIL
     assert report.acceptance is not None
-    assert any("new work was admitted" in r for r in report.acceptance.reasons)
-    # D68: the probe used its approved slot's receipt id, so the admission is
-    # LINKED to that slot (and still judged as a population receipt)
-    assert any("s-fc05-probe" in r for r in report.acceptance.reasons)
+    # D76 (D75-C 01d): the fake world's run now has its controlled boundary,
+    # which enforces the slot's approved phase (during the stop): the early
+    # probe is REFUSED THERE, before any dispatch -- the unexpected admission
+    # (D66-10 A) can no longer happen, and the run still fails, linked to
+    # the slot
+    assert any(
+        "s-fc05-probe" in r and "the boundary refused" in r and "during_stop" in r
+        for r in report.acceptance.reasons
+    )
+    assert not any("new work was admitted" in r for r in report.acceptance.reasons)
+    assert any(op == "reserve" and "during_stop" in why for op, _, why in c.world.monitor.refused)
 
 
 def test_d66_10_a_an_unauthorized_probe_is_never_made(tmp_path: Path) -> None:

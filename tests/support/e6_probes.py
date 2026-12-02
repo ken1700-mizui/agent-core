@@ -341,6 +341,19 @@ class AllocationProber:
             raise ProbeAuthorizationError(
                 f"not authorized: no approved {operation} slot left, not made"
             )
+        if self.monitor is None:  # D76 (D75-C 01d): never an unmonitored dispatch
+            raise ProbeAuthorizationError(
+                f"not authorized: no controlled dispatch boundary for {operation}, not made"
+            )
+        from support.e6_observations import DispatchAuthorization
+
+        auth = DispatchAuthorization(
+            f"inv-{alloc.slot_id}", alloc.operation, self.monitor.plan_for(alloc.operation),
+            alloc.phase, self.phase_now, {0: str(alloc.bind_value)},
+        )  # fmt: skip
+        # D76 (D75C-04): the observation's capacity is reserved BEFORE the
+        # dispatch -- a full stream refuses here, before any side effect
+        self.collector.reserve(f"inv-{alloc.slot_id}")
         self.used.add(alloc.slot_id)
         before = self.head()
         common = {
@@ -350,22 +363,11 @@ class AllocationProber:
             "operation": operation,
             "record_before": before,
         }
-        auth = None
-        if self.monitor is not None:
-            from support.e6_observations import DispatchAuthorization
-
-            auth = DispatchAuthorization(
-                f"inv-{alloc.slot_id}", alloc.operation, self.monitor.plan_for(alloc.operation),
-                alloc.phase, self.phase_now, {0: str(alloc.bind_value)},
-            )  # fmt: skip
         try:
-            if auth is None:
+            with self.monitor.authorized(auth):
                 made: Probe = self.inner.probe(operation, slot=alloc.bind_value)
-            else:
-                with self.monitor.authorized(auth):
-                    made = self.inner.probe(operation, slot=alloc.bind_value)
         except Exception as exc:
-            if auth is not None and auth.refused:  # refused AT the boundary: nothing ran
+            if auth.refused:  # refused AT the boundary: nothing ran
                 self.collector.observe(
                     "operation",
                     status="refused",
@@ -375,6 +377,7 @@ class AllocationProber:
                         "dispatched": [list(e) for e in auth.events],
                         "refused_at_boundary": [list(r) for r in auth.refused],
                     },
+                    reserved=True,
                     **common,
                 )
                 raise
@@ -383,6 +386,7 @@ class AllocationProber:
                 status="unknown",
                 record_after=self.head(),
                 payload={"error": type(exc).__name__},
+                reserved=True,
                 **common,
             )
             raise
@@ -396,6 +400,7 @@ class AllocationProber:
                     "refusal": "refused",
                     "side_effects": self.window(before, after)["effects"],
                 },
+                reserved=True,
                 **common,
             )
             return made
@@ -411,6 +416,7 @@ class AllocationProber:
                 "side_effects": seen["effects"],
                 "evidence": ["record_positions"],
             },
+            reserved=True,
             **common,
         )
         self.admitted.append(obs)

@@ -213,24 +213,28 @@ def authority(tmp_path: Path, passed: Any) -> dict[str, Any]:
     digest = _export(run, report, tmp_path / "export")
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    data = b'{"spec": "synthetic"}'
-    (inputs / "runspec.json").write_bytes(data)
-    os.chmod(inputs / "runspec.json", 0o444)
-    launcher = trust.SyntheticLauncher(ANCHOR)
+    # D76 (D75-C 05b): the granted input IS the approved RunSpec
+    data = trust.runspec_input(run.spec)
+    (inputs / trust.RUNSPEC_INPUT).write_bytes(data)
+    os.chmod(inputs / trust.RUNSPEC_INPUT, 0o444)
+    root = tmp_path / "authority"
+    root.mkdir(mode=0o700)
+    # D76 (D75-C 05a, D75C-02): the authority owns its ledger, record key
+    # and evidence store; verified evidence is retained there
+    launcher = trust.SyntheticLauncher(ANCHOR, record_key=dsw.DS_KEY, evidence_root=root)
     grant = launcher.grant(
         TrustAnchor(V_SHA, run.spec.execution_sha, run.spec.digest), SYNTHETIC_TRUST,
-        {"runspec.json": data},
+        {trust.RUNSPEC_INPUT: data},
     )  # fmt: skip
-    ledger = trust.ExportLedger()
-    ledger.retain(run.spec.run_id, digest)
+    launcher.ledger.retain(run.spec.run_id, digest)
     return {"run": run, "report": report, "launcher": launcher, "grant": grant,
-            "ledger": ledger, "inputs": inputs, "export": tmp_path / "export"}  # fmt: skip
+            "ledger": launcher.ledger, "inputs": inputs, "export": tmp_path / "export",
+            "data": data}  # fmt: skip
 
 
 def _verify(a: dict[str, Any], **change: Any) -> trust.VerifiedRun:
     kw: dict[str, Any] = {
-        "ledger": a["ledger"], "run_id": a["run"].spec.run_id, "input_root": a["inputs"],
-        "export_dir": a["export"], "record_key": dsw.DS_KEY, "collector": SYNTHETIC_TRUST,
+        "run_id": a["run"].spec.run_id, "input_root": a["inputs"], "export_dir": a["export"],
     }  # fmt: skip
     kw.update(change)
     bundle: trust.VerifiedRun = a["launcher"].verify_run(kw.pop("grant", a["grant"]), **kw)
@@ -272,8 +276,16 @@ def test_d73_05_mismatched_spec_session_or_inputs_are_refused(authority: Any) ->
     bundle = _verify(authority)
     kw: dict[str, Any] = {"anchor": ANCHOR, "ledger": authority["ledger"]}
     other_session = dataclasses.replace(SYNTHETIC_TRUST, session_id="session-other")
+    # D76 (D75-C 05a): no collector is handed in; a grant for another
+    # session, made by another authority, is not the granted one
+    elsewhere = trust.SyntheticLauncher(ANCHOR, record_key=dsw.DS_KEY,
+                                        evidence_root=authority["export"].parent)  # fmt: skip
+    foreign = elsewhere.grant(
+        TrustAnchor(V_SHA, authority["run"].spec.execution_sha, authority["run"].spec.digest),
+        other_session, {trust.RUNSPEC_INPUT: authority["data"]},
+    )  # fmt: skip
     with pytest.raises(trust.TrustError, match="not the granted one"):
-        _verify(authority, collector=other_session)
+        _verify(authority, grant=foreign)
     assert (
         trust.formal_acceptance(authority["run"].spec, bundle, collector=other_session, **kw).result
         == e6.FAIL

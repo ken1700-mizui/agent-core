@@ -129,6 +129,39 @@ def expected_lifecycles(spec: RunSpec) -> set[str]:
     return out
 
 
+PHASES = frozenset({"case", "judged", "final_reading", "finalization"})
+
+
+def _of_phase(name: str, phase: str) -> bool:
+    """D76 (D75C-01): a lifecycle's name belongs to its phase."""
+    if phase in ("case", "judged"):
+        return name.startswith(f"{phase}:") and len(name) > len(phase) + 1
+    return name == phase
+
+
+def _finalization_order(
+    fin: Observation, life: list[Observation], obs: list[Observation]
+) -> list[str]:
+    """D76 (D75C-05): the finalization follows EVERY case and judged
+    execution, and the final reading of P1's journal -- its lifecycle and
+    every final outcome it read -- lies within the finalization."""
+    out: list[str] = []
+    lo, hi = fin.started_ns, fin.completed_ns
+    executions = [o for o in life if o.payload.get("phase") in ("case", "judged")]
+    if any(o.completed_ns > lo for o in executions):
+        out.append("the finalization started before every case and judged execution ended")
+    reads = [o for o in life if o.payload.get("phase") == "final_reading"] + [
+        o for o in obs if o.kind == "p1_outcome" and o.payload.get("final") is True
+    ]
+    for o in reads:
+        if not (lo <= o.started_ns <= o.completed_ns <= hi):
+            out.append(
+                f"observation {o.seq}: the final reading lies outside the finalization [{lo}, {hi}]"
+            )
+            break
+    return out
+
+
 def _protection(o: Observation, contrary: list[str], missing: list[str]) -> None:
     """The lifecycle's protection from the ORIGINAL observation: a token,
     a known emergency state, armed within the lifecycle, cleaned up
@@ -213,6 +246,15 @@ def lifecycle_verdict(spec: RunSpec, observations: Iterable[Observation]) -> Ver
         if phase == "run":
             continue
         name = str(o.payload.get("name"))
+        # D76 (D75C-01): only the approved phases, each name of its phase,
+        # and a coherent interval -- an unknown or relabelled lifecycle is
+        # never PASS (it would otherwise escape every phase-bound check)
+        if phase not in PHASES:
+            contrary.append(f"lifecycle {name}: {phase!r} is not an approved lifecycle phase")
+        elif not _of_phase(name, phase):
+            contrary.append(f"lifecycle {name}: the name is not of its phase {phase!r}")
+        if o.started_ns > o.completed_ns:
+            contrary.append(f"lifecycle {name}: an inverted interval")
         d = o.payload.get("disposition")
         seen[name] = seen.get(name, 0) + 1
         if d not in DISPOSITIONS:
@@ -250,6 +292,8 @@ def lifecycle_verdict(spec: RunSpec, observations: Iterable[Observation]) -> Ver
         missing.append("the final reading of P1's journal is not observed once")
     elif readings[0].status != "completed" and readings[0].payload.get("disposition") == "clean":
         missing.append("the final reading of P1's journal did not complete")
+    if len(finals) == 1:
+        contrary.extend(_finalization_order(finals[0], life, obs))
     if contrary:
         return Verdict(FAIL, tuple(contrary + missing), values)
     if missing:

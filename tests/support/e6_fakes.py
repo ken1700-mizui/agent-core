@@ -14,7 +14,8 @@ faults through ``e6_cases.FakeFaultAdapter``, and the unit faults
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from support import supervisor_world as dsw
 from support.e6_adapters import RawTrace
 from support.e6_cases import FakeFaultAdapter, P1Outcome, Probe
 from support.e6_evidence import Identity
+from support.e6_observations import DispatchAuthorization, DispatchMonitor
 from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS
 
 MS = 1_000_000
@@ -81,6 +83,12 @@ class FakeE6World:
     trace: list[tuple[Any, ...]] = field(default_factory=list)
     attempts: dict[str, str] = field(default_factory=dict)
     lose_trace: bool = False
+    # D76 (D75-C 01d): the world's controlled dispatch boundary (its
+    # reservation), installed for a coordinated run; once installed, every
+    # reservation -- the fixture's own setup included -- needs an explicit
+    # authorization, on this supervisor and on every restarted one
+    monitor: DispatchMonitor = field(default_factory=DispatchMonitor, repr=False)
+    bounded: bool = False
 
     def __post_init__(self) -> None:
         self.cg = dsw.ParentCgroups(self.sandbox)
@@ -100,7 +108,32 @@ class FakeE6World:
         self._n += 1
         return self.boot.ms * MS + self._n * 1_000
 
+    def boundary(self) -> DispatchMonitor:
+        """Install the controlled boundary (once) and return its monitor."""
+        if not self.bounded:
+            self.monitor.install(self.ds, "reserve", "reserve", target_of=_first)
+            self.bounded = True
+        return self.monitor
+
+    @contextmanager
+    def setup(self, receipt: ReceiptId) -> Iterator[None]:
+        """The fixture's own reservation of ``receipt``, explicitly
+        authorized when the world is bounded (single use, closed on exit)."""
+        if not self.bounded:
+            yield
+            return
+        auth = DispatchAuthorization(f"setup:{receipt}", "reserve", ("reserve",),
+                                     targets={0: str(receipt)})  # fmt: skip
+        with self.monitor.authorized(auth):
+            yield
+
     def _open(self, *, init: bool) -> Supervisor:
+        ds = self._supervisor(init=init)
+        if self.bounded:
+            self.monitor.install(ds, "reserve", "reserve", target_of=_first)
+        return ds
+
+    def _supervisor(self, *, init: bool) -> Supervisor:
         return dsw.supervisor(
             self.where,
             self.cg,
@@ -143,7 +176,8 @@ class FakeE6World:
         receipt = receipt if receipt is not None else b.new_id(ReceiptId)
         attempt = attempt if attempt is not None else b.new_id(AttemptId)
         self.attempts[str(receipt)] = str(attempt)
-        reserved = self.ds.reserve(receipt)
+        with self.setup(receipt):
+            reserved = self.ds.reserve(receipt)
         self.sandbox.create(
             receipt, program_ref("hang"), 5_000, cgroup_parent=reserved.cgroup_parent
         )
@@ -242,6 +276,11 @@ class FakeProber:
     def head(self) -> int:
         """D67 (D66-10 A): the main record's position (its event count)."""
         return len(self.world.ds.record_entries())
+
+    def events(self) -> list[dict[str, Any]]:
+        """D76 (D75-C 01d): the record, read only -- the phase the boundary
+        checks is derived from it (as FC-08's prober does)."""
+        return list(self.world.ds.record_entries())
 
     def window(self, lo: int, hi: int) -> dict[str, list[str]]:
         """D70: what the record shows in [lo, hi) (read from the record)."""
@@ -355,6 +394,10 @@ class FakeTrace:
             online_after="0",
             window=(1_000_000_000, 2_000_000_000),
         )
+
+
+def _first(*args: Any, **kwargs: Any) -> str | None:
+    return str(args[0]) if args else None
 
 
 def identities() -> dict[str, Identity]:
@@ -710,7 +753,8 @@ def coordinated_run(
         )
     clock = FakeClock()
     run_adapter = FakeRun(clock, fail=run_fail)
-    adapters = fake_adapters(w, fault, run_adapter=run_adapter)
+    # D76 (D75-C 01d): the coordinated run dispatches through the boundary
+    adapters = fake_adapters(w, fault, run_adapter=run_adapter, dispatch_monitor=w.boundary())
     return CoordinatedRun(
         w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer
     )

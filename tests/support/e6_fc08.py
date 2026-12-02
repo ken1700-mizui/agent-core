@@ -234,6 +234,10 @@ class FC08Run:
         self.world.writer.close(1.0)
         self.world.broker.close()
         self.world.ds.close()
+        # D76: P1's journal connection closes with the world (Python 3.13
+        # reported it left open as ResourceWarning); snapshots read the file
+        if not self.world.st.journal.closed:
+            self.world.st.journal.close()
 
     @property
     def record_path(self) -> Path:

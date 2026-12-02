@@ -124,6 +124,10 @@ def test_d66_05_probes_beyond_the_approved_operations_are_refused(tmp_path: Path
     first = c.plan[0]
 
     def greedy(probe: Any) -> None:
+        # D76 (D75-C 01d): the fake world's boundary now enforces the slot's
+        # approved phase, so the probes are made during the stop, as approved
+        c.world.boot.ms += 6_000
+        c.world.ds.tick()
         for _ in range(10):
             probe()
 
@@ -138,6 +142,8 @@ def test_d66_10_a_probe_beyond_its_authorized_count_is_never_made(tmp_path: Path
     first = c.plan[0]
 
     def twice(probe: Any) -> None:
+        c.world.boot.ms += 6_000  # D76: in the approved phase (during the stop)
+        c.world.ds.tick()
         probe()
         probe()
 

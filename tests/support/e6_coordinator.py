@@ -88,7 +88,7 @@ from support.e6_evidence import (
 from support.e6_harness import observe_independent
 from support.e6_independent import IndependentExecution, judge_independent
 from support.e6_judged import PlannedJudgment
-from support.e6_lifecycle import observe_lifecycle, observe_run
+from support.e6_lifecycle import collector_ns, observe_lifecycle, observe_run
 from support.e6_observations import (
     CollectorTrust,
     DispatchAuthorization,
@@ -191,8 +191,13 @@ class _Tracked:
     # D74 (D73-03): each token's protection as the calls actually happened
     clock: Callable[[], float] | None = None
     protection: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # D76 (D75C-06): the protection times on the COLLECTOR's clock (the
+    # lifecycle intervals they must lie within are on that clock)
+    ns: Callable[[], int] | None = None
 
     def _ns(self) -> int | None:
+        if self.ns is not None:
+            return int(self.ns())
         return None if self.clock is None else int(self.clock() * 1e9)
 
     def arm_emergency_stop(self, until: float) -> str:
@@ -406,7 +411,10 @@ def _protected(
     ``collector``, the lifecycle and its disposition are observed as
     original evidence for the whole-run verdict."""
     before = len(tracked.tokens)
-    started = int(clock() * 1e9)
+    # D76 (D75C-06): the lifecycle's own start, recorded retrospectively
+    # when it ends, on the collector's clock (the stream's chronology is
+    # the collector's recording order, checked on completion)
+    started = collector_ns(collector) if collector is not None else int(clock() * 1e9)
     result: Any = None
     failure: BaseException | None = None
     try:
@@ -564,7 +572,9 @@ def run_e6(
         case = by_id.get(p.request.case_id)
         if case is not None:
             needed |= case_adapters(case)
-        if not p.request.receipt:  # D72 (D71-02): a dynamic operation's boundary
+        # D72 (D71-02): a dynamic operation's boundary; D76 (D75-C 01d): an
+        # admission probe is never dispatched without one either
+        if not p.request.receipt or p.request.probes:
             needed.add("dispatch_monitor")
     missing = tuple(sorted(needed & set(adapters.missing())))
     if missing:
@@ -598,7 +608,7 @@ def run_e6(
         spec.diag_required,
         spec.diag_approved_empty,
     )
-    tracked = _Tracked(adapters.run_adapter, clock=clock)
+    tracked = _Tracked(adapters.run_adapter, clock=clock, ns=lambda: collector_ns(collector))
     guarded = replace(adapters, run_adapter=tracked)
     used_slots: set[str] = set()
     executions: list[CaseExecution] = []
@@ -814,7 +824,7 @@ def _finalize(
     reading_problem: list[str] = []
 
     def body(gate: _Gate) -> None:
-        started = int(clock() * 1e9)
+        started = collector_ns(collector)  # D76 (D75C-06): the collector's clock
         status, note = "not_started", ["the run halted: nothing is read"]
         if not halted:
             try:
@@ -913,7 +923,7 @@ def _run_one(
 
         prober = AllocationProber(
             metered.admission_prober, spec.run_id, slots, collector, used_slots,
-            monitor=monitor if bounded else None, phase_now=phase_now,
+            monitor=monitor if bounded else None, phase_now=phase_now,  # None: refused
         )  # fmt: skip
         holder["prober"] = prober
         if p.prepare is not None:
@@ -974,14 +984,22 @@ def _run_one(
             finally:
                 flush()  # observed and closed even when the drive failed
 
-        result = collect_case_execution(
-            case,
-            r,
-            replace(metered, admission_prober=prober),
-            drive=drive,
-            diagnostic=diagnostic,
-            resolve_receipt=p.resolve,
-        )
+        try:
+            result = collect_case_execution(
+                case,
+                r,
+                replace(metered, admission_prober=prober),
+                drive=drive,
+                diagnostic=diagnostic,
+                resolve_receipt=p.resolve,
+            )
+        finally:
+            # D76 (D75C-03): the authorization is closed and its invocation
+            # observed on EVERY exit path -- also when the collection failed
+            # before the drive (a fault adapter, a trace window): nothing
+            # stays authorized after its invocation
+            if dynamic is not None and "op" not in holder and monitor.active is pending["auth"]:
+                flush()
         _observe_cleanups(spec, r, result, prober, holder.get("op"), collector, cost_attempts)
         return result
 
