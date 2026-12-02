@@ -434,6 +434,13 @@ def observe_independent(col: TrustedCollector, ix: Any, *, complete: bool = True
             "case_id": ix.case_id,
             "evidence_digest": digest(ix.evidence),
             "complete": complete,
+            # D72 (D71-07): a diagnostic collection's authenticated content,
+            # bound when the collection is complete (None before)
+            **(
+                {"content_digest": ix.evidence.content_identity()}
+                if callable(getattr(ix.evidence, "content_identity", None))
+                else {}
+            ),
         },
     )
 
@@ -543,6 +550,75 @@ def _fc08_executions(
     return out
 
 
+@dataclass
+class SyntheticP1:
+    """D72 (D71-06): P1's OWN journal for the synthetic FC-08 attempts: each
+    attempt is consumed through the real ledger path and then recovered by
+    the product (its outcome not proven): OUTCOME_UNKNOWN, the cost
+    reservation UNKNOWN. Nothing is claimed; the journal is read back."""
+
+    st: Any
+    attempts: list[str]
+
+    @classmethod
+    def make(cls, where: Path, n: int) -> SyntheticP1:
+        from agent_core.runtime import recovery as rc
+        from support import ledger_world as lw
+
+        where.mkdir(parents=True, exist_ok=True)
+        st = lw.setup(where)
+        made: list[str] = []
+        for _ in range(n):
+            step = lw.step_in(st)
+            lw.caps(st, lw.scopes_of(st.sm, step))
+            attempt = lw.consume(st, lw.issued(st, step))
+            run_id = st.sm.state.steps[attempt.step_id].run_id
+            deps = rc.RecoveryDeps(
+                sm=st.sm,
+                ledger=st.journal,
+                owner=st.owner,
+                clock=st.clock,
+                report_key=st.keys.permit,
+                journal=st.journal,
+            )
+            rc.recover(
+                deps,
+                deadlines=rc.RecoveryDeadlines(recovering_ms=60_000, cancelling_ms=60_000),
+                run_ids=(run_id,),
+            )
+            made.append(str(attempt.attempt_id))
+        return cls(st, made)
+
+    @property
+    def tenant_id(self) -> str:
+        return str(b.TENANT)
+
+    def snapshot(self, dest: Path) -> Any:
+        from support.e6_p1_journal import take_snapshot
+
+        return take_snapshot(self.st.path, dest, self.tenant_id)
+
+
+def _p1_readings(
+    col: TrustedCollector, p1: SyntheticP1 | None, fc08: list[Any], where: Path
+) -> tuple[Any, ...]:
+    """D72 (D71-06): the FINAL reading of P1's journal: one read-only
+    snapshot, and each attempt's reading read back from it."""
+    if p1 is None or not fc08:
+        return ()
+    from support.e6_p1_journal import reading_of, reconstruct
+
+    snap = p1.snapshot(where.parent / f"{where.name}-p1-final.db")
+    for attempt, _ in fc08:
+        col.observe(
+            "p1_outcome",
+            invocation_id=f"inv-journal-{attempt}",
+            status="completed",
+            payload=reading_of(reconstruct(snap, attempt), final=True),
+        )
+    return (snap,)
+
+
 def population_run(
     where: Path,
     *,
@@ -589,7 +665,8 @@ def population_run(
         )
     ]
     bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
-    fc08_attempts = [str(b.new_id(AttemptId)) for _ in range(dynamic)]
+    p1 = SyntheticP1.make(where.parent / f"{where.name}-p1", dynamic) if dynamic else None
+    fc08_attempts = list(p1.attempts) if p1 is not None else []
     doc_cases: dict[str, Any] = {"J-01": bounds, "C-01": bounds, "ISO-NNP": bounds}
     if dynamic:
         doc_cases["FC-08"] = dict(spec_doc()["cases"]["FC-01"])
@@ -673,20 +750,7 @@ def population_run(
     run_id = doc["run_id"]
     iso = IndependentExecution(run_id, "i-iso-nnp", "ISO-NNP", {"NoNewPrivs": "1"})
     observe_independent(col, iso)
-    for attempt, _ in fc08:
-        col.observe(
-            "p1_outcome",
-            invocation_id=f"inv-journal-{attempt}",
-            status="completed",
-            payload={
-                "attempt_id": attempt,
-                "journal_seq": 1,
-                "attempt_head": 1,
-                "attempt_state": "OUTCOME_UNKNOWN",
-                "reservation_state": "UNKNOWN",
-                "final": True,
-            },
-        )
+    snapshots = _p1_readings(col, p1, fc08, where)
     extra: tuple[Any, ...] = tuple(observe(col, spec)) if observe is not None else ()
     col.seal()
     evidence = RunEvidence(
@@ -701,6 +765,7 @@ def population_run(
         (complete_window(run_id, stop, int(cg_ino)),),
         independents=(iso, *extra),
         observations=tuple(col.stream),
+        p1_snapshots=snapshots,
     )
     return spec, evidence, run
 
@@ -717,7 +782,8 @@ def dynamic_only_run(
     record_id = str(run.ds.record_id)
     writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
     run.ds.attach_diagnostic(writer)
-    attempts = [str(b.new_id(AttemptId)) for _ in range(dynamic)]
+    p1 = SyntheticP1.make(where.parent / f"{where.name}-p1", dynamic)
+    attempts = list(p1.attempts)
     instance, slots = dynamic_population(attempts)
     doc = spec_doc(
         cases={"FC-08": dict(spec_doc()["cases"]["FC-01"])},
@@ -741,20 +807,7 @@ def dynamic_only_run(
     writer.run_pending()
     writer.close(1.0)
     run.ds.close()
-    for attempt, _ in fc08:
-        col.observe(
-            "p1_outcome",
-            invocation_id=f"inv-journal-{attempt}",
-            status="completed",
-            payload={
-                "attempt_id": attempt,
-                "journal_seq": 1,
-                "attempt_head": 1,
-                "attempt_state": "OUTCOME_UNKNOWN",
-                "reservation_state": "UNKNOWN",
-                "final": True,
-            },
-        )
+    snapshots = _p1_readings(col, p1, fc08, where)
     col.seal()
     evidence = RunEvidence(
         run.path,
@@ -762,5 +815,6 @@ def dynamic_only_run(
         good_facts(doc),
         tuple(x for _, x in fc08),
         observations=tuple(col.stream),
+        p1_snapshots=snapshots,
     )
     return spec, evidence, run
