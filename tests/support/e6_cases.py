@@ -12,6 +12,8 @@ a missing, unexpected or contradictory observation is never PASS.
 
 from __future__ import annotations
 
+import hmac
+import os
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -409,6 +411,31 @@ class DiagnosticSource:
             approved_empty=self.approved_empty,
             run_id=self.run_id,
         )
+
+    def evidence_identity(self) -> dict[str, Any]:
+        """W13 (8494cd0), D72 (D71-07): what this diagnostic evidence IS,
+        independent of where its files are and of the key (neither is part
+        of the digest): the main record and collection it belongs to, its
+        run, its approved inventory and whether that inventory is approved
+        empty. Its CONTENT is bound separately (``content_identity``), its
+        location by acceptance (``contained_diagnostic``)."""
+        return {
+            "record_id": self.record_id,
+            "scope": self.scope,
+            "run_id": self.run_id,
+            "required": list(self.required),
+            "approved_empty": self.approved_empty,
+        }
+
+    def content_identity(self) -> str | None:
+        """D72 (D71-07): the authenticated CONTENT of the COMPLETED
+        collection -- the digest of the rows the records' MAC chains, heads
+        and seal authenticate (no path, no key). None while the collection
+        is not complete: an incomplete collection is never final evidence."""
+        verdict = self.verify()
+        if not verdict.complete:
+            return None
+        return digest(list(verdict.rows))
 
 
 @dataclass(frozen=True)
@@ -914,6 +941,9 @@ class RunEvidence:
     # D70: the trusted collector's sealed observation stream
     # (``e6_observations.Observation``); its key is never part of the evidence
     observations: tuple[Any, ...] = ()
+    # D72 (D71-06): read-only snapshots of P1's journal taken at the final
+    # readings (``e6_p1_journal.P1Snapshot``); the outcome is rebuilt from them
+    p1_snapshots: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1251,42 +1281,57 @@ def _as_count(v: Any) -> int | None:
 
 
 def journal_outcome(
-    attempt: str, p1_observations: list[Observation], after_seq: int
+    attempt: str,
+    p1_observations: list[Observation],
+    after_seq: int,
+    snapshots: tuple[Any, ...] = (),
 ) -> tuple[list[str], list[str], P1Outcome | None]:
-    """D69-03: the attempt's P1 outcome from the journal, ORDER-INDEPENDENT:
-    every reading names its journal entry (``journal_seq``) and the
-    attempt's last entry at that time (``attempt_head``). One entry read as
-    two states is a contradiction; a RELEASED reservation never becomes
-    anything else; the outcome is the LAST entry, and only if a final
-    reading taken after every operation saw the attempt's head -- a later,
-    unobserved entry (e.g. a hidden RELEASED) leaves it unknown. Supplied
-    ``P1Outcome`` objects are compared with it, never used instead of it."""
+    """D69-03, D72 (D71-06): the attempt's P1 outcome, ORDER-INDEPENDENT and
+    from P1's OWN records.
+
+    Every reading names BOTH positions: the attempt's journal head
+    (``attempt_head``) and its reservation's ledger position
+    (``journal_seq``) -- different identities, never compared with each
+    other. One attempt head read as two attempt states, or one ledger
+    position read as two reservation states, is a contradiction; a RELEASED
+    reservation never becomes anything else.
+
+    The outcome is never a reading's claim: the FINAL reading (taken after
+    every operation) names the read-only snapshot of P1's journal it was
+    taken from, and the attempt's outcome is RECONSTRUCTED from that
+    snapshot (``e6_p1_journal.reconstruct``); the reading must agree with
+    it (tenant, run, attempt, reservation, both positions, both states) and
+    no reading may be later than it (a stale snapshot). Without a
+    verifiable snapshot the outcome is unknown. Supplied ``P1Outcome``
+    objects are compared with it, never used instead of it."""
+    from support.e6_p1_journal import P1EvidenceError, reconstruct  # no import cycle at load
+
     mine = [o for o in p1_observations if o.payload.get("attempt_id") == attempt]
     if not mine:
         return [], [f"attempt {attempt}: no observation of P1's journal"], None
     reasons: list[str] = []
     missing: list[str] = []
-    by_seq: dict[int, tuple[Any, Any]] = {}
-    heads: list[int] = []
+    attempt_at: dict[int, Any] = {}
+    ledger_at: dict[int, Any] = {}
     for o in mine:
         p = o.payload
         seq, head = _as_count(p.get("journal_seq")), _as_count(p.get("attempt_head"))
-        if seq is None or head is None or seq > head:
+        if seq is None or head is None:
             reasons.append(f"attempt {attempt}: a malformed journal reading ({o.invocation_id})")
             continue
-        heads.append(head)
-        state = (p.get("attempt_state"), p.get("reservation_state"))
-        if seq in by_seq and by_seq[seq] != state:
-            reasons.append(
-                f"attempt {attempt}: journal entry {seq} is observed as both "
-                f"{by_seq[seq]} and {state}"
-            )
-        by_seq.setdefault(seq, state)
+        for at, key, value, what in (
+            (attempt_at, head, p.get("attempt_state"), "attempt head"),
+            (ledger_at, seq, p.get("reservation_state"), "ledger entry"),
+        ):
+            if key in at and at[key] != value:
+                reasons.append(
+                    f"attempt {attempt}: {what} {key} is observed as both {at[key]} and {value}"
+                )
+            at.setdefault(key, value)
     if reasons:
         return reasons, missing, None
-    ordered = sorted(by_seq.items())
     released_at: int | None = None
-    for seq, (_, reservation) in ordered:
+    for seq, reservation in sorted(ledger_at.items()):
         if released_at is not None and reservation != "RELEASED":
             reasons.append(
                 f"attempt {attempt}: the reservation is {reservation} at entry {seq} after "
@@ -1294,20 +1339,69 @@ def journal_outcome(
             )
         if reservation == "RELEASED" and released_at is None:
             released_at = seq
-    last_seq, (attempt_state, reservation_state) = ordered[-1]
-    head = max(heads)
-    if last_seq < head:
-        missing.append(f"attempt {attempt}: journal entry {head} is not observed")
     finals = [o for o in mine if o.payload.get("final") is True]
     if not finals:
         missing.append(f"attempt {attempt}: no final reading of the journal")
-    elif max(o.seq for o in finals) < after_seq:
+        return reasons, missing, None
+    if max(o.seq for o in finals) < after_seq:
         missing.append(f"attempt {attempt}: the final reading precedes an operation")
-    elif max(o.payload["journal_seq"] for o in finals) != head:
-        missing.append(f"attempt {attempt}: the final reading did not see the attempt's head")
+    final = max(finals, key=lambda o: o.seq)
+    claim = final.payload
+    found = [s for s in snapshots if getattr(s, "digest", None) == claim.get("snapshot_digest")]
+    if not found:
+        missing.append(f"attempt {attempt}: no snapshot of P1's journal for the final reading")
+        return reasons, missing, None
+    try:
+        record = reconstruct(found[0], attempt)
+    except P1EvidenceError as exc:
+        reasons.append(f"attempt {attempt}: {exc}")
+        return reasons, missing, None
+    expected = {
+        "tenant_id": record.tenant_id,
+        "run_id": record.run_id,
+        "reservation_id": record.reservation_id,
+        "attempt_head": record.attempt_head,
+        "journal_seq": record.ledger_position,
+        "journal_head": record.journal_head,
+        "attempt_state": record.attempt_state,
+        "reservation_state": record.reservation_state,
+    }
+    differ = sorted(k for k, v in expected.items() if claim.get(k) != v)
+    if differ:
+        reasons.append(f"attempt {attempt}: the final reading is not P1's journal ({differ})")
+    heads = [_as_count(o.payload.get("journal_head")) or 0 for o in mine]
+    if (
+        max(attempt_at) > record.attempt_head
+        or max(ledger_at) > record.ledger_position
+        or max(heads) > record.journal_head
+    ):
+        reasons.append(f"attempt {attempt}: a reading is later than the journal snapshot (stale)")
     if reasons:
         return reasons, missing, None
-    return reasons, missing, P1Outcome(attempt, str(attempt_state), reservation_state)
+    return (
+        reasons,
+        missing,
+        P1Outcome(attempt, record.attempt_state, record.reservation_state),
+    )
+
+
+def contained_diagnostic(source: Any, evidence: RunEvidence) -> str | None:
+    """W13 (8494cd0): a diagnostic source is evidence of THIS run only when
+    it is the run's own evidence record (the same absolute path, not a
+    link) read with the run's key; its content is then authenticated by
+    ``verify``. A problem text otherwise (FAIL: another location is
+    unauthorized)."""
+    if not isinstance(source, DiagnosticSource):
+        return None
+    mine: object = source.record_path
+    if not isinstance(mine, Path):
+        return "the diagnostic source names no record path"
+    if os.path.abspath(mine) != os.path.abspath(evidence.record_path) or os.path.islink(mine):
+        return "the diagnostic source is not the run's evidence record (unauthorized path)"
+    key: object = source.key
+    if not (isinstance(key, bytes) and hmac.compare_digest(key, evidence.key)):
+        return "the diagnostic source is not read with the run's record key"
+    return None
 
 
 def _bind_independent(
@@ -1340,6 +1434,16 @@ def _bind_independent(
         reasons.append(f"instance {iid}: the evidence is not the observed evidence")
     if o.status != "completed" or o.payload.get("complete") is not True:
         missing.append(f"instance {iid}: the observed collection is not complete")
+    content = getattr(ix.evidence, "content_identity", None)
+    if callable(content):  # D72 (D71-07): the completed collection's content, bound
+        bound_content = o.payload.get("content_digest")
+        now = content()
+        if bound_content is None:
+            missing.append(f"instance {iid}: no completed collection content was observed")
+        elif now is None:
+            missing.append(f"instance {iid}: the collection is not complete now")
+        elif bound_content != now:
+            reasons.append(f"instance {iid}: the collection content is not the observed one")
     own = [m for m in measurements if m.instance_id == iid]
     if case_id == "RES-CPU" and isinstance(ix.evidence, CpuEvidence):
         by_id = {m.invocation_id: m for m in own}
@@ -1431,7 +1535,9 @@ def reconcile_instances(
     attempts |= {attempt for x in evidence.executions for attempt in x.p1}
     outcome_of: dict[str, P1Outcome | None] = {}
     for attempt in sorted(attempts):
-        j_reasons, j_missing, outcome = journal_outcome(attempt, journal, last_operation)
+        j_reasons, j_missing, outcome = journal_outcome(
+            attempt, journal, last_operation, evidence.p1_snapshots
+        )
         reasons.extend(j_reasons)
         missing.extend(j_missing)
         outcome_of[attempt] = outcome
@@ -1517,6 +1623,10 @@ def reconcile_instances(
                 f"instance {owner.instance_id}: a receipt-independent case has no receipt"
             )
             continue
+        located = contained_diagnostic(x.diagnostic, evidence)  # W13 (8494cd0)
+        if located is not None:
+            reasons.append(f"case {x.case_id}: {located}")
+            continue
         executed.setdefault(owner.instance_id, []).append(x.receipt)
         accepted.append(x)
 
@@ -1543,6 +1653,9 @@ def reconcile_instances(
         else:
             seen_ind.add(iid)
             b_reasons, b_missing = _bind_independent(ix, target.case_id, ind_obs, measurements)
+            located = contained_diagnostic(getattr(ix, "evidence", None), evidence)  # W13
+            if located is not None:
+                b_reasons.append(f"instance {iid}: {located}")
             reasons.extend(b_reasons)
             missing.extend(b_missing)
             if not b_reasons and not b_missing:

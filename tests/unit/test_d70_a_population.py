@@ -110,7 +110,8 @@ def test_d69_01_a_hidden_failure_of_an_unevaluated_receipt_fails(dyn: Any) -> No
         observations=_replace(evidence, reading, released),
     )
     assert verdict.result == e6.FAIL
-    assert _has(verdict, "cost reservation was RELEASED")
+    # D72 (D71-06): the claimed RELEASED is checked against P1's own journal
+    assert _has(verdict, "is not P1's journal")
 
 
 def test_d69_01_a_duplicate_evaluation_never_stands_for_another_receipt(dyn: Any) -> None:
@@ -423,7 +424,9 @@ def test_d69_03_a_later_release_is_never_hidden(one: Any, reverse: bool) -> None
         pair.reverse()
     verdict = _accept(spec, evidence, observations=_replace(evidence, reading, *pair))
     assert verdict.result == e6.FAIL
-    assert _has(verdict, "cost reservation was RELEASED")
+    # D72 (D71-06): a release only in a reading is not P1's journal (a real
+    # later release is test_d72_a_p1 ... later_cost_release)
+    assert _has(verdict, "is not P1's journal")
 
 
 def test_d69_03_a_release_followed_by_unknown_is_contradictory(one: Any) -> None:
@@ -436,21 +439,22 @@ def test_d69_03_a_release_followed_by_unknown_is_contradictory(one: Any) -> None
 
 
 @pytest.mark.parametrize(
-    ("states", "why"),
+    ("states", "why", "result"),
     [
-        ([(1, 2, "UNKNOWN", True)], "the final reading did not see"),  # stale final
-        ([(1, 2, "UNKNOWN", False)], "no final reading"),
-        ([(1, 1, "UNKNOWN", False)], "no final reading"),
+        # D72 (D71-06): a final reading other than P1's journal is contrary
+        ([(1, 2, "UNKNOWN", True)], "is not P1's journal", e6.FAIL),
+        ([(1, 2, "UNKNOWN", False)], "no final reading", e6.UNCONFIRMED),
+        ([(1, 1, "UNKNOWN", False)], "no final reading", e6.UNCONFIRMED),
     ],
 )
 def test_d69_03_a_stale_or_unfinished_journal_is_never_pass(
-    one: Any, states: list[tuple[int, int, str, bool]], why: str
+    one: Any, states: list[tuple[int, int, str, bool]], why: str, result: str
 ) -> None:
     spec, evidence, attempt = one
     reading = _journal(evidence, attempt)
     readings = _readings(evidence, reading, states)
     verdict = _accept(spec, evidence, observations=_replace(evidence, reading, *readings))
-    assert verdict.result == e6.UNCONFIRMED
+    assert verdict.result == result
     assert _has(verdict, why), verdict.reasons
 
 

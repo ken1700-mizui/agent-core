@@ -34,7 +34,7 @@ import hashlib
 import hmac
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -43,13 +43,14 @@ from typing import Any
 from support.e6_cases import RunEvidence, _accept
 from support.e6_evidence import FAIL, PASS, UNCONFIRMED, RunSpec, Verdict
 from support.e6_identity import TrustAnchor
-from support.e6_observations import CollectorTrust, encode
+from support.e6_observations import CollectorTrust, ObservationError, digest, encode
 
 E6_NO_TRUSTED_LAUNCHER = (
     "E6_NO_TRUSTED_LAUNCHER: no trusted launcher delivers an owner anchor; "
     "formal E-6 acceptance is unavailable"
 )
-_GRANT_DOMAIN = b"agent-core/e6-launch-grant/v1\n"
+_GRANT_DOMAIN = b"agent-core/e6-launch-grant/v2\n"
+_BUNDLE_DOMAIN = b"agent-core/e6-verified-run/v1\n"
 
 
 class TrustError(Exception):
@@ -84,6 +85,8 @@ class LaunchGrant:
     provenance: str
     inputs: Mapping[str, str]  # input name -> SHA-256 of its bytes
     mac: str
+    # D72 (D71-08): the ONE collection session the authority approved
+    collector_session: str = ""
 
     def body(self) -> bytes:
         return encode(
@@ -96,6 +99,7 @@ class LaunchGrant:
                 "collector_key_sha256": self.collector_key_sha256,
                 "provenance": self.provenance,
                 "inputs": dict(self.inputs),
+                "collector_session": self.collector_session,
             }
         )
 
@@ -123,9 +127,77 @@ class SyntheticLauncher:
             collector.provenance,
             MappingProxyType({k: _sha(v) for k, v in sorted(inputs.items())}),
             "",
+            collector.session_id,
         )
         mac = hmac.new(self._anchor.key, _GRANT_DOMAIN + unsigned.body(), "sha256").hexdigest()
         return LaunchGrant(**{**unsigned.__dict__, "mac": mac})
+
+    def verify_run(
+        self,
+        grant: LaunchGrant,
+        *,
+        ledger: ExportLedger,
+        run_id: str,
+        export_digest: str,
+        verified_inputs: Mapping[str, str],
+        replay: Callable[[str], tuple[RunEvidence, Verdict]],
+    ) -> VerifiedRun:
+        """D72 (D71-08): the authority's ONE verified bundle of a run. It
+        checks its own grant, that the export digest is the one IT retained
+        for ``run_id``, that the inputs verified before use
+        (``read_verified``) are exactly the granted ones, then runs the
+        independent replay of THAT export (``replay``) and binds what the
+        replay reconstructed -- the evidence and the complete verdict -- and
+        the collector session of the stream to all of it under the anchor.
+        Raises ``TrustError``; nothing partial is returned."""
+        verify_grant(grant, self._anchor)
+        if not ledger.check(run_id, export_digest):
+            raise TrustError("the export digest is not the one the authority retained")
+        if dict(verified_inputs) != dict(grant.inputs):
+            raise TrustError("the verified inputs are not the granted inputs")
+        evidence, verdict = replay(export_digest)
+        sessions = {getattr(o, "session_id", None) for o in evidence.observations}
+        if sessions != {grant.collector_session}:
+            raise TrustError("the evidence is not of the granted collection session")
+        try:
+            bound = digest(evidence)
+        except ObservationError as exc:
+            raise TrustError(f"the evidence cannot be bound: {exc}") from exc
+        unsigned = VerifiedRun(grant, run_id, export_digest, bound, evidence, verdict, "")
+        mac = hmac.new(self._anchor.key, _BUNDLE_DOMAIN + unsigned.body(), "sha256").hexdigest()
+        return VerifiedRun(grant, run_id, export_digest, bound, evidence, verdict, mac)
+
+
+@dataclass(frozen=True)
+class VerifiedRun:
+    """D72 (D71-08): what formal acceptance evaluates -- the ORIGINAL
+    evidence the independent replay reconstructed from the export the
+    authority retained, bound under the owner anchor to the verified grant
+    (anchor, E, V, spec digest, collector, session, inputs), the export
+    digest and the complete replay verdict. Only the authority holding the
+    anchor can make one that verifies; a caller-built object does not (its
+    MAC fails). The anchor here is SYNTHETIC: this shows the contract, not
+    authority or provenance."""
+
+    grant: LaunchGrant
+    run_id: str
+    export_digest: str
+    evidence_digest: str
+    evidence: RunEvidence = field(compare=False)
+    replay: Verdict = field(compare=False)
+    mac: str = ""
+
+    def body(self) -> bytes:
+        return encode(
+            {
+                "grant": self.grant.body().decode(),
+                "grant_mac": self.grant.mac,
+                "run_id": self.run_id,
+                "export_digest": self.export_digest,
+                "evidence_digest": self.evidence_digest,
+                "replay": [self.replay.result, list(self.replay.reasons)],
+            }
+        )
 
 
 def verify_grant(grant: Any, anchor: OwnerAnchor) -> None:
@@ -191,43 +263,66 @@ class ExportLedger:
 
 def formal_acceptance(
     spec: RunSpec,
-    evidence: RunEvidence,
+    bundle: VerifiedRun,
     *,
-    grant: LaunchGrant,
     anchor: OwnerAnchor,
     collector: CollectorTrust,
     ledger: ExportLedger,
-    export_digest: str,
 ) -> Verdict:
-    """D69-10: formal E-6 acceptance. Everything the current contract needs
-    AND the trusted identity: a grant authenticated by the owner anchor for
-    exactly this approved spec, the collector the grant names (key and
-    provenance), real provenance, the export digest the authority retained,
-    the current population and run bounds -- and an anchor that is not
-    synthetic, which does not exist (``E6_NO_TRUSTED_LAUNCHER``). Legacy
-    specs and legacy fixtures can never reach it."""
+    """D69-10, D72 (D71-08): formal E-6 acceptance evaluates ONE verified
+    bundle: a grant authenticated by the owner anchor for exactly this
+    approved spec and code, the bundle authenticated by the same anchor, its
+    evidence the one it binds (re-digested), the export digest the
+    authority retained for this run, the granted collector (key,
+    provenance, session), a COMPLETE replay verdict, the current population
+    and run bounds -- and an anchor that is not synthetic, which does not
+    exist (``E6_NO_TRUSTED_LAUNCHER``). A RunEvidence handed in beside an
+    approved digest string is not accepted: there is no such parameter."""
     values: dict[str, Any] = {"mode": "formal", "qualifying": False}
+    given: object = bundle  # a caller may hand anything; only a bundle is evaluated
+    if not isinstance(given, VerifiedRun):
+        return Verdict(FAIL, ("not a verified run bundle",), values)
+    grant = bundle.grant
     try:
         verify_grant(grant, anchor)
     except TrustError as exc:
         return Verdict(FAIL, (str(exc),), values)
-    if grant.spec_digest != spec.digest:
+    expected = hmac.new(anchor.key, _BUNDLE_DOMAIN + bundle.body(), "sha256").hexdigest()
+    mac: object = bundle.mac
+    if not (isinstance(mac, str) and hmac.compare_digest(mac, expected)):
+        return Verdict(FAIL, ("the bundle is not authenticated by the anchor",), values)
+    try:
+        if digest(bundle.evidence) != bundle.evidence_digest:
+            return Verdict(FAIL, ("the evidence is not the bundle's evidence",), values)
+    except ObservationError as exc:
+        return Verdict(FAIL, (f"the evidence cannot be bound: {exc}",), values)
+    if grant.spec_digest != spec.digest or bundle.run_id != spec.run_id:
         return Verdict(FAIL, ("the grant is for another specification",), values)
     if grant.execution_sha != spec.execution_sha:
         return Verdict(FAIL, ("the grant is for other code",), values)
-    if (grant.collector_id, grant.collector_key_sha256, grant.provenance) != (
+    if (
+        grant.collector_id,
+        grant.collector_key_sha256,
+        grant.provenance,
+        grant.collector_session,
+    ) != (
         collector.collector_id,
         _sha(collector.key),
         collector.provenance,
+        collector.session_id,
     ):
         return Verdict(FAIL, ("the collector is not the granted one",), values)
     if spec.population is None or spec.run_bounds is None:
         return Verdict(FAIL, ("a legacy specification is never formally accepted",), values)
-    if not ledger.check(spec.run_id, export_digest):
+    if not ledger.check(spec.run_id, bundle.export_digest):
         return Verdict(UNCONFIRMED, ("the export digest is not the retained one",), values)
+    if bundle.replay.result != PASS:
+        return Verdict(
+            UNCONFIRMED, ("the independent replay is not complete", *bundle.replay.reasons), values
+        )
     if collector.provenance != "real":
         return Verdict(UNCONFIRMED, ("synthetic provenance never qualifies",), values)
-    verdict = _accept(spec, evidence, collector, formal=True)
+    verdict = _accept(spec, bundle.evidence, collector, formal=True)
     if verdict.result != PASS:
         return Verdict(verdict.result, verdict.reasons, values)
     if anchor.synthetic:  # always, today

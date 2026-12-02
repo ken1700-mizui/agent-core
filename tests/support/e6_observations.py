@@ -147,6 +147,12 @@ def canonical(
             return {"bytes_sha256": hashlib.sha256(bytes(v)).hexdigest(), "len": len(v)}
         if isinstance(v, PurePath):
             return {"path": text(str(v))}
+        identity = getattr(type(v), "evidence_identity", None)
+        if callable(identity):
+            # W13 (8494cd0): evidence whose LOCATION is not part of what it is
+            # (a diagnostic source, a journal snapshot): its stable identity;
+            # where it is, and the key that reads it, are checked by acceptance
+            return {"type": type(v).__name__, "identity": walk(identity(v), depth + 1)}
         if is_dataclass(v) and not isinstance(v, type):
             return {
                 "type": type(v).__name__,
@@ -155,9 +161,16 @@ def canonical(
         if isinstance(v, Mapping):
             out: dict[str, Any] = {}
             for k in v:
-                if not isinstance(k, str):
-                    raise ObservationError("a mapping key is not a string")
-                out[text(k)] = walk(v[k], depth + 1)
+                if isinstance(k, int) and not isinstance(k, bool):
+                    # D72: an integer key, tagged so it never equals a text key
+                    name = text(f"\x00int:{k}")
+                elif isinstance(k, str):
+                    name = text(k)
+                else:
+                    raise ObservationError("a mapping key is not a string or an integer")
+                if name in out:
+                    raise ObservationError("two mapping keys have one canonical form")
+                out[name] = walk(v[k], depth + 1)
             return dict(sorted(out.items()))
         if isinstance(v, (list, tuple)):
             return [walk(item, depth + 1) for item in v]

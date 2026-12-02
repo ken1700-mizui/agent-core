@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +20,30 @@ from support import e6_harness as harness
 from support.e6_cases import AllocationObservation, CaseExecution, P1Outcome
 from support.e6_independent import IndependentExecution
 from support.e6_observations import Observation, TrustedCollector, digest, reseal, resign
+from support.e6_p1_journal import reading_of, reconstruct
 from support.e6_spec_fixture import spec_doc
 
 # D70: the D68 tests below run under the CURRENT contract: the observations
 # are the synthetic trusted collector's (signed, sealed), never caller
 # claims; each changed expectation is recorded in D70_D69_CORRECTIONS.md.
 TRUST = harness.SYNTHETIC_TRUST
+
+
+def _p1() -> harness.SyntheticP1:
+    """D72 (D71-06): ONE real synthetic P1 journal (an attempt consumed and
+    recovered: OUTCOME_UNKNOWN, UNKNOWN) shared by the unit tests below; its
+    final snapshot is what acceptance rebuilds the outcome from."""
+    found = _P1.get("p1")
+    if found is None:
+        where = Path(tempfile.mkdtemp(prefix="d68-p1-"))
+        found = harness.SyntheticP1.make(where / "p1", 1)
+        _P1["p1"] = found
+        _P1["snap"] = found.snapshot(where / "p1-final.db")
+    return found
+
+
+_P1: dict[str, Any] = {}
+A_DYN = _p1().attempts[0]
 
 
 def _accept(tmp_path: Path, change_doc: Any = None, **evidence_changes: Any) -> e6.Verdict:
@@ -101,7 +120,7 @@ def _pop_doc() -> dict[str, Any]:
 DYNAMIC_SLOT: dict[str, Any] = {
     "slot_id": "s-fc08",
     "instance_id": "i-fc08",
-    "bind": {"attempt_id": "a-dyn"},
+    "bind": {"attempt_id": A_DYN},
     "operation": "sandbox_run",
     "phase": "execution",
     "expect": "admitted",
@@ -178,8 +197,8 @@ def _events(*extra: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"kind": "register", "receipt_id": "r1", "attempt_id": "a1"}, *extra]
 
 
-DYN_REGISTER = {"kind": "register", "receipt_id": "r-dyn", "attempt_id": "a-dyn"}
-OUTCOME = P1Outcome("a-dyn", "OUTCOME_UNKNOWN", "UNKNOWN")
+DYN_REGISTER = {"kind": "register", "receipt_id": "r-dyn", "attempt_id": A_DYN}
+OUTCOME = P1Outcome(A_DYN, "OUTCOME_UNKNOWN", "UNKNOWN")
 
 
 def _stream(
@@ -223,19 +242,19 @@ def _stream(
             record_after=2,
             payload={"cleanup": "cost_retained", "receipt": "r-dyn"},
         )
+    record = reconstruct(_P1["snap"], A_DYN)
     for n, outcome in enumerate(journal or ()):
+        final = n == len(journal or ()) - 1
+        payload = reading_of(record, final=final)  # D72: read from P1's journal ...
+        payload.update(  # ... with the states this test claims
+            attempt_id=outcome.attempt_id,
+            attempt_state=outcome.attempt_state,
+            reservation_state=outcome.reservation_state,
+        )
+        if not final:  # earlier readings: earlier positions
+            payload.update(journal_seq=n, attempt_head=n)
         col.observe(
-            "p1_outcome",
-            invocation_id=f"inv-journal-{n}",
-            status="completed",
-            payload={
-                "attempt_id": outcome.attempt_id,
-                "journal_seq": n,
-                "attempt_head": len(journal or ()) - 1,
-                "attempt_state": outcome.attempt_state,
-                "reservation_state": outcome.reservation_state,
-                "final": n == len(journal or ()) - 1,
-            },
+            "p1_outcome", invocation_id=f"inv-journal-{n}", status="completed", payload=payload
         )
     iso = IndependentExecution("run-1", "i-iso", "ISO-NNP", {"NoNewPrivs": "1"})
     harness.observe_independent(col, dataclasses.replace(iso, instance_id="i-iso"))
@@ -259,6 +278,7 @@ def _reconcile(
         executions,
         independents=(IndependentExecution("run-1", "i-iso", "ISO-NNP", {"NoNewPrivs": "1"}),),
         observations=_stream(spec, op=op, journal=journal),
+        p1_snapshots=(_P1["snap"],),
     )
     reasons, missing, _, _, _ = cases.reconcile_instances(spec, evidence, events, TRUST)
     return reasons, missing
@@ -266,7 +286,7 @@ def _reconcile(
 
 J01 = CaseExecution("run-1", "J-01", "r1", "ATTACHED", instance_id="i-j01")
 FC08 = CaseExecution(
-    "run-1", "FC-08", "r-dyn", "CONFIRMED", p1={"a-dyn": OUTCOME}, instance_id="i-fc08"
+    "run-1", "FC-08", "r-dyn", "CONFIRMED", p1={A_DYN: OUTCOME}, instance_id="i-fc08"
 )
 
 
@@ -296,17 +316,15 @@ def test_d68_a_a_missing_mandatory_dynamic_allocation_is_unconfirmed() -> None:
         (_events(DYN_REGISTER), dataclasses.replace(FC08, receipt="r-other"), "not the receipt"),
         # an attempt substituted from another case: the fixed receipt's
         (
-            _events({"kind": "register", "receipt_id": "r1", "attempt_id": "a-dyn"}),
+            _events({"kind": "register", "receipt_id": "r1", "attempt_id": A_DYN}),
             dataclasses.replace(FC08, receipt="r1"),
             "claims the fixed receipt",
         ),
         # the cost hold incorrectly released
         (
             _events(DYN_REGISTER),
-            dataclasses.replace(
-                FC08, p1={"a-dyn": P1Outcome("a-dyn", "OUTCOME_UNKNOWN", "RELEASED")}
-            ),
-            "cost reservation was RELEASED",
+            dataclasses.replace(FC08, p1={A_DYN: P1Outcome(A_DYN, "OUTCOME_UNKNOWN", "RELEASED")}),
+            "is not P1's journal",  # D72 (D71-06): checked against P1's own journal
         ),
         # cross-run evidence
         (_events(DYN_REGISTER), dataclasses.replace(FC08, run_id="run-other"), "approved run"),
