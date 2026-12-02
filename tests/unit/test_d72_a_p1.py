@@ -7,6 +7,7 @@ Synthetic journals in temporary directories only."""
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import os
 import shutil
@@ -172,10 +173,22 @@ def test_d71_06_a_tampered_snapshot_is_refused(tmp_path: Path, p1: Any) -> None:
         conn.commit()
     finally:
         conn.close()
-    from support.e6_p1_journal import _sha
+    from support.e6_p1_journal import dump, from_dump
 
+    rehashed = hashlib.sha256(dump(edited)).hexdigest()
     with pytest.raises(P1EvidenceError):
-        reconstruct(P1Snapshot(edited, _sha(edited), snap.tenant_id), world.attempts[0])
+        reconstruct(P1Snapshot(edited, rehashed, snap.tenant_id), world.attempts[0])
+    # the exported text rebuilds to the same identity; an edited text does not verify
+    text = dump(snap.path)
+    rebuilt = from_dump(text, tmp_path / "rebuilt.db", snap.tenant_id)
+    assert rebuilt.digest == snap.digest
+    assert reconstruct(rebuilt, world.attempts[0]) == reconstruct(snap, world.attempts[0])
+    forged = text.replace(b"OUTCOME_UNKNOWN", b"COMPLETED", 1)
+    if forged != text:
+        with pytest.raises(P1EvidenceError):
+            reconstruct(
+                from_dump(forged, tmp_path / "forged.db", snap.tenant_id), world.attempts[0]
+            )
 
 
 def test_d71_06_acceptance_uses_the_rebuilt_outcome(tmp_path: Path) -> None:
