@@ -1206,6 +1206,10 @@ def check_operations(
         if o.instance_id != a.instance_id:
             reasons.append(f"slot {slot_id}: observed for another instance")
             continue
+        refused_here = o.payload.get("refused_at_boundary")
+        if refused_here:  # D74 (D73-01): an unauthorized dispatch was attempted
+            reasons.append(f"slot {slot_id}: the boundary refused {list(refused_here)}")
+            continue
         if o.operation != a.operation:
             reasons.append(
                 f"slot {slot_id}: the operation was {o.operation}, approved {a.operation}"
@@ -1383,6 +1387,39 @@ def journal_outcome(
         missing,
         P1Outcome(attempt, record.attempt_state, record.reservation_state),
     )
+
+
+def slot_authorization(
+    spec: RunSpec,
+    slot_id: str,
+    *,
+    invocation_id: str,
+    monitor: Any,
+    events: Callable[[], list[dict[str, Any]]],
+    target: str | None = None,
+) -> Any:
+    """D74 (D73-01): the dispatch authorization of one APPROVED slot -- its
+    approved operation through the boundary's explicit plan (order and
+    counts), its approved phase checked against the phase derived from the
+    authenticated record at each dispatch, and its target where it is known
+    in advance. Never built from a caller's label."""
+    from support.e6_observations import DispatchAuthorization, phase_at
+
+    assert spec.population is not None
+    a = spec.population.allocations.get(slot_id)
+    if a is None:  # no approved slot: an authorization that dispatches nothing
+        op = sorted(monitor.operations)[0]
+        return DispatchAuthorization(invocation_id, op, (op,), "<no approved slot>", lambda: "")
+    inst = spec.population.instances[a.instance_id]
+    receipts = tuple(getattr(inst, "receipts", ()) or ())
+    plan = monitor.plan_for(a.operation)
+    targets = {plan.index(a.operation): target} if target is not None else {}
+
+    def phase_now() -> str | None:
+        ev = events()
+        return phase_at(ev, len(ev), receipts)
+
+    return DispatchAuthorization(invocation_id, a.operation, plan, a.phase, phase_now, targets)
 
 
 def contained_diagnostic(source: Any, evidence: RunEvidence) -> str | None:

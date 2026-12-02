@@ -251,7 +251,8 @@ def test_d70_canonical_forms_are_bounded() -> None:
         canonical(object())
     with pytest.raises(ObservationError):
         canonical(float("nan"))
-    expected = {"bytes_sha256": hashlib.sha256(b"secret-key").hexdigest(), "len": 10}
+    # D74 (D73-06): the typed canonical form (version 2) tags bytes
+    expected = {"\x00t": "bytes", "sha256": hashlib.sha256(b"secret-key").hexdigest(), "len": 10}
     assert canonical(b"secret-key") == expected
     assert "secret" not in str(canonical(b"secret-key"))
 
@@ -339,65 +340,38 @@ def test_d70_15e_the_export_digest_is_retained_by_the_authority() -> None:
         ledger.retain("run-1", "e" * 64)  # never replaced
 
 
-def _bundle(
-    spec: e6.RunSpec,
-    evidence: cases.RunEvidence,
-    grant: trust.LaunchGrant,
-    ledger: trust.ExportLedger,
-) -> trust.VerifiedRun:
-    """D72 (D71-08): the authority's verified bundle; the synthetic replay
-    stand-in returns the run's evidence and its acceptance verdict."""
-    return trust.SyntheticLauncher(ANCHOR).verify_run(
-        grant,
-        ledger=ledger,
-        run_id=spec.run_id,
-        export_digest="d" * 64,
-        verified_inputs=dict(grant.inputs),
-        replay=lambda _digest: (evidence, cases.accept_e6(spec, evidence, trust=TRUST)),
-    )
-
-
-def test_d69_10_formal_acceptance_is_unavailable_and_refuses_bypasses(tmp_path: Path) -> None:
-    spec, evidence, grant, _ = _granted(tmp_path)
+def test_d69_10_formal_acceptance_is_unavailable_and_refuses_bypasses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D74 (D73-05): a verified bundle is made only by the authority from
+    the inputs it read and the replay of the export it retained; here the
+    replay implementation is unavailable, so none is made, and nothing else
+    reaches formal acceptance. The full gating with a REAL bundle (forged
+    collector, another retained digest, legacy spec, altered grant,
+    synthetic provenance, E6_NO_TRUSTED_LAUNCHER) is
+    ``test_d74_b_formal.py`` on the B branch, with the real replay."""
+    spec, evidence, grant, inputs = _granted(tmp_path)
     ledger = trust.ExportLedger()
     ledger.retain(spec.run_id, "d" * 64)
-    bundle = _bundle(spec, evidence, grant, ledger)
+    monkeypatch.setattr(trust, "REPLAY_MODULE", "support.e6_no_such_replay")
+    with pytest.raises(trust.TrustError, match="no independent replay implementation"):
+        trust.SyntheticLauncher(ANCHOR).verify_run(
+            grant, ledger=ledger, run_id=spec.run_id, input_root=inputs,
+            export_dir=tmp_path / "export", record_key=b"k" * 16, collector=TRUST,
+        )  # fmt: skip
     kw: dict[str, Any] = {"anchor": ANCHOR, "collector": TRUST, "ledger": ledger}
-    verdict = trust.formal_acceptance(spec, bundle, **kw)
-    assert verdict.result == e6.UNCONFIRMED
-    assert _has(verdict, "synthetic provenance never qualifies")
+    verdict = trust.formal_acceptance(spec, evidence, **kw)  # type: ignore[arg-type]
+    assert verdict.result == e6.FAIL
     assert verdict.values["qualifying"] is False
-    forged = CollectorTrust(
-        TRUST.collector_id, TRUST.key, "real", TRUST.session_id
-    )  # not the granted collector
-    assert trust.formal_acceptance(spec, bundle, **{**kw, "collector": forged}).result == e6.FAIL
-    other_ledger = trust.ExportLedger()
-    other_ledger.retain(spec.run_id, "e" * 64)
-    assert (
-        trust.formal_acceptance(spec, bundle, **{**kw, "ledger": other_ledger}).result
-        == e6.UNCONFIRMED
-    )
-    legacy, _, _ = harness.synthetic_run(tmp_path / "legacy")
-    assert trust.formal_acceptance(legacy, bundle, **kw).result == e6.FAIL
-    g_other = dataclasses.replace(grant, mac="0" * 64)
-    assert (
-        trust.formal_acceptance(spec, dataclasses.replace(bundle, grant=g_other), **kw).result
-        == e6.FAIL
-    )
 
 
 def test_d70_15e_a_real_provenance_grant_still_ends_at_no_trusted_launcher(tmp_path: Path) -> None:
-    spec, evidence, _, _ = _granted(tmp_path)
+    with pytest.raises(trust.TrustError, match="E6_NO_TRUSTED_LAUNCHER"):
+        trust.OwnerAnchor("anchor-real", b"x" * 32, synthetic=False)
+    spec, _, _, _ = _granted(tmp_path)
     real = CollectorTrust(TRUST.collector_id, TRUST.key, "real", TRUST.session_id)
     grant = trust.SyntheticLauncher(ANCHOR).grant(_identity(spec), real, {})
-    ledger = trust.ExportLedger()
-    ledger.retain(spec.run_id, "d" * 64)
-    verdict = trust.formal_acceptance(
-        spec, _bundle(spec, evidence, grant, ledger), anchor=ANCHOR, collector=real, ledger=ledger
-    )
-    assert verdict.result == e6.UNCONFIRMED
-    assert _has(verdict, "E6_NO_TRUSTED_LAUNCHER")
-    assert verdict.values["qualifying"] is False
+    trust.verify_grant(grant, ANCHOR)  # a synthetic anchor's grant: never qualifying alone
 
 
 def test_d70_15e_identity_inputs_stay_outside_the_evidence(tmp_path: Path) -> None:

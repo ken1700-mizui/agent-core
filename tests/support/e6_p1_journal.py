@@ -27,6 +27,7 @@ attempt head -- the defect D71-06 names; that is corrected here.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -92,31 +93,154 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
+SNAPSHOT_FORMAT = "agent-core/e6-p1-snapshot/v1"
+_MAX_INT_BITS = 64
+_MAX_TEXT = 1 << 20
+_MAX_ROWS = 200_000
+
+
+def _trusted_tables(conn: sqlite3.Connection) -> dict[str, tuple[str, ...]]:
+    """Every table of a database and its columns, in order (read with
+    fixed statements; identifiers are quoted, never interpolated raw)."""
+    names = [
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+    return {
+        n: tuple(str(c[1]) for c in conn.execute(f"PRAGMA table_info({_quote(n)})")) for n in names
+    }
+
+
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _value(v: Any) -> Any:
+    if isinstance(v, (bytes, bytearray)):
+        return {"hex": bytes(v).hex()}
+    return v
+
+
 def dump(path: Path) -> bytes:
-    """The snapshot's canonical SQL TEXT (SQLite's own dump, through a
-    read-only connection): what is exported (text, never a binary file) and
-    what the snapshot's identity is computed over."""
+    """D74 (D73-04): the snapshot's canonical STRUCTURED form -- the file's
+    application id and version, and every table's columns and rows (sorted)
+    as JSON data, read through a read-only connection. It is what is
+    exported (text, never a binary file, never SQL) and what the snapshot's
+    identity is computed over."""
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        header = [
-            f"PRAGMA {name}={int(conn.execute(f'PRAGMA {name}').fetchone()[0])};"
-            for name in ("application_id", "user_version")
-        ]  # the file's identity, which SQLite's dump omits
-        return "\n".join([*header, *conn.iterdump()]).encode()
+        tables: dict[str, Any] = {}
+        for name, columns in _trusted_tables(conn).items():
+            rows = [
+                [_value(v) for v in row]
+                for row in conn.execute(f"SELECT * FROM {_quote(name)}")  # noqa: S608
+            ]
+            rows.sort(key=lambda r: json.dumps(r, sort_keys=True))
+            tables[name] = {"columns": list(columns), "rows": rows}
+        doc = {
+            "format": SNAPSHOT_FORMAT,
+            "application_id": int(conn.execute("PRAGMA application_id").fetchone()[0]),
+            "user_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
+            "tables": tables,
+        }
     finally:
         conn.close()
+    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _checked(v: Any) -> Any:
+    """One exported cell: only the plain SQLite value types, bounded."""
+    if v is None or isinstance(v, float):
+        return v
+    if isinstance(v, bool):
+        raise P1EvidenceError("a malformed field (a boolean)")
+    if isinstance(v, int):
+        if v.bit_length() > _MAX_INT_BITS:
+            raise P1EvidenceError("a malformed field (an integer out of range)")
+        return v
+    if isinstance(v, str):
+        if len(v) > _MAX_TEXT:
+            raise P1EvidenceError("a malformed field (a text out of range)")
+        return v
+    if isinstance(v, dict) and set(v) == {"hex"} and isinstance(v["hex"], str):
+        try:
+            return bytes.fromhex(v["hex"])
+        except ValueError as exc:
+            raise P1EvidenceError("a malformed field (bytes)") from exc
+    raise P1EvidenceError("a malformed field")
 
 
 def from_dump(text: bytes, dest: Path, tenant_id: str) -> P1Snapshot:
-    """A snapshot rebuilt from its exported SQL text; its identity is
-    recomputed from the rebuilt database, so a text that does not rebuild
-    to itself is refused."""
+    """D74 (D73-04): a snapshot rebuilt from its exported STRUCTURED data.
+    The database is created only from the product's own fixed schema
+    (``SCHEMA_DDL``) and application id and version; the exported tables
+    must be exactly the schema's tables with exactly its columns; every
+    cell is a bounded plain value; rows are inserted with parameterized
+    statements into the schema's own (quoted) identifiers. No exported text
+    is ever executed. Unknown tables, malformed fields, a missing table or
+    a text that does not rebuild to itself are refused."""
+    from agent_core.adapters.sqlite_journal import (
+        APPLICATION_ID,
+        JOURNAL_SCHEMA_VERSION,
+        SCHEMA_DDL,
+    )
+
     if len(text) > MAX_SNAPSHOT_BYTES:
         raise P1EvidenceError("the journal snapshot is larger than its bound")
+    try:
+        doc = json.loads(text)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise P1EvidenceError("the journal snapshot is not structured data") from exc
+    if not isinstance(doc, dict) or set(doc) != {
+        "format",
+        "application_id",
+        "user_version",
+        "tables",
+    }:
+        raise P1EvidenceError("the journal snapshot is not a snapshot document")
+    if doc["format"] != SNAPSHOT_FORMAT:
+        raise P1EvidenceError("an unknown snapshot format")
+    if (doc["application_id"], doc["user_version"]) != (APPLICATION_ID, JOURNAL_SCHEMA_VERSION):
+        raise P1EvidenceError("the snapshot is not of this journal's version")
+    tables = doc["tables"]
+    if not isinstance(tables, dict):
+        raise P1EvidenceError("the snapshot's tables are malformed")
     conn = sqlite3.connect(dest)
     try:
-        conn.executescript(text.decode())
-    except (sqlite3.Error, UnicodeDecodeError) as exc:
+        for ddl in SCHEMA_DDL:  # the product's fixed schema, never the export's
+            conn.execute(ddl)
+        conn.execute(f"PRAGMA application_id = {int(APPLICATION_ID)}")
+        conn.execute(f"PRAGMA user_version = {int(JOURNAL_SCHEMA_VERSION)}")
+        trusted = _trusted_tables(conn)
+        if set(tables) != set(trusted):
+            unknown, absent = sorted(set(tables) - set(trusted)), sorted(set(trusted) - set(tables))
+            raise P1EvidenceError(f"unknown tables {unknown} or incomplete snapshot {absent}")
+        total = 0
+        for name, columns in trusted.items():
+            part = tables[name]
+            if not isinstance(part, dict) or set(part) != {"columns", "rows"}:
+                raise P1EvidenceError(f"table {name}: malformed")
+            if part["columns"] != list(columns):
+                raise P1EvidenceError(f"table {name}: not the schema's columns")
+            rows = part["rows"]
+            if not isinstance(rows, list):
+                raise P1EvidenceError(f"table {name}: malformed rows")
+            total += len(rows)
+            if total > _MAX_ROWS:
+                raise P1EvidenceError("the snapshot has more rows than its bound")
+            sql = (
+                f"INSERT INTO {_quote(name)} ({', '.join(_quote(c) for c in columns)}) "  # noqa: S608
+                f"VALUES ({', '.join('?' for _ in columns)})"
+            )
+            for row in rows:
+                if not isinstance(row, list) or len(row) != len(columns):
+                    raise P1EvidenceError(f"table {name}: a malformed row")
+                conn.execute(sql, [_checked(v) for v in row])
+        conn.commit()
+    except sqlite3.Error as exc:
         raise P1EvidenceError(f"the journal snapshot does not rebuild: {exc}") from exc
     finally:
         conn.close()
