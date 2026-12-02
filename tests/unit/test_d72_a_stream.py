@@ -386,3 +386,23 @@ def test_d71_03_many_duplicate_identities_are_found_in_one_pass() -> None:
     check = _check(many)
     assert any("present more than once" in r for r in check.contrary)
     assert sum("present more than once" in r for r in check.contrary) == 1
+
+
+def test_d71_02_a_reserved_invocation_is_observed_once_and_never_after_the_seal() -> None:
+    col, monitor, target = _world()
+    col.reserve("inv-r")
+    with pytest.raises(ObservationError):
+        col.reserve("inv-r")  # reserved: never a second dispatch
+    obs = col.observe("operation", invocation_id="inv-r", status="admitted", reserved=True)
+    assert obs.invocation_id == "inv-r"
+    with pytest.raises(ObservationError):
+        col.observe("operation", invocation_id="inv-r", status="admitted", reserved=True)
+    with pytest.raises(ObservationError):
+        col.observe("operation", invocation_id="inv-never", status="admitted", reserved=True)
+    col.reserve("inv-late")
+    col.seal()
+    assert col.sealed
+    with pytest.raises(ObservationError):
+        col.observe("operation", invocation_id="inv-late", status="admitted", reserved=True)
+    assert target.reserved == 0
+    assert monitor.mark() == 0
