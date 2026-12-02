@@ -53,7 +53,12 @@ from pathlib import PurePath
 from types import MappingProxyType
 from typing import Any
 
-KINDS = frozenset({"operation", "cleanup", "p1_outcome", "independent", "cpu_trial", "seal"})
+KINDS = frozenset(
+    # D72 (D71-04/05): "lifecycle" -- a protected lifecycle (the run's bounds
+    # and clock relation, a case, the final reading, the finalization) as
+    # the collection path saw it, for the whole-run verdict
+    {"operation", "cleanup", "p1_outcome", "independent", "cpu_trial", "seal", "lifecycle"}
+)
 STATUSES = frozenset({"not_started", "interrupted", "unknown", "refused", "admitted", "completed"})
 PROVENANCES = frozenset({"synthetic", "real"})
 MAX_DEPTH = 24
@@ -361,6 +366,7 @@ class TrustedCollector:
         self._invocations: set[str] = set()
         self._sealed = False
         self._chain = chain_start(trust.session_id)
+        self._reserved: set[str] = set()
         self.stream: list[Observation] = []
 
     def _admit(self, invocation_id: str) -> None:
@@ -376,6 +382,17 @@ class TrustedCollector:
             raise ObservationError("the stream has no room for another observation")
         self._invocations.add(invocation_id)
 
+    def reserve(self, invocation_id: str) -> None:
+        """D72 (D71-02): reserve an invocation BEFORE its operation is
+        dispatched (session active and unsealed, unused, room in the
+        stream); its observation is then made with ``reserved=True``."""
+        self._admit(invocation_id)
+        self._reserved.add(invocation_id)
+
+    @property
+    def sealed(self) -> bool:
+        return self._sealed
+
     def observe(
         self,
         kind: str,
@@ -390,10 +407,16 @@ class TrustedCollector:
         payload: Mapping[str, Any] | None = None,
         started_ns: int | None = None,
         completed_ns: int | None = None,
+        reserved: bool = False,
     ) -> Observation:
         if kind not in KINDS or kind == "seal" or status not in STATUSES:
             raise ObservationError("an unknown kind or status")
-        self._admit(invocation_id)
+        if reserved:  # reserved before the dispatch: observed exactly once
+            if self._sealed or invocation_id not in self._reserved:
+                raise ObservationError(f"invocation {invocation_id!r} was not reserved")
+            self._reserved.discard(invocation_id)
+        else:
+            self._admit(invocation_id)
         now = self._clock()
         return self._append(
             kind,
