@@ -18,7 +18,7 @@ from support import e6_evidence as e6
 from support import e6_harness as harness
 from support.e6_cases import AllocationObservation, CaseExecution, P1Outcome
 from support.e6_independent import IndependentExecution
-from support.e6_observations import Observation, TrustedCollector, digest, resign
+from support.e6_observations import Observation, TrustedCollector, digest, reseal, resign
 from support.e6_spec_fixture import spec_doc
 
 # D70: the D68 tests below run under the CURRENT contract: the observations
@@ -401,8 +401,12 @@ def _op(evidence: cases.RunEvidence, slot: str) -> Observation:
 
 
 def _swap(evidence: cases.RunEvidence, old: Observation, new: Observation) -> cases.RunEvidence:
+    """A compromised collector's stream: ``old`` replaced by ``new`` and the
+    stream re-sealed (D72, D71-01: a single re-signed row is otherwise not
+    the sealed stream at all), so the CONTRACT is what refuses it."""
     return dataclasses.replace(
-        evidence, observations=tuple(new if o is old else o for o in evidence.observations)
+        evidence,
+        observations=reseal(tuple(new if o is old else o for o in evidence.observations), TRUST),
     )
 
 
@@ -411,9 +415,7 @@ def test_d68_a_a_refusal_needs_its_evidence(tmp_path: Path) -> None:
     refused = _op(evidence, "s-refused")
     # the refusal observation removed and the stream re-sealed by the collector
     without = tuple(o for o in evidence.observations if o is not refused)
-    renumbered = tuple(resign(o, TRUST, seq=n) for n, o in enumerate(without))
-    *body, seal = renumbered
-    renumbered = (*body, resign(seal, TRUST, payload={"count": len(body)}))
+    renumbered = reseal(without, TRUST)  # D72: renumbered, re-chained and re-sealed
     verdict = cases.accept_e6(
         spec, dataclasses.replace(evidence, observations=renumbered), trust=TRUST
     )
@@ -459,7 +461,8 @@ def test_d68_a_a_legacy_unauthenticated_claim_is_refused(tmp_path: Path) -> None
     assert _has(verdict, "unauthenticated allocation claim")
     first = _op(evidence, "s-refused")
     forged = dataclasses.replace(first, status="admitted")  # not signed again
-    verdict = cases.accept_e6(spec, _swap(evidence, first, forged), trust=TRUST)
+    raw = tuple(forged if o is first else o for o in evidence.observations)  # nor re-sealed
+    verdict = cases.accept_e6(spec, dataclasses.replace(evidence, observations=raw), trust=TRUST)
     assert verdict.result == e6.FAIL
     assert _has(verdict, "not authenticated")
 

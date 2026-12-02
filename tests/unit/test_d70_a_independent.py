@@ -354,7 +354,9 @@ def test_d69_10_formal_acceptance_is_unavailable_and_refuses_bypasses(tmp_path: 
     assert verdict.result == e6.UNCONFIRMED
     assert _has(verdict, "synthetic provenance never qualifies")
     assert verdict.values["qualifying"] is False
-    forged = CollectorTrust(TRUST.collector_id, TRUST.key, "real")  # not the granted collector
+    forged = CollectorTrust(
+        TRUST.collector_id, TRUST.key, "real", TRUST.session_id
+    )  # not the granted collector
     assert trust.formal_acceptance(spec, evidence, **{**kw, "collector": forged}).result == e6.FAIL
     assert (
         trust.formal_acceptance(spec, evidence, **{**kw, "export_digest": "e" * 64}).result
@@ -371,7 +373,7 @@ def test_d69_10_formal_acceptance_is_unavailable_and_refuses_bypasses(tmp_path: 
 
 def test_d70_15e_a_real_provenance_grant_still_ends_at_no_trusted_launcher(tmp_path: Path) -> None:
     spec, evidence, _, _ = _granted(tmp_path)
-    real = CollectorTrust(TRUST.collector_id, TRUST.key, "real")
+    real = CollectorTrust(TRUST.collector_id, TRUST.key, "real", TRUST.session_id)
     grant = trust.SyntheticLauncher(ANCHOR).grant(_identity(spec), real, {})
     ledger = trust.ExportLedger()
     ledger.retain(spec.run_id, "d" * 64)

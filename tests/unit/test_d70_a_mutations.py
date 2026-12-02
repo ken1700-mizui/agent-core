@@ -196,7 +196,9 @@ def test_d70_an_interrupted_operation_is_never_pass(base: Any, status: str) -> N
 
 def test_d70_nothing_unauthenticated_becomes_authorized(base: Any) -> None:
     spec, evidence = base
-    other = CollectorTrust(TRUST.collector_id, b"a-different-synthetic-key", "synthetic")
+    other = CollectorTrust(
+        TRUST.collector_id, b"a-different-synthetic-key", "synthetic", TRUST.session_id
+    )
     assert cases.accept_e6(spec, evidence, trust=other).result == e6.FAIL
     assert cases.accept_e6(spec, evidence).result == e6.UNCONFIRMED
     out = []
