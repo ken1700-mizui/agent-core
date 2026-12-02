@@ -54,7 +54,7 @@ class P1Snapshot:
     """A read-only copy of P1's journal file at the final reading."""
 
     path: Path = field(compare=False)
-    digest: str  # SHA-256 of the snapshot's bytes
+    digest: str  # SHA-256 of the snapshot's canonical SQL text (``dump``)
     tenant_id: str
 
     def evidence_identity(self) -> dict[str, Any]:
@@ -92,6 +92,41 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
+def dump(path: Path) -> bytes:
+    """The snapshot's canonical SQL TEXT (SQLite's own dump, through a
+    read-only connection): what is exported (text, never a binary file) and
+    what the snapshot's identity is computed over."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        header = [
+            f"PRAGMA {name}={int(conn.execute(f'PRAGMA {name}').fetchone()[0])};"
+            for name in ("application_id", "user_version")
+        ]  # the file's identity, which SQLite's dump omits
+        return "\n".join([*header, *conn.iterdump()]).encode()
+    finally:
+        conn.close()
+
+
+def from_dump(text: bytes, dest: Path, tenant_id: str) -> P1Snapshot:
+    """A snapshot rebuilt from its exported SQL text; its identity is
+    recomputed from the rebuilt database, so a text that does not rebuild
+    to itself is refused."""
+    if len(text) > MAX_SNAPSHOT_BYTES:
+        raise P1EvidenceError("the journal snapshot is larger than its bound")
+    conn = sqlite3.connect(dest)
+    try:
+        conn.executescript(text.decode())
+    except (sqlite3.Error, UnicodeDecodeError) as exc:
+        raise P1EvidenceError(f"the journal snapshot does not rebuild: {exc}") from exc
+    finally:
+        conn.close()
+    os.chmod(dest, 0o444)
+    rebuilt = dump(dest)
+    if rebuilt != text:
+        raise P1EvidenceError("the journal snapshot does not rebuild to itself")
+    return P1Snapshot(dest, hashlib.sha256(rebuilt).hexdigest(), tenant_id)
+
+
 def take_snapshot(journal: Path, dest: Path, tenant_id: str) -> P1Snapshot:
     """A consistent copy of P1's journal (SQLite's online backup, read from a
     read-only connection: nothing is written to the journal), made
@@ -107,7 +142,7 @@ def take_snapshot(journal: Path, dest: Path, tenant_id: str) -> P1Snapshot:
     finally:
         src.close()
     os.chmod(dest, 0o444)
-    return P1Snapshot(dest, _sha(dest), tenant_id)
+    return P1Snapshot(dest, hashlib.sha256(dump(dest)).hexdigest(), tenant_id)
 
 
 def reconstruct(snapshot: P1Snapshot, attempt_id: str) -> P1Record:
@@ -124,7 +159,7 @@ def reconstruct(snapshot: P1Snapshot, attempt_id: str) -> P1Record:
     with tempfile.TemporaryDirectory(prefix="e6-p1-") as work:
         copy = Path(work) / "journal.db"
         shutil.copyfile(path, copy)  # the exported snapshot itself is never opened for writing
-        if _sha(copy) != snapshot.digest:
+        if hashlib.sha256(dump(copy)).hexdigest() != snapshot.digest:
             raise P1EvidenceError("the journal snapshot is not the identified one (tampered)")
         try:
             journal = SqliteJournal.open_read_only(copy, clock=_Clock())
