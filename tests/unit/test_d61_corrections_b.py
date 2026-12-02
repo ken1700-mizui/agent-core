@@ -472,7 +472,7 @@ def _case(case_id: str) -> cases.CaseDef:
 
 def _probe(w: World) -> cases.Probe:
     # D65 (D64-07): the harness's own observation of one admission attempt
-    return harness.probe(w.ds)
+    return harness.probe(w.ds, monitor=harness.monitored(w.ds))
 
 
 @pytest.mark.parametrize(

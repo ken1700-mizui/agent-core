@@ -39,6 +39,7 @@ def _p1() -> harness.SyntheticP1:
         found = harness.SyntheticP1.make(where / "p1", 1)
         _P1["p1"] = found
         _P1["snap"] = found.snapshot(where / "p1-final.db")
+        found.close()  # D76: only its attempts and snapshot are used after this
     return found
 
 

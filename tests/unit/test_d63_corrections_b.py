@@ -710,7 +710,7 @@ def test_fc06_release_and_new_work_are_refused_while_stopping(tmp_path: Path) ->
     # D65 (D64-07): the harness's observations, bound to record positions
     seq = len(w.ds.record_entries())
     release = cases.Probe("release", seq, "inv", _refused(lambda: w.ds.release(ReceiptId(receipt))))
-    admission = harness.probe(w.ds)
+    admission = harness.probe(w.ds, monitor=harness.monitored(w.ds))
     x = cases.CaseExecution(
         "run-1", "FC-06", receipt, "KILL_REQUESTED", probes=(release, admission)
     )
@@ -753,7 +753,9 @@ def test_fc07_refusal_survives_a_unit_restart(tmp_path: Path) -> None:
     w.ds.close()
     again = w.open(init=False, instance_id="ds-2")
     again.tick()
-    probed = harness.probe(again)  # answered by the NEW invocation
+    probed = harness.probe(
+        again, monitor=harness.monitored(again)
+    )  # answered by the NEW invocation
     x = cases.CaseExecution("run-1", "FC-07", receipt, "KILL_UNCONFIRMED", probes=(probed,))
     verdict = cases.evaluate_case(_case("FC-07"), x, again.record_entries())
     assert verdict.result == e6.PASS, verdict
@@ -783,7 +785,7 @@ def test_fc09_repeated_forks_are_never_confirmed_until_the_subtree_is_empty(
     w.cg.fail_kill.add(target)  # the children survive the first kill
     w.boot.ms += 6_000
     w.ds.tick()
-    probed = harness.probe(w.ds)
+    probed = harness.probe(w.ds, monitor=harness.monitored(w.ds))
     w.cg.extra.setdefault(target, set()).add(9_303)  # and fork again
     w.ds.tick()
     assert w.ds.view(ReceiptId(receipt)).state is not S.KILLED
@@ -819,7 +821,7 @@ def test_fc08_p1_evidence_of_another_execution_is_never_bound(tmp_path: Path) ->
     cases.FakeFaultAdapter(w.cg, w.sandbox).apply("remove_parent", parent_name(ReceiptId(receipt)))
     w.boot.ms += 6_000
     w.ds.tick()
-    probed = harness.probe(w.ds)
+    probed = harness.probe(w.ds, monitor=harness.monitored(w.ds))
     events = w.ds.record_entries()
     (tmp_path / "p1").mkdir()
     p1 = _p1_of_another_execution(tmp_path / "p1")

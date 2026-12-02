@@ -97,6 +97,37 @@ SNAPSHOT_FORMAT = "agent-core/e6-p1-snapshot/v1"
 _MAX_INT_BITS = 64
 _MAX_TEXT = 1 << 20
 _MAX_ROWS = 200_000
+# D76 (D75-C 04a): the snapshot document's nesting (object/table/rows/row/
+# cell are 6 levels); bounded BEFORE the text is parsed, so no input reaches
+# the parser's recursion limit
+MAX_SNAPSHOT_DEPTH = 8
+
+
+def nesting_depth(text: bytes, limit: int | None = None) -> int:
+    """The deepest bracket nesting of a JSON text, brackets inside strings
+    ignored; one linear pass with no recursion. With ``limit`` it stops as
+    soon as the depth exceeds it (returning that depth)."""
+    depth = deepest = 0
+    in_string = escaped = False
+    for byte in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # quote
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+        elif byte in (0x5B, 0x7B):  # [ {
+            depth += 1
+            if depth > deepest:
+                deepest = depth
+                if limit is not None and deepest > limit:
+                    return deepest
+        elif byte in (0x5D, 0x7D):  # ] }
+            depth -= 1
+    return deepest
 
 
 def _trusted_tables(conn: sqlite3.Connection) -> dict[str, tuple[str, ...]]:
@@ -190,9 +221,11 @@ def from_dump(text: bytes, dest: Path, tenant_id: str) -> P1Snapshot:
 
     if len(text) > MAX_SNAPSHOT_BYTES:
         raise P1EvidenceError("the journal snapshot is larger than its bound")
+    if nesting_depth(text, MAX_SNAPSHOT_DEPTH) > MAX_SNAPSHOT_DEPTH:
+        raise P1EvidenceError("the journal snapshot is nested deeper than its bound")
     try:
         doc = json.loads(text)
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise P1EvidenceError("the journal snapshot is not structured data") from exc
     if not isinstance(doc, dict) or set(doc) != {
         "format",

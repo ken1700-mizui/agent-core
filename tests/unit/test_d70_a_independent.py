@@ -281,7 +281,7 @@ def _granted(tmp_path: Path) -> tuple[e6.RunSpec, cases.RunEvidence, trust.Launc
     spec, evidence, _ = harness.population_run(tmp_path / "ds")
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    data = b'{"spec": "synthetic"}'
+    data = trust.runspec_input(spec)  # D76 (D75-C 05b): the approved spec itself
     (inputs / "runspec.json").write_bytes(data)
     os.chmod(inputs / "runspec.json", 0o444)
     grant = trust.SyntheticLauncher(ANCHOR).grant(_identity(spec), TRUST, {"runspec.json": data})
@@ -309,8 +309,8 @@ def test_d70_15e_the_grant_is_verified_before_use(tmp_path: Path) -> None:
 
 
 def test_d70_15e_inputs_are_read_only_and_used_as_verified(tmp_path: Path) -> None:
-    _, _, grant, inputs = _granted(tmp_path)
-    assert trust.read_verified(inputs, "runspec.json", grant) == b'{"spec": "synthetic"}'
+    spec, _, grant, inputs = _granted(tmp_path)
+    assert trust.read_verified(inputs, "runspec.json", grant) == trust.runspec_input(spec)
     with pytest.raises(trust.TrustError, match="not a granted input"):
         trust.read_verified(inputs, "other.json", grant)
     target = inputs / "runspec.json"
@@ -350,15 +350,22 @@ def test_d69_10_formal_acceptance_is_unavailable_and_refuses_bypasses(
     collector, another retained digest, legacy spec, altered grant,
     synthetic provenance, E6_NO_TRUSTED_LAUNCHER) is
     ``test_d74_b_formal.py`` on the B branch, with the real replay."""
-    spec, evidence, grant, inputs = _granted(tmp_path)
-    ledger = trust.ExportLedger()
-    ledger.retain(spec.run_id, "d" * 64)
+    spec, evidence, _, inputs = _granted(tmp_path)
     monkeypatch.setattr(trust, "REPLAY_MODULE", "support.e6_no_such_replay")
+    # D76 (D75-C 05a/05b): the authority owns ledger, key and collector; the
+    # granted input is the approved spec itself
+    (tmp_path / "authority").mkdir(mode=0o700)
+    launcher = trust.SyntheticLauncher(
+        ANCHOR, record_key=b"k" * 16, evidence_root=tmp_path / "authority"
+    )
+    data = (inputs / "runspec.json").read_bytes()
+    grant = launcher.grant(_identity(spec), TRUST, {"runspec.json": data})
+    ledger = launcher.ledger
+    ledger.retain(spec.run_id, "d" * 64)
     with pytest.raises(trust.TrustError, match="no independent replay implementation"):
-        trust.SyntheticLauncher(ANCHOR).verify_run(
-            grant, ledger=ledger, run_id=spec.run_id, input_root=inputs,
-            export_dir=tmp_path / "export", record_key=b"k" * 16, collector=TRUST,
-        )  # fmt: skip
+        launcher.verify_run(
+            grant, run_id=spec.run_id, input_root=inputs, export_dir=tmp_path / "export"
+        )
     kw: dict[str, Any] = {"anchor": ANCHOR, "collector": TRUST, "ledger": ledger}
     verdict = trust.formal_acceptance(spec, evidence, **kw)  # type: ignore[arg-type]
     assert verdict.result == e6.FAIL
