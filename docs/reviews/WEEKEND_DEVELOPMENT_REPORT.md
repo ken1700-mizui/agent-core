@@ -512,3 +512,39 @@ owner_decision 1（RES-3）、unverified 2（ISO-X の独立の手順、P5-C：�
 D70 の確認の範囲の記録の限界（実効の UID、印の式、ログ、JUnit がない）は A の記録の6章。
 
 **残る前提：** 信頼された起動の部品、実の adapter（P2・DS の socket、Docker、P1 の journal の実の場所）、外部の緊急の停止、VM の外の保管、鍵と anchor の配送、適格の確認。RES-3 の実の基準と ISO-X の手順の作者はオーナーの判断。
+
+---
+
+## D74：D73 の指摘への限定した訂正（B）
+
+> 状態：**DRAFT**（独立の審査を受けていない。次の審査は D75）　作成：2026-12-02。共通の記録は A の `docs/reviews/D74_D73_CORRECTIONS.md`。D73 の pytest の実行は収集の前に阻まれたので、下の結果は開発の側の報告であり、独立に確認されたものではない。
+>
+> 変わらないこと：E-5 は正式に受入済み。SG-1 は受け入れていない。Phase 2 は 15 の WP のうち 9 が完了。E-6 は受け入れていない。承認された実の実行はない。`E6_NO_TRUSTED_LAUNCHER` は実の入口で保つ。`src/` と主記録の形式は変えていない。
+
+| 項目 | 値 |
+|---|---|
+| 開始 | `1c0f04c6bb8c3de0c54a5c04a727003072cdf753`（リモートで一致を確認） |
+| 共通（A からの `cherry-pick -x`） | `24bc0b3`（← A `43c3c53`）。共通のファイルは A と同じバイト列 |
+| B 固有 | `6284d1c`、この記録のコミット |
+
+**B 固有の訂正：**
+
+- D73-01：FC-08 の境界（supervisor の `reserve`、sandbox の `start`）は target の識別と明示の plan（reserve の後に sandbox_run）を持つ。動的な操作は承認された slot の認可を drive の間だけ境界に開き、drive が失敗しても閉じて観測する。承認された slot の probe は、記録から導く phase と slot の target で境界で認可する。fixture の準備は明示の認可。
+- D73-03：run の観測は二つの時計を一点で読み、元の開始を記録する。lifecycle の観測は token ごとの arm、clean-up（結果）、disarm の時刻を実の呼び出しから持つ。lifecycle の判定は承認された母集団を正確に照合し、token、既知の緊急の状態、disarm の前の検証された clean-up、絶対の期限、作業の上限、finalization の予備を求める。
+- D73-04：export の P1 の snapshot は構造化された JSON のデータ（`p1/journal-final.json`）。
+- D73-05：replay は再構成した証拠を返し、権威の束は実の export と replay から作る。
+
+**基準 `1c0f04c` での再現：** FC-08 の case の lifecycle を除いて封じ直すと PASS、token と緊急の状態を None にすると PASS、開始 0 秒・最初の観測 10 秒・承認された上限 600 秒・完了 601 秒で PASS（三つとも再現）。訂正後はどれも PASS にならない（`test_d74_b_lifecycle_formal.py`）。
+
+**変えた期待（同等以上の置き換え）：** `test_d72_b_lifecycle.py` の D71-02 の 3 件（境界での拒否、`mark()` の代わりに `refused`）と時計の項目の名前。`test_d68_b_integration.py` の `an_unexpected_admission`（早すぎる probe は境界で phase により拒否され、受け付けられない）と `a_substituted_receipt`（同じ差し替えが観測の結び付けで先に見つかる場合も FAIL として受け入れる）。削除・skip した試験はない。
+
+**確認（実効の UID 0。`-m "not privileged and not sandbox and not simulation and not e5 and not e6"` を明示）：**
+
+| 命令 | 結果 |
+|---|---|
+| `uv run --offline python -B -m pytest -q -p no:cacheprovider -m "<上の式>"` に `tests/unit/test_d6*_*.py test_d7*_*.py test_weekend_*.py test_e6_real_env.py test_d59_e6_evidence.py`（45 ファイル） | 1067 成功、3 除外（`e6`）、失敗・エラー・skip なし。D74 の新しい試験：B 10、共通 23 |
+| ruff check、ruff format --check、mypy、lint-imports、secret scan | 合格（382 ファイル、10 契約、秘密 0 件） |
+
+**D72 の選択のファイルの数：** D72 の B の選択は 43 ファイル（この報告の D72 の節のとおり）。A の共通の記録の「47」は誤りで、D74 の共通の記録で訂正した。要件の一覧は 101 行のまま、P5-C は解決済みのまま。
+
+**残る前提：** 境界は同じプロセスの中の合成、FakeE6World には境界がない、保護の時刻は coordinator が見た呼び出しの時刻。信頼された起動の部品、実の adapter、外部の緊急の停止、VM の外の保管、鍵と anchor の配送、適格の確認。RES-3 の実の基準と ISO-X の手順の作者はオーナーの判断。
