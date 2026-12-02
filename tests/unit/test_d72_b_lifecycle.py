@@ -94,8 +94,8 @@ def _phase(report: RunReport, phase: str) -> list[Any]:
 
 def test_d71_02_fc08_approved_and_labelled_reserve_is_a_sandbox_run(tmp_path: Path) -> None:
     """The D71 counterexample: the approved slot AND the plan's label said
-    reserve while the drive executed a sandbox run. The label no longer
-    exists; the boundary names the operation."""
+    reserve while the drive executed a sandbox run. D74 (D73-01): the
+    sandbox start is refused AT the boundary, before it runs."""
 
     def reserve(doc: dict[str, Any]) -> None:
         for a in doc["population"]["allocations"]:
@@ -106,20 +106,25 @@ def test_d71_02_fc08_approved_and_labelled_reserve_is_a_sandbox_run(tmp_path: Pa
     assert not hasattr(run.plan[0], "operation")
     report = _run(run)
     op = next(o for o in report.evidence.observations if o.slot_id == "s-fc08")
-    assert op.operation == "sandbox_run"
-    assert op.payload["expected"] == "reserve"
+    assert op.payload["refused_at_boundary"][0][0] == "sandbox_run"
+    assert run.world.monitor.refused[0][0] == "sandbox_run"
     assert report.verdict == e6.FAIL
-    assert _has(report.acceptance, "the operation was sandbox_run, approved reserve")
+    assert _has(report.acceptance, "the boundary refused")
 
 
 def test_d71_02_an_uncontrolled_operation_is_refused_before_the_drive(tmp_path: Path) -> None:
     run = f08.fc08_run(tmp_path / "run", standalone=True)
+
+    class Elsewhere:
+        def touch(self) -> None:
+            return None
+
     partial = DispatchMonitor()  # a boundary that does not control sandbox runs
-    partial.install(run.world.ds, "record_entries", "reserve")
+    partial.install(Elsewhere(), "touch", "reserve")
     adapters = dataclasses.replace(run.adapters, dispatch_monitor=partial)
     report = _run(run, adapters=adapters)
     assert report.verdict != e6.PASS
-    assert run.world.monitor.mark() == 0  # the drive never dispatched anything
+    assert run.world.monitor.refused == []  # the drive never reached the real boundary
     assert not [o for o in report.evidence.observations if o.slot_id == "s-fc08"]
 
 
@@ -129,7 +134,7 @@ def test_d71_02_without_a_dispatch_boundary_nothing_dynamic_runs(tmp_path: Path)
     report = _run(run, adapters=adapters)
     assert report.verdict == "BLOCKED"
     assert "dispatch_monitor" in report.missing_adapters
-    assert run.world.monitor.mark() == 0
+    assert run.world.monitor.refused == []
 
 
 # ---------------------------------------------------------------- D71-04
@@ -238,8 +243,8 @@ def test_d71_05_a_passing_run_replays_as_pass(tmp_path: Path, passed: Any) -> No
     ("change", "why"),
     [
         ({"total_ns": 1}, "not the approved ones"),
-        ({"collector_start_ns": 10**18}, "invalid clock evidence"),
-        ({"run_clock_start_ns": None}, "invalid clock evidence"),
+        ({"collector_now_ns": 10**18}, "invalid clock evidence"),
+        ({"run_start_ns": None}, "invalid clock evidence"),
     ],
 )
 def test_d71_05_clock_substitution_is_never_pass(

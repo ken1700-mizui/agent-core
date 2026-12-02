@@ -122,7 +122,11 @@ def test_d68_b2_a_substituted_receipt_fails(tmp_path: Path) -> None:
     plan = [run.plan[0], dataclasses.replace(run.plan[1], resolve=lambda a: other)]
     report = _fc08(run, plan=plan)
     assert report.verdict == e6.FAIL
-    assert _has(report.acceptance, "is not the receipt its approved allocation created")
+    # D74: the substitution is caught where the observed receipt is linked to
+    # the authenticated record (the same substitution, found first there)
+    assert _has(report.acceptance, "is not the receipt its approved allocation created") or _has(
+        report.acceptance, "the observed receipt or episode is not the linked one"
+    )
 
 
 def test_d68_b2_a_plan_for_another_attempt_never_runs(tmp_path: Path) -> None:
@@ -172,7 +176,9 @@ def test_d68_b2_an_unexpected_admission_fails(tmp_path: Path) -> None:
     plan = [run.plan[0], dataclasses.replace(run.plan[1], drive=early)]
     report = _fc08(run, plan=plan)
     assert report.verdict == e6.FAIL
-    assert _has(report.acceptance, "new work was admitted")
+    # D74 (D73-01): the early probe is refused AT the boundary (its approved
+    # phase is not the record's), so no new work is admitted at all
+    assert _has(report.acceptance, "the boundary refused")
 
 
 # ---------------------------------------------------------------- B3 admission probes

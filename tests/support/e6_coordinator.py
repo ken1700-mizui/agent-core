@@ -89,7 +89,14 @@ from support.e6_harness import observe_independent
 from support.e6_independent import IndependentExecution, judge_independent
 from support.e6_judged import PlannedJudgment
 from support.e6_lifecycle import observe_lifecycle, observe_run
-from support.e6_observations import CollectorTrust, ObservationError, TrustedCollector
+from support.e6_observations import (
+    CollectorTrust,
+    DispatchAuthorization,
+    ObservationError,
+    TrustedCollector,
+    identify,
+    phase_at,
+)
 from support.e6_p1_journal import P1EvidenceError, reading_of, reconstruct
 from support.e6_probes import AllocationProber
 
@@ -181,11 +188,18 @@ class _Tracked:
 
     inner: Any
     tokens: list[str] = field(default_factory=list)
+    # D74 (D73-03): each token's protection as the calls actually happened
+    clock: Callable[[], float] | None = None
+    protection: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def _ns(self) -> int | None:
+        return None if self.clock is None else int(self.clock() * 1e9)
 
     def arm_emergency_stop(self, until: float) -> str:
         token = self.inner.arm_emergency_stop(until)
         if token:
             self.tokens.append(str(token))
+            self.protection[str(token)] = {"token": str(token), "armed_ns": self._ns()}
         return token  # type: ignore[no-any-return]
 
     def apply_limits(self, bounds: Any, deadline: float) -> Any:
@@ -195,10 +209,22 @@ class _Tracked:
         return self.inner.execute(operation, payload, deadline, max_out)  # type: ignore[no-any-return]
 
     def cleanup(self, deadline: float) -> Any:
-        return self.inner.cleanup(deadline)
+        current = self.protection.get(self.tokens[-1]) if self.tokens else None
+        try:
+            result = self.inner.cleanup(deadline)
+        except Exception:
+            if current is not None:
+                current.update(cleanup_ns=self._ns(), cleanup_ok=False)
+            raise
+        if current is not None:
+            current.update(cleanup_ns=self._ns(), cleanup_ok=result is True)
+        return result
 
     def disarm_emergency_stop(self, token: str) -> Any:
-        return self.inner.disarm_emergency_stop(token)
+        result = self.inner.disarm_emergency_stop(token)
+        if str(token) in self.protection:
+            self.protection[str(token)]["disarmed_ns"] = self._ns()
+        return result
 
 
 def _emergency_fired(adapter: Any, token: str | None) -> bool | None:
@@ -303,7 +329,7 @@ class _Gate:
 
 
 # recovery and its verification are never refused by the work budget
-_UNMETERED = frozenset({"restore", "is_active"})
+_UNMETERED = frozenset({"restore", "is_active", "events"})
 
 
 class _Metered:
@@ -395,7 +421,7 @@ def _protected(
             observe_lifecycle(
                 collector, name, phase=phase, disposition=disposition, token=token,
                 emergency=_emergency_fired(tracked.inner, token), started_ns=started,
-                reasons=reasons,
+                reasons=reasons, protection=tracked.protection.get(token) if token else None,
             )  # fmt: skip
         except ObservationError as exc:  # recorded; never a clean lifecycle
             reasons.append(f"the lifecycle was not observed: {exc}")
@@ -560,7 +586,7 @@ def run_e6(
     collector = TrustedCollector(trust, binding_of(spec), lambda: int(clock() * 1e9))
     # D72 (D71-05): the approved bounds and the clock relation, observed
     observe_run(
-        collector, start_s=start, total_s=bounds_of_run.total_s,
+        collector, start_s=start, now_s=clock(), total_s=bounds_of_run.total_s,
         finalization_s=finalize.max_duration_s,
     )  # fmt: skip
     diagnostic = DiagnosticSource(
@@ -572,7 +598,7 @@ def run_e6(
         spec.diag_required,
         spec.diag_approved_empty,
     )
-    tracked = _Tracked(adapters.run_adapter)
+    tracked = _Tracked(adapters.run_adapter, clock=clock)
     guarded = replace(adapters, run_adapter=tracked)
     used_slots: set[str] = set()
     executions: list[CaseExecution] = []
@@ -873,38 +899,56 @@ def _run_one(
 
     def body(gate: _Gate) -> CollectionResult:
         metered = _metered(adapters, gate)
+        monitor = adapters.dispatch_monitor
+        bounded = not isinstance(monitor, _Unavailable)
+        events = getattr(adapters.admission_prober, "events", None)
+
+        def phase_now() -> str | None:  # D74 (D73-01): from the authenticated record
+            ev = list(events()) if events is not None else []
+            mine = [r.receipt] if r.receipt else []
+            op = holder.get("op")
+            if op is not None and op.payload.get("receipt"):
+                mine.append(str(op.payload["receipt"]))
+            return phase_at(ev, len(ev), mine)
+
         prober = AllocationProber(
-            metered.admission_prober, spec.run_id, slots, collector, used_slots
-        )
+            metered.admission_prober, spec.run_id, slots, collector, used_slots,
+            monitor=monitor if bounded else None, phase_now=phase_now,
+        )  # fmt: skip
         holder["prober"] = prober
         if p.prepare is not None:
             gate.step("prepare", p.prepare)
         dynamic = _slot_of(spec, r) if not r.receipt else None
-        pending = {"before": prober.head() if dynamic is not None else 0, "mark": 0}
-        monitor = adapters.dispatch_monitor
+        pending: dict[str, Any] = {"before": prober.head() if dynamic is not None else 0}
         if dynamic is not None:
-            # D72 (D71-02): BEFORE the drive dispatches anything -- the
-            # session active and unsealed, the invocation reserved, the
-            # approved operation one the controlled boundary knows
-            if dynamic.operation not in monitor.operations:
-                raise ContractViolationError(
-                    f"{dynamic.operation!r} is not an operation of the controlled boundary"
-                )
-            collector.reserve(f"inv-{dynamic.slot_id}")
-            pending["mark"] = monitor.mark()
+            # D74 (D73-01): BEFORE the drive -- the invocation reserved and the
+            # approved slot's authorization OPEN on the controlled boundary:
+            # every dispatch of the drive is checked and consumed there first
+            invocation = f"inv-{dynamic.slot_id}"
+            collector.reserve(invocation)
+            pending["auth"] = DispatchAuthorization(
+                invocation, dynamic.operation, monitor.plan_for(dynamic.operation),
+                dynamic.phase, phase_now,
+            )  # fmt: skip
+            monitor.open(pending["auth"])
 
         def flush() -> None:  # the dynamic operation has completed: observe it once
             if dynamic is None or "op" in holder:
                 return
+            auth = monitor.close()
             after = prober.head()
             created = p.resolve(str(r.attempt_id)) if p.resolve is not None else None
             seen = prober.window(pending["before"], after)
-            dispatched = monitor.identify(pending["mark"])  # what the boundary saw
-            extra = {} if dispatched == dynamic.operation else {"expected": dynamic.operation}
+            dispatched = identify(auth)  # what the boundary consumed, in order
+            extra: dict[str, Any] = {"dispatched": [list(e) for e in auth.events]}
+            if auth.refused:
+                extra["refused_at_boundary"] = [list(x) for x in auth.refused]
+            if dispatched != dynamic.operation:
+                extra["expected"] = dynamic.operation
             holder["op"] = collector.observe(
                 "operation",
                 invocation_id=f"inv-{dynamic.slot_id}",
-                status="admitted" if created else "unknown",
+                status="admitted" if created and not auth.refused else "unknown",
                 instance_id=r.instance_id,
                 slot_id=dynamic.slot_id,
                 operation=dispatched,
@@ -925,8 +969,10 @@ def _run_one(
                 flush()
                 gate.step("probe", probe)
 
-            gate.step("drive", lambda: p.drive(probed))
-            flush()
+            try:
+                gate.step("drive", lambda: p.drive(probed))
+            finally:
+                flush()  # observed and closed even when the drive failed
 
         result = collect_case_execution(
             case,

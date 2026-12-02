@@ -321,6 +321,10 @@ class AllocationProber:
     collector: Any  # e6_observations.TrustedCollector
     used: set[str] = field(default_factory=set)
     admitted: list[Any] = field(default_factory=list)  # the admitted observations
+    # D74 (D73-01): the controlled boundary (when the world has one) and the
+    # record-derived phase NOW; each probe is authorized there before it runs
+    monitor: Any = None
+    phase_now: Any = None
 
     def head(self) -> int:
         return int(self.inner.head())
@@ -346,9 +350,34 @@ class AllocationProber:
             "operation": operation,
             "record_before": before,
         }
+        auth = None
+        if self.monitor is not None:
+            from support.e6_observations import DispatchAuthorization
+
+            auth = DispatchAuthorization(
+                f"inv-{alloc.slot_id}", alloc.operation, self.monitor.plan_for(alloc.operation),
+                alloc.phase, self.phase_now, {0: str(alloc.bind_value)},
+            )  # fmt: skip
         try:
-            made: Probe = self.inner.probe(operation, slot=alloc.bind_value)
+            if auth is None:
+                made: Probe = self.inner.probe(operation, slot=alloc.bind_value)
+            else:
+                with self.monitor.authorized(auth):
+                    made = self.inner.probe(operation, slot=alloc.bind_value)
         except Exception as exc:
+            if auth is not None and auth.refused:  # refused AT the boundary: nothing ran
+                self.collector.observe(
+                    "operation",
+                    status="refused",
+                    record_after=self.head(),
+                    payload={
+                        "refusal": "DispatchRefusedError",
+                        "dispatched": [list(e) for e in auth.events],
+                        "refused_at_boundary": [list(r) for r in auth.refused],
+                    },
+                    **common,
+                )
+                raise
             self.collector.observe(
                 "operation",
                 status="unknown",

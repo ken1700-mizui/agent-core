@@ -84,6 +84,8 @@ class Replay:
     verdict: e6.Verdict | None  # the REPLAYED acceptance (None: not replayed)
     reported: str | None  # the report's own acceptance result (compared only)
     problems: tuple[str, ...]
+    # D74 (D73-05): the evidence the replay RECONSTRUCTED (None: not replayed)
+    evidence: Any = None
 
 
 def _decode(value: Any, record_path: Path, key: bytes) -> Any:
@@ -308,4 +310,4 @@ def replay_export(
         problems.append(str(exc))
     if reported != verdict.result:
         problems.append(f"the report says {reported}, the replay {verdict.result}")
-    return Replay(assessment, verdict, reported, tuple(problems))
+    return Replay(assessment, verdict, reported, tuple(problems), evidence)

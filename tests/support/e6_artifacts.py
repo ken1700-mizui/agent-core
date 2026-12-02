@@ -67,7 +67,7 @@ FACTS = "facts.json"
 EXPORT = "export.json"
 LINKAGE = "linkage.json"
 CLOCKS = "clock.json"
-P1_SNAPSHOT = "p1/journal-final.sql"
+P1_SNAPSHOT = "p1/journal-final.json"  # D74 (D73-04): structured data
 # D70 (D69-08): the original evidence acceptance needs, so that a replay
 # re-derives the verdict from it (never from the report)
 RUNSPEC = "runspec.json"

@@ -33,7 +33,7 @@ from support import e6_harness as harness
 from support import sandbox_world as sw
 from support import supervisor_world as dsw
 from support.e6_cases import FakeFaultAdapter, P1Outcome, Probe
-from support.e6_observations import DispatchMonitor
+from support.e6_observations import DispatchAuthorization, DispatchMonitor
 
 MS = 1_000_000
 
@@ -69,6 +69,10 @@ class FC08World:
         return found[0] if len(found) == 1 else None
 
 
+def _first(*args: Any, **kwargs: Any) -> str | None:
+    return str(args[0]) if args else None
+
+
 def fc08_world(where: Path) -> FC08World:
     (where / "p1").mkdir(parents=True)
     st, _ = sw.setup(where / "p1")
@@ -82,8 +86,10 @@ def fc08_world(where: Path) -> FC08World:
     world = FC08World(where, st, fake, cg, boot, ds, broker, attempt)
     # D72 (D71-02): the controlled dispatch boundaries, set up once by the
     # trusted side: a supervisor reservation; a sandbox start (it reserves first)
-    world.monitor.install(ds, "reserve", "reserve")
-    world.monitor.install(fake, "start", "sandbox_run", subsumes=("reserve",))
+    world.monitor.install(ds, "reserve", "reserve", target_of=_first)
+    world.monitor.install(fake, "start", "sandbox_run", target_of=_first)
+    # D74 (D73-01): a sandbox run reserves first -- explicitly, in order
+    world.monitor.define_plan("sandbox_run", ("reserve", "sandbox_run"))
     return world
 
 
@@ -127,6 +133,10 @@ class DsProber:
 
     def head(self) -> int:
         return len(self.ds.record_entries())
+
+    def events(self) -> list[dict[str, Any]]:
+        """D74 (D73-01): the authenticated record, read only (phase checks)."""
+        return list(self.ds.record_entries())
 
     def window(self, lo: int, hi: int) -> dict[str, list[str]]:
         """D70: what the record shows in [lo, hi) (read from the record)."""
@@ -363,8 +373,10 @@ def fc08_run(
         doc, execution_sha=doc["execution_sha"], approved=frozenset({e6.spec_digest(doc)})
     )
 
-    def register_closure() -> None:
-        reserved = w.ds.reserve(closure)
+    def register_closure() -> None:  # fixture setup: explicitly authorized
+        setup = DispatchAuthorization("setup-closure", "reserve", ("reserve",))
+        with w.monitor.authorized(setup):
+            reserved = w.ds.reserve(closure)
         w.fake.create(closure, program_ref("hang"), 5_000, cgroup_parent=reserved.cgroup_parent)
         w.ds.register(
             Registration(
