@@ -1263,22 +1263,46 @@ def _d70(rows: tuple[Requirement, ...]) -> tuple[Requirement, ...]:
     return tuple(out)
 
 
-REQUIREMENTS: tuple[Requirement, ...] = _d70(
-    _d67(
-        (
-            *P5,
-            *SELF_DIAGNOSIS,
-            *ISOLATION,
-            *DS_ACCEPT,
-            *SR04,
-            *REGRESSIONS,
-            *CONFIRMATION,
-            *FAULTS,
-            *SUPERVISOR,
-            *RESERVATION,
-            *RESOURCES,
-            *OUTPUTS,
-            *QUALIFICATION,
+# D72: D71 independently resolved P5-C within its specified LOCAL requirement
+# (one overwritten liveness record; previous-version databases open; the
+# existing monitor on the four Phase 1 v3 journal fixtures). Recorded, not
+# re-derived; real-environment rows are unchanged.
+D72_UPDATES: dict[str, dict[str, str]] = {
+    "P5-C": {
+        "implemented": "three parts tested apart (D70); the mapping independently resolved "
+        "within the local requirement (D71)",
+        "missing": "none locally",
+        "blocker": "none (D71 resolved it locally)",
+    },
+}
+
+
+def _d72(rows: tuple[Requirement, ...]) -> tuple[Requirement, ...]:
+    out = []
+    for r in rows:
+        change: dict[str, Any] = dict(D72_UPDATES.get(r.rid, {}))
+        out.append(replace(r, **change) if change else r)
+    return tuple(out)
+
+
+REQUIREMENTS: tuple[Requirement, ...] = _d72(
+    _d70(
+        _d67(
+            (
+                *P5,
+                *SELF_DIAGNOSIS,
+                *ISOLATION,
+                *DS_ACCEPT,
+                *SR04,
+                *REGRESSIONS,
+                *CONFIRMATION,
+                *FAULTS,
+                *SUPERVISOR,
+                *RESERVATION,
+                *RESOURCES,
+                *OUTPUTS,
+                *QUALIFICATION,
+            )
         )
     )
 )
@@ -1326,8 +1350,8 @@ KNOWN_AMBIGUITIES = (
     "observed usage needs an approved tolerance, workload and trial count (owner decision).",
     "P5-C: D70 identified the requirement (WP2-04_P5.md item C) and tests its three parts "
     "apart (heartbeat overwrite, old journal compatibility, the monitor on real Phase 1 "
-    "journals); the independent reviewer confirms the mapping. P5-D, P5-G and OL-2 are mapped "
-    "(D67).",
+    "journals); D71 independently resolved it within that local requirement (D72 records "
+    "it). P5-D, P5-G and OL-2 are mapped (D67).",
     "D68 (owner decision): the population is fixed, dynamic (FC-08) or receipt-independent "
     "(inbox, isolation, resource, diagnostic, DQ-8); FC-08, admission slots and judged cases are "
     "reconciled by accept_e6 itself. Their real adapters remain environment-dependent.",

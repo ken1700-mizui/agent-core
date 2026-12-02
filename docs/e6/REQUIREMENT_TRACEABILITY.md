@@ -18,7 +18,7 @@
 | P5-10 | P-5 | D55 9.2 | failed self-diagnosis refuses every start | rerun | — | V | test_wp2_03_docker.py::test_a_failed_self_diagnosis_refuses_every_start | none | MAC removal on the VM (category 6) | start refusals | approved E-6 VM with root fault injection (D55 12.1 category 6) | — | environment_dependent |
 | P5-A | P-5 | D55 9.2 | stop without P1 and P2 | case | J-01 | V | test_wp2_04_p5_docker.py::test_both_down_* | J1/J2 judges + fake T-01/T-02 scenarios (test_d67_b_i2.py, D67) | P2-stop and DS-only executions kept apart | main record | approved E-6 VM; RunSpec approved | — | environment_dependent |
 | P5-B | P-5 | D55 9.2 | code inside can stop PID 1 (recorded, not a protection) | rerun | — | V | test_wp2_04_p5_docker.py::test_item_b_* | none | none | observation record | approved E-6 VM; RunSpec approved | — | environment_dependent |
-| P5-C | P-5 | D55 9.2 | one liveness record | local | — | L | heartbeat overwrite: test_wp2_04_p5.py::test_item_c_one_liveness_record_overwritten; old journal: test_wp2_01_journal_v4.py::test_phase1_journals_open_with_the_same_meaning; the monitor on real Phase 1 journals: test_d70_b_p5c.py | three parts identified and tested apart (D70, WP2-04_P5.md item C) | the independent reviewer's confirmation of the three-part mapping | L test result | none | UNVERIFIED until the independent review confirms the mapping (D70 identified it from WP2-04_P5.md item C and tests the three parts) | unverified |
+| P5-C | P-5 | D55 9.2 | one liveness record | local | — | L | heartbeat overwrite: test_wp2_04_p5.py::test_item_c_one_liveness_record_overwritten; old journal: test_wp2_01_journal_v4.py::test_phase1_journals_open_with_the_same_meaning; the monitor on real Phase 1 journals: test_d70_b_p5c.py | three parts tested apart (D70); the mapping independently resolved within the local requirement (D71) | none locally | L test result | none | none (D71 resolved it locally) | fake_product |
 | P5-D | P-5 | D55 9.2 | new runs refused while P2 is down | rerun | — | V | L: test_wp2_02_sandbox_gate.py::test_an_unavailable_broker_aborts_before_dispatch_and_releases_the_hold | L mapping (D67): P2 unreachable, the new run is refused before dispatch | the V re-run with the real P2 down | refusal record | approved E-6 VM; RunSpec approved | — | environment_dependent |
 | P5-E | P-5 | D55 9.2 | attempt while P2 is down | rerun | — | V | test_wp2_04_p5_docker.py::test_item_e_* | none | V+L combination | records | approved E-6 VM; RunSpec approved | — | environment_dependent |
 | P5-F | P-5 | D55 9.2 | old-epoch liveness records not trusted | local | — | L | test_wp2_04_p5.py::test_item_f_* | none needed | none | L test result | none | — | fake_product |
@@ -115,10 +115,10 @@
 | 状態 | 行の数 |
 |---|---|
 | owner_decision | 1 |
-| unverified | 2 |
+| unverified | 1 |
 | missing | 0 |
 | environment_dependent | 80 |
-| fake_product | 13 |
+| fake_product | 14 |
 | synthetic_validator | 5 |
 | 合計 | 101 |
 
@@ -126,6 +126,6 @@
 
 - J-01 and C-01 are minimal synthetic case definitions (D65); the approved plan states the timing judgments J1/J2 over the deadline-stop tests T-01/T-02 and the closures C1/C3, not a named case list. The final formal case and test count is not fixed (D55 9.1).
 - RES-3 (CPU 1): D67 judges its evidence contract (cpu.max, cpu.stat windows); comparing the observed usage needs an approved tolerance, workload and trial count (owner decision).
-- P5-C: D70 identified the requirement (WP2-04_P5.md item C) and tests its three parts apart (heartbeat overwrite, old journal compatibility, the monitor on real Phase 1 journals); the independent reviewer confirms the mapping. P5-D, P5-G and OL-2 are mapped (D67).
+- P5-C: D70 identified the requirement (WP2-04_P5.md item C) and tests its three parts apart (heartbeat overwrite, old journal compatibility, the monitor on real Phase 1 journals); D71 independently resolved it within that local requirement (D72 records it). P5-D, P5-G and OL-2 are mapped (D67).
 - D68 (owner decision): the population is fixed, dynamic (FC-08) or receipt-independent (inbox, isolation, resource, diagnostic, DQ-8); FC-08, admission slots and judged cases are reconciled by accept_e6 itself. Their real adapters remain environment-dependent.
 - ISO-X: the independent escape-search procedure has no author yet.

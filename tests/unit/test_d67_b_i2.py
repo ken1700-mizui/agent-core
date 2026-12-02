@@ -369,7 +369,8 @@ def test_d66_10_e_the_inventory_names_every_judged_case_and_each_row_once() -> N
     assert len(statuses) == len(req.REQUIREMENTS) == 101  # rows, not tests
     assert set(statuses) <= set(req.STATUSES)
     by_id = {r.rid: req.status(r) for r in req.REQUIREMENTS}
-    assert by_id["P5-C"] == "unverified"  # a proposal, not a settled mapping
+    # D72: D71 independently resolved P5-C within its local requirement
+    assert by_id["P5-C"] == "fake_product"
     # D68: the approved dynamic model resolved FC-08's design decision; its
     # real fault adapter keeps it environment-dependent
     assert by_id["FC-08"] == "environment_dependent"

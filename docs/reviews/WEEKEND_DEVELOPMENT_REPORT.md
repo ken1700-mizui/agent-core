@@ -471,3 +471,44 @@ owner_decision 1（RES-3）、unverified 2（ISO-X の独立の手順、P5-C：�
 1. D71 の独立の審査（A と B）。D69 の指摘の解消は D71 が判定する。
 2. 再開：`docs/STATUS.md`、`docs/reviews/D70_D69_CORRECTIONS.md`、この節を読み、A と B の HEAD をリモートで確かめる（A は `66c9ce0`、B はこの記録のコミット）。
 3. 環境の準備は別の承認。VM、配置、実の移行、環境の適格の確認、E-6 の実行はしない。
+
+---
+
+## D72：D71 の指摘への限定した訂正（B）
+
+> 状態：**DRAFT**（独立の審査を受けていない。次の審査は D73）　作成：2026-12-02。共通の記録は A の `docs/reviews/D72_D71_CORRECTIONS.md`。
+>
+> 変わらないこと：E-5 は正式に受入済み。SG-1 は受け入れていない。Phase 2 は 15 の WP のうち 9 が完了。E-6 は受け入れていない。承認された実の実行はない。`E6_NO_TRUSTED_LAUNCHER` は実の入口で保つ。`src/` と主記録の形式は変えていない。
+
+| 項目 | 値 |
+|---|---|
+| 開始 | `1bfe01f31665c129c7d0d79a3e8d5ef9f208df2a`（リモートで一致を確認） |
+| 共通（A からの `cherry-pick -x`） | `903afe1`（← A `df75c23`）、`dd465cc`（← `096103a`）、`b86ca39`（← `556634e`）、`22c864b`（← `9c2be5f`）。共通のファイルは A と同じバイト列 |
+| B 固有 | `0d43c6b`（coordinator、finalization、export、replay、FC-08、lifecycle）、この記録のコミット |
+
+**B 固有の訂正：**
+
+- D71-02：動的な操作は drive の前に予約し、承認された操作が制御された境界にあることを確かめる。観測の操作は `DispatchMonitor`（FC-08 の世界：sandbox の `start` と supervisor の `reserve`）が見たもの。`PlannedCase.operation` は削除。動的なケースのある run は `dispatch_monitor` の adapter を要する（無ければ BLOCKED）。
+- D71-04：P1 の journal の最後の読み取りを予約された finalization の保護された lifecycle の中へ移した（予算、token、共通の処分）。失敗は `final_reading` の lifecycle の観測として記録し、run は終える（証拠は不完全、受入は UNCONFIRMED）。停止した run では読まない。
+- D71-05：run の上限と時計の関係（`lifecycle:run`）、各 lifecycle（ケース、判定、最後の読み取り、finalization）を観測する。export の `clock.json` は観測された関係を `observed` に持つ。replay は `e6_lifecycle.lifecycle_verdict` で元の証拠から実行全体の判定を導き、ケースの受入と合わせる（`whole_run_verdict`）。報告は比べるだけ。
+- D71-06：FC-08 の reader は P1 の journal の read-only の snapshot を取り、読み取りはそこから再構成する。export は snapshot を SQL の文字列（`p1/journal-final.sql`）で持つ（二進のファイルは secret scan が拒否し、それは緩めない）。snapshot のない run は空の文字列で、replay は欠けとして扱う。
+- D71-07：W13 の DIAG-01 の判定の延期（`DEFERRED`）を移植し、DIAG-01 の証拠は finalization の後（収集が完了した後）に観測する。最終の受入が判定する。
+
+**変えた期待（弱めたものはない）：**
+
+- `test_d70_b_scenarios.py::test_15c_fc08_alone_passes_...`：`journal_seq == attempt_head` を求めていた（D71-06 の欠陥そのもの）。二つの位置が別で、snapshot が一つあることを求める。
+- `test_15c_a_released_cost_hold_fails_alone`、`test_d68_b_integration.py::test_d68_b2_a_released_cost_hold_fails`：reader の RELEASED の主張は P1 の journal と食い違うので「contradicts the journal」で FAIL（実の解放は A の `test_d72_a_p1.py`）。
+- `test_15c_without_a_journal_reading_...`：reader が snapshot を取れない場合に置き換え（同じく PASS にならない）。
+- `test_d70_b_export.py`：`CollectorTrust` に session を渡す。
+- `test_d67_b_i2.py`：P5-C は D71 が局所の要件の範囲で解決したので `fake_product`（以前は `unverified`）。要件の一覧は 101 行のまま。`docs/e6/REQUIREMENT_TRACEABILITY.md` を再生成。
+
+**確認（実効の UID 0。`-m "not privileged and not sandbox and not simulation and not e5 and not e6"` を明示し、ファイルを明示して選んだ。全件と実の e6 の印は実行していない）：**
+
+| 命令 | 結果 |
+|---|---|
+| `uv run --offline python -B -m pytest -q -p no:cacheprovider -m "<上の式>"` に `tests/unit/test_d6*_*.py test_d7*_*.py test_weekend_*.py test_e6_real_env.py test_d59_e6_evidence.py`（43 ファイル） | 1036 成功、3 除外（`e6`）、失敗・エラー・skip なし。うち D72 の B 固有の新しい試験 21（`test_d72_b_lifecycle.py`）、A からの共通の新しい試験 59 |
+| ruff check、ruff format --check、mypy、lint-imports、secret scan | 合格（380 ファイル、10 契約、秘密 0 件） |
+
+D70 の確認の範囲の記録の限界（実効の UID、印の式、ログ、JUnit がない）は A の記録の6章。
+
+**残る前提：** 信頼された起動の部品、実の adapter（P2・DS の socket、Docker、P1 の journal の実の場所）、外部の緊急の停止、VM の外の保管、鍵と anchor の配送、適格の確認。RES-3 の実の基準と ISO-X の手順の作者はオーナーの判断。
