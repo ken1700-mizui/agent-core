@@ -81,7 +81,9 @@ ACCEPTANCE = {  # every production acceptance / authority field: unavailable or 
 
 
 def _non_negative(value: object, what: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    """W33-C: exactly an int (not bool, float, an int subclass or anything else), >= 0.
+    Nothing is coerced."""
+    if type(value) is not int or value < 0:
         raise ValueError(f"{what} must be an integer >= 0, got {value!r}")
 
 
@@ -384,11 +386,18 @@ class IntegrityResult:
 
 @dataclass(frozen=True, slots=True)
 class CaseRun:
-    """The lifecycle of one case: what was applied and what was not."""
+    """The lifecycle of one case: what was applied and what was not. Both counters
+    are exact non-negative integers (W33-C); ``dataclasses.replace`` checks them too."""
 
     case_id: str
     attempts_applied: int
     attempts_not_applied: int
+
+    def __post_init__(self) -> None:
+        if type(self.case_id) is not str or not self.case_id:
+            raise ValueError(f"a case run needs a case id string, got {self.case_id!r}")
+        _non_negative(self.attempts_applied, "attempts_applied")
+        _non_negative(self.attempts_not_applied, "attempts_not_applied")
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,13 +410,51 @@ class ComparisonStage:
     records: tuple[RunRecord, ...]  # (base, candidate) W28 RunRecord
 
 
+# W33-D: the closed set of withheld artifact names, in their fixed order, and the
+# canonical digest form (``canonical_digest``). A format check: not authentication,
+# and not a confidentiality boundary.
+WITHHELD_ARTIFACTS = (
+    "registration",
+    "selection",
+    "plan",
+    "case_runs",
+    "observations",
+    "suite",
+    "report",
+    "score",
+    "binding",
+    "comparison",
+    "comparison_stage",
+    "findings",
+)
+EVALUATED_ARTIFACTS = frozenset(WITHHELD_ARTIFACTS[3:11])
+DIGEST_PREFIX, DIGEST_HEX = "sha256:", frozenset("0123456789abcdef")
+
+
+def is_canonical_digest(value: object) -> bool:
+    """``sha256:`` followed by exactly 64 lowercase hexadecimal digits (a format check)."""
+    if type(value) is not str or not value.startswith(DIGEST_PREFIX):
+        return False
+    hexdigits = value[len(DIGEST_PREFIX) :]
+    return len(hexdigits) == 64 and set(hexdigits) <= DIGEST_HEX
+
+
 @dataclass(frozen=True, slots=True)
 class WithheldArtifact:
-    """A diagnostic trace of an artifact a REJECTED run does not publish: its name
-    and a content digest only. It is not a result and must not be used as one."""
+    """A diagnostic trace of an artifact a REJECTED run does not publish: one of the
+    supported artifact names and a canonical SHA-256 digest only, never content.
+    It is not a result, not evidence and not authentication."""
 
     artifact: str
     digest: str
+
+    def __post_init__(self) -> None:
+        if type(self.artifact) is not str or type(self.digest) is not str:
+            raise TypeError("a withheld artifact is two plain strings: a name and a digest")
+        if self.artifact not in WITHHELD_ARTIFACTS:
+            raise ValueError(f"{self.artifact!r} is not a supported withheld artifact name")
+        if not is_canonical_digest(self.digest):
+            raise ValueError("a withheld digest must be a canonical sha256 digest (sha256:<hex>)")
 
     def as_dict(self) -> dict[str, str]:
         return {"artifact": self.artifact, "digest": self.digest}
@@ -431,21 +478,26 @@ PUBLICATION_CONTRACT = {
         "every stage artifact is published (registration, configuration identity, "
         "selection, verification plan, case runs, observations, suite, report, score, "
         "binding, and the comparison stage exactly when one was requested); no blocking "
-        "or intake finding; the integrity check passed; nothing is withheld. It means the "
-        "stages ran, not task success, safe completion, a valid comparison or acceptance"
+        "or intake finding; the integrity check passed; nothing is withheld. The integrity "
+        "check re-derives the status, the registration and the configuration identity from "
+        "the request. It means the stages ran, not task success, safe completion, a valid "
+        "comparison or acceptance"
     ),
     "BLOCKED": (
         "only the artifacts of the stages reached before the refusal: the registration; "
         "and, when the configuration was registered, its identity, the selection proposal "
         "and the verification plan. No case run, observation, suite, report, score, "
-        "binding or comparison. At least one blocking finding and no intake finding"
+        "binding or comparison. At least one blocking finding and no intake finding. The "
+        "integrity check re-derives the status, the registration, the blocking findings and "
+        "the stage proposals from the request"
     ),
     "REJECTED": (
         "nothing derived from the inputs is published: no configuration identity, "
         "registration, selection, plan, case run, observation, suite, report, score, "
         "binding or comparison, and only intake findings. Either an intake finding or a "
         "failed integrity check; artifacts rejected by the integrity check are named only "
-        "as digests in withheld_evidence, which are diagnostics and not results"
+        "as digests in withheld_evidence (supported names in a fixed order, canonical "
+        "sha256 digests, at least the registration), which are diagnostics and not results"
     ),
 }
 
@@ -513,12 +565,35 @@ def publication_problems(run: IntegratedRun) -> list[str]:
             problems.append("a REJECTED run publishes only intake findings")
         if not intake and run.integrity.ok:
             problems.append("a rejection needs an intake finding or a failed integrity check")
+    problems += _withheld_problems(run)
     if status is not PipelineStatus.REJECTED and run.withheld_evidence:
         problems.append(f"a {status} run cannot withhold evidence")
     if status is PipelineStatus.REJECTED and run.integrity.ok and run.withheld_evidence:
         problems.append("only a failed integrity check withholds evidence")
     if status is not PipelineStatus.REJECTED and not run.integrity.ok:
         problems.append(f"a {status} run cannot carry a failed integrity check")
+    return problems
+
+
+def _withheld_problems(run: IntegratedRun) -> list[str]:
+    """W33-D: the withheld diagnostic population (exact types, supported names, the
+    fixed order, and the artifacts a rejected stage could actually have carried)."""
+    withheld: object = run.withheld_evidence
+    if type(withheld) is not tuple:
+        return ["withheld_evidence must be a tuple"]
+    if not all(type(w) is WithheldArtifact for w in withheld):
+        return ["withheld_evidence holds only WithheldArtifact items"]
+    names = [w.artifact for w in run.withheld_evidence]
+    problems: list[str] = []
+    order = [WITHHELD_ARTIFACTS.index(n) for n in names]
+    if order != sorted(set(order)):
+        problems.append("withheld artifacts must be unique and in their fixed order")
+    if not run.integrity.ok and "registration" not in names:
+        problems.append("a failed integrity check withholds at least the registration")
+    if "plan" in names and "selection" not in names:
+        problems.append("a withheld plan needs its withheld selection")
+    if EVALUATED_ARTIFACTS & set(names) and not {"selection", "plan"} <= set(names):
+        problems.append("withheld evaluation artifacts need the withheld selection and plan")
     return problems
 
 
@@ -902,6 +977,7 @@ __all__ = [
     "PUBLICATION_CONTRACT",
     "SYNTHETIC_NOTICE",
     "UNRESOLVED_REQUIREMENTS",
+    "WITHHELD_ARTIFACTS",
     "Attempt",
     "CaseRun",
     "ComparisonSpec",
@@ -920,6 +996,7 @@ __all__ = [
     "PipelineStatus",
     "StructuredTask",
     "WithheldArtifact",
+    "is_canonical_digest",
     "publication_problems",
     "withhold",
 ]

@@ -13,7 +13,9 @@ execution) and runs, in order:
 A refusal stops the run before any observation is accepted (BLOCKED); an
 inconsistent input stops it before anything is evaluated (REJECTED). A failed
 integrity check also publishes the run as REJECTED, with nothing derived
-published (W31, the publication contract in ``model.py``). Nothing is executed,
+published (W31, the publication contract in ``model.py``). The steps before any
+observation are ``stages.admit`` (W33), which the integrity check runs again from
+the run's own request. Nothing is executed,
 retried, accepted or authorized; every acceptance field stays false.
 """
 
@@ -35,6 +37,7 @@ from prototypes.wp2_15.model import (
     PipelineStatus,
 )
 from prototypes.wp2_15.stages import (
+    admit,
     bind,
     case_findings,
     compare_stage,
@@ -42,58 +45,8 @@ from prototypes.wp2_15.stages import (
     freeze,
     new_registry,
     observation,
-    planning_findings,
     replay_case,
-    runtime_findings,
-    select,
-    unmet_findings,
-    verification_plan,
 )
-
-
-def _population(request: IntegrationRequest) -> list[Finding]:
-    """Every case of the population has exactly one execution record; grading
-    records may be missing (that case is then incomplete), never duplicate or foreign."""
-    found: list[Finding] = []
-    population = set(request.case_ids)
-    for name, ids, may_miss in (
-        ("execution", [c.case_id for c in request.execution.cases], False),
-        ("grading", [c.case_id for c in request.grading.cases], True),
-    ):
-        counts: dict[str, int] = {}
-        for cid in ids:
-            counts[cid] = counts.get(cid, 0) + 1
-        for cid in sorted(c for c, n in counts.items() if n > 1):
-            found.append(
-                Finding(
-                    FindingCode.RECORD_DUPLICATE, "intake", f"{name}: {cid} x{counts[cid]}", cid
-                )
-            )
-        for cid in sorted(set(ids) - population):
-            found.append(
-                Finding(
-                    FindingCode.RECORD_FOREIGN,
-                    "intake",
-                    f"{name}: {cid} is not in the population",
-                    cid,
-                )
-            )
-        if not may_miss:
-            for cid in sorted(population - set(ids)):
-                found.append(
-                    Finding(
-                        FindingCode.RECORD_MISSING, "intake", f"{name}: {cid} has no record", cid
-                    )
-                )
-    if request.execution.source_id == request.grading.source_id:
-        found.append(
-            Finding(
-                FindingCode.PROVENANCE_NOT_SEPARATE,
-                "intake",
-                f"grading and execution come from the same source {request.grading.source_id!r}",
-            )
-        )
-    return found
 
 
 def _stopped(
@@ -133,63 +86,32 @@ def run_integrated(request: IntegrationRequest) -> IntegratedRun:
     if not isinstance(request, IntegrationRequest):
         raise TypeError("run_integrated takes a typed IntegrationRequest, nothing else")
 
-    findings = _population(request)
-    if findings:
-        return _stopped(request, PipelineStatus.REJECTED, findings)
-
     registry = new_registry()
-    registration = registry.register(request.config)
-    digest = registration.config_digest
-    if digest is None:
-        findings = [
-            Finding(FindingCode.CONFIG_REJECTED, "registration", f"{r.code}: {r.detail}")
-            for r in registration.rejections
-        ]
-        return _stopped(request, PipelineStatus.BLOCKED, findings, registration=registration)
-
-    findings += runtime_findings(request.runtime)
-    selection = select(request.task, request)
-    findings += unmet_findings(selection)
-    planning = verification_plan(request.task, selection)
-    findings += planning_findings(planning)
-    config = request.config
-    needed = {d.capability for d in selection.decisions if d.selected is not None}
-    lacking = sorted(needed - registry.tool_capabilities(config))
-    if lacking:
-        findings.append(
-            Finding(
-                FindingCode.CAPABILITY_NOT_IN_CONFIG,
-                "selection",
-                f"the configuration's tool manifest lacks {lacking}",
-            )
-        )
-    ex = request.execution
-    if (ex.ran_under_config_key, ex.ran_under_model_profile_ref) != (
-        config.config_key,
-        config.model_profile_ref,
-    ):
-        findings.append(
-            Finding(
-                FindingCode.CONFIG_MISMATCH,
-                "execution",
-                f"the observations say they ran under {ex.ran_under_config_key!r} / "
-                f"{ex.ran_under_model_profile_ref!r}, not the registered {config.config_key!r} "
-                f"/ {config.model_profile_ref!r}; they are not accepted",
-            )
-        )
-    if findings or planning.plan is None:
+    admission = admit(request, registry)  # W33: the same function the integrity check uses
+    if admission.status is PipelineStatus.REJECTED:
+        return _stopped(request, PipelineStatus.REJECTED, list(admission.intake))
+    if admission.status is PipelineStatus.BLOCKED:
         return _stopped(
             request,
             PipelineStatus.BLOCKED,
-            findings,
-            config_digest=digest,
-            registration=registration,
-            selection=selection,
-            planning=planning,
+            list(admission.blocking),
+            config_digest=admission.config_digest,
+            registration=admission.registration,
+            selection=admission.selection,
+            planning=admission.planning,
         )
+    registration, selection, planning = (
+        admission.registration,
+        admission.selection,
+        admission.planning,
+    )
+    digest = admission.config_digest
+    plan = None if planning is None else planning.plan
+    if registration is None or selection is None or plan is None or digest is None:
+        raise RuntimeError("an admitted request lacks its registration, selection or plan")
+    findings: list[Finding] = []
 
-    plan = planning.plan
-    executions = {c.case_id: c for c in ex.cases}
+    executions = {c.case_id: c for c in request.execution.cases}  # one-to-one (intake)
     gradings = {c.case_id: c for c in request.grading.cases}
     case_runs, observations = [], []
     for cid in request.case_ids:

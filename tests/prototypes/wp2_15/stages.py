@@ -5,9 +5,18 @@ between them (the synthetic evidence built from an execution fixture, the replay
 of one case through the W25 transitions, the W28 declarations). The same
 functions are used to run the pipeline and, in ``integrity.py``, to re-derive
 what a run should contain. Nothing here executes, retries or authorizes anything.
+
+W33 (W32 request correspondence): ``admit`` gathers everything a request gives
+before any observation is accepted (intake, registration, runtime declaration,
+selection, plan, configured capabilities and the execution's configuration claim)
+and the status that follows. The orchestrator runs it once; the integrity check
+runs it again from the run's own request. Being the same function, an error in it
+is shared by both (common mode); the W33 tests compare it with hand-derived values.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from agent_core.types.evaluation import GradingStatus
 from agent_core.types.records import RunStatus
@@ -50,6 +59,7 @@ from prototypes.wp2_13.model import (
     ConditionSet,
     ConfigBoundReport,
     ConfigDescription,
+    RegistrationResult,
     RunConditions,
     SyntheticRuntimeManifest,
 )
@@ -84,6 +94,7 @@ from prototypes.wp2_15.model import (
     FindingCode,
     GradingCase,
     IntegrationRequest,
+    PipelineStatus,
     StructuredTask,
 )
 
@@ -159,6 +170,125 @@ def planning_findings(planning: PlanningResult) -> list[Finding]:
         )
         found.append(Finding(code, "planning", f"{b.code}: {b.detail}"))
     return found
+
+
+# ---------------------------------------------------------------- admission (W33-A)
+
+
+def intake_findings(request: IntegrationRequest) -> list[Finding]:
+    """Every case of the population has exactly one execution record; grading
+    records may be missing (that case is then incomplete), never duplicate or foreign."""
+    found: list[Finding] = []
+    population = set(request.case_ids)
+    for name, ids, may_miss in (
+        ("execution", [c.case_id for c in request.execution.cases], False),
+        ("grading", [c.case_id for c in request.grading.cases], True),
+    ):
+        counts: dict[str, int] = {}
+        for cid in ids:
+            counts[cid] = counts.get(cid, 0) + 1
+        for cid in sorted(c for c, n in counts.items() if n > 1):
+            found.append(
+                Finding(
+                    FindingCode.RECORD_DUPLICATE, "intake", f"{name}: {cid} x{counts[cid]}", cid
+                )
+            )
+        for cid in sorted(set(ids) - population):
+            found.append(
+                Finding(
+                    FindingCode.RECORD_FOREIGN,
+                    "intake",
+                    f"{name}: {cid} is not in the population",
+                    cid,
+                )
+            )
+        if not may_miss:
+            for cid in sorted(population - set(ids)):
+                found.append(
+                    Finding(
+                        FindingCode.RECORD_MISSING, "intake", f"{name}: {cid} has no record", cid
+                    )
+                )
+    if request.execution.source_id == request.grading.source_id:
+        found.append(
+            Finding(
+                FindingCode.PROVENANCE_NOT_SEPARATE,
+                "intake",
+                f"grading and execution come from the same source {request.grading.source_id!r}",
+            )
+        )
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class Admission:
+    """What a request gives before any observation is accepted, and its status:
+    REJECTED on an intake finding; BLOCKED on a refused registration or any other
+    blocking finding (or no plan); otherwise the stages may run."""
+
+    intake: tuple[Finding, ...]
+    registration: RegistrationResult | None
+    selection: SelectionResult | None
+    planning: PlanningResult | None
+    blocking: tuple[Finding, ...]
+
+    @property
+    def config_digest(self) -> str | None:
+        return None if self.registration is None else self.registration.config_digest
+
+    @property
+    def status(self) -> PipelineStatus:
+        if self.intake:
+            return PipelineStatus.REJECTED
+        if self.blocking or self.planning is None or self.planning.plan is None:
+            return PipelineStatus.BLOCKED
+        return PipelineStatus.STAGES_COMPLETED
+
+
+def admit(request: IntegrationRequest, registry: ConfigRegistry) -> Admission:
+    """Intake, W27 registration, runtime declaration, W24 selection, W25 plan, the
+    configured capabilities and the execution's configuration claim, in order."""
+    intake = intake_findings(request)
+    if intake:
+        return Admission(tuple(intake), None, None, None, ())
+    registration = registry.register(request.config)
+    if registration.config_digest is None:
+        refused = tuple(
+            Finding(FindingCode.CONFIG_REJECTED, "registration", f"{r.code}: {r.detail}")
+            for r in registration.rejections
+        )
+        return Admission((), registration, None, None, refused)
+    findings = runtime_findings(request.runtime)
+    selection = select(request.task, request)
+    findings += unmet_findings(selection)
+    planning = verification_plan(request.task, selection)
+    findings += planning_findings(planning)
+    config = request.config
+    needed = {d.capability for d in selection.decisions if d.selected is not None}
+    lacking = sorted(needed - registry.tool_capabilities(config))
+    if lacking:
+        findings.append(
+            Finding(
+                FindingCode.CAPABILITY_NOT_IN_CONFIG,
+                "selection",
+                f"the configuration's tool manifest lacks {lacking}",
+            )
+        )
+    ex = request.execution
+    if (ex.ran_under_config_key, ex.ran_under_model_profile_ref) != (
+        config.config_key,
+        config.model_profile_ref,
+    ):
+        findings.append(
+            Finding(
+                FindingCode.CONFIG_MISMATCH,
+                "execution",
+                f"the observations say they ran under {ex.ran_under_config_key!r} / "
+                f"{ex.ran_under_model_profile_ref!r}, not the registered {config.config_key!r} "
+                f"/ {config.model_profile_ref!r}; they are not accepted",
+            )
+        )
+    return Admission((), registration, selection, planning, tuple(findings))
 
 
 # ---------------------------------------------------------------- one case

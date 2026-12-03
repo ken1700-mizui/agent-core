@@ -18,6 +18,14 @@ independent checks for the W30 findings only: the publication contract
 accounting derived by ``accounting.expected_accounting`` without the W25 machine.
 A failed check publishes the run as REJECTED through ``model.withhold``; a
 rejection is final.
+
+W33 (W32 findings): before anything else, ``stages.admit`` is run again on the
+run's own request and the status, registration, configuration identity, blocking
+findings and stage proposals must be the ones it gives (with or without a
+comparison). An intake problem of the request (missing, duplicate or foreign
+execution or grading fixtures, shared provenance) is a structured rejection here,
+before any record is keyed by case id. Attempt counters must be exact integers.
+``admit`` is the orchestrator's own function, so this is common mode too.
 """
 
 from __future__ import annotations
@@ -29,6 +37,7 @@ from prototypes.wp2_13.model import canonical_digest
 from prototypes.wp2_13.pipeline import CRITERIA
 from prototypes.wp2_15.accounting import expected_accounting
 from prototypes.wp2_15.model import (
+    FindingCode,
     IntegratedRun,
     IntegrityCode,
     IntegrityReason,
@@ -38,6 +47,7 @@ from prototypes.wp2_15.model import (
     withhold,
 )
 from prototypes.wp2_15.stages import (
+    admit,
     compare_stage,
     evaluate_suite,
     freeze,
@@ -45,8 +55,6 @@ from prototypes.wp2_15.stages import (
     new_registry,
     observation,
     replay_case,
-    select,
-    verification_plan,
 )
 
 M, D, F = IntegrityCode.RECORD_MISSING, IntegrityCode.RECORD_DUPLICATE, IntegrityCode.RECORD_FOREIGN
@@ -54,29 +62,75 @@ INC, SUB = IntegrityCode.RECORD_INCONSISTENT, IntegrityCode.RECORD_SUBSTITUTED
 
 
 KIND_CODE = {"duplicate": D, "foreign": F, "missing": M}
+INTAKE_CODE = {
+    FindingCode.RECORD_MISSING: M,
+    FindingCode.RECORD_DUPLICATE: D,
+    FindingCode.RECORD_FOREIGN: F,
+    FindingCode.PROVENANCE_NOT_SEPARATE: INC,
+}
 
 
-def _blocked(run: IntegratedRun) -> list[IntegrityReason]:
-    """A BLOCKED run publishes only stage proposals (the publication contract is
-    enforced on construction); they must be the ones the request gives."""
-    found: list[IntegrityReason] = []
+def _admission(run: IntegratedRun) -> list[IntegrityReason]:
+    """W33-A/B: the run must be what its own request gives before any observation:
+    status, registration, configuration identity and, for a refusal, the blocking
+    findings and stage proposals. Nothing of the request is keyed by case id here."""
     req = run.request
-    if run.selection is not None:
-        fresh = select(req.task, req)
-        if run.selection.decision_digest != fresh.decision_digest:
+    fresh = admit(req, new_registry())
+    found = [
+        IntegrityReason(INTAKE_CODE[f.code], f"the request's {f.detail}") for f in fresh.intake
+    ]
+    if run.status is not fresh.status:
+        found.append(
+            IntegrityReason(
+                SUB, f"the status {run.status} is not the one the request gives ({fresh.status})"
+            )
+        )
+    if fresh.intake:
+        return found  # the request's fixtures are not one-to-one: stop before keyed access
+    if run.registration != fresh.registration:
+        found.append(
+            IntegrityReason(
+                SUB, "the registration is not the one the request's configuration gives"
+            )
+        )
+    if run.config_digest != fresh.config_digest:
+        found.append(
+            IntegrityReason(
+                SUB, "the configuration identity is not the one the request's configuration gives"
+            )
+        )
+    if run.status is not PipelineStatus.BLOCKED:
+        return found
+    if run.findings != fresh.blocking:
+        found.append(
+            IntegrityReason(SUB, "the blocking findings are not the ones the request gives")
+        )
+    if run.selection is not None and fresh.selection is not None:
+        if run.selection.decision_digest != fresh.selection.decision_digest:
             found.append(IntegrityReason(SUB, "the W24 selection is not the one the task gives"))
-        if run.planning is not None and run.planning != verification_plan(req.task, fresh):
+        if run.planning is not None and run.planning != fresh.planning:
             found.append(IntegrityReason(SUB, "the W25 plan is not the one the task gives"))
+    elif (run.selection, run.planning) != (fresh.selection, fresh.planning):
+        found.append(IntegrityReason(SUB, "the stage proposals are not the ones the request gives"))
     return found
 
 
 def _population(run: IntegratedRun) -> tuple[list[IntegrityReason], set[str]]:
-    """Observations and case runs are each one-to-one with the requested population.
-    Returns the reasons and the case ids that are present exactly once in both."""
+    """The execution fixtures, observations and case runs are each one-to-one with
+    the requested population (grading fixtures may be missing, never duplicate or
+    foreign). Returns the reasons and the case ids present exactly once in all
+    three, the only ids that are ever keyed."""
     found: list[IntegrityReason] = []
-    population = run.request.case_ids
+    req = run.request
+    population = req.case_ids
     single = set(population)
+    grading = one_to_one_problems([c.case_id for c in req.grading.cases], population)
+    for kind, cid in grading:
+        if kind != "missing":
+            found.append(IntegrityReason(KIND_CODE[kind], f"grading fixture {cid}: {kind}"))
+            single.discard(cid)
     for name, ids in (
+        ("execution fixture", [c.case_id for c in req.execution.cases]),
         ("observation", [o.case_id for o in run.observations]),
         ("case run", [c.case_id for c in run.case_runs]),
     ):
@@ -95,14 +149,19 @@ def _accounting(run: IntegratedRun, single: set[str]) -> list[IntegrityReason]:
     """Attempt accounting against values derived independently of the W25 machine."""
     found: list[IntegrityReason] = []
     req = run.request
-    executions = {c.case_id: c for c in req.execution.cases}
-    case_runs = {c.case_id: c for c in run.case_runs}
-    observations = {o.case_id: o for o in run.observations}
+    # keyed only by the ids that are present exactly once everywhere (``_population``)
+    executions = {c.case_id: c for c in req.execution.cases if c.case_id in single}
+    case_runs = {c.case_id: c for c in run.case_runs if c.case_id in single}
+    observations = {o.case_id: o for o in run.observations if o.case_id in single}
     for cid in sorted(single):
         expected = expected_accounting(executions[cid].attempts, req.task.max_repairs)
         case_run = case_runs[cid]
         got = (case_run.attempts_applied, case_run.attempts_not_applied)
-        if got != (expected.applied, expected.not_applied):
+        if not all(type(n) is int for n in got):  # True == 1 and 1.0 == 1 in Python
+            found.append(
+                IntegrityReason(INC, f"{cid}: attempt counters must be integers, got {got!r}")
+            )
+        elif got != (expected.applied, expected.not_applied):
             found.append(
                 IntegrityReason(
                     INC,
@@ -142,24 +201,26 @@ def _lifecycle(run: IntegratedRun) -> list[IntegrityReason]:
         found.append(IntegrityReason(INC, "the W24 selection does not match its digest"))
     if selection.task_id != req.task.task.task_id:
         found.append(IntegrityReason(INC, "the W24 selection is for another task"))
-    fresh_selection = select(req.task, req)
-    if selection.decision_digest != fresh_selection.decision_digest:
+    population, single = _population(run)  # first: nothing below keys another id
+    found += population
+    admitted = admit(req, new_registry())
+    fresh_selection, fresh_planning = admitted.selection, admitted.planning
+    fresh_plan = None if fresh_planning is None else fresh_planning.plan
+    if fresh_selection is None or fresh_plan is None:
+        found.append(IntegrityReason(M, "the request gives no selection or plan"))
+    elif selection.decision_digest != fresh_selection.decision_digest:
         found.append(IntegrityReason(SUB, "the W24 selection is not the one the task gives"))
-    fresh_plan = verification_plan(req.task, fresh_selection).plan
     plan = planning.plan
-    if fresh_plan is None or plan != fresh_plan:
+    if fresh_plan is not None and plan != fresh_plan:
         found.append(IntegrityReason(SUB, "the W25 plan is not the one the task gives"))
     if plan.task_ref != req.task.task_ref or plan.selection_digest != selection.decision_digest:
         found.append(IntegrityReason(INC, "the W25 plan names another task or selection"))
-
-    population, single = _population(run)
-    found += population
     found += _accounting(run, single)
-    executions = {c.case_id: c for c in req.execution.cases}
-    gradings = {c.case_id: c for c in req.grading.cases}
+    executions = {c.case_id: c for c in req.execution.cases if c.case_id in single}
+    gradings = {c.case_id: c for c in req.grading.cases if c.case_id in single}
     for obs in run.observations:
         cid = obs.case_id
-        if cid not in single or cid not in executions or fresh_plan is None:
+        if cid not in single or fresh_plan is None or fresh_selection is None:
             continue
         expected = observation(
             replay_case(fresh_plan, fresh_selection.decision_digest, executions[cid])[0],
@@ -242,8 +303,9 @@ def _comparison(run: IntegratedRun) -> list[IntegrityReason]:
 def verify_integration(run: IntegratedRun) -> IntegrityResult:
     if run.status is PipelineStatus.REJECTED:
         return IntegrityResult(run.integrity.reasons)  # a rejection is final
-    if run.status is PipelineStatus.BLOCKED:
-        return IntegrityResult(tuple(_blocked(run)))
+    found = _admission(run)
+    if found or run.status is PipelineStatus.BLOCKED:
+        return IntegrityResult(tuple(found))
     found = _lifecycle(run) + _evaluation(run) + _comparison(run)
     return IntegrityResult(tuple(found))
 
