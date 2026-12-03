@@ -308,7 +308,11 @@ def read_at(
 
     Errors: ``SupervisorRecordLimitError`` for the size bounds;
     ``SupervisorRecordError`` for everything else (an ``OSError`` is its
-    cause). The descriptor opened here is closed on every exit.
+    cause). The descriptor opened here is closed on every exit, exactly
+    once and never retried (D93-D): after a successful read, a close
+    failure is ``SupervisorRecordError`` and no bytes are returned; after
+    an acquisition error, that error is raised and the close failure is a
+    note on it. ``dir_fd`` is never closed.
 
     Not guaranteed (the caller's prerequisites): the directory is trusted and
     the file's producer cooperates. An open descriptor does not stop a writer
@@ -328,6 +332,39 @@ def read_at(
         raise TypeError("the expected identity is a FileIdentity")
     looked_up = _entry(dir_fd, name, what)
     fd = _open_entry(dir_fd, name, what, _OPEN_FLAGS)
+    try:
+        acquired = _read_opened(fd, dir_fd, name, what, looked_up, limit, policy, expected)
+    except BaseException as failure:
+        # D93-D (D92-04): the acquisition error stays primary; a failed close
+        # is a note on it, never a retry (the number may already be reused).
+        try:
+            os.close(fd)
+        except OSError as close_failure:
+            failure.add_note(
+                f"closing the {what} descriptor also failed (not retried): {close_failure}"
+            )
+        raise
+    try:
+        os.close(fd)
+    except OSError as exc:  # D93-D: no bytes without the required cleanup
+        raise SupervisorRecordError(
+            f"the {what} descriptor could not be closed (not retried): {exc}"
+        ) from exc
+    return acquired
+
+
+def _read_opened(
+    fd: int,
+    dir_fd: int,
+    name: str,
+    what: str,
+    looked_up: os.stat_result,
+    limit: int,
+    policy: OwnershipPolicy,
+    expected: FileIdentity | None,
+) -> AcquiredBytes:
+    """D91-D: the checks and the bounded read of ``read_at``'s descriptor
+    (owned and closed by ``read_at``, never here)."""
     try:
         info = os.fstat(fd)
         _check_opened(info, looked_up, what, policy, expected)
@@ -369,8 +406,6 @@ def read_at(
         )
     except OSError as exc:  # fstat of the opened descriptor
         raise SupervisorRecordError(f"the {what} cannot be checked: {exc}") from exc
-    finally:
-        os.close(fd)
 
 
 _LOCK_WHAT = "record lock"
