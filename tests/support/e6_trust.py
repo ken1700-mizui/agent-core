@@ -40,6 +40,7 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -63,6 +64,11 @@ _BUNDLE_DOMAIN = b"agent-core/e6-verified-run/v1\n"
 
 class TrustError(Exception):
     """A grant, an input or a digest that cannot be trusted."""
+
+
+class BundleInUseError(TrustError):
+    """D87-A: a bundle cannot be released while it is being verified (its
+    verification lease is held). Nothing of the bundle was changed."""
 
 
 @dataclass(frozen=True)
@@ -662,7 +668,9 @@ class SyntheticLauncher:
 
     def release(self, bundle: VerifiedRun) -> bool:
         """End a bundle's lifetime: its retained evidence is removed (a
-        later acceptance of it fails). False when it was not retained."""
+        later acceptance of it fails). False when it was not retained.
+        D87-A: raises ``BundleInUseError`` -- changing nothing -- while the
+        bundle is being verified (its lease is held)."""
         where = bundle.evidence_dir
         if where not in self._live:
             return False
@@ -670,17 +678,32 @@ class SyntheticLauncher:
         return True
 
     def close(self) -> None:
-        """Release every retained bundle."""
+        """Release every retained bundle. D87-A: a bundle being verified is
+        not released (nothing of it changes); every other bundle is, and
+        then ``BundleInUseError`` names the ones left."""
+        refused: list[str] = []
         for where in sorted(self._live):
-            self._discard(Path(where))
+            try:
+                self._discard(Path(where))
+            except BundleInUseError as exc:
+                refused.append(str(exc))
+        if refused:
+            raise BundleInUseError("; ".join(refused))
 
     def _discard(self, work: Path) -> None:
-        self._live.discard(str(work))
+        where = str(work)
         try:
-            self._ledger._end(str(work))  # D83: the hold ends with the bundle
-        finally:
+            self._ledger._end(where)  # D83: the hold ends with the bundle
+        except BundleInUseError:
+            raise  # D87-A: refused before any change; the bundle stays retained
+        except BaseException:
+            self._live.discard(where)
             if work.exists():
                 shutil.rmtree(work)
+            raise
+        self._live.discard(where)
+        if work.exists():
+            shutil.rmtree(work)
 
 
 def _approved_spec(data: bytes, grant: LaunchGrant, run_id: str) -> None:
@@ -856,6 +879,10 @@ class ExportLedger:
     _locks: dict[str, _HeldLock] = field(default_factory=dict, repr=False, compare=False)
     # D85-B: the retained directory object held for each bundle
     _dirs: dict[str, _HeldLock] = field(default_factory=dict, repr=False, compare=False)
+    # D87-A: the bundles whose verification lease is held, and the mutex
+    # that makes taking a lease, holding and ending holds atomic
+    _leases: set[str] = field(default_factory=set, repr=False, compare=False)
+    _mutex: Any = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         weakref.finalize(self, _close_held, self._locks)
@@ -867,26 +894,55 @@ class ExportLedger:
         return None if held is None else (held.dev, held.ino)
 
     def _hold(self, where: str, held: _HeldLock) -> None:
-        if where in self._locks:
-            os.close(held.fd)
-            raise TrustError(f"a lock object is already held for {where}")
-        self._locks[where] = held
+        with self._mutex:
+            if where in self._locks:
+                os.close(held.fd)
+                raise TrustError(f"a lock object is already held for {where}")
+            self._locks[where] = held
 
     def _hold_dir(self, where: str, held: _HeldLock) -> None:
-        if where in self._dirs:
-            os.close(held.fd)
-            raise TrustError(f"a directory object is already held for {where}")
-        self._dirs[where] = held
+        with self._mutex:
+            if where in self._dirs:
+                os.close(held.fd)
+                raise TrustError(f"a directory object is already held for {where}")
+            self._dirs[where] = held
 
     def _end(self, where: str) -> None:
-        held = self._locks.pop(where, None)
-        kept = self._dirs.pop(where, None)
+        """End the holds of ``where``. D87-A: refused -- nothing changes --
+        while its verification lease is held (the descriptors are in use)."""
+        with self._mutex:
+            if where in self._leases:
+                raise BundleInUseError(
+                    "the bundle is being verified: it is released only after the "
+                    f"verification ends ({where})"
+                )
+            held = self._locks.pop(where, None)
+            kept = self._dirs.pop(where, None)
         try:
             if held is not None:
                 os.close(held.fd)
         finally:
             if kept is not None:
                 os.close(kept.fd)
+
+    def _take_lease(self, where: str) -> tuple[_HeldLock, _HeldLock] | str:
+        """D87-A: the verification lease of one bundle, or why it cannot be
+        taken (never waiting). While it is held, the held descriptors of
+        ``where`` are neither closed nor replaced and no other verification
+        of the bundle starts; it covers everything up to the unlock."""
+        with self._mutex:
+            if where in self._leases:
+                return "a verification of this bundle is already in progress"
+            held = self._locks.get(where)
+            kept = self._dirs.get(where)
+            if held is None or kept is None:
+                return "the verification lock is not retained by the authority"
+            self._leases.add(where)
+            return held, kept
+
+    def _end_lease(self, where: str) -> None:
+        with self._mutex:
+            self._leases.discard(where)
 
     def _held_problem(self, where: str) -> str:
         """Why the objects held for ``where`` cannot be used ("" when they
@@ -1018,7 +1074,7 @@ def _retained_problem(bundle: VerifiedRun, ledger: ExportLedger) -> str:
         _inside(bundle.evidence, work)
     except TrustError as exc:
         return str(exc)
-    return ledger._held_problem(where)
+    return ""  # D87-A: the held objects are examined inside the lease
 
 
 # D85-B (DR-1): the verification-to-use boundary. ``formal_acceptance``
@@ -1179,10 +1235,36 @@ def _use_verified(
     bundle: VerifiedRun, ledger: ExportLedger, use: Callable[[RunEvidence], Verdict]
 ) -> Verdict | str:
     """D85-B: verify the retained evidence and use the verified bytes
-    (see above). A problem text, or the use's verdict."""
+    (see above). A problem text, or the use's verdict.
+
+    D87-A (D86): all of it runs under the bundle's verification LEASE. The
+    held lock is ONE open file description per bundle, and ``flock`` locks
+    belong to it: without the lease a second, overlapping verification
+    "took" the same lock again and the first call to finish released it for
+    both. The lease is taken before the held descriptors are examined and
+    ended after the copy is removed and the lock released; a second
+    verification is refused while it is held (never waiting), and the holds
+    are never ended under it (``release``/``close`` are refused)."""
     where = bundle.evidence_dir
-    held, kept = ledger._locks[where], ledger._dirs[where]
-    work = Path(where)
+    taken = ledger._take_lease(where)
+    if isinstance(taken, str):
+        return taken
+    try:
+        problem = ledger._held_problem(where)
+        if problem:
+            return problem
+        held, kept = taken
+        return _locked_use(bundle, held, kept, use)
+    finally:
+        ledger._end_lease(where)
+
+
+def _locked_use(
+    bundle: VerifiedRun, held: _HeldLock, kept: _HeldLock, use: Callable[[RunEvidence], Verdict]
+) -> Verdict | str:
+    """D85-B: under the lease -- the lock, the verified copy, the use, the
+    check after it, the copy's removal and the unlock."""
+    work = Path(bundle.evidence_dir)
     lock_rel = verification_lock(bundle.evidence).relative_to(work).as_posix()
     try:
         fcntl.flock(held.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
