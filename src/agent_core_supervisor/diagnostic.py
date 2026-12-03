@@ -712,6 +712,15 @@ def verify_diagnostic_bytes(
       is iterated) of at most ``max_required`` items (``max_required``: an
       ``int`` of at least 1, injected, no default, not an approved
       threshold); the items are copied once and only the copy is used;
+    - D93-A: that copy is ONE slice of at most ``max_required + 1``
+      references, taken inside the argument check; more than
+      ``max_required`` acquired items is ``rejected:``; the element checks
+      and the judgment use only that immutable tuple, so later changes to
+      the caller's list do not reach the verdict. This bounds the copy; it
+      is not an atomic snapshot against arbitrary concurrent modification
+      (a concurrent change is either in the copy or not). A caller that
+      needs a coherent population identity passes a ``tuple`` of the frozen
+      ``RequiredObservation`` elements and does not mutate them;
     - each item is exactly a ``RequiredObservation`` whose ``kind`` and
       ``target`` are ``str``, ``episode`` and ``site`` ``str`` or ``None``,
       ``count`` an ``int`` (not ``bool``) and ``fields`` a ``tuple`` of
@@ -721,7 +730,7 @@ def verify_diagnostic_bytes(
     memory per line within ``max_diagnostic_bytes``, and the matching cost,
     which grows with ``max_required`` times the rows of the scope."""
     try:
-        rejected = _rejected(
+        rejected, items = _rejected(
             data,
             head_raw,
             key,
@@ -737,7 +746,7 @@ def verify_diagnostic_bytes(
         )
         if rejected is not None:
             return DiagnosticVerdict(False, (f"rejected: {rejected}",), ())
-        items = None if required is None else tuple(required)  # the one copy used
+        # D93-A: the acquired snapshot, nothing else
         rejected = _rejected_items(items) or _rejected_sizes(
             data, head_raw, max_diagnostic_bytes, max_head_bytes, max_lines
         )
@@ -761,28 +770,36 @@ def _rejected(
     query: dict[str, Any],
     approved_empty: Any,
     required: Any,
-) -> str | None:
+) -> tuple[str | None, tuple[Any, ...] | None]:
     """D89-C/D91-C: the argument contract of ``verify_diagnostic_bytes``
-    (types and bounds; no parsing, no iteration of ``required``)."""
+    (types and bounds; no parsing), and D93-A: the ONE bounded snapshot of
+    ``required`` that is validated and judged (``None`` stays ``None``)."""
     if type(data) is not bytes:
-        return "data must be bytes"
+        return "data must be bytes", None
     if head_raw is not None and type(head_raw) is not bytes:
-        return "head_raw must be bytes or None"
+        return "head_raw must be bytes or None", None
     if type(key) is not bytes:
-        return "key must be bytes"
+        return "key must be bytes", None
     for name, value in limits.items():
         if not _positive(value):
-            return f"{name} must be a positive int"
+            return f"{name} must be a positive int", None
     for name, value in query.items():
         if type(value) is not str:
-            return f"{name} must be a str"
+            return f"{name} must be a str", None
     if type(approved_empty) is not bool:
-        return "approved_empty must be a bool"
-    if required is not None and type(required) not in (list, tuple):
-        return "required must be None, a list or a tuple"
-    if required is not None and len(required) > limits["max_required"]:
-        return f"the required inventory exceeds {limits['max_required']} observations"
-    return None
+        return "approved_empty must be a bool", None
+    if required is None:
+        return None, None
+    if type(required) not in (list, tuple):
+        return "required must be None, a list or a tuple", None
+    bound: int = limits["max_required"]
+    # D93-A (D92-01): one slice of at most ``bound + 1`` references from the
+    # exact list or tuple (no Python code of the caller runs in it), so the
+    # bound is enforced on what is acquired and the copy is the population.
+    snapshot = tuple(required[: bound + 1])
+    if len(snapshot) > bound:
+        return f"the required inventory exceeds {bound} observations", None
+    return None, snapshot
 
 
 def _rejected_items(items: tuple[Any, ...] | None) -> str | None:
