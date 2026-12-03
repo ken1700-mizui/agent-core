@@ -52,6 +52,7 @@ LIMITS: dict[str, int] = {
     "max_diagnostic_bytes": 1 << 20,
     "max_head_bytes": 4096,
     "max_lines": 1000,
+    "max_required": 64,  # D91-C: the required-population bound of the new API
 }
 REQ = [RequiredObservation("removal", "r-0", None)]
 
@@ -303,6 +304,7 @@ def test_d89_c_inputs_exactly_at_the_bounds_are_verified(tmp_path: Path) -> None
         "max_diagnostic_bytes": len(data),
         "max_head_bytes": len(head),
         "max_lines": data.count(b"\n"),
+        "max_required": len(REQ),  # D91-C: exactly at the population bound too
     }
     assert _new(data, head, QUERIES[0], **exact) == _old(path, QUERIES[0])
     assert _new(data, head, QUERIES[0], **exact).complete
@@ -347,6 +349,7 @@ def test_d89_c_invalid_arguments_are_rejected_without_raising(
         max_diagnostic_bytes=args["max_diagnostic_bytes"],
         max_head_bytes=args["max_head_bytes"],
         max_lines=args["max_lines"],
+        max_required=args["max_required"],  # D91-C: the new required bound
         required=required,
         approved_empty=approved_empty,
         run_id=run_id,
