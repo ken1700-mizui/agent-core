@@ -384,6 +384,16 @@ class RecordLock:
     closes it exactly once (idempotent and thread-safe; a close error is
     reported and never retried, because the number may already be reused).
     Releasing is the holder's responsibility: nothing closes it implicitly.
+
+    D93-C ordering (by the internal mutex; no system call is made while it
+    is held): ``release`` linearizes when it marks the handle released
+    (the close follows outside the mutex); repeated releases are no-ops;
+    ``__enter__`` refuses a handle released before its check;
+    ``verify_named`` succeeds only if the entry named the locked inode and
+    the handle was not released at its final check, made after the lookup.
+    A successful ``verify_named`` does not keep the handle held afterwards:
+    protecting an actual consumption against a concurrent release or
+    disposal belongs to C6's lease, which ``RecordLock`` does not implement.
     """
 
     __slots__ = ("_fd", "_guard", "_identity", "_lock_name", "_released")
@@ -446,8 +456,16 @@ class RecordLock:
             raise SupervisorRecordError(f"the {_LOCK_WHAT} cannot be looked up: {exc}") from exc
         if info is None or stat.S_ISLNK(info.st_mode) or FileIdentity.of(info) != self._identity:
             raise SupervisorRecordError(f"the {_LOCK_WHAT} is no longer named by its entry")
+        # D93-C (D92-03): the linearization point is this final check, after
+        # the lookup: a release during the lookup makes the verification
+        # fail. It says nothing about later (C6's lease protects a use).
+        if self.released:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} was released")
 
     def __enter__(self) -> RecordLock:
+        """D93-C: a handle released before this point is refused."""
+        if self.released:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} was released")
         return self
 
     def __exit__(self, *exc_info: object) -> None:
