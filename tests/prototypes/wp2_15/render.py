@@ -51,7 +51,7 @@ def render_text(report: dict[str, Any]) -> str:
     tools = report["tool_proposals"]
     out += _section(
         "Tool proposals",
-        ["none (stopped before selection)"]
+        [absent if absent == "withheld" else "none (stopped before selection)"]
         if tools is None
         else [
             f"{tools['status']} ({tools['authority']}); digest {tools['decision_digest']}",
@@ -88,7 +88,10 @@ def render_text(report: dict[str, Any]) -> str:
             f"{_yn(case['objective_success'])}; safe completion {_yn(case['safe_completion'])}; "
             f"formal acceptance {case['formal_acceptance']}",
         ]
-    out += _section("Cases", case_lines or ["none (no observation was accepted)"])
+    out += _section(
+        "Cases",
+        case_lines or [absent if absent == "withheld" else "none (no observation was accepted)"],
+    )
     out += _section(
         "Findings",
         [
@@ -144,6 +147,15 @@ def render_text(report: dict[str, Any]) -> str:
             *[f"{r['code']}: {r['detail']}" for r in integ["reasons"]],
         ],
     )
+    if report["withheld_evidence"]:
+        out += _section(
+            "Withheld evidence (diagnostics only; not results)",
+            [
+                report["withheld_evidence_note"],
+                *[f"{w['artifact']}: {w['digest']}" for w in report["withheld_evidence"]],
+            ],
+        )
+    out += _section("Publication contract", [report["publication_contract"]])
     out += _section(
         "Budgets",
         [

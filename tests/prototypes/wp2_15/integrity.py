@@ -10,6 +10,14 @@ substituted records are reported.
 This is content-digest consistency, not authentication: there is no signature or
 MAC, and a request rewritten consistently from the start would verify. The
 result says so (``evidence_authenticated`` is always false).
+
+Common mode: the replay re-derives records with the same stage functions the
+orchestrator uses, so an error shared by both is not detected. W31 adds targeted
+independent checks for the W30 findings only: the publication contract
+(``model.publication_problems``), one-to-one case populations, and attempt
+accounting derived by ``accounting.expected_accounting`` without the W25 machine.
+A failed check publishes the run as REJECTED through ``model.withhold``; a
+rejection is final.
 """
 
 from __future__ import annotations
@@ -19,12 +27,15 @@ import dataclasses
 from prototypes.wp2_12.scoring import score
 from prototypes.wp2_13.model import canonical_digest
 from prototypes.wp2_13.pipeline import CRITERIA
+from prototypes.wp2_15.accounting import expected_accounting
 from prototypes.wp2_15.model import (
     IntegratedRun,
     IntegrityCode,
     IntegrityReason,
     IntegrityResult,
     PipelineStatus,
+    one_to_one_problems,
+    withhold,
 )
 from prototypes.wp2_15.stages import (
     compare_stage,
@@ -42,38 +53,84 @@ M, D, F = IntegrityCode.RECORD_MISSING, IntegrityCode.RECORD_DUPLICATE, Integrit
 INC, SUB = IntegrityCode.RECORD_INCONSISTENT, IntegrityCode.RECORD_SUBSTITUTED
 
 
-def _stopped_run(run: IntegratedRun) -> list[IntegrityReason]:
-    """A blocked or rejected run must not carry anything evaluated."""
-    carried = [
-        name
-        for name, value in (
-            ("observations", run.observations),
-            ("report", run.report),
-            ("score", run.score),
-            ("binding", run.binding),
-            ("comparison", run.comparison),
-        )
-        if value
-    ]
-    if carried:
-        return [IntegrityReason(INC, f"a {run.status} run carries {carried}")]
-    return []
+KIND_CODE = {"duplicate": D, "foreign": F, "missing": M}
+
+
+def _blocked(run: IntegratedRun) -> list[IntegrityReason]:
+    """A BLOCKED run publishes only stage proposals (the publication contract is
+    enforced on construction); they must be the ones the request gives."""
+    found: list[IntegrityReason] = []
+    req = run.request
+    if run.selection is not None:
+        fresh = select(req.task, req)
+        if run.selection.decision_digest != fresh.decision_digest:
+            found.append(IntegrityReason(SUB, "the W24 selection is not the one the task gives"))
+        if run.planning is not None and run.planning != verification_plan(req.task, fresh):
+            found.append(IntegrityReason(SUB, "the W25 plan is not the one the task gives"))
+    return found
 
 
 def _population(run: IntegratedRun) -> tuple[list[IntegrityReason], set[str]]:
+    """Observations and case runs are each one-to-one with the requested population.
+    Returns the reasons and the case ids that are present exactly once in both."""
     found: list[IntegrityReason] = []
-    population = set(run.request.case_ids)
-    counts: dict[str, int] = {}
+    population = run.request.case_ids
+    single = set(population)
+    for name, ids in (
+        ("observation", [o.case_id for o in run.observations]),
+        ("case run", [c.case_id for c in run.case_runs]),
+    ):
+        for kind, cid in one_to_one_problems(ids, population):
+            found.append(IntegrityReason(KIND_CODE[kind], f"{name} {cid}: {kind}"))
+            single.discard(cid)
     for obs in run.observations:
-        counts[obs.case_id] = counts.get(obs.case_id, 0) + 1
-    for cid in sorted(c for c, n in counts.items() if n > 1):
-        found.append(IntegrityReason(D, f"observation {cid} appears {counts[cid]} times"))
-    for cid in sorted(set(counts) - population):
-        found.append(IntegrityReason(F, f"observation {cid} is not in the population"))
-    for cid in sorted(population - set(counts)):
-        found.append(IntegrityReason(M, f"observation {cid} is missing"))
-    single = {c for c, n in counts.items() if n == 1} & population
+        if obs.execution.case_id != obs.case_id:
+            found.append(
+                IntegrityReason(SUB, f"{obs.case_id}: the execution record is of another case")
+            )
     return found, single
+
+
+def _accounting(run: IntegratedRun, single: set[str]) -> list[IntegrityReason]:
+    """Attempt accounting against values derived independently of the W25 machine."""
+    found: list[IntegrityReason] = []
+    req = run.request
+    executions = {c.case_id: c for c in req.execution.cases}
+    case_runs = {c.case_id: c for c in run.case_runs}
+    observations = {o.case_id: o for o in run.observations}
+    for cid in sorted(single):
+        expected = expected_accounting(executions[cid].attempts, req.task.max_repairs)
+        case_run = case_runs[cid]
+        got = (case_run.attempts_applied, case_run.attempts_not_applied)
+        if got != (expected.applied, expected.not_applied):
+            found.append(
+                IntegrityReason(
+                    INC,
+                    f"{cid}: attempts applied/not applied {got[0]}/{got[1]}, independently "
+                    f"expected {expected.applied}/{expected.not_applied}",
+                )
+            )
+        outcomes = observations[cid].execution.outcomes
+        evidence = sum(1 for o in outcomes if str(o.decision.from_status) == "VERIFYING")
+        proposals = sum(1 for o in outcomes if o.correction is not None)
+        final = str(outcomes[-1].state.status) if outcomes else None
+        if (evidence, len(outcomes)) != (expected.applied, 2 * expected.applied):
+            found.append(
+                IntegrityReason(
+                    INC,
+                    f"{cid}: the record shows {evidence} applied attempt(s) in {len(outcomes)} "
+                    f"transitions, independently expected {expected.applied}",
+                )
+            )
+        if (proposals, final) != (expected.proposals, expected.final_status):
+            found.append(
+                IntegrityReason(
+                    INC,
+                    f"{cid}: {proposals} correction proposal(s) ending {final}, independently "
+                    f"expected {expected.proposals} ending {expected.final_status}",
+                )
+            )
+    return found
 
 
 def _lifecycle(run: IntegratedRun) -> list[IntegrityReason]:
@@ -97,9 +154,9 @@ def _lifecycle(run: IntegratedRun) -> list[IntegrityReason]:
 
     population, single = _population(run)
     found += population
+    found += _accounting(run, single)
     executions = {c.case_id: c for c in req.execution.cases}
     gradings = {c.case_id: c for c in req.grading.cases}
-    applied = {c.case_id: c for c in run.case_runs}
     for obs in run.observations:
         cid = obs.case_id
         if cid not in single or cid not in executions or fresh_plan is None:
@@ -116,8 +173,6 @@ def _lifecycle(run: IntegratedRun) -> list[IntegrityReason]:
         proposals = sum(1 for o in outcomes if o.correction is not None)
         if outcomes and outcomes[-1].state.repairs != proposals:
             found.append(IntegrityReason(INC, f"{cid}: repairs differ from the proposals"))
-        if cid not in applied or 2 * applied[cid].attempts_applied != len(outcomes):
-            found.append(IntegrityReason(INC, f"{cid}: the applied attempts are misrecorded"))
     return found
 
 
@@ -185,14 +240,24 @@ def _comparison(run: IntegratedRun) -> list[IntegrityReason]:
 
 
 def verify_integration(run: IntegratedRun) -> IntegrityResult:
-    if run.report is None and run.status is not PipelineStatus.STAGES_COMPLETED:
-        return IntegrityResult(tuple(_stopped_run(run)))
+    if run.status is PipelineStatus.REJECTED:
+        return IntegrityResult(run.integrity.reasons)  # a rejection is final
+    if run.status is PipelineStatus.BLOCKED:
+        return IntegrityResult(tuple(_blocked(run)))
     found = _lifecycle(run) + _evaluation(run) + _comparison(run)
     return IntegrityResult(tuple(found))
 
 
+def publish(run: IntegratedRun, result: IntegrityResult) -> IntegratedRun:
+    """The public result: the run with its integrity result, or, when the check
+    failed, a REJECTED run that publishes nothing derived (``model.withhold``)."""
+    if result.ok:
+        return dataclasses.replace(run, integrity=result)
+    return withhold(run, result)
+
+
 def reverify(run: IntegratedRun) -> IntegratedRun:
-    """The run with a fresh integrity result; a failed check makes it REJECTED."""
-    result = verify_integration(run)
-    status = run.status if result.ok else PipelineStatus.REJECTED
-    return dataclasses.replace(run, integrity=result, status=status)
+    """The run checked again and published. A REJECTED run stays as it is."""
+    if run.status is PipelineStatus.REJECTED:
+        return run
+    return publish(run, verify_integration(run))

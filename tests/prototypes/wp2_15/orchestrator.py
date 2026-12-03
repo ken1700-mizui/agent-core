@@ -11,20 +11,20 @@ execution) and runs, in order:
   W29-B integrity check.
 
 A refusal stops the run before any observation is accepted (BLOCKED); an
-inconsistent input stops it before anything is evaluated (REJECTED). Nothing is
-executed, retried, accepted or authorized; every acceptance field stays false.
+inconsistent input stops it before anything is evaluated (REJECTED). A failed
+integrity check also publishes the run as REJECTED, with nothing derived
+published (W31, the publication contract in ``model.py``). Nothing is executed,
+retried, accepted or authorized; every acceptance field stays false.
 """
 
 from __future__ import annotations
-
-import dataclasses
 
 from prototypes.wp2_09.model import SelectionResult
 from prototypes.wp2_10.model import PlanningResult
 from prototypes.wp2_12.model import CaseStatus
 from prototypes.wp2_12.scoring import score
 from prototypes.wp2_13.model import RegistrationResult
-from prototypes.wp2_15.integrity import verify_integration
+from prototypes.wp2_15.integrity import publish, verify_integration
 from prototypes.wp2_15.model import (
     CaseRun,
     Finding,
@@ -126,7 +126,7 @@ def _stopped(
         findings=tuple(findings),
         integrity=IntegrityResult(()),
     )
-    return dataclasses.replace(run, integrity=verify_integration(run))
+    return publish(run, verify_integration(run))
 
 
 def run_integrated(request: IntegrationRequest) -> IntegratedRun:
@@ -245,6 +245,4 @@ def run_integrated(request: IntegrationRequest) -> IntegratedRun:
         findings=tuple(findings),
         integrity=IntegrityResult(()),
     )
-    integrity = verify_integration(run)
-    status = run.status if integrity.ok else PipelineStatus.REJECTED
-    return dataclasses.replace(run, integrity=integrity, status=status)
+    return publish(run, verify_integration(run))

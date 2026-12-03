@@ -70,8 +70,11 @@ def requests() -> list[tuple[str, str, IntegrationRequest]]:
     return [
         (
             "complete_successful_run",
-            "one case verified first time, one corrected once and re-verified; both graded "
-            "SUCCESS by the independent grading fixture; the context feature is compared",
+            "one case verified on its first attempt; for the other, the first attempt failed "
+            "verification and gave one correction proposal, and a supplied synthetic "
+            "observation was then re-verified (0 executed corrections: the fixture supplies the "
+            "later observation and nothing executes the proposal); both graded SUCCESS by the "
+            "independent grading fixture; the context feature is compared",
             base,
         ),
         (
@@ -81,7 +84,7 @@ def requests() -> list[tuple[str, str, IntegrationRequest]]:
                 with_cases(
                     no_cmp,
                     max_repairs=0,
-                    attempts={"case_success": (FAIL,), "case_corrected": (FAIL,)},
+                    attempts={"case_success": (FAIL,), "case_reverified": (FAIL,)},
                 ),
                 TaskOutcome.FAIL,
             ),
@@ -94,12 +97,13 @@ def requests() -> list[tuple[str, str, IntegrationRequest]]:
         ),
         (
             "correction_budget_exhaustion",
-            "one repair allowed: the second failure ends the run at the repair limit",
+            "a budget of one correction proposal: the first failure gives the proposal, the "
+            "second ends the run at the limit; 0 executed corrections",
             _graded(
                 with_cases(
                     no_cmp,
                     max_repairs=1,
-                    attempts={"case_success": (FAIL, FAIL), "case_corrected": (FAIL, FAIL)},
+                    attempts={"case_success": (FAIL, FAIL), "case_reverified": (FAIL, FAIL)},
                 ),
                 TaskOutcome.FAIL,
             ),
@@ -164,8 +168,39 @@ def requests() -> list[tuple[str, str, IntegrationRequest]]:
     ]
 
 
+def _counters(proposals: int, reverified: int) -> dict[str, int]:
+    return {
+        "correction_proposals": proposals,
+        "subsequent_observations": reverified,
+        "executed_corrections": 0,
+    }
+
+
+# W31 (W30-03): what each narrative states about the correction counters, written
+# by hand from the descriptions; a test compares them with every output format.
+BASE_CLAIMS = {"case_success": _counters(0, 0), "case_reverified": _counters(1, 1)}
+CLAIMS: dict[str, dict[str, dict[str, int]]] = {
+    "complete_successful_run": BASE_CLAIMS,
+    "confirmed_failure": {"case_success": _counters(0, 0), "case_reverified": _counters(0, 0)},
+    "eligible_correction_proposal": {"case_success": _counters(1, 0)},
+    "correction_budget_exhaustion": {
+        "case_success": _counters(1, 1),
+        "case_reverified": _counters(1, 1),
+    },
+    "unknown_execution_outcome": {"case_success": _counters(0, 0)},
+    "invalid_evidence": {"case_success": _counters(1, 0)},
+    "incomplete_grading": BASE_CLAIMS,
+    "invalid_feature_comparison": BASE_CLAIMS,
+}
+
+
 def _scenario(name: str, description: str, report: dict[str, Any]) -> dict[str, Any]:
-    return {"name": name, "description": f"SYNTHETIC: {description}", "report": report}
+    return {
+        "name": name,
+        "description": f"SYNTHETIC: {description}",
+        "claims": CLAIMS.get(name, {}),
+        "report": report,
+    }
 
 
 def build() -> dict[str, Any]:

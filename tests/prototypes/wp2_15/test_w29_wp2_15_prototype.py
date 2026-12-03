@@ -177,7 +177,7 @@ def test_the_state_transitions_are_recorded_per_case() -> None:
         ("RUNNING", "VERIFYING", "CLAIM_RECORDED"),
         ("VERIFYING", "COMPLETED", "VERIFIED_SUCCESS"),
     ]
-    corrected = cases["case_corrected"]
+    corrected = cases["case_reverified"]
     assert [t["to"] for t in corrected["transitions"]] == [
         "VERIFYING",
         "RUNNING",
@@ -265,10 +265,10 @@ def test_incomplete_grading_is_never_zero_or_success() -> None:
     run = run_integrated(dataclasses.replace(req, grading=grading))
     assert run.report is not None
     assert run.score is not None
-    assert {_case(run, c).status for c in ("case_success", "case_corrected")} == {
+    assert {_case(run, c).status for c in ("case_success", "case_reverified")} == {
         CaseStatus.INCOMPLETE
     }
-    assert FindingCode.GRADING_INCOMPLETE in _codes(run, "case_corrected")
+    assert FindingCode.GRADING_INCOMPLETE in _codes(run, "case_reverified")
     assert run.score.mean is None
     assert run.score.lower == "0"
     assert run.score.upper == "1"
@@ -475,7 +475,12 @@ def test_a_substituted_report_selection_or_comparison_is_rejected() -> None:
         dataclasses.replace(run, binding=other.binding)
     )
     edit_down = {**base_request().availability, "search@1.0.0": Availability.UNAVAILABLE}
-    alt = run_integrated(dataclasses.replace(base_request(), availability=edit_down))
+    # W31: without a comparison, so that the alternative run completes and publishes
+    # its selection (a REJECTED run no longer publishes one).
+    alt = run_integrated(
+        dataclasses.replace(base_request(), availability=edit_down, comparison=None)
+    )
+    assert alt.status is PipelineStatus.STAGES_COMPLETED
     assert alt.selection is not None
     assert IntegrityCode.RECORD_SUBSTITUTED in _verify(
         dataclasses.replace(run, selection=alt.selection)
@@ -550,10 +555,9 @@ def test_a_stopped_run_must_not_carry_observations() -> None:
     edit_down = {**base_request().availability, "edit@1.0.0": Availability.UNAVAILABLE}
     blocked = run_integrated(dataclasses.replace(base_request(), availability=edit_down))
     assert verify_integration(blocked).ok
-    carrying = dataclasses.replace(
-        blocked, observations=run_integrated(base_request()).observations
-    )
-    assert IntegrityCode.RECORD_INCONSISTENT in _verify(carrying)
+    # W31: the publication contract now refuses the object itself.
+    with pytest.raises(ValueError, match="publication contract"):
+        dataclasses.replace(blocked, observations=run_integrated(base_request()).observations)
 
 
 def test_a_failed_integrity_check_rejects_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -720,6 +724,7 @@ ALLOWED = {
     "prototypes.wp2_14.correspondence",
     "prototypes.wp2_14.model",
     "prototypes.wp2_14.runner",
+    "prototypes.wp2_15.accounting",
     "prototypes.wp2_15.integrity",
     "prototypes.wp2_15.model",
     "prototypes.wp2_15.orchestrator",
@@ -742,6 +747,7 @@ def _imports(path: Path) -> list[str]:
 def test_the_prototype_imports_nothing_that_executes_or_reaches_the_network() -> None:
     modules = {p.stem for p in HERE.glob("*.py") if not p.stem.startswith("test_")}
     assert modules == {
+        "accounting",
         "demo",
         "integrity",
         "model",

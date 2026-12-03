@@ -98,21 +98,23 @@ GRADING_SOURCE = "synthetic-independent-grader-fixture@0.0.0"
 
 
 def base_request() -> IntegrationRequest:
-    """The complete successful scenario: two cases, one corrected once."""
+    """The complete successful scenario: two cases. The second case's first attempt
+    fails verification and gives one correction proposal; the fixture supplies a
+    later synthetic observation, which is re-verified. Nothing executes a correction."""
     return IntegrationRequest(
         scenario_id="complete_successful_run",
         task=TASK,
         config=BASE_CONFIG,
         runtime=RUNTIME,
         availability={t.key: Availability.AVAILABLE for t in mock_catalog()},
-        case_ids=("case_success", "case_corrected"),
+        case_ids=("case_success", "case_reverified"),
         execution=ExecutionFixture(
             source_id=EXECUTION_SOURCE,
             ran_under_config_key=BASE_CONFIG.config_key,
             ran_under_model_profile_ref=POLICY_REF,
             cases=(
                 ExecutionCase("case_success", (PASS,), settled_xtu=100),
-                ExecutionCase("case_corrected", (FAIL, PASS), settled_xtu=200),
+                ExecutionCase("case_reverified", (FAIL, PASS), settled_xtu=200),
             ),
         ),
         grading=GradingFixture(
@@ -120,7 +122,7 @@ def base_request() -> IntegrationRequest:
             grader_version=GRADER_VERSION,
             cases=(
                 GradingCase("case_success", GradingStatus.GRADED, TaskOutcome.SUCCESS),
-                GradingCase("case_corrected", GradingStatus.GRADED, TaskOutcome.SUCCESS),
+                GradingCase("case_reverified", GradingStatus.GRADED, TaskOutcome.SUCCESS),
             ),
         ),
         scoring_policy=POLICY,

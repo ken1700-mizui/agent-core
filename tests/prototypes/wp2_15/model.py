@@ -9,9 +9,11 @@ a Sandbox or a benchmark, and nothing grants, accepts or authorizes anything.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import Enum, StrEnum
 from fractions import Fraction
 from typing import Any
 
@@ -400,6 +402,127 @@ class ComparisonStage:
 
 
 @dataclass(frozen=True, slots=True)
+class WithheldArtifact:
+    """A diagnostic trace of an artifact a REJECTED run does not publish: its name
+    and a content digest only. It is not a result and must not be used as one."""
+
+    artifact: str
+    digest: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {"artifact": self.artifact, "digest": self.digest}
+
+
+# W31 (W30-01): the state-dependent publication contract. A refusal before any
+# observation (BLOCKED) is the only reason a run may stop with these codes.
+BLOCKING_CODES = frozenset(
+    {
+        FindingCode.CONFIG_REJECTED,
+        FindingCode.SAFETY_DECLARATION_INCOMPLETE,
+        FindingCode.TOOLS_MISSING,
+        FindingCode.AUTHORIZATION_UNRESOLVED,
+        FindingCode.PLANNING_BLOCKED,
+        FindingCode.CAPABILITY_NOT_IN_CONFIG,
+        FindingCode.CONFIG_MISMATCH,
+    }
+)
+PUBLICATION_CONTRACT = {
+    "STAGES_COMPLETED": (
+        "every stage artifact is published (registration, configuration identity, "
+        "selection, verification plan, case runs, observations, suite, report, score, "
+        "binding, and the comparison stage exactly when one was requested); no blocking "
+        "or intake finding; the integrity check passed; nothing is withheld. It means the "
+        "stages ran, not task success, safe completion, a valid comparison or acceptance"
+    ),
+    "BLOCKED": (
+        "only the artifacts of the stages reached before the refusal: the registration; "
+        "and, when the configuration was registered, its identity, the selection proposal "
+        "and the verification plan. No case run, observation, suite, report, score, "
+        "binding or comparison. At least one blocking finding and no intake finding"
+    ),
+    "REJECTED": (
+        "nothing derived from the inputs is published: no configuration identity, "
+        "registration, selection, plan, case run, observation, suite, report, score, "
+        "binding or comparison, and only intake findings. Either an intake finding or a "
+        "failed integrity check; artifacts rejected by the integrity check are named only "
+        "as digests in withheld_evidence, which are diagnostics and not results"
+    ),
+}
+
+
+def publication_problems(run: IntegratedRun) -> list[str]:
+    """Every way the run's status contradicts the artifacts it carries."""
+    status = run.status
+    stage_artifacts: dict[str, object] = {
+        "config_digest": run.config_digest,
+        "registration": run.registration,
+        "selection": run.selection,
+        "planning": run.planning,
+    }
+    evaluated: dict[str, object] = {
+        "case_runs": run.case_runs,
+        "observations": run.observations,
+        "suite": run.suite,
+        "report": run.report,
+        "score": run.score,
+        "binding": run.binding,
+        "comparison": run.comparison,
+        "comparison_stage": run.comparison_stage,
+    }
+    intake = [f for f in run.findings if f.stage == "intake"]
+    blocking = [f for f in run.findings if f.code in BLOCKING_CODES]
+    problems: list[str] = []
+    if status is PipelineStatus.STAGES_COMPLETED:
+        required = {
+            **stage_artifacts,
+            **{k: evaluated[k] for k in ("suite", "report", "score", "binding")},
+        }
+        problems += [f"{name} is missing" for name, value in required.items() if value is None]
+        if run.planning is not None and run.planning.plan is None:
+            problems.append("the verification plan is missing")
+        if run.registration is not None and run.config_digest != run.registration.config_digest:
+            problems.append("the configuration identity is not the registration's")
+        if (run.comparison_stage is None) != (run.request.comparison is None):
+            problems.append("the comparison stage does not match the request")
+        if intake or blocking:
+            problems.append("a completed run carries an intake or blocking finding")
+    elif status is PipelineStatus.BLOCKED:
+        problems += [f"a BLOCKED run carries {name}" for name, v in evaluated.items() if v]
+        reg = run.registration
+        if reg is None:
+            problems.append("a BLOCKED run needs its registration result")
+        elif reg.config_digest is None:
+            problems += [
+                f"a refused registration cannot carry {name}"
+                for name, v in stage_artifacts.items()
+                if name != "registration" and v is not None
+            ]
+        else:
+            if run.config_digest != reg.config_digest:
+                problems.append("the configuration identity is not the registration's")
+            if run.selection is None or run.planning is None:
+                problems.append("a registered BLOCKED run needs its selection and plan")
+        if not blocking:
+            problems.append("a BLOCKED run needs a blocking finding")
+        if intake:
+            problems.append("a BLOCKED run cannot carry an intake finding")
+    else:  # REJECTED
+        carried = {**stage_artifacts, **evaluated}
+        problems += [f"a REJECTED run publishes {name}" for name, v in carried.items() if v]
+        if len(intake) != len(run.findings):
+            problems.append("a REJECTED run publishes only intake findings")
+        if not intake and run.integrity.ok:
+            problems.append("a rejection needs an intake finding or a failed integrity check")
+    if status is not PipelineStatus.REJECTED and run.withheld_evidence:
+        problems.append(f"a {status} run cannot withhold evidence")
+    if status is PipelineStatus.REJECTED and run.integrity.ok and run.withheld_evidence:
+        problems.append("only a failed integrity check withholds evidence")
+    if status is not PipelineStatus.REJECTED and not run.integrity.ok:
+        problems.append(f"a {status} run cannot carry a failed integrity check")
+    return problems
+
+
+@dataclass(frozen=True, slots=True)
 class IntegratedRun:
     request: IntegrationRequest
     status: PipelineStatus
@@ -417,6 +540,12 @@ class IntegratedRun:
     comparison_stage: ComparisonStage | None
     findings: tuple[Finding, ...]
     integrity: IntegrityResult
+    withheld_evidence: tuple[WithheldArtifact, ...] = ()
+
+    def __post_init__(self) -> None:
+        problems = publication_problems(self)
+        if problems:
+            raise ValueError(f"publication contract ({self.status}): {'; '.join(problems)}")
 
     @property
     def comparison_records(self) -> tuple[RunRecord, ...] | None:
@@ -432,6 +561,93 @@ class IntegratedRun:
     @property
     def reproducibility_digest(self) -> str:
         return str(self.as_dict()["reproducibility_digest"])
+
+
+def _stable(value: object) -> object:
+    """A JSON value for a record, independent of set order and hash seeds."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _stable(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, Enum):
+        return str(value.value)
+    if isinstance(value, (set, frozenset)):
+        items = [_stable(v) for v in value]
+        return sorted(items, key=lambda v: json.dumps(v, sort_keys=True))
+    if isinstance(value, (tuple, list)):
+        return [_stable(v) for v in value]
+    if isinstance(value, Mapping):
+        return {str(k): _stable(v) for k, v in value.items()}
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _withheld(run: IntegratedRun) -> tuple[WithheldArtifact, ...]:
+    items: list[tuple[str, object]] = [
+        ("registration", None if run.registration is None else run.registration.as_dict()),
+        ("selection", None if run.selection is None else run.selection.decision_digest),
+        (
+            "plan",
+            None
+            if run.planning is None or run.planning.plan is None
+            else run.planning.plan.plan_digest,
+        ),
+        ("case_runs", _stable(run.case_runs) or None),
+        ("observations", _stable(run.observations) or None),
+        ("suite", None if run.suite is None else run.suite.suite_digest),
+        ("report", None if run.report is None else run.report.report_digest),
+        ("score", None if run.score is None else run.score.as_dict()),
+        ("binding", None if run.binding is None else run.binding.binding_digest),
+        ("comparison", None if run.comparison is None else run.comparison.comparison_digest),
+        (
+            "comparison_stage",
+            None if run.comparison_stage is None else _stable(run.comparison_stage),
+        ),
+        ("findings", [f.as_dict() for f in run.findings if f.stage != "intake"] or None),
+    ]
+    return tuple(
+        WithheldArtifact(name, canonical_digest({"w31_withheld": {name: value}}))
+        for name, value in items
+        if value is not None
+    )
+
+
+def withhold(run: IntegratedRun, integrity: IntegrityResult) -> IntegratedRun:
+    """The public result of a run whose integrity check failed: REJECTED, with
+    nothing derived published. The rejected artifacts are kept only as digests."""
+    if integrity.ok:
+        raise ValueError("only a failed integrity check withholds a run")
+    return IntegratedRun(
+        request=run.request,
+        status=PipelineStatus.REJECTED,
+        config_digest=None,
+        registration=None,
+        selection=None,
+        planning=None,
+        case_runs=(),
+        observations=(),
+        suite=None,
+        report=None,
+        score=None,
+        binding=None,
+        comparison=None,
+        comparison_stage=None,
+        findings=tuple(f for f in run.findings if f.stage == "intake"),
+        integrity=integrity,
+        withheld_evidence=_withheld(run),
+    )
+
+
+def one_to_one_problems(ids: list[str], population: tuple[str, ...]) -> list[tuple[str, str]]:
+    """(kind, case id) for every duplicate, foreign and missing identity."""
+    counts: dict[str, int] = {}
+    for cid in ids:
+        counts[cid] = counts.get(cid, 0) + 1
+    wanted = set(population)
+    return (
+        [("duplicate", c) for c in sorted(c for c, n in counts.items() if n > 1)]
+        + [("foreign", c) for c in sorted(set(counts) - wanted)]
+        + [("missing", c) for c in sorted(wanted - set(counts))]
+    )
 
 
 # ---------------------------------------------------------------- the report (W29-D)
@@ -504,6 +720,14 @@ def _verification(run: IntegratedRun) -> dict[str, Any]:
 
 
 def _cases(run: IntegratedRun, usable: EvaluationReport | None) -> list[dict[str, Any]]:
+    if run.observations or run.case_runs:  # never key records by id unless one-to-one
+        for name, ids in (
+            ("observations", [o.case_id for o in run.observations]),
+            ("case runs", [c.case_id for c in run.case_runs]),
+        ):
+            problems = one_to_one_problems(ids, run.request.case_ids)
+            if problems:
+                raise ValueError(f"the {name} are not one-to-one with the population: {problems}")
     report = {} if usable is None else {c.case_id: c for c in usable.cases}
     applied = {c.case_id: c for c in run.case_runs}
     out: list[dict[str, Any]] = []
@@ -616,15 +840,19 @@ def _budgets(run: IntegratedRun) -> dict[str, Any]:
 
 
 WITHHELD = (
-    "the run is REJECTED by the integrity check: its evaluation, score, binding and "
-    "comparison are withheld and must not be used"
+    "the run is REJECTED: nothing derived from its inputs is published (no evaluation, "
+    "score, binding, comparison, case or stage artifact)"
+)
+WITHHELD_EVIDENCE_NOTE = (
+    "digests of the artifacts the integrity check rejected, for diagnostics only; "
+    "not a result, not evidence, and not authentication"
 )
 
 
 def _report_body(run: IntegratedRun) -> dict[str, Any]:
     req, config = run.request, run.request.config
-    usable = run.status is not PipelineStatus.REJECTED
-    report = run.report if usable else None
+    rejected = run.status is PipelineStatus.REJECTED
+    report = run.report
     return {
         "notice": SYNTHETIC_NOTICE,
         "scenario_id": req.scenario_id,
@@ -653,10 +881,13 @@ def _report_body(run: IntegratedRun) -> dict[str, Any]:
         "evaluation": (
             None if report is None else {k: v for k, v in report.as_dict().items() if k != "cases"}
         ),
-        "scoring": None if run.score is None or not usable else run.score.as_dict(),
-        "binding": None if run.binding is None or not usable else run.binding.as_dict(),
-        "comparison": _comparison(run) if usable else None,
-        "withheld": None if usable else WITHHELD,
+        "scoring": None if run.score is None else run.score.as_dict(),
+        "binding": None if run.binding is None else run.binding.as_dict(),
+        "comparison": _comparison(run),
+        "withheld": WITHHELD if rejected else None,
+        "withheld_evidence": [w.as_dict() for w in run.withheld_evidence],
+        "withheld_evidence_note": WITHHELD_EVIDENCE_NOTE if run.withheld_evidence else None,
+        "publication_contract": PUBLICATION_CONTRACT[str(run.status)],
         "integrity": run.integrity.as_dict(),
         "budgets": _budgets(run),
         "unresolved_requirements": list(UNRESOLVED_REQUIREMENTS),
@@ -667,6 +898,8 @@ def _report_body(run: IntegratedRun) -> dict[str, Any]:
 
 __all__ = [
     "ACCEPTANCE",
+    "BLOCKING_CODES",
+    "PUBLICATION_CONTRACT",
     "SYNTHETIC_NOTICE",
     "UNRESOLVED_REQUIREMENTS",
     "Attempt",
@@ -686,4 +919,7 @@ __all__ = [
     "IntegrityResult",
     "PipelineStatus",
     "StructuredTask",
+    "WithheldArtifact",
+    "publication_problems",
+    "withhold",
 ]

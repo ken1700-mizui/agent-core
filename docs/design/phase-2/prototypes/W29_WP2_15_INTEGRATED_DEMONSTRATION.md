@@ -11,6 +11,8 @@
 > **合成の宣言は本番の安全の証拠ではない。** 安全の機能の宣言、Runtime の宣言、Sandbox の profile は手で書いたラベルである。何も許可せず（Permit、Receipt、reservation、token、実行の権限を作らない）、運用の権限も作らない。受入と権限の欄はどれも `false` か `None`。
 >
 > **Baseline B の本番の構成は作っていない。** O-11（Baseline B の2回の独立審査）はそのまま。オーナーの未決の判断は決めていない。Gateway・SAG の仕様の食い違いはそのまま残す。E-5 は受入済みのまま。SG-1 は未受入のまま。Phase 2 は 9/15 のまま。E-6 は未受入のまま。
+>
+> **W31 による訂正（2026-12-03 追記）**：W30 の独立の審査が W29 に3件の指摘をした（W30-01 MEDIUM：状態に依る公開の契約がなく、BLOCKED に替えた完了の run を受け入れ、REJECTED の run が返す object に評価を残した。W30-02 MEDIUM：`attempts_not_applied` の差し替えと `case_runs` の重複を受け入れた。W30-03 LOW：成功の場面の説明が「修正した」と読めた）。W31 で訂正し、`W31_W30_INTEGRITY_CORRECTIONS.md` に記録した。**この文書の 1〜13 章は W29 の時点の記録としてそのまま残す**（試験の数、変異の結果、sha256、出力の例は W29 の時点の値）。訂正の後の振る舞いと値は 14 章と W31 の文書を見ること。
 
 ## 1. 起点と隔離
 
@@ -137,7 +139,7 @@ W29 が新しく持つ glue は、fixture の試行から W25 の合成の証拠
 | 修正の提案と後の観測 | 状態の `repairs` が提案の数と一致すること、適用した試行の数が遷移の数と合うこと |
 | 報告 | suite の再凍結、W26 の報告の digest の再計算と再評価、得点の再計算、binding の digest・対象・条件 |
 | 比較 | 比較の digest、base・candidate、W28 の記録の digest、比較が同じ課題の選択を走らせたこと、比較の段の作り直し |
-| 止まった run | BLOCKED・REJECTED の run が観測・報告・得点・binding・比較を持たないこと |
+| 止まった run | BLOCKED・REJECTED の run が観測・報告・得点・binding・比較を持たないこと（W29 の時点：この検査は `reverify` の中だけで、status を替えた run と REJECTED の返す object を見逃した。W30-01。W31 で作る時に強制する契約に替えた。14 章） |
 
 **一貫性と認証の区別**：検査の結果は `content_digests_consistent` と `evidence_authenticated=false` を分けて持ち、注記で「署名も MAC もなく、一貫して書き換えた fixture と run は検査を通る」と述べる。試験 `test_a_consistent_rewrite_is_not_detected_digests_are_not_authentication` がこれを示す。合成の認証の仕組みは加えていない（指示 9 の範囲を広げないため）。
 
@@ -180,6 +182,8 @@ PYTHONPATH=src:tests uv run --locked --offline python -B -m prototypes.wp2_15.de
 ```bash
 PYTHONPATH=src:tests uv run --locked --offline python -B -m prototypes.wp2_15.demo --json
 ```
+
+以下の出力、hash、再現の digest、事例の識別は **W29 の時点**のもの（W31 で変わった。14 章）。
 
 2回の実行で出力は同じ（JSON の sha256 `63e729d78f56bda45f4572e90cd86199fcb0e8f3873a4a0975d77eb8d6682b12`、文の sha256 `d6e950bc2605d7d18746d4bbc6510d6ebb24863b3808a9f2e60407e3fe3f357e`）。
 
@@ -225,7 +229,7 @@ consistent True; authenticated False
 - **事例の失敗**（確かめた失敗、修正の提案、予算の尽き、結果不明、不正な証拠、安全の違反）：段は進め、所見として事例ごとに記録する。
 - **採点の欠け**：INCOMPLETE として所見に残し、0 や成功に数えない。
 - **比較の失敗**（作れない candidate、W28 の拒否、INVALID）：`COMPARISON_INVALID`。DESCRIPTIVE_ONLY 以外の結果は `COMPARISON_NOT_DESCRIBED_COMPLETELY`。
-- **整合の失敗**：REJECTED。評価・得点・binding・比較・事例の評価の欄を保留して出さない。
+- **整合の失敗**：REJECTED。評価・得点・binding・比較・事例の評価の欄を保留して出さない。（W29 の時点：保留は JSON と文だけで、返す object には評価が残っていた。W30-01。W31 で返す object からも除き、拒否した artifact は診断の digest だけにした。14 章）
 - どの失敗も再試行しない。どの成功も受入にしない。
 
 ## 7. WP2-15 の受入の条件との対応
@@ -386,3 +390,17 @@ ruff check：All checks passed。ruff format：8 files already formatted。mypy�
 ## 13. 記録しないこと
 
 - WP2-15 の受入・完了、Phase 2 の完了、Gate の状態の変更、STATUS.md の更新、本番の Baseline B の構成、本番の閾値・分析計画、実際の AI の改善の主張。
+
+## 14. W31 の訂正（W30 の指摘。2026-12-03 追記）
+
+詳細と証拠は `W31_W30_INTEGRITY_CORRECTIONS.md`。ここでは W29 の時点の限界と訂正の後の振る舞いを分けて記す。上の 1〜13 章の値は書き換えていない。
+
+| 指摘 | W29 の時点（W30 が見つけた限界） | W31 の後 |
+|---|---|---|
+| W30-01 公開の契約 | status と artifact の組の契約がなかった。完了の run の status を BLOCKED に替えると `reverify` が受け入れ、評価が公開のまま。差し替えで REJECTED になった run は JSON の評価を保留したが、返す object に報告・得点・binding・比較が残った | `model.publication_problems` の契約を `IntegratedRun` を作る時に強制（矛盾した組は作れない）。REJECTED は何も導いたものを公開せず、拒否した artifact は `withheld_evidence` の digest（診断だけ）に分ける。拒否は最終 |
+| W30-02 母集団と計数 | `attempts_not_applied` 0 → 99 と `case_runs` の重複を受け入れた（報告は事例の識別で辞書にし、重複を黙って消した） | 観測と事例の run の一対一（重複・外来・欠け）を辞書にする前に検査。W25 の machine を使わない独立の計数（`accounting.py`）と、2つの計数・遷移の数・提案の数・最後の状態を比べる |
+| W30-03 修正の報告 | 「one corrected once and re-verified」（提案 1、後の観測 1、実行した修正 0） | 説明を「修正の提案 1、与えられた合成の観測の再検証、実行した修正 0」に替え、事例を `case_reverified` に改名。各場面の `claims` を計数と照合する試験 |
+
+訂正の後の値（W31 の時点）：W31 の試験 70 passed、W29 の試験 51 passed（W31 で4か所を変えた。W31 の文書 7 章）、W24〜W28 の5つの file は変えておらず通過。実演の JSON の sha256 `776eb50fbcba5ce5de0176a7031947ba064d52614adda408225e3c3ec90c9dfb`、文の sha256 `4b75d65a0191e9d2f4b3afe75d6c48a112837428c1f23da2e4cbc9a6af7ad61b`。場面の状態・所見・得点・比較は W29 と同じで、再現の digest は報告の欄が増えたため変わった（W31 の文書 10 章）。
+
+変わらないもの：共通の誤りの限界（作り直しは同じ段の関数を使う。W31 は3件の範囲で独立の不変の条件を加えただけ）、digest は認証ではない、合成の安全の宣言は証拠ではない、予算は強制しない、採点の独立は構造だけ、統計の結論はない。W24〜W29 は仮のもので、受け入れられていない。
