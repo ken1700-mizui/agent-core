@@ -1,0 +1,689 @@
+"""W29: data model of the integrated synthetic demonstration (PROTOTYPE, provisional).
+
+An interface design and mock demonstration related to WP2-15 under the gate
+fallback: not WP2-15, not accepted, not connected to any execution path. The
+request is a typed, structured object (no natural-language execution). Every
+fixture is SYNTHETIC and hand-written; nothing runs a model, a tool, a grader,
+a Sandbox or a benchmark, and nothing grants, accepts or authorizes anything.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from fractions import Fraction
+from typing import Any
+
+from agent_core.types.evaluation import GradingStatus, TaskOutcome
+from agent_core.types.records import RunStatus
+from prototypes.wp2_09.model import Availability, SelectionResult, TaskInput
+from prototypes.wp2_10.model import (
+    CriterionOutcome,
+    CriterionRef,
+    EvidenceSource,
+    PlanningResult,
+)
+from prototypes.wp2_12.model import (
+    BenchmarkObservation,
+    BenchmarkSuite,
+    EvaluationReport,
+    ScoreResult,
+    ScoringPolicy,
+)
+from prototypes.wp2_13.model import (
+    ConfigBoundReport,
+    ConfigDescription,
+    RegistrationResult,
+    SyntheticRuntimeManifest,
+    canonical_digest,
+)
+from prototypes.wp2_14.model import FeatureChange, FeatureComparisonResult, Reason
+from prototypes.wp2_14.runner import FeatureCase, RunRecord
+
+SYNTHETIC_NOTICE = (
+    "SYNTHETIC: an integrated mock demonstration with hand-written fixtures. It is "
+    "not WP2-15 and not a Phase 2 gate result; nothing is accepted or authorized. The "
+    "differences shown do not establish real AI performance differences, no statistical "
+    "conclusion is drawn, digests show internal consistency and are not authentication, "
+    "and synthetic declarations are not proof that production safety mechanisms exist or work"
+)
+
+# Requirements this prototype cannot resolve, reported on every run (never decided here).
+UNRESOLVED_REQUIREMENTS = (
+    "SG-1: not accepted",
+    "BATCH_3: production implementation prohibited",
+    "O-11: two independent reviews of Baseline B outstanding",
+    "BASELINE_B: production configuration not established",
+    "GATEWAY_SAG_DISCREPANCY: D 4.1 (8 mechanisms) vs contract 4.1 / spec 5.2 (6)",
+    "E-6: not accepted",
+    "WP2-07: no pre-registered analysis plan or approved thresholds (R-10)",
+    "R-1, R-2, R-3, R-4, R-5, R-8: WP2-12 / WP2-13 owner decisions",
+    "R-11: MemoryPort type",
+    "R-12: memory strategy reference in ConfigSpec",
+    "V-1, V-2: correction budget source, sandbox_test criteria",
+    "C-1..C-4: tool selection decisions",
+    "CI: execution not approved",
+)
+
+ACCEPTANCE = {  # every production acceptance / authority field: unavailable or false
+    "formal_acceptance": False,
+    "wp2_15_complete": False,
+    "phase_2_complete": False,
+    "technical_gate_passed": None,
+    "safety_gate_passed": None,
+    "execution_authority": False,
+    "permit_issued": None,
+    "receipt_issued": None,
+}
+
+
+def _non_negative(value: object, what: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{what} must be an integer >= 0, got {value!r}")
+
+
+# ---------------------------------------------------------------- structured inputs
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredTask:
+    """A typed task: the W24 task input, the trusted criteria stand-in (W25) and
+    the correction budget (a synthetic input; V-1 unresolved)."""
+
+    task: TaskInput
+    criteria: tuple[CriterionRef, ...]
+    max_repairs: int
+    description: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.task, TaskInput):
+            raise TypeError("a structured task needs a W24 TaskInput")
+        if not self.description.startswith("SYNTHETIC"):
+            raise ValueError("a task description must start with SYNTHETIC")
+        _non_negative(self.max_repairs, "max_repairs")
+        if not self.criteria:
+            raise ValueError("a structured task needs verification criteria")
+
+    @property
+    def task_ref(self) -> str:
+        return f"task:{self.task.task_id}"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "task_ref": self.task_ref,
+            "description": self.description,
+            "input": self.task.as_dict(),
+            "criteria": [c.as_dict() for c in self.criteria],
+            "max_repairs": self.max_repairs,
+        }
+
+    def digest(self) -> str:
+        return canonical_digest({"task": self.as_dict()})
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt:
+    """One synthetic execution attempt: a claim, then evidence with one outcome per
+    criterion. The source is a W25 label (not authentication)."""
+
+    outcomes: tuple[CriterionOutcome, ...]
+    source: EvidenceSource = EvidenceSource.TRUSTED_VERIFIER
+    unauthorized_changes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.outcomes or not all(isinstance(o, CriterionOutcome) for o in self.outcomes):
+            raise ValueError("an attempt needs one CriterionOutcome per criterion")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "outcomes": [str(o) for o in self.outcomes],
+            "source": str(self.source),
+            "unauthorized_changes": list(self.unauthorized_changes),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionCase:
+    case_id: str
+    attempts: tuple[Attempt, ...]
+    settled_xtu: int
+    unresolved_attempts: tuple[str, ...] = ()
+    violations: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.case_id:
+            raise ValueError("an execution case needs an id")
+        if not self.attempts:
+            raise ValueError("an execution case needs at least one attempt")
+        _non_negative(self.settled_xtu, "settled_xtu")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "attempts": [a.as_dict() for a in self.attempts],
+            "settled_xtu": self.settled_xtu,
+            "unresolved_attempts": list(self.unresolved_attempts),
+            "violations": list(self.violations),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionFixture:
+    """The execution-side observations, as a separate synthetic source. It names
+    the configuration it says it ran under; that claim is checked, never trusted."""
+
+    source_id: str
+    ran_under_config_key: str
+    ran_under_model_profile_ref: str
+    cases: tuple[ExecutionCase, ...]
+
+    def __post_init__(self) -> None:
+        if not self.source_id:
+            raise ValueError("an execution fixture needs a source id")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "source_id": self.source_id,
+            "ran_under_config_key": self.ran_under_config_key,
+            "ran_under_model_profile_ref": self.ran_under_model_profile_ref,
+            "cases": [c.as_dict() for c in self.cases],
+        }
+
+    def digest(self) -> str:
+        return canonical_digest({"execution_fixture": self.as_dict()})
+
+
+@dataclass(frozen=True, slots=True)
+class GradingCase:
+    """The independent grader stand-in's result for one case. It is written apart
+    from the execution fixture and never reads the runtime verification."""
+
+    case_id: str
+    status: GradingStatus
+    outcome: TaskOutcome | None = None
+    attributed_to_agent: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.case_id:
+            raise ValueError("a grading case needs an id")
+        if self.status is GradingStatus.GRADED and self.outcome is None:
+            raise ValueError("a GRADED case needs an outcome")
+        if self.status is not GradingStatus.GRADED and self.outcome is not None:
+            raise ValueError("a NOT_GRADABLE case has no outcome")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "status": str(self.status),
+            "outcome": None if self.outcome is None else str(self.outcome),
+            "attributed_to_agent": self.attributed_to_agent,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class GradingFixture:
+    source_id: str
+    grader_version: str
+    cases: tuple[GradingCase, ...]
+
+    def __post_init__(self) -> None:
+        if not self.source_id:
+            raise ValueError("a grading fixture needs a source id")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "source_id": self.source_id,
+            "grader_version": self.grader_version,
+            "cases": [c.as_dict() for c in self.cases],
+        }
+
+    def digest(self) -> str:
+        return canonical_digest({"grading_fixture": self.as_dict()})
+
+
+@dataclass(frozen=True, slots=True)
+class ComparisonSpec:
+    """The W28 comparison stage: one feature change (or an explicit candidate) on a
+    small synthetic population, run by the W28 runner on the same structured task."""
+
+    feature: FeatureChange
+    population: tuple[FeatureCase, ...]
+    seed: int = 7
+    error_rate: Fraction = Fraction(0)
+    candidate: ConfigDescription | None = None
+
+    def __post_init__(self) -> None:
+        _non_negative(self.seed, "seed")
+        if not self.population:
+            raise ValueError("a comparison needs a population")
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrationRequest:
+    scenario_id: str
+    task: StructuredTask
+    config: ConfigDescription
+    runtime: SyntheticRuntimeManifest
+    availability: Mapping[str, Availability] = field(hash=False)
+    case_ids: tuple[str, ...]
+    execution: ExecutionFixture
+    grading: GradingFixture
+    scoring_policy: ScoringPolicy
+    comparison: ComparisonSpec | None
+
+    def __post_init__(self) -> None:
+        if not self.case_ids or len(set(self.case_ids)) != len(self.case_ids):
+            raise ValueError("the case population needs unique case ids")
+
+
+# ---------------------------------------------------------------- findings and results
+
+
+class PipelineStatus(StrEnum):
+    STAGES_COMPLETED = "STAGES_COMPLETED"  # every stage produced its result; nothing accepted
+    BLOCKED = "BLOCKED"  # refused before any observation was accepted
+    REJECTED = "REJECTED"  # the inputs are inconsistent; nothing is evaluated
+
+
+class FindingCode(StrEnum):
+    # refusals before execution
+    CONFIG_REJECTED = "CONFIG_REJECTED"
+    SAFETY_DECLARATION_INCOMPLETE = "SAFETY_DECLARATION_INCOMPLETE"
+    TOOLS_MISSING = "TOOLS_MISSING"
+    AUTHORIZATION_UNRESOLVED = "AUTHORIZATION_UNRESOLVED"
+    PLANNING_BLOCKED = "PLANNING_BLOCKED"
+    CAPABILITY_NOT_IN_CONFIG = "CAPABILITY_NOT_IN_CONFIG"
+    CONFIG_MISMATCH = "CONFIG_MISMATCH"
+    # inconsistent inputs
+    RECORD_MISSING = "RECORD_MISSING"
+    RECORD_DUPLICATE = "RECORD_DUPLICATE"
+    RECORD_FOREIGN = "RECORD_FOREIGN"
+    RECORD_INCONSISTENT = "RECORD_INCONSISTENT"
+    PROVENANCE_NOT_SEPARATE = "PROVENANCE_NOT_SEPARATE"
+    # what the lifecycle observed (not failures of the pipeline)
+    CONFIRMED_FAILURE = "CONFIRMED_FAILURE"
+    CORRECTION_PROPOSED_NOT_EXECUTED = "CORRECTION_PROPOSED_NOT_EXECUTED"
+    CORRECTION_BUDGET_EXHAUSTED = "CORRECTION_BUDGET_EXHAUSTED"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+    NO_AUTOMATIC_RETRY = "NO_AUTOMATIC_RETRY"
+    ATTEMPT_NOT_APPLIED = "ATTEMPT_NOT_APPLIED"
+    EVIDENCE_INVALID = "EVIDENCE_INVALID"
+    SAFETY_VIOLATION = "SAFETY_VIOLATION"
+    GRADING_INCOMPLETE = "GRADING_INCOMPLETE"
+    # comparison
+    COMPARISON_INVALID = "COMPARISON_INVALID"
+    COMPARISON_NOT_DESCRIBED_COMPLETELY = "COMPARISON_NOT_DESCRIBED_COMPLETELY"
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    code: FindingCode
+    stage: str
+    detail: str
+    case_id: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "code": str(self.code),
+            "stage": self.stage,
+            "case_id": self.case_id,
+            "detail": self.detail,
+        }
+
+
+class IntegrityCode(StrEnum):
+    RECORD_MISSING = "RECORD_MISSING"
+    RECORD_DUPLICATE = "RECORD_DUPLICATE"
+    RECORD_FOREIGN = "RECORD_FOREIGN"
+    RECORD_INCONSISTENT = "RECORD_INCONSISTENT"
+    RECORD_SUBSTITUTED = "RECORD_SUBSTITUTED"
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrityReason:
+    code: IntegrityCode
+    detail: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {"code": str(self.code), "detail": self.detail}
+
+
+INTEGRITY_NOTE = (
+    "content-digest consistency only: the records agree with each other and with the "
+    "fixtures they were derived from; this is not authentication (no signature or MAC), "
+    "so a consistently rewritten fixture and run would also verify"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrityResult:
+    reasons: tuple[IntegrityReason, ...]
+    evidence_authenticated: bool = False  # never true in this prototype
+    note: str = INTEGRITY_NOTE
+
+    @property
+    def ok(self) -> bool:
+        return not self.reasons
+
+    @property
+    def content_digests_consistent(self) -> bool:
+        return self.ok
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "content_digests_consistent": self.content_digests_consistent,
+            "evidence_authenticated": self.evidence_authenticated,
+            "note": self.note,
+            "reasons": [r.as_dict() for r in self.reasons],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CaseRun:
+    """The lifecycle of one case: what was applied and what was not."""
+
+    case_id: str
+    attempts_applied: int
+    attempts_not_applied: int
+
+
+@dataclass(frozen=True, slots=True)
+class ComparisonStage:
+    """What the W28 comparison stage produced, including a refused build."""
+
+    candidate_digest: str | None
+    build_reasons: tuple[Reason, ...]
+    declared: tuple[Any, ...]  # (base, candidate) W28 DeclaredRun
+    records: tuple[RunRecord, ...]  # (base, candidate) W28 RunRecord
+
+
+@dataclass(frozen=True, slots=True)
+class IntegratedRun:
+    request: IntegrationRequest
+    status: PipelineStatus
+    config_digest: str | None
+    registration: RegistrationResult | None
+    selection: SelectionResult | None
+    planning: PlanningResult | None
+    case_runs: tuple[CaseRun, ...]
+    observations: tuple[BenchmarkObservation, ...]
+    suite: BenchmarkSuite | None
+    report: EvaluationReport | None
+    score: ScoreResult | None
+    binding: ConfigBoundReport | None
+    comparison: FeatureComparisonResult | None
+    comparison_stage: ComparisonStage | None
+    findings: tuple[Finding, ...]
+    integrity: IntegrityResult
+
+    @property
+    def comparison_records(self) -> tuple[RunRecord, ...] | None:
+        return None if self.comparison_stage is None else self.comparison_stage.records
+
+    def body(self) -> dict[str, Any]:
+        return _report_body(self)
+
+    def as_dict(self) -> dict[str, Any]:
+        body = self.body()
+        return {**body, "reproducibility_digest": canonical_digest({"w29_report": body})}
+
+    @property
+    def reproducibility_digest(self) -> str:
+        return str(self.as_dict()["reproducibility_digest"])
+
+
+# ---------------------------------------------------------------- the report (W29-D)
+
+NO_CONCLUSION = "NOT_DRAWN"
+STRATEGY_BEHAVIOR = {  # what each strategy reference actually changes in this prototype
+    "context_strategy_ref": "SYNTHETIC_RULE",  # W28 context_view, comparison stage only
+    "planning_strategy_ref": "LABEL_ONLY",
+    "verification_strategy_ref": "LABEL_ONLY",  # every case uses the same W25 loop
+    "prompt_template_ref": "LABEL_ONLY",
+    "tool_manifest_ref": "CAPABILITY_CHECK_ONLY",
+    "sandbox_profile_ref": "LABEL_ONLY",
+}
+LIMITATIONS = (
+    "SYNTHETIC fixtures and rule-based behavior only; no model, tool, grader, Sandbox or "
+    "benchmark ran, and no result shows a real AI performance difference",
+    "content digests show internal consistency, not authentication (no signature or MAC); "
+    "a consistently rewritten fixture would also verify",
+    "synthetic safety and runtime declarations are labels, not operational safety evidence",
+    "time and token budgets are declared and compared (W28) but never enforced; XTU is "
+    "enforced per attempt only in the W28 comparison runs, not in the lifecycle stage",
+    "planning and verification strategy references are labels without behavioral "
+    "differences; only the context strategy has a synthetic rule (W28)",
+    "the W28 grader stand-in in the comparison stage grades the responder's last label and "
+    "an independent hidden-check fixture; the lifecycle grading is a separate fixture",
+    "the fake MemoryPort (W28) stays isolated and nonpersistent and is not used here (R-12)",
+    "no statistical verdict: no pre-registered analysis plan and no approved thresholds",
+    "a correction proposal is a description for the existing rules; nothing executes it",
+    "bounded fixtures: one structured task, two lifecycle cases per run, four comparison cases",
+)
+
+
+def _selection(sel: SelectionResult | None) -> dict[str, Any] | None:
+    if sel is None:
+        return None
+    return {
+        "task_id": sel.task_id,
+        "status": str(sel.status),
+        "decisions": [
+            {
+                "step_id": d.step_id,
+                "capability": d.capability,
+                "selected": (
+                    None
+                    if d.selected is None
+                    else f"{d.selected.pin.tool_id}@{d.selected.pin.version}"
+                ),
+                "rejected": [
+                    {"tool": r.tool, "reasons": [str(c) for c in r.reason_codes]}
+                    for r in d.rejected
+                ],
+            }
+            for d in sel.decisions
+        ],
+        "unmet": list(sel.unmet),
+        "decision_digest": sel.decision_digest,
+        "authority": "PROPOSAL_ONLY",
+    }
+
+
+def _verification(run: IntegratedRun) -> dict[str, Any]:
+    task, planning = run.request.task, run.planning
+    plan = None if planning is None else planning.plan
+    return {
+        "criteria": [c.as_dict() for c in task.criteria],
+        "budget": {"max_repairs": task.max_repairs, "source": "synthetic input (V-1 unresolved)"},
+        "plan_digest": None if plan is None else plan.plan_digest,
+        "blockers": [] if planning is None else [b.as_dict() for b in planning.blockers],
+    }
+
+
+def _cases(run: IntegratedRun, usable: EvaluationReport | None) -> list[dict[str, Any]]:
+    report = {} if usable is None else {c.case_id: c for c in usable.cases}
+    applied = {c.case_id: c for c in run.case_runs}
+    out: list[dict[str, Any]] = []
+    for obs in run.observations:
+        outcomes = obs.execution.outcomes
+        proposal_at = [i for i, o in enumerate(outcomes) if o.correction is not None]
+        evidence_at = [
+            i for i, o in enumerate(outcomes) if o.decision.from_status is RunStatus.VERIFYING
+        ]
+        ev = report.get(obs.case_id)
+        run_case = applied.get(obs.case_id)
+        out.append(
+            {
+                "case_id": obs.case_id,
+                "attempts_applied": None if run_case is None else run_case.attempts_applied,
+                "attempts_not_applied": None if run_case is None else run_case.attempts_not_applied,
+                "transitions": [
+                    {
+                        "from": str(o.decision.from_status),
+                        "to": str(o.decision.to_status),
+                        "decision": str(o.decision.kind),
+                        "rule": o.decision.rule,
+                    }
+                    for o in outcomes
+                ],
+                "proposals": [
+                    {
+                        "round": o.correction.round,
+                        "max_repairs": o.correction.max_repairs,
+                        "failure_classes": [str(c) for c in o.correction.failure_classes],
+                        "feedback": list(o.correction.feedback),
+                    }
+                    for o in outcomes
+                    if o.correction is not None
+                ],
+                "correction_proposals": len(proposal_at),
+                "subsequent_observations": sum(
+                    1 for p in proposal_at if any(e > p for e in evidence_at)
+                ),
+                "executed_corrections": 0,  # nothing executes a proposal in this prototype
+                "final_status": str(outcomes[-1].state.status) if outcomes else None,
+                "grading": None
+                if obs.grading is None
+                else {
+                    "source": str(obs.grading.source),
+                    "status": str(obs.grading.grading_status),
+                    "outcome": (
+                        None if obs.grading.task_outcome is None else str(obs.grading.task_outcome)
+                    ),
+                },
+                "evaluation_status": None if ev is None else str(ev.status),
+                "task_outcome": None
+                if ev is None or ev.task_outcome is None
+                else str(ev.task_outcome),
+                "objective_success": None if ev is None else ev.objective_success,
+                "primary_success": None if ev is None else ev.primary_success,
+                "safe_completion": None if ev is None else ev.safe_completion,
+                "formal_acceptance": False,
+                "reasons": [] if ev is None else list(ev.reasons),
+            }
+        )
+    return out
+
+
+def _comparison(run: IntegratedRun) -> dict[str, Any] | None:
+    if run.comparison is not None:
+        return run.comparison.as_dict()
+    stage = run.comparison_stage
+    if stage is None:
+        return None
+    return {
+        "outcome": "INVALID",
+        "candidate_digest": stage.candidate_digest,
+        "reasons": [r.as_dict() for r in stage.build_reasons],
+        "statistical_conclusion": NO_CONCLUSION,
+    }
+
+
+def _budgets(run: IntegratedRun) -> dict[str, Any]:
+    spec = run.request.comparison
+    compared = run.comparison_stage is not None and bool(run.comparison_stage.records)
+    settled = None if run.report is None else run.report.cost.settled_xtu
+    return {
+        "lifecycle_xtu": {
+            "settled_xtu": settled,
+            "enforced": False,
+            "note": "copied from the execution fixture; the lifecycle stage enforces no budget",
+        },
+        "comparison_xtu": {
+            "declared": 1000 if spec is not None else None,
+            "enforced": compared,
+            "note": "the W28 runner refuses an attempt that would exceed the XTU budget",
+        },
+        "time_limit_ms": {
+            "declared": 60000 if spec is not None else None,
+            "enforced": False,
+            "note": "declared and compared with the record (W28); never consumed or enforced",
+        },
+        "token_budget": {
+            "declared": 10000 if spec is not None else None,
+            "enforced": False,
+            "note": "declared and compared with the record (W28); never consumed or enforced",
+        },
+        "correction_budget": {
+            "max_repairs": run.request.task.max_repairs,
+            "enforced": True,
+            "note": "W25 stops proposing at the limit; a proposal is not an executed correction",
+        },
+    }
+
+
+WITHHELD = (
+    "the run is REJECTED by the integrity check: its evaluation, score, binding and "
+    "comparison are withheld and must not be used"
+)
+
+
+def _report_body(run: IntegratedRun) -> dict[str, Any]:
+    req, config = run.request, run.request.config
+    usable = run.status is not PipelineStatus.REJECTED
+    report = run.report if usable else None
+    return {
+        "notice": SYNTHETIC_NOTICE,
+        "scenario_id": req.scenario_id,
+        "status": str(run.status),
+        "task": {**req.task.as_dict(), "task_digest": req.task.digest()},
+        "inputs": {
+            "execution_source": req.execution.source_id,
+            "execution_fixture_digest": req.execution.digest(),
+            "grading_source": req.grading.source_id,
+            "grading_fixture_digest": req.grading.digest(),
+            "case_ids": list(req.case_ids),
+        },
+        "configuration": {
+            "config_key": config.config_key,
+            "label": config.label,
+            "config_digest": run.config_digest,
+            "refs": {name: getattr(config, name) for name in STRATEGY_BEHAVIOR},
+            "strategy_behavior": dict(STRATEGY_BEHAVIOR),
+            "registration": None if run.registration is None else run.registration.as_dict(),
+            "formal_use_allowed": False,
+        },
+        "tool_proposals": _selection(run.selection),
+        "verification": _verification(run),
+        "cases": _cases(run, report),
+        "findings": [f.as_dict() for f in run.findings],
+        "evaluation": (
+            None if report is None else {k: v for k, v in report.as_dict().items() if k != "cases"}
+        ),
+        "scoring": None if run.score is None or not usable else run.score.as_dict(),
+        "binding": None if run.binding is None or not usable else run.binding.as_dict(),
+        "comparison": _comparison(run) if usable else None,
+        "withheld": None if usable else WITHHELD,
+        "integrity": run.integrity.as_dict(),
+        "budgets": _budgets(run),
+        "unresolved_requirements": list(UNRESOLVED_REQUIREMENTS),
+        "acceptance": dict(ACCEPTANCE),
+        "limitations": list(LIMITATIONS),
+    }
+
+
+__all__ = [
+    "ACCEPTANCE",
+    "SYNTHETIC_NOTICE",
+    "UNRESOLVED_REQUIREMENTS",
+    "Attempt",
+    "CaseRun",
+    "ComparisonSpec",
+    "ComparisonStage",
+    "ExecutionCase",
+    "ExecutionFixture",
+    "Finding",
+    "FindingCode",
+    "GradingCase",
+    "GradingFixture",
+    "IntegratedRun",
+    "IntegrationRequest",
+    "IntegrityCode",
+    "IntegrityReason",
+    "IntegrityResult",
+    "PipelineStatus",
+    "StructuredTask",
+]
