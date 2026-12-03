@@ -13,10 +13,14 @@ Integrity, completeness and authenticity (``assess_export``) are checked
 first and kept apart from the replayed correctness: a tampered, incomplete
 or unauthenticated export is not replayed.
 
-Known local gap (recorded, not environment-dependent): a DIAG-01
-receipt-independent execution's evidence digest covers the diagnostic
-record's original path, so a replay at another path cannot match its
-observation and reports it.
+DIAG-01 relocation (D71-07/W13; D85-C, DR-2): the export never carries a
+diagnostic source's path or key; ``_decode`` binds it to the record the
+replay reconstructed and the authority's key. Its evidence identity is
+path-free (record, collection, run, approved inventory) and acceptance
+verifies its authenticated content, so a replay at another path keeps the
+verdict, while changed content, a substituted identity or collection, or
+another key does not. (The earlier "known local gap" -- an identity that
+covered the original path -- was corrected by D71-07.)
 """
 
 from __future__ import annotations
