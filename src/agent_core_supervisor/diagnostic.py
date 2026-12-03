@@ -665,7 +665,8 @@ def verify_diagnostic_bytes(
     max_diagnostic_bytes: int,
     max_head_bytes: int,
     max_lines: int,
-    required: Iterable[RequiredObservation] | None = None,
+    max_required: int,
+    required: list[RequiredObservation] | tuple[RequiredObservation, ...] | None = None,
     approved_empty: bool = False,
     run_id: str = "",
 ) -> DiagnosticVerdict:
@@ -700,9 +701,46 @@ def verify_diagnostic_bytes(
     caller acquired or allocated ``data`` and ``head_raw``: those bytes are
     already in memory when it is called. A parser resource failure (JSON
     nesting beyond the parser's recursion bound) is an incomplete verdict,
-    exactly as in ``verify_diagnostic``."""
+    exactly as in ``verify_diagnostic``.
+
+    D91-C: the query and its population are typed and bounded too (also
+    ``rejected:``, before any parsing and before any iteration beyond the
+    bound):
+    - ``record_id``, ``scope`` and ``run_id`` are ``str``; ``approved_empty``
+      is an actual ``bool``;
+    - ``required`` is ``None``, a ``list`` or a ``tuple`` (no other iterable
+      is iterated) of at most ``max_required`` items (``max_required``: an
+      ``int`` of at least 1, injected, no default, not an approved
+      threshold); the items are copied once and only the copy is used;
+    - each item is exactly a ``RequiredObservation`` whose ``kind`` and
+      ``target`` are ``str``, ``episode`` and ``site`` ``str`` or ``None``,
+      ``count`` an ``int`` (not ``bool``) and ``fields`` a ``tuple`` of
+      ``str``. Wrong VALUES (a count below one, ambiguous identities) remain
+      verdict problems, as in ``verify_diagnostic``.
+    Not bounded here (documented limits): the JSON parser's own work and
+    memory per line within ``max_diagnostic_bytes``, and the matching cost,
+    which grows with ``max_required`` times the rows of the scope."""
     try:
-        rejected = _rejected(data, head_raw, key, max_diagnostic_bytes, max_head_bytes, max_lines)
+        rejected = _rejected(
+            data,
+            head_raw,
+            key,
+            {
+                "max_diagnostic_bytes": max_diagnostic_bytes,
+                "max_head_bytes": max_head_bytes,
+                "max_lines": max_lines,
+                "max_required": max_required,
+            },
+            {"record_id": record_id, "scope": scope, "run_id": run_id},
+            approved_empty,
+            required,
+        )
+        if rejected is not None:
+            return DiagnosticVerdict(False, (f"rejected: {rejected}",), ())
+        items = None if required is None else tuple(required)  # the one copy used
+        rejected = _rejected_items(items) or _rejected_sizes(
+            data, head_raw, max_diagnostic_bytes, max_head_bytes, max_lines
+        )
         if rejected is not None:
             return DiagnosticVerdict(False, (f"rejected: {rejected}",), ())
         try:
@@ -710,7 +748,7 @@ def verify_diagnostic_bytes(
             head = _parse_head(head_raw, key)
         except (OSError, DiagnosticError) as exc:
             return DiagnosticVerdict(False, (f"unreadable: {exc}",), ())
-        return _judge(lines, head, partial, record_id, scope, required, approved_empty, run_id)
+        return _judge(lines, head, partial, record_id, scope, items, approved_empty, run_id)
     except Exception as exc:  # noqa: BLE001 -- as verify_diagnostic: unproven is incomplete
         return DiagnosticVerdict(False, (f"unreadable: {type(exc).__name__}: {exc}"[:300],), ())
 
@@ -719,25 +757,62 @@ def _rejected(
     data: Any,
     head_raw: Any,
     key: Any,
-    max_diagnostic_bytes: Any,
-    max_head_bytes: Any,
-    max_lines: Any,
+    limits: dict[str, Any],
+    query: dict[str, Any],
+    approved_empty: Any,
+    required: Any,
 ) -> str | None:
-    """D89-C: the input contract of ``verify_diagnostic_bytes`` (no parsing)."""
+    """D89-C/D91-C: the argument contract of ``verify_diagnostic_bytes``
+    (types and bounds; no parsing, no iteration of ``required``)."""
     if type(data) is not bytes:
         return "data must be bytes"
     if head_raw is not None and type(head_raw) is not bytes:
         return "head_raw must be bytes or None"
     if type(key) is not bytes:
         return "key must be bytes"
-    limits = {
-        "max_diagnostic_bytes": max_diagnostic_bytes,
-        "max_head_bytes": max_head_bytes,
-        "max_lines": max_lines,
-    }
     for name, value in limits.items():
         if not _positive(value):
             return f"{name} must be a positive int"
+    for name, value in query.items():
+        if type(value) is not str:
+            return f"{name} must be a str"
+    if type(approved_empty) is not bool:
+        return "approved_empty must be a bool"
+    if required is not None and type(required) not in (list, tuple):
+        return "required must be None, a list or a tuple"
+    if required is not None and len(required) > limits["max_required"]:
+        return f"the required inventory exceeds {limits['max_required']} observations"
+    return None
+
+
+def _rejected_items(items: tuple[Any, ...] | None) -> str | None:
+    """D91-C: every required item is a ``RequiredObservation`` with typed
+    identity fields (the values are judged by ``_judge``, as before)."""
+    for i, item in enumerate(items or ()):
+        if type(item) is not RequiredObservation:
+            return f"required[{i}] must be a RequiredObservation"
+        for name in ("kind", "target"):
+            if type(getattr(item, name)) is not str:
+                return f"required[{i}].{name} must be a str"
+        for name in ("episode", "site"):
+            value = getattr(item, name)
+            if value is not None and type(value) is not str:
+                return f"required[{i}].{name} must be a str or None"
+        if type(item.count) is not int:
+            return f"required[{i}].count must be an int"
+        if type(item.fields) is not tuple or any(type(f) is not str for f in item.fields):
+            return f"required[{i}].fields must be a tuple of str"
+    return None
+
+
+def _rejected_sizes(
+    data: bytes,
+    head_raw: bytes | None,
+    max_diagnostic_bytes: int,
+    max_head_bytes: int,
+    max_lines: int,
+) -> str | None:
+    """D89-C: the size bounds, checked before any parsing."""
     if len(data) > max_diagnostic_bytes:
         return f"the diagnostic exceeds {max_diagnostic_bytes} bytes"
     if head_raw is not None and len(head_raw) > max_head_bytes:
@@ -815,7 +890,7 @@ def _judge(
     numbers = [r["n"] for r in inside if "n" in r and r.get("kind") != "seal"]
     if not isinstance(n_from, int) or not isinstance(n_to, int):
         problems.append("the begin or seal is malformed")
-    elif sorted(numbers) != list(range(n_from, n_to + 1)):
+    elif not _contiguous(numbers, n_from, n_to):
         problems.append("rows are missing or repeated between the begin and the seal")
     for name in ("dropped", "oversize", "seal_overflow"):
         if seal.get(name):
@@ -851,6 +926,17 @@ def _judge(
     if extras:
         problems.append(f"{len(extras)} observation(s) outside the approved inventory")
     return DiagnosticVerdict(not problems, tuple(problems), tuple(inside))
+
+
+def _contiguous(numbers: list[Any], n_from: int, n_to: int) -> bool:
+    """D91-C: ``sorted(numbers) == list(range(n_from, n_to + 1))`` -- the
+    D89 test, with the same sort (and the same errors from it) and the same
+    element comparisons -- without building the range, whose length comes
+    from authenticated but unbounded fields (``seal.submitted``)."""
+    ordered = sorted(numbers)
+    if len(ordered) != max(0, n_to - n_from + 1):
+        return False
+    return all(value == n_from + i for i, value in enumerate(ordered))
 
 
 def _inventory_problems(wanted: list[RequiredObservation]) -> list[str]:
