@@ -804,12 +804,14 @@ def _p1_of_another_execution(tmp_path: Path) -> dict[str, cases.P1Outcome]:
     """P1 after a stop it cannot confirm (the product path of
     test_wp2_04_p5 item 4), in a SEPARATE fake execution."""
     st, broker = sw.setup(tmp_path)
-    attempt = sw.consumed(st, program="hang")
-    with pytest.raises(SandboxUnavailableError):
-        sw.run_with(st, broker, attempt, stopped=lambda: True)
-    found = harness.p1_outcomes(st, [attempt.attempt_id])
-    broker.close()
-    return found
+    try:  # D78 (D77-02): P1's journal and the broker are closed on every path
+        attempt = sw.consumed(st, program="hang")
+        with pytest.raises(SandboxUnavailableError):
+            sw.run_with(st, broker, attempt, stopped=lambda: True)
+        return harness.p1_outcomes(st, [attempt.attempt_id])
+    finally:
+        broker.close()
+        st.close()
 
 
 def test_fc08_p1_evidence_of_another_execution_is_never_bound(tmp_path: Path) -> None:

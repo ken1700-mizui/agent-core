@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -88,6 +89,18 @@ def new_keys() -> LedgerKeys:
     return LedgerKeys(owner=s.new_key(), permit=s.new_key())
 
 
+def close_on_failure(failure: BaseException, *closers: Callable[[], object]) -> None:
+    """D78 (D77-02): the release of an exceptional or early-return path.
+    Called while ``failure`` is being handled: EVERY closer runs; one that
+    fails never replaces the original failure (the caller re-raises it) --
+    its error is kept with the original as a note, so neither is lost."""
+    for close in closers:
+        try:
+            close()
+        except Exception as exc:  # noqa: BLE001 -- kept with the original, never swallowed
+            failure.add_note(f"release during the failure also failed: {type(exc).__name__}: {exc}")
+
+
 def open_journal(path: Path, clock: Any, keys: LedgerKeys | None) -> SqliteJournal:
     return SqliteJournal.open(path, clock=clock, random=OsRandomSource(), keys=keys)
 
@@ -119,6 +132,12 @@ class Setup:
     def owner(self, *ops: LedgerOp) -> None:
         batch, mac = self.signed(*ops)
         self.journal.apply_owner_ledger(batch, owner_mac=mac)
+
+    def close(self) -> None:
+        """D78 (D77-02): the journal connection is closed when the setup is
+        done; idempotent."""
+        if not self.journal.closed:
+            self.journal.close()
 
     def reopen(self, *, verify: bool = True) -> Setup:
         """A restart: a new owner epoch and a new PEP instance."""
@@ -154,15 +173,19 @@ def setup(
     keys = keys if keys is not None else new_keys()
     path = tmp_path / name
     journal = open_journal(path, clock, keys)
-    st = Setup(path, journal, w.machine(journal), keys, clock, OwnerApprovalChannel(keys.owner))
-    if price_table:
-        table = s.PRICE_TABLE.model_copy(
-            update={"final_usage_is_complete": final_usage_is_complete}
+    try:
+        st = Setup(path, journal, w.machine(journal), keys, clock, OwnerApprovalChannel(keys.owner))
+        if price_table:
+            table = s.PRICE_TABLE.model_copy(
+                update={"final_usage_is_complete": final_usage_is_complete}
+            )
+            st.owner(InstallPriceTable(op="install_price_table", table=table))
+        st.owner(
+            InstallPolicy(op="install_policy", policy=policy if policy is not None else s.policy())
         )
-        st.owner(InstallPriceTable(op="install_price_table", table=table))
-    st.owner(
-        InstallPolicy(op="install_policy", policy=policy if policy is not None else s.policy())
-    )
+    except BaseException as exc:  # D78 (D77-02): the journal is closed, then re-raised
+        close_on_failure(exc, journal.close)
+        raise
     return st
 
 
