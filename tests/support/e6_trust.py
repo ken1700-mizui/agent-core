@@ -37,6 +37,7 @@ import json
 import os
 import shutil
 import stat
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -125,29 +126,69 @@ def runspec_input(spec: RunSpec) -> bytes:
     return json.dumps(_thaw(spec.source), sort_keys=True, separators=(",", ":")).encode()
 
 
+# D83 (D82-02): the bounds of hashing and of the retained-evidence inventory
+MAX_RETAINED_FILE = 256 << 20  # bytes per file (the replay's own copy bound)
+MAX_RETAINED_ENTRIES = 4096  # files and directories under one retained bundle
+
+
 def sha256_file(path: Path) -> str:
-    """The SHA-256 of a regular file, read through one descriptor without
-    following a symlink; raises ``TrustError``."""
+    """The SHA-256 of a regular file; raises ``TrustError``.
+
+    D83 (D82-02): bounded. The entry is examined without following a link
+    and anything but a regular file (a FIFO, a socket, a device) is refused
+    BEFORE it is opened; the open itself never follows a link and never
+    blocks (``O_NONBLOCK``), so an entry swapped for a special file after
+    the check is refused by the opened descriptor, never waited on. The one
+    descriptor must be the examined object, is read within
+    ``MAX_RETAINED_FILE`` bytes, and the file must not change while it is
+    read. The descriptor is closed on every path."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        seen = os.lstat(path)
+    except OSError as exc:
+        raise TrustError(f"{path.name} cannot be examined: {exc.strerror}") from exc
+    if not (stat.S_ISREG(seen.st_mode) or stat.S_ISLNK(seen.st_mode)):
+        raise TrustError(f"{path.name} is not a regular file")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)  # a link is refused here (ELOOP), as before
     except OSError as exc:
         raise TrustError(f"{path.name} cannot be opened safely: {exc.strerror}") from exc
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
             raise TrustError(f"{path.name} is not a regular file")
+        if (before.st_dev, before.st_ino) != (seen.st_dev, seen.st_ino):
+            raise TrustError(f"{path.name} changed while it was examined")
+        if before.st_size > MAX_RETAINED_FILE:
+            raise TrustError(f"{path.name} is larger than its bound")
         h = hashlib.sha256()
+        size = 0
         while chunk := os.read(fd, 1 << 16):
+            size += len(chunk)
+            if size > MAX_RETAINED_FILE:
+                raise TrustError(f"{path.name} is larger than its bound")
             h.update(chunk)
+        after = os.fstat(fd)
     finally:
         os.close(fd)
+    if size != before.st_size or (after.st_size, after.st_mtime_ns) != (
+        before.st_size,
+        before.st_mtime_ns,
+    ):
+        raise TrustError(f"{path.name} changed while it was read")
     return h.hexdigest()
 
 
 def _contents(root: Path) -> dict[str, str]:
     """Every file under ``root`` (relative path -> SHA-256); a symlink or a
-    special file is refused."""
+    special file is refused, and at most ``MAX_RETAINED_ENTRIES`` entries
+    are examined (D83, D82-02)."""
     out: dict[str, str] = {}
+    entries = 0
     for here, dirs, files in os.walk(root):
+        entries += len(dirs) + len(files)
+        if entries > MAX_RETAINED_ENTRIES:
+            raise TrustError(f"the retained evidence has more than {MAX_RETAINED_ENTRIES} entries")
         for name in (*dirs, *files):
             if Path(here, name).is_symlink():
                 raise TrustError(f"{name} is a symbolic link in the retained evidence")
@@ -166,17 +207,26 @@ def _contents(root: Path) -> dict[str, str]:
 # 0600. It is created at retention when the replay did not create it, kept
 # IN the content inventory and removed with the bundle.
 #
-# The inventory establishes CONTENT INTEGRITY, not FILE IDENTITY. The
-# empty-file digest detects a write to the lock or its removal, and the
-# walk refuses a symbolic link or a directory in its place; but content
-# hashes do not establish inode or file identity, and none is recorded: a
-# replacement by an equivalent empty regular file owned by the same
-# effective UID (mode 0600) may remain undetected. The checks hold when the
-# bundle is verified; they do not establish continuous identity between
-# verification and use (DR-1, unresolved). An flock is held on the file it
-# was taken on, so what a replaced lock file means for mutual exclusion is
-# NOT resolved here and needs the independent D82 assessment. Special files
-# (e.g. a FIFO) in the retained directory remain a disclosed limitation.
+# The inventory establishes CONTENT INTEGRITY, not FILE IDENTITY: content
+# hashes do not establish inode or file identity.
+#
+# D83 (D82-01): the lock's IDENTITY from retention to verification. When it
+# makes the bundle, the authority opens the lock object (read-only, never
+# locking it), records its (device, inode) and KEEPS that descriptor open
+# for the whole retention (``ExportLedger``). Device and inode alone prove
+# nothing -- a freed inode number is reused at once -- but while the
+# authority holds the object open its inode cannot be freed, so no other
+# file can carry the same (device, inode): a path whose identity equals the
+# held object's names that very object. Verification compares the path to
+# the held object and refuses a different one, however equivalent its
+# path, content, owner and mode. The hold ends with the bundle (release,
+# close, or a failure while making it).
+#
+# This is retention-to-verification identity only. It does NOT establish
+# that the object verified is the object ``_accept`` then opens to take the
+# supervisor's lock: verification-to-use consistency is DR-1, unresolved.
+# The supervisor's mutual exclusion itself (flock on the lock object) is
+# unchanged; the authority's descriptor holds no flock.
 EVIDENCE_MODE = 0o400
 LOCK_MODE = 0o600
 
@@ -186,9 +236,21 @@ def verification_lock(evidence: RunEvidence) -> Path:
     return record_lock_path(Path(evidence.record_path))
 
 
-def _prepare_lock(lock: Path) -> None:
+@dataclass(frozen=True)
+class _HeldLock:
+    """D83 (D82-01): the retained lock object the authority holds open
+    (read-only, no flock) and its identity when the bundle was made."""
+
+    fd: int
+    dev: int
+    ino: int
+
+
+def _prepare_lock(lock: Path) -> _HeldLock:
     """Create the verification lock at retention when absent; refuse one
-    that is not an empty regular file of the effective user."""
+    that is not an empty regular file of the effective user. On success the
+    descriptor stays OPEN: the caller holds the lock object for the
+    retention (D83); on a refusal it is closed."""
     flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(lock, flags | getattr(os, "O_CLOEXEC", 0), LOCK_MODE)
@@ -203,8 +265,30 @@ def _prepare_lock(lock: Path) -> None:
         if info.st_size != 0:
             raise TrustError("the verification lock is not empty")
         os.fchmod(fd, LOCK_MODE)
-    finally:
+        named = os.lstat(lock)
+        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+            raise TrustError("the verification lock changed while it was opened")
+    except BaseException:
         os.close(fd)
+        raise
+    return _HeldLock(fd, info.st_dev, info.st_ino)
+
+
+def _close_held(locks: dict[str, _HeldLock]) -> None:
+    """End every hold; every descriptor is closed, and the first failure
+    is raised after all of them (with the others as notes)."""
+    failure: OSError | None = None
+    for where in sorted(locks):
+        held = locks.pop(where)
+        try:
+            os.close(held.fd)
+        except OSError as exc:
+            if failure is None:
+                failure = exc
+            else:
+                failure.add_note(f"closing the held lock of {where} also failed: {exc}")
+    if failure is not None:
+        raise failure
 
 
 def _protection_problem(work: Path, lock: Path) -> str:
@@ -380,7 +464,9 @@ class SyntheticLauncher:
             raise TrustError("the evidence is not of the approved spec and run")
         _inside(evidence, work)
         lock = verification_lock(evidence)
-        _prepare_lock(lock)  # D81: the one mutable file (see EVIDENCE_MODE)
+        # D81: the one mutable file (see EVIDENCE_MODE); D83: held from here
+        # until the bundle ends (a later failure ends it in ``_discard``)
+        self._ledger._hold(str(work), _prepare_lock(lock))
         for here, _, files in os.walk(work):
             for name in files:
                 path = Path(here, name)
@@ -419,8 +505,11 @@ class SyntheticLauncher:
 
     def _discard(self, work: Path) -> None:
         self._live.discard(str(work))
-        if work.exists():
-            shutil.rmtree(work)
+        try:
+            self._ledger._end(str(work))  # D83: the hold ends with the bundle
+        finally:
+            if work.exists():
+                shutil.rmtree(work)
 
 
 def _approved_spec(data: bytes, grant: LaunchGrant, run_id: str) -> None:
@@ -554,9 +643,49 @@ def read_verified(root: Path, name: str, grant: LaunchGrant) -> bytes:
 @dataclass
 class ExportLedger:
     """The authority's own record of export digests (never inside the
-    export, never written by the subject)."""
+    export, never written by the subject) and, D83 (D82-01), of the lock
+    object it holds for each retained bundle (evidence directory -> held
+    lock). The holds are ended by the launcher (``release``/``close``), and
+    at the latest when the ledger itself is collected."""
 
     _digests: dict[str, str] = field(default_factory=dict)
+    _locks: dict[str, _HeldLock] = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        weakref.finalize(self, _close_held, self._locks)
+
+    def retained_lock(self, where: str) -> tuple[int, int] | None:
+        """The (device, inode) of the lock object held for ``where``."""
+        held = self._locks.get(where)
+        return None if held is None else (held.dev, held.ino)
+
+    def _hold(self, where: str, held: _HeldLock) -> None:
+        if where in self._locks:
+            os.close(held.fd)
+            raise TrustError(f"a lock object is already held for {where}")
+        self._locks[where] = held
+
+    def _end(self, where: str) -> None:
+        held = self._locks.pop(where, None)
+        if held is not None:
+            os.close(held.fd)
+
+    def _identity_problem(self, where: str, lock: Path) -> str:
+        """Why ``lock`` is not the lock object held for ``where`` ("" when
+        it is): retention-to-verification identity, not DR-1."""
+        held = self._locks.get(where)
+        if held is None:
+            return "the verification lock is not retained by the authority"
+        try:
+            kept = os.fstat(held.fd)
+            named = os.lstat(lock)
+        except OSError as exc:
+            return f"the verification lock cannot be examined: {exc.strerror}"
+        if (kept.st_dev, kept.st_ino) != (held.dev, held.ino):
+            return "the held lock object is not the one retained"
+        if (named.st_dev, named.st_ino) != (held.dev, held.ino):
+            return "the verification lock is not the retained lock object"
+        return ""
 
     def retain(self, run_id: str, export_digest: str) -> None:
         if run_id in self._digests:
@@ -634,7 +763,7 @@ def formal_acceptance(
         )
     # D76 (D75C-02): the evidence used is the evidence verified -- still
     # retained, unchanged in content, and the only thing it reads
-    problem = _retained_problem(bundle)
+    problem = _retained_problem(bundle, ledger)
     if problem:
         return Verdict(FAIL, (f"the retained evidence: {problem}",), values)
     verdict = _accept(spec, bundle.evidence, collector, formal=True)
@@ -647,7 +776,7 @@ def formal_acceptance(
     return Verdict(PASS, (), {**values, "qualifying": True})  # pragma: no cover
 
 
-def _retained_problem(bundle: VerifiedRun) -> str:
+def _retained_problem(bundle: VerifiedRun, ledger: ExportLedger) -> str:
     """Why the bundle's retained evidence cannot be used ("" when it can)."""
     where: object = bundle.evidence_dir
     if not (isinstance(where, str) and where and bundle.retained):
@@ -662,4 +791,6 @@ def _retained_problem(bundle: VerifiedRun) -> str:
         return str(exc)
     if content != dict(bundle.retained):
         return "its content is not the verified content"
-    return _protection_problem(work, verification_lock(bundle.evidence))
+    lock = verification_lock(bundle.evidence)
+    # D83 (D82-01): content and protection, then the lock OBJECT's identity
+    return _protection_problem(work, lock) or ledger._identity_problem(str(work), lock)
