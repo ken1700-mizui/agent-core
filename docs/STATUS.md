@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-12-02（D76：D75-C の必須の訂正 D75C-01〜06 と補足の要件。詳細は `docs/reviews/D76_D75C_CORRECTIONS.md`。A のコミット：共有の訂正の後に文書。push はしていない）
+> 文書の状態：**DRAFT**　最終更新：2026-12-03（D78：D77 の残りの訂正 D77-01〜03 と延期した要求の追跡。詳細は `docs/reviews/D78_D77_CORRECTIONS.md`。A のコミット：共有の訂正の後に文書。push はしていない）
 >
 > D42指摘対応：指定Progressの受理・DONEを実行で再現し、履歴から求める未解消キーの一致検査を修正。検査結果と元ZIP未取得の詳細は `docs/reviews/D42_REVIEW_FIXES.md`。
 >
@@ -13,8 +13,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：D76（D75-C の必須の訂正。A に共有の訂正、B に B 固有の訂正）。D76 は独立に受け入れられていない。** E-5 は受入済みのまま。SG-1 は未受入のまま。Phase 2 は 9/15 のまま。E-6 は未受入のまま。A：影響範囲 775 passed、B：影響範囲 1171 passed（`D76_D75C_CORRECTIONS.md` 5章）。ローカルにコミット済み（push はしていない） |
-| 次の作業 | 別に許可された push の後、またはローカルのコミットの SHA で、D77（Claude Code B の再審査）。push・merge はしない。残る制約は `D76_D75C_CORRECTIONS.md` 8章 |
+| 今の段階 | **Phase 2：D78（D77 の残りの訂正。A に共有の訂正 D77-02、B に B 固有の訂正 D77-01・02・03）。D78 は独立に受け入れられていない。** D76 は push 済み（A `cd9d962`、B `9344e2a`）。E-5 は受入済みのまま。SG-1 は未受入のまま。Phase 2 は 9/15 のまま。E-6 は未受入のまま。A：D6x・D7x 696 passed、他の影響範囲 1110 passed。B：D6x・D7x 978 passed、他の影響範囲 1178 passed（`D78_D77_CORRECTIONS.md` 5章）。ローカルにコミット済み（push はしていない） |
+| 次の作業 | 別に許可された push の後、またはローカルのコミットの SHA で、D79（焦点を絞った予備の再審査）。push・merge はしない。延期した要求 DR-1（証拠の照合と利用の一貫性：実の authority の有効化と正式の受入の前に解消）と DR-2（DIAG-01 の再配置の隙：未解決のまま追跡）は `D78_D77_CORRECTIONS.md` 6章、残る制約は 7章 |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
