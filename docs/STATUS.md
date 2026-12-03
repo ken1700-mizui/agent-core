@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-12-03（D81：D80-01 の訂正（非特権の有効 UID での、保持した証拠の照合）。詳細は `docs/reviews/D81_D80_CORRECTION.md`。それ以前の D79-F は `docs/reviews/D79F_D79_CORRECTION.md`。B のコミット：共有の訂正の cherry-pick（`60b1abf`）、B の回帰（`ce4f2ad`）の後に文書。push はしていない）
+> 文書の状態：**DRAFT**　最終更新：2026-12-03（D83：D82 の訂正（保持したロックのオブジェクトの同一性 D82-01、特殊なファイルの有界な拒否 D82-02）と関連の経路 D83-R1。詳細は `docs/reviews/D83_D82_CORRECTIONS.md`。それ以前の D81・D81-F は `docs/reviews/D81_D80_CORRECTION.md`。B のコミット：共有の訂正の cherry-pick（`4ec3ab1`、`48d2330`）、B の回帰（`f8e152d`）の後に文書。push はしていない）
 >
 > D42指摘対応：指定Progressの受理・DONEを実行で再現し、履歴から求める未解消キーの一致検査を修正。検査結果と元ZIP未取得の詳細は `docs/reviews/D42_REVIEW_FIXES.md`。
 >
@@ -13,8 +13,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：D81（D80 の判定は A が PASS 70/70、B が FAIL 124/126。D80-01（MEDIUM）：保持した合成の証拠が、有効 UID 1000 では記録のロック `<record>.lock` を開けず `PermissionError` で FAIL。共有の `tests/support/e6_trust.py` で、変わらない証拠（`0o400`）と、ただ 1 つの可変の照合のロック（`record.lock_path(record_path)`、空、`0o600`、有効 UID の所有、在庫に入る）とを区別して訂正。A が先（`ca21267`）、B へ `cherry-pick -x`（`60b1abf`）、B のみの実の replay での回帰（`ce4f2ad`）。D81 は独立に受け入れられていない。** 本番のスーパーバイザと記録の形式は変えていない。D79-F の挙動は保った。E-5 は受入済みのまま。SG-1 は未受入のまま。Phase 2 は 9/15 のまま。E-6 は未受入のまま。有効 UID 1000 と 0 の両方で：A の影響範囲 93 passed、B の影響範囲 186 passed、D80 で失敗した 2 つのテストは UID 1000 で FAIL→PASS（`D81_D80_CORRECTION.md` 7・8章）。ローカルにコミット済み（push はしていない） |
-| 次の作業 | 別に許可された push の後、またはローカルのコミットの SHA で、Codex の焦点を絞った再審査（`D81_D80_CORRECTION.md` 12章）。push・merge はしない。順序の契約：D80 の推奨どおり、final の P1 outcome の順序の規則は今の最終の読み取りが 1 つのモデルに合う。読み取りが複数のモデルには outcome と読み取りの明示の対応が要る（同 9章）。延期した要求 DR-1（証拠の照合と利用の一貫性）・DR-2（DIAG-01 の再配置の一貫性）・HT-SQL-1（古いテストの SQLite の後片付け）・実の launcher と本番の資格は未解決のまま追跡（同 10章）。E-6 の正式の受入は宣言しない |
+| 今の段階 | **Phase 2：D83（D82 の判定は A・B とも CONDITIONAL_PASS。D80-01 は解消、D79-F は保たれた。MEDIUM 2 件の共有の指摘を、訂正の前に有界の合成の試験で自分で確かめてから訂正した。D82-01：authority が保持のあいだロックのオブジェクトを開いたまま保持し（読み取り専用、flock なし）、同じ形の別のオブジェクトと、解放した後に作り直したものを拒む。D82-02：特殊なファイルを開く前と開いた記述子の両方で、止まらずに拒み、読み取りと在庫に上限を置いた。関連の経路 D83-R1：承認された入力の読み取りも、止まらず上限ありにした。A が先（`0ededc2`、`e20482c`）、B へ `cherry-pick -x`（`4ec3ab1`、`48d2330`）、B のみの実の replay での回帰（`f8e152d`）。D83 は独立に受け入れられていない。** 本番のスーパーバイザ、記録の形式、依存関係、CI は変えていない。E-5 は受入済みのまま。SG-1 は未受入のまま。Phase 2 は 9/15 のまま。E-6 は未受入のまま。有効 UID 1000 と 0 の両方で：A の影響範囲 116 passed、B の影響範囲 219 passed、D80 で失敗した 2 つのテストは PASSED（`D83_D82_CORRECTIONS.md` 8章）。ローカルにコミット済み（push はしていない） |
+| 次の作業 | 別に許可された push の後、またはローカルのコミットの SHA で、焦点を絞った独立の審査。push・merge はしない。D83 は保持から照合までのロックの同一性だけを扱った。照合から利用までの一貫性 DR-1 は未解決（`D83_D82_CORRECTIONS.md` 3・9章）。DR-2（DIAG-01 の再配置の一貫性）・HT-SQL-1（古いテストの SQLite の後片付け）・実の launcher と本番の資格も未解決のまま追跡。E-6 の正式の受入は宣言しない |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
