@@ -67,6 +67,7 @@ from support.e6_collect import (
     CaseRequest,
     CollectionResult,
     collect_case_execution,
+    describe_failure,
 )
 from support.e6_collect import required_adapters as case_adapters
 from support.e6_evidence import (
@@ -368,7 +369,7 @@ def _metered(adapters: AdapterSet, gate: _Gate) -> AdapterSet:
 
 
 def _describe(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"[:300]
+    return describe_failure(exc)  # D78 (D77-03): the original first, its notes kept
 
 
 def _dispose(
@@ -833,11 +834,21 @@ def _finalize(
             except Exception as exc:  # noqa: BLE001 -- recorded, the run still finishes
                 status, note = "unknown", [f"the final reading failed: {_describe(exc)}"]
                 reading_problem.extend(note)
-        observe_lifecycle(
-            collector, "final_reading", phase="final_reading",
-            disposition=CLEAN if status == "completed" else ORDINARY, token=None,
-            emergency=None, started_ns=started, reasons=note, status=status,
-        )  # fmt: skip
+        try:
+            observe_lifecycle(
+                collector, "final_reading", phase="final_reading",
+                disposition=CLEAN if status == "completed" else ORDINARY, token=None,
+                emergency=None, started_ns=started, reasons=note, status=status,
+            )  # fmt: skip
+        except BaseException as exc:
+            # D78 (D77-03): the run's finish (seal, release) is never skipped
+            # because its reading could not be observed; the observation's
+            # failure stays the reported one (the evidence is incomplete)
+            try:
+                gate.step("finish", finish)
+            except Exception as also:  # noqa: BLE001 -- kept with the original
+                exc.add_note(f"the run's finish also failed: {_describe(also)}")
+            raise
         gate.step("finish", finish)
 
     _, disposition, reasons, _ = _protected(
@@ -943,8 +954,13 @@ def _run_one(
             monitor.open(pending["auth"])
 
         def flush() -> None:  # the dynamic operation has completed: observe it once
-            if dynamic is None or "op" in holder:
+            # D78 (D77-03): the operation's finalization is ATTEMPTED once.
+            # A failed attempt is never repeated: a repetition failed on the
+            # already-closed authorization and replaced the original failure.
+            # The authorization is closed first, on every path.
+            if dynamic is None or "flushed" in holder:
                 return
+            holder["flushed"] = True
             auth = monitor.close()
             after = prober.head()
             created = p.resolve(str(r.attempt_id)) if p.resolve is not None else None
@@ -981,8 +997,21 @@ def _run_one(
 
             try:
                 gate.step("drive", lambda: p.drive(probed))
-            finally:
-                flush()  # observed and closed even when the drive failed
+            except BaseException as exc:  # observed and closed even when the drive failed
+                _finish_operation(exc)
+                raise
+            flush()
+
+        def _finish_operation(failure: BaseException) -> None:
+            """D78 (D77-03): the operation's finalization while ``failure``
+            is handled: its own failure is kept WITH the original (a note),
+            never replacing it; the original is re-raised by the caller."""
+            try:
+                flush()
+            except Exception as exc:  # noqa: BLE001 -- kept with the original, never swallowed
+                failure.add_note(
+                    f"the dynamic operation's finalization also failed: {_describe(exc)}"
+                )
 
         try:
             result = collect_case_execution(
@@ -993,13 +1022,27 @@ def _run_one(
                 diagnostic=diagnostic,
                 resolve_receipt=p.resolve,
             )
-        finally:
+        except BaseException as exc:
             # D76 (D75C-03): the authorization is closed and its invocation
             # observed on EVERY exit path -- also when the collection failed
             # before the drive (a fault adapter, a trace window): nothing
-            # stays authorized after its invocation
-            if dynamic is not None and "op" not in holder and monitor.active is pending["auth"]:
-                flush()
+            # stays authorized after its invocation. D78 (D77-03): at most
+            # once, and never in place of the original failure.
+            _finish_operation(exc)
+            raise
+        flush()
+        if dynamic is not None and "op" not in holder:
+            # D78 (D77-03): the operation was never observed (its
+            # finalization failed): the collection is INCOMPLETE, never
+            # collected -- the original failure stays in its problems
+            result = replace(
+                result,
+                execution=None,
+                problems=(
+                    *result.problems,
+                    f"the dynamic operation {dynamic.slot_id} was not observed",
+                ),
+            )
         _observe_cleanups(spec, r, result, prober, holder.get("op"), collector, cost_attempts)
         return result
 

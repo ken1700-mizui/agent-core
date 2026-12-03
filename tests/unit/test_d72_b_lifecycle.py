@@ -131,7 +131,10 @@ def test_d71_02_an_uncontrolled_operation_is_refused_before_the_drive(tmp_path: 
 def test_d71_02_without_a_dispatch_boundary_nothing_dynamic_runs(tmp_path: Path) -> None:
     run = f08.fc08_run(tmp_path / "run", standalone=True)
     adapters = dataclasses.replace(run.adapters, dispatch_monitor=UnavailableDispatchMonitor())
-    report = _run(run, adapters=adapters)
+    try:
+        report = _run(run, adapters=adapters)
+    finally:
+        run.close()  # D78 (D77-02): a BLOCKED run never finishes: its owner releases it
     assert report.verdict == "BLOCKED"
     assert "dispatch_monitor" in report.missing_adapters
     assert run.world.monitor.refused == []
@@ -200,7 +203,10 @@ def test_d71_04_a_final_reading_past_the_deadline_is_refused(tmp_path: Path) -> 
         run.clock.t += 10_000.0  # returns long after every deadline
         return ()
 
-    report = _run(run, adapters=_reader(run, slow))
+    try:
+        report = _run(run, adapters=_reader(run, slow))
+    finally:
+        run.close()  # D78 (D77-02): the finish is refused past the deadline: released here
     assert report.verdict != e6.PASS
 
 

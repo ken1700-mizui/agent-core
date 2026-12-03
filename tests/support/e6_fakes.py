@@ -500,12 +500,24 @@ class CoordinatedRun:
     run_adapter: FakeRun
     receipts: dict[str, str]
     writer: Any
+    _finished: bool = field(default=False, init=False, repr=False)
 
     def finish(self) -> None:
         """The run ends: the collection is sealed and written, the
-        supervisor releases its record."""
-        self.writer.seal(self.spec.diag_scope)
-        self.writer.run_pending()
+        supervisor releases its record. D78 (D77-03): ONE finish (a repeated
+        call is a no-op); the writer and the record are released even when
+        the seal fails, whose failure is the one raised."""
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self.writer.seal(self.spec.diag_scope)
+            self.writer.run_pending()
+        except BaseException as exc:
+            from support import ledger_world as lw
+
+            lw.close_on_failure(exc, lambda: self.writer.close(1.0), self.world.ds.close)
+            raise
         self.writer.close(1.0)
         self.world.ds.close()
 

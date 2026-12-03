@@ -30,6 +30,7 @@ from agent_core_supervisor.supervisor import DsRefusedError, Supervisor
 from support import broker_world as bw
 from support import builders as b
 from support import e6_harness as harness
+from support import ledger_world as lw
 from support import sandbox_world as sw
 from support import supervisor_world as dsw
 from support.e6_cases import FakeFaultAdapter, P1Outcome, Probe
@@ -227,17 +228,53 @@ class FC08Run:
     run_adapter: Any
     closure: str
     probe_slot: str
+    _finished: bool = field(default=False, init=False, repr=False)
+    _released: bool = field(default=False, init=False, repr=False)
 
     def finish(self) -> None:
-        self.world.writer.seal(self.spec.diag_scope)
-        self.world.writer.run_pending()
-        self.world.writer.close(1.0)
-        self.world.broker.close()
-        self.world.ds.close()
-        # D76: P1's journal connection closes with the world (Python 3.13
-        # reported it left open as ResourceWarning); snapshots read the file
-        if not self.world.st.journal.closed:
-            self.world.st.journal.close()
+        """The run ends: the collection is sealed and written, then the
+        world is released. D78 (D77-03): ONE finish -- a repeated call is a
+        no-op (nothing sealed twice) -- and the release runs even when the
+        seal fails; the seal's failure is the one raised."""
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self.world.writer.seal(self.spec.diag_scope)
+            self.world.writer.run_pending()
+        except BaseException as exc:
+            lw.close_on_failure(exc, self.close)
+            raise
+        self.close()
+
+    def close(self) -> None:
+        """D78 (D77-02): the release of the world without its seal -- the
+        owner's clean-up of a run that never finished (BLOCKED before it
+        started, or its finish refused at the deadline). Every part is
+        released even when one fails (the first failure is raised, the
+        others kept with it); idempotent. P1's journal closes with the
+        world (D76); snapshots read the file on their own."""
+        if self._released:
+            return
+        self._released = True
+        w = self.world
+        parts = [
+            lambda: w.writer.close(1.0),
+            w.broker.close,
+            w.ds.close,
+            w.st.close,
+        ]
+        failure: BaseException | None = None
+        for part in parts:
+            try:
+                part()
+            except Exception as exc:  # noqa: BLE001 -- the first raised, the rest kept
+                if failure is None:
+                    failure = exc
+                else:
+                    failure.add_note(f"release also failed: {type(exc).__name__}: {exc}")
+        if failure is not None:
+            raise failure
 
     @property
     def record_path(self) -> Path:

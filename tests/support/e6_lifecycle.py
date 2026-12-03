@@ -144,19 +144,50 @@ def _finalization_order(
 ) -> list[str]:
     """D76 (D75C-05): the finalization follows EVERY case and judged
     execution, and the final reading of P1's journal -- its lifecycle and
-    every final outcome it read -- lies within the finalization."""
+    every final outcome it read -- lies within the finalization.
+
+    D78 (D77-01): timestamps alone do not order records that a frozen or
+    coarse clock stamps EQUAL. The authenticated record order (``seq``,
+    numbered and signed by the collector) is checked as well: every final
+    reading and final P1 outcome is recorded AFTER every case and judged
+    lifecycle record and BEFORE the finalization's completion record; each
+    final P1 outcome is recorded before its final reading's completion
+    record (the reading reads it). Both checks hold, never either."""
     out: list[str] = []
     lo, hi = fin.started_ns, fin.completed_ns
     executions = [o for o in life if o.payload.get("phase") in ("case", "judged")]
     if any(o.completed_ns > lo for o in executions):
         out.append("the finalization started before every case and judged execution ended")
-    reads = [o for o in life if o.payload.get("phase") == "final_reading"] + [
-        o for o in obs if o.kind == "p1_outcome" and o.payload.get("final") is True
-    ]
+    readings = [o for o in life if o.payload.get("phase") == "final_reading"]
+    outcomes = [o for o in obs if o.kind == "p1_outcome" and o.payload.get("final") is True]
+    reads = readings + outcomes
     for o in reads:
         if not (lo <= o.started_ns <= o.completed_ns <= hi):
             out.append(
                 f"observation {o.seq}: the final reading lies outside the finalization [{lo}, {hi}]"
+            )
+            break
+    last_execution = max((o.seq for o in executions), default=None)
+    for o in sorted(reads, key=lambda x: x.seq):
+        if last_execution is not None and o.seq < last_execution:
+            out.append(
+                f"observation {o.seq}: the final reading is recorded before a case or judged "
+                f"lifecycle record (observation {last_execution})"
+            )
+            break
+    for o in sorted(reads, key=lambda x: x.seq):
+        if o.seq > fin.seq:
+            out.append(
+                f"observation {o.seq}: the final reading is recorded after the finalization's "
+                f"completion record (observation {fin.seq})"
+            )
+            break
+    first_reading = min((o.seq for o in readings), default=None)
+    for o in sorted(outcomes, key=lambda x: x.seq):
+        if first_reading is not None and o.seq > first_reading:
+            out.append(
+                f"observation {o.seq}: the final P1 outcome is recorded after its final "
+                f"reading's completion record (observation {first_reading})"
             )
             break
     return out

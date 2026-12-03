@@ -44,6 +44,18 @@ from support.e6_cases import (
 from support.e6_evidence import Identity
 from support.e6_tracefs import parse_raw
 
+
+def describe_failure(exc: BaseException, limit: int = 300) -> str:
+    """D78 (D77-03): a failure as reported: its ORIGINAL type and message
+    first, then any failure of the clean-up that ran while it was handled
+    (kept with it as a note, never replacing it), bounded."""
+    text = f"{type(exc).__name__}: {exc}"
+    notes = [str(n) for n in getattr(exc, "__notes__", ())]
+    if notes:
+        text = f"{text} [{'; '.join(notes)}]"
+    return text[:limit]
+
+
 TRACE_EVENTS = (
     "cgroup:cgroup_rmdir",
     "cgroup:cgroup_attach_task",
@@ -241,7 +253,7 @@ def collect_case_execution(
             p1 = {k: v for k, v in found.items() if k == request.attempt_id}
         kills = tuple(adapters.kill_observer.kills(started_ns, time.monotonic_ns()))
     except Exception as exc:  # noqa: BLE001 -- an interrupted collection is reported
-        problems.append(f"collection interrupted: {type(exc).__name__}: {exc}"[:300])
+        problems.append(f"collection interrupted: {describe_failure(exc)}"[:300])
     finally:
         recovery, failed = recover(case, request, adapters, pending)
         problems.extend(failed)
