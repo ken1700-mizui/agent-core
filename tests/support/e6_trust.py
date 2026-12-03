@@ -71,6 +71,22 @@ class BundleInUseError(TrustError):
     verification lease is held). Nothing of the bundle was changed."""
 
 
+class DisposalInProgressError(TrustError):
+    """D89-A (D88): another caller owns the disposal of this bundle and is
+    disposing of it. This call changed nothing."""
+
+
+class DisposalError(TrustError):
+    """D89-A: a disposal this call owned did not complete (a retained
+    descriptor did not close, or the evidence directory was not removed).
+    Every other step was done; the holds are gone, so the bundle is never
+    accepted again, and a later ``release``/``close`` retries a removal."""
+
+
+_DISPOSING = "disposing"  # D89-A: an owner is disposing of the bundle
+_DISPOSAL_FAILED = "failed"  # D89-A: its directory remains; a later disposal retries
+
+
 @dataclass(frozen=True)
 class OwnerAnchor:
     """The owner's anchor: in a real deployment delivered by the owner to
@@ -598,8 +614,11 @@ class SyntheticLauncher:
         try:
             return self._bundle(grant, collector, run_id, retained, verified, work, replay_export,
                                 export_dir)  # fmt: skip
-        except BaseException:
-            self._discard(work)
+        except BaseException as exc:
+            try:
+                self._discard(work)
+            except TrustError as cleanup:  # D89-A: recorded, never swallowed
+                exc.add_note(f"disposing of the partial bundle also failed: {cleanup}")
             raise
 
     def _bundle(
@@ -668,42 +687,86 @@ class SyntheticLauncher:
 
     def release(self, bundle: VerifiedRun) -> bool:
         """End a bundle's lifetime: its retained evidence is removed (a
-        later acceptance of it fails). False when it was not retained.
-        D87-A: raises ``BundleInUseError`` -- changing nothing -- while the
-        bundle is being verified (its lease is held)."""
-        where = bundle.evidence_dir
-        if where not in self._live:
-            return False
-        self._discard(Path(where))
-        return True
+        later acceptance of it fails). True when THIS call disposed of it;
+        False when it is not retained (never, or already disposed of).
+        D87-A: ``BundleInUseError`` -- changing nothing -- while the bundle
+        is being verified. D89-A: ``DisposalInProgressError`` -- changing
+        nothing -- while another caller is disposing of it;
+        ``DisposalError`` when this call's disposal did not complete."""
+        return self._discard(Path(bundle.evidence_dir))
 
     def close(self) -> None:
-        """Release every retained bundle. D87-A: a bundle being verified is
-        not released (nothing of it changes); every other bundle is, and
-        then ``BundleInUseError`` names the ones left."""
-        refused: list[str] = []
-        for where in sorted(self._live):
+        """Release every retained bundle (and retry every failed removal).
+        D87-A: a bundle being verified is not released (nothing of it
+        changes); D89-A: neither is one another caller is disposing of.
+        Every other bundle is disposed of first; then ``DisposalError``
+        (this call's own failures), ``BundleInUseError`` or
+        ``DisposalInProgressError`` names what was left, in that order, the
+        rest as notes."""
+        ledger = self._ledger
+        with ledger._mutex:  # retained, being disposed of, or a removal to retry
+            wheres = sorted(self._live | set(ledger._disposals))
+        own: list[DisposalError] = []
+        in_use: list[str] = []
+        elsewhere: list[str] = []
+        for where in wheres:
             try:
                 self._discard(Path(where))
             except BundleInUseError as exc:
-                refused.append(str(exc))
-        if refused:
-            raise BundleInUseError("; ".join(refused))
+                in_use.append(str(exc))
+            except DisposalInProgressError as exc:
+                elsewhere.append(str(exc))
+            except DisposalError as exc:
+                own.append(exc)
+        error: TrustError
+        if own:
+            error, notes = own[0], [str(e) for e in own[1:]] + in_use + elsewhere
+        elif in_use:
+            error, notes = BundleInUseError("; ".join(in_use)), elsewhere
+        elif elsewhere:
+            error, notes = DisposalInProgressError("; ".join(elsewhere)), []
+        else:
+            return
+        for note in notes:
+            error.add_note(note)
+        raise error
 
-    def _discard(self, work: Path) -> None:
+    def _discard(self, work: Path) -> bool:
+        """D89-A (D88): dispose of one bundle. The ownership decision is ONE
+        atomic step under the ledger's mutex, together with the D87-A lease
+        check (``_claim_disposal``); only the owner recovers the retained
+        descriptors and removes the directory, both OUTSIDE the mutex. A
+        caller that is not the owner changes nothing."""
         where = str(work)
+        claimed = self._ledger._claim_disposal(where, self._live)  # may refuse
+        if claimed is None:
+            return False
+        problems: list[BaseException] = []
+        remains = True
         try:
-            self._ledger._end(where)  # D83: the hold ends with the bundle
-        except BundleInUseError:
-            raise  # D87-A: refused before any change; the bundle stays retained
-        except BaseException:
-            self._live.discard(where)
-            if work.exists():
-                shutil.rmtree(work)
-            raise
-        self._live.discard(where)
-        if work.exists():
-            shutil.rmtree(work)
+            for held in claimed:  # D83/D85-B: the holds end with the bundle
+                if held is not None:
+                    try:
+                        os.close(held.fd)
+                    except OSError as exc:
+                        problems.append(exc)
+            try:
+                if os.path.lexists(work):
+                    shutil.rmtree(work)
+            except OSError as exc:
+                problems.append(exc)
+            remains = os.path.lexists(work)
+        finally:
+            self._ledger._end_disposal(where, failed=remains)
+        if problems or remains:
+            detail = "; ".join(f"{type(p).__name__}: {p}" for p in problems)
+            if remains:
+                detail += "; the evidence directory remains (a later release retries)"
+            error = DisposalError(
+                f"the disposal of {where} did not complete: {detail.lstrip('; ')}"
+            )
+            raise error from (problems[0] if problems else None)
+        return True
 
 
 def _approved_spec(data: bytes, grant: LaunchGrant, run_id: str) -> None:
@@ -882,6 +945,9 @@ class ExportLedger:
     # D87-A: the bundles whose verification lease is held, and the mutex
     # that makes taking a lease, holding and ending holds atomic
     _leases: set[str] = field(default_factory=set, repr=False, compare=False)
+    # D89-A: the bundles a disposal owns (being disposed of, or whose removal
+    # failed and is retried by a later disposal)
+    _disposals: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     _mutex: Any = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -907,23 +973,45 @@ class ExportLedger:
                 raise TrustError(f"a directory object is already held for {where}")
             self._dirs[where] = held
 
-    def _end(self, where: str) -> None:
-        """End the holds of ``where``. D87-A: refused -- nothing changes --
-        while its verification lease is held (the descriptors are in use)."""
+    def _claim_disposal(
+        self, where: str, live: set[str]
+    ) -> tuple[_HeldLock | None, _HeldLock | None] | None:
+        """D89-A (D88): THE disposal ownership decision for ``where``, taken
+        atomically under the mutex together with the D87-A lease check.
+
+        - leased (being verified): ``BundleInUseError``, nothing changes;
+        - another owner is disposing of it: ``DisposalInProgressError``,
+          nothing changes;
+        - not retained (``live``) and no failed removal to retry: ``None``;
+        - otherwise THIS caller becomes the owner: the bundle leaves
+          ``live``, its holds leave the ledger (so no lease can be taken on
+          it again) and are handed to the owner, who alone closes them and
+          removes the directory -- outside the mutex -- and then reports
+          through ``_end_disposal``."""
         with self._mutex:
             if where in self._leases:
                 raise BundleInUseError(
                     "the bundle is being verified: it is released only after the "
                     f"verification ends ({where})"
                 )
-            held = self._locks.pop(where, None)
-            kept = self._dirs.pop(where, None)
-        try:
-            if held is not None:
-                os.close(held.fd)
-        finally:
-            if kept is not None:
-                os.close(kept.fd)
+            state = self._disposals.get(where)
+            if state == _DISPOSING:
+                raise DisposalInProgressError(
+                    f"the bundle is being disposed of by another caller ({where})"
+                )
+            if state is None and where not in live:
+                return None
+            live.discard(where)
+            self._disposals[where] = _DISPOSING
+            return self._locks.pop(where, None), self._dirs.pop(where, None)
+
+    def _end_disposal(self, where: str, *, failed: bool) -> None:
+        """D89-A: the owner's report -- done, or its directory remains."""
+        with self._mutex:
+            if failed:
+                self._disposals[where] = _DISPOSAL_FAILED
+            else:
+                self._disposals.pop(where, None)
 
     def _take_lease(self, where: str) -> tuple[_HeldLock, _HeldLock] | str:
         """D87-A: the verification lease of one bundle, or why it cannot be
