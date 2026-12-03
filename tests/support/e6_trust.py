@@ -699,12 +699,35 @@ def _approved_spec(data: bytes, grant: LaunchGrant, run_id: str) -> None:
         raise TrustError("the granted RunSpec is of another run")
 
 
+def _diagnostic_sources(evidence: RunEvidence) -> list[DiagnosticSource]:
+    """Every diagnostic source the evidence names (the executions' and the
+    independent executions')."""
+    found = [x.diagnostic for x in evidence.executions]
+    found += [ix.evidence for ix in evidence.independents]
+    return [value for value in found if isinstance(value, DiagnosticSource)]
+
+
 def _inside(evidence: RunEvidence, work: Path) -> None:
-    """The evidence reads only what the authority retained."""
+    """The evidence reads only what the authority retained.
+
+    D85-C (DR-2, evidence ownership): a diagnostic source reads the run's
+    OWN retained record -- the record the bundle retained, at the place it
+    retained it -- or the evidence is not the retained evidence. Before, such
+    a source was taken INTO a bundle and refused only at acceptance
+    (``contained_diagnostic``); it is now refused when the bundle is made
+    and at every verification, like the record and the P1 snapshots. Its
+    authenticated content and identity are still verified by acceptance."""
     paths = [evidence.record_path, *(getattr(s, "path", None) for s in evidence.p1_snapshots)]
     for path in paths:
         if not isinstance(path, Path) or work not in path.parents:
             raise TrustError("the evidence is not the evidence the authority retained")
+    own = os.path.abspath(evidence.record_path)
+    for source in _diagnostic_sources(evidence):
+        where: object = source.record_path
+        if not isinstance(where, Path) or os.path.abspath(where) != own:
+            raise TrustError(
+                "a diagnostic source does not read the retained record (unauthorized location)"
+            )
 
 
 # D74 (D73-05): the ONE independent replay implementation the authority runs
