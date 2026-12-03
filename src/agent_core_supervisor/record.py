@@ -34,6 +34,7 @@ import json
 import os
 import secrets
 import stat
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -370,6 +371,174 @@ def read_at(
         raise SupervisorRecordError(f"the {what} cannot be checked: {exc}") from exc
     finally:
         os.close(fd)
+
+
+_LOCK_WHAT = "record lock"
+
+
+class RecordLock:
+    """D91-E (C3): one held record lock, returned only by ``acquire_lock_at``.
+
+    The handle alone owns its descriptor: the descriptor is not exposed, the
+    handle cannot be copied or pickled, and there is no detach. ``release``
+    closes it exactly once (idempotent and thread-safe; a close error is
+    reported and never retried, because the number may already be reused).
+    Releasing is the holder's responsibility: nothing closes it implicitly.
+    """
+
+    __slots__ = ("_fd", "_guard", "_identity", "_lock_name", "_released")
+    _fd: int
+    _guard: threading.Lock
+    _identity: FileIdentity
+    _lock_name: str
+    _released: bool
+
+    def __init__(self) -> None:
+        raise TypeError("a RecordLock is returned by acquire_lock_at")
+
+    @classmethod
+    def _own(cls, fd: int, identity: FileIdentity, lock_name: str) -> RecordLock:
+        held = object.__new__(cls)
+        held._fd = fd
+        held._identity = identity
+        held._lock_name = lock_name
+        held._released = False
+        held._guard = threading.Lock()
+        return held
+
+    @property
+    def identity(self) -> FileIdentity:
+        """The locked inode: the identity to keep for the protected lifecycle."""
+        return self._identity
+
+    @property
+    def released(self) -> bool:
+        with self._guard:
+            return self._released
+
+    def release(self) -> None:
+        with self._guard:
+            if self._released:
+                return
+            self._released = True
+            fd, self._fd = self._fd, -1
+        try:
+            os.close(fd)
+        except OSError as exc:
+            raise SupervisorRecordError(
+                f"the {_LOCK_WHAT} descriptor could not be closed (not retried): {exc}"
+            ) from exc
+
+    def verify_named(self, dir_fd: int, *, dir_identity: FileIdentity | None = None) -> None:
+        """The entry ``<record>.lock`` in ``dir_fd`` (the caller's directory,
+        ``dir_identity`` when given) still names the locked inode; otherwise
+        another inode with the same name no longer excludes this holder."""
+        if self.released:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} was released")
+        directory = _directory(dir_fd, dir_identity)
+        try:
+            info: os.stat_result | None = os.stat(
+                self._lock_name, dir_fd=directory, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            info = None
+        except OSError as exc:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} cannot be looked up: {exc}") from exc
+        if info is None or stat.S_ISLNK(info.st_mode) or FileIdentity.of(info) != self._identity:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} is no longer named by its entry")
+
+    def __enter__(self) -> RecordLock:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+    def __copy__(self) -> RecordLock:
+        raise TypeError("a RecordLock owns its descriptor and cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> RecordLock:
+        raise TypeError("a RecordLock owns its descriptor and cannot be copied")
+
+    def __reduce_ex__(self, protocol: object) -> Any:
+        raise TypeError("a RecordLock owns its descriptor and cannot be pickled")
+
+
+def acquire_lock_at(
+    dir_fd: int,
+    record_name: str,
+    *,
+    policy: OwnershipPolicy,
+    expected: FileIdentity | None = None,
+    dir_identity: FileIdentity | None = None,
+) -> RecordLock:
+    """D91-E (C3, OD-87-9): the record lock of ``record_name`` in ``dir_fd``,
+    taken without blocking; ``SupervisorRecordBusyError`` when it is held.
+
+    Contract:
+
+    - Lock name: ``record_name + ".lock"`` (``lock_path``'s rule), so this
+      is the SAME lock as ``acquire_lock``/``SupervisorRecord.open``/
+      ``inspect`` when both name the same inode: an exclusive ``flock``, and
+      the two exclude each other. ``record_name`` is one path component.
+    - The lock file must already exist (the path API creates it). It is
+      looked up without following a link and must be a regular file with one
+      link, owned by ``policy.uid``, with no ``policy.forbidden_mode`` bit,
+      and the ``expected`` inode when given. It is opened read-only with
+      ``O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC|O_NOCTTY``: never created, truncated
+      or written.
+    - ``flock(LOCK_EX|LOCK_NB)``: contention fails at once, closing only this
+      call's descriptor (another holder's lock is never touched). After
+      locking, the entry must still name the locked inode.
+    - Ownership: ``dir_fd`` is borrowed and never closed. Every failure
+      closes the descriptor this call opened. On success the returned
+      ``RecordLock`` alone owns it until ``release``.
+
+    Not guaranteed: a ``flock`` is cooperative and per inode. Two different
+    inodes with the same name do not exclude each other, so the holder must
+    keep the lock's identity (``expected``, ``RecordLock.identity`` and
+    ``verify_named``) for the whole protected lifecycle; replacing the lock
+    file needs write access to the trusted directory, which is a
+    prerequisite, not something this function enforces. This is not a full
+    production concurrency policy and grants no authority.
+    """
+    directory = _directory(dir_fd, dir_identity)
+    lock_name = _component(_component(record_name) + ".lock")
+    if type(policy) is not OwnershipPolicy:
+        raise TypeError("the policy is an OwnershipPolicy")
+    if expected is not None and type(expected) is not FileIdentity:
+        raise TypeError("the expected identity is a FileIdentity")
+    looked_up = _entry(directory, lock_name, _LOCK_WHAT)
+    fd = _open_entry(directory, lock_name, _LOCK_WHAT, _OPEN_FLAGS)
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} cannot be checked: {exc}") from exc
+        _check_opened(info, looked_up, _LOCK_WHAT, policy, expected)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SupervisorRecordBusyError("another holder holds the record lock") from exc
+        except OSError as exc:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} cannot be locked: {exc}") from exc
+        identity = FileIdentity.of(info)
+        try:
+            named: os.stat_result | None = os.stat(
+                lock_name, dir_fd=directory, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            named = None
+        except OSError as exc:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} cannot be checked: {exc}") from exc
+        if named is None or stat.S_ISLNK(named.st_mode) or FileIdentity.of(named) != identity:
+            raise SupervisorRecordError(f"the {_LOCK_WHAT} was replaced while it was acquired")
+    except BaseException as failure:
+        try:
+            os.close(fd)  # this call's descriptor (and so its lock, if taken)
+        except OSError as close_failure:
+            failure.add_note(f"closing the {_LOCK_WHAT} descriptor also failed: {close_failure}")
+        raise
+    return RecordLock._own(fd, identity, lock_name)
 
 
 class SupervisorRecord:
