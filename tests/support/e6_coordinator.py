@@ -1030,7 +1030,21 @@ def _run_one(
             # once, and never in place of the original failure.
             _finish_operation(exc)
             raise
-        flush()
+        try:
+            flush()  # a no-op unless the drive never ran (attempted once)
+        except Exception as exc:  # noqa: BLE001 -- recorded separately, never in place of the collection's own
+            # D79-F (D79-01): the collection returned without running the
+            # drive (interrupted before it: its failure is in its problems),
+            # so the operation is finalized here. Its failure is recorded as
+            # a SEPARATE problem after the collection's own, never replacing
+            # it; the unobserved operation leaves the collection incomplete
+            result = replace(
+                result,
+                problems=(
+                    *result.problems,
+                    f"the dynamic operation's finalization failed: {_describe(exc)}",
+                ),
+            )
         if dynamic is not None and "op" not in holder:
             # D78 (D77-03): the operation was never observed (its
             # finalization failed): the collection is INCOMPLETE, never
