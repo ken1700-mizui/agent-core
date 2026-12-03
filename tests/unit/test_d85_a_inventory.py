@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib
 import os
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -129,6 +130,18 @@ def test_d85_a_a_directory_symlink_is_still_refused(nested: Any) -> None:
 def test_d85_a_a_fifo_in_a_nested_directory_is_still_refused(nested: Any) -> None:
     bundle = _verify(nested)
     os.mkfifo(Path(bundle.evidence_dir, "nested", "empty", "pipe"), 0o600)
+    with bounded():
+        verdict = _formal(nested, bundle)
+    assert verdict.result == e6.FAIL
+    assert "not a regular file" in verdict.reasons[0]
+
+
+def test_d85_a_a_socket_in_a_nested_directory_is_still_refused(nested: Any) -> None:
+    """D84 confirmed the bounded rejection of a socket entry; the D85 walk
+    keeps it. The socket inode is made with ``mknod`` (no network access in
+    these tests, and no socket path length limit)."""
+    bundle = _verify(nested)
+    os.mknod(Path(bundle.evidence_dir, "nested", "empty", "sock"), stat.S_IFSOCK | 0o600)
     with bounded():
         verdict = _formal(nested, bundle)
     assert verdict.result == e6.FAIL
