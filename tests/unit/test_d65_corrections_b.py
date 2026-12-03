@@ -988,33 +988,37 @@ def _fc08(tmp_path: Path) -> tuple[cases.CaseExecution, list[dict[str, Any]]]:
     boot = Boot()
     ds = dsw.supervisor(tmp_path / "ds", cg, boot=boot, layout="a1-parent")
     broker = bw.make_broker(tmp_path / "p2", sandbox=fake, supervisor=ds)
-    attempt = sw.consumed(st, program="hang")
-    real_start = fake.start
+    try:  # D78 (D77-02): P1's journal, the broker and the supervisor close on every path
+        attempt = sw.consumed(st, program="hang")
+        real_start = fake.start
 
-    def start(receipt: Any, *a: Any, **k: Any) -> Any:
-        cases.FakeFaultAdapter(cg, fake).apply("remove_parent", parent_name(receipt))
-        return real_start(receipt, *a, **k)
+        def start(receipt: Any, *a: Any, **k: Any) -> Any:
+            cases.FakeFaultAdapter(cg, fake).apply("remove_parent", parent_name(receipt))
+            return real_start(receipt, *a, **k)
 
-    fake.start = start  # type: ignore[assignment]
-    fake.pid_of = lambda receipt: None  # type: ignore[assignment,method-assign]
-    with pytest.raises(SandboxUnavailableError):
-        sw.run_with(st, broker, attempt, stopped=lambda: True)
-    boot.ms += 120_000
-    ds.tick()
-    probed = harness.probe(ds, monitor=harness.monitored(ds))
-    events = ds.record_entries()
-    receipt = next(e["receipt_id"] for e in events if e.get("kind") == "register")
-    x = cases.CaseExecution(
-        "run-1",
-        "FC-08",
-        receipt,
-        "CONFIRMED",
-        probes=(probed,),
-        kills=harness.kills_of(cg),
-        p1=harness.p1_outcomes(st, [attempt.attempt_id]),
-    )
-    broker.close()
-    return x, events
+        fake.start = start  # type: ignore[assignment]
+        fake.pid_of = lambda receipt: None  # type: ignore[assignment,method-assign]
+        with pytest.raises(SandboxUnavailableError):
+            sw.run_with(st, broker, attempt, stopped=lambda: True)
+        boot.ms += 120_000
+        ds.tick()
+        probed = harness.probe(ds, monitor=harness.monitored(ds))
+        events = ds.record_entries()
+        receipt = next(e["receipt_id"] for e in events if e.get("kind") == "register")
+        x = cases.CaseExecution(
+            "run-1",
+            "FC-08",
+            receipt,
+            "CONFIRMED",
+            probes=(probed,),
+            kills=harness.kills_of(cg),
+            p1=harness.p1_outcomes(st, [attempt.attempt_id]),
+        )
+        return x, events
+    finally:
+        broker.close()
+        ds.close()
+        st.close()
 
 
 def test_d64_07_fc08_in_one_execution(tmp_path: Path) -> None:

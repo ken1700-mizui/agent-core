@@ -623,11 +623,21 @@ class SyntheticP1:
 
     @classmethod
     def make(cls, where: Path, n: int) -> SyntheticP1:
-        from agent_core.runtime import recovery as rc
         from support import ledger_world as lw
 
         where.mkdir(parents=True, exist_ok=True)
         st = lw.setup(where)
+        try:
+            return cls(st, cls._attempts(st, n))
+        except BaseException as exc:  # D78 (D77-02): the world is closed, then re-raised
+            lw.close_on_failure(exc, st.close)
+            raise
+
+    @staticmethod
+    def _attempts(st: Any, n: int) -> list[str]:
+        from agent_core.runtime import recovery as rc
+        from support import ledger_world as lw
+
         made: list[str] = []
         for _ in range(n):
             step = lw.step_in(st)
@@ -648,14 +658,13 @@ class SyntheticP1:
                 run_ids=(run_id,),
             )
             made.append(str(attempt.attempt_id))
-        return cls(st, made)
+        return made
 
     def close(self) -> None:
         """D76: the world's journal connection is closed when the world is
         done (Python 3.13 reported the connections these worlds left open
         as ResourceWarning); a snapshot reads the file on its own."""
-        if not self.st.journal.closed:
-            self.st.journal.close()
+        self.st.close()
 
     def __enter__(self) -> SyntheticP1:
         return self
@@ -712,11 +721,46 @@ def population_run(
     cannot confirm the stop (KILL_UNCONFIRMED); the collector reads P1's
     outcome (synthetic: OUTCOME_UNKNOWN with the cost UNKNOWN) and each
     receipt is executed once."""
+    run = SyntheticRun(where)
+    held: dict[str, Any] = {}
+    try:
+        return _population_run(
+            run, held, where, change_doc=change_doc, observe=observe, dynamic=dynamic
+        )
+    except BaseException as exc:  # D78 (D77-02): released, then re-raised
+        _release(exc, run, held)
+        raise
+
+
+def _release(failure: BaseException, run: SyntheticRun, held: dict[str, Any]) -> None:
+    """D78 (D77-02): an exceptional or early-return path of a synthetic run
+    releases what the run opened -- P1's journal connection, the diagnostic
+    writer, the supervisor's record -- keeping the original failure."""
+    closers: list[Any] = []
+    if held.get("p1") is not None:
+        closers.append(held["p1"].close)
+    if held.get("writer") is not None:
+        closers.append(lambda: held["writer"].close(1.0))
+    closers.append(run.ds.close)
+    from support import ledger_world as lw
+
+    lw.close_on_failure(failure, *closers)
+
+
+def _population_run(
+    run: SyntheticRun,
+    held: dict[str, Any],
+    where: Path,
+    *,
+    change_doc: Any,
+    observe: Any,
+    dynamic: int,
+) -> tuple[e6.RunSpec, RunEvidence, SyntheticRun]:
     from support.e6_independent import IndependentExecution
 
-    run = SyntheticRun(where)
     record_id = str(run.ds.record_id)
     writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
+    held["writer"] = writer
     run.ds.attach_diagnostic(writer)
     with run.setup():
         stop = run.register(start=True)
@@ -741,6 +785,7 @@ def population_run(
     ]
     bounds = dict(spec_doc()["cases"]["FC-01"], category="non_destructive")
     p1 = SyntheticP1.make(where.parent / f"{where.name}-p1", dynamic) if dynamic else None
+    held["p1"] = p1
     fc08_attempts = list(p1.attempts) if p1 is not None else []
     doc_cases: dict[str, Any] = {"J-01": bounds, "C-01": bounds, "ISO-NNP": bounds}
     if dynamic:
@@ -856,10 +901,32 @@ def dynamic_only_run(
     (``diag_approved_empty``; with ``approved_empty`` False the approval is
     absent). The collection is begun and sealed for this run and record."""
     run = SyntheticRun(where)
+    held: dict[str, Any] = {}
+    try:
+        return _dynamic_only_run(
+            run, held, where, dynamic=dynamic, approved_empty=approved_empty,
+            change_doc=change_doc,
+        )  # fmt: skip
+    except BaseException as exc:  # D78 (D77-02): released, then re-raised
+        _release(exc, run, held)
+        raise
+
+
+def _dynamic_only_run(
+    run: SyntheticRun,
+    held: dict[str, Any],
+    where: Path,
+    *,
+    dynamic: int,
+    approved_empty: bool,
+    change_doc: Any,
+) -> tuple[e6.RunSpec, RunEvidence, SyntheticRun]:
     record_id = str(run.ds.record_id)
     writer = DiagnosticWriter(run.path, dsw.DS_KEY, record_id, start_thread=False)
+    held["writer"] = writer
     run.ds.attach_diagnostic(writer)
     p1 = SyntheticP1.make(where.parent / f"{where.name}-p1", dynamic)
+    held["p1"] = p1
     attempts = list(p1.attempts)
     instance, slots = dynamic_population(attempts)
     doc = spec_doc(

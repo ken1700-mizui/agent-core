@@ -126,14 +126,17 @@ def test_d71_06_missing_or_stale_final_records(tmp_path: Path) -> None:
 def test_d71_06_a_later_cost_release_is_the_outcome(tmp_path: Path) -> None:
     (tmp_path / "rel").mkdir()
     st = lw.setup(tmp_path / "rel")
-    step = lw.step_in(st)
-    lw.caps(st, lw.scopes_of(st.sm, step))
-    attempt = lw.issued(st, step)
-    world = harness.SyntheticP1(st, [str(attempt.attempt_id)])
-    before = world.snapshot(tmp_path / "before.db")
-    earlier = reading_of(reconstruct(before, world.attempts[0]), final=False)
-    lw.abort(st, st.sm.state.attempts[attempt.attempt_id], release=True)
-    after = world.snapshot(tmp_path / "after.db")
+    try:  # D78 (D77-02): the world's journal is closed on every path
+        step = lw.step_in(st)
+        lw.caps(st, lw.scopes_of(st.sm, step))
+        attempt = lw.issued(st, step)
+        world = harness.SyntheticP1(st, [str(attempt.attempt_id)])
+        before = world.snapshot(tmp_path / "before.db")
+        earlier = reading_of(reconstruct(before, world.attempts[0]), final=False)
+        lw.abort(st, st.sm.state.attempts[attempt.attempt_id], release=True)
+        after = world.snapshot(tmp_path / "after.db")
+    finally:
+        st.close()
     final = reading_of(reconstruct(after, world.attempts[0]), final=True)
     for order in ([earlier, final], [final, earlier]):
         reasons, missing, outcome = _outcome(world.attempts[0], order, (before, after))
