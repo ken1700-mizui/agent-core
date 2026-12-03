@@ -180,19 +180,32 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+DIRECTORY = "directory"  # D85-A: a directory's inventory value (a file's is its SHA-256)
+
+
+def _unlisted(exc: OSError) -> None:
+    """D85-A: a directory that cannot be listed is never skipped silently."""
+    raise TrustError(f"the retained evidence cannot be listed: {exc.strerror}") from exc
+
+
 def _contents(root: Path) -> dict[str, str]:
-    """Every file under ``root`` (relative path -> SHA-256); a symlink or a
-    special file is refused, and at most ``MAX_RETAINED_ENTRIES`` entries
-    are examined (D83, D82-02)."""
+    """Every entry under ``root`` with its type (relative path -> the
+    SHA-256 of a regular file, or ``DIRECTORY``); a symlink or a special
+    file is refused, a directory that cannot be listed is refused, and at
+    most ``MAX_RETAINED_ENTRIES`` entries are examined (D83, D82-02; D85-A:
+    directories are entries, so an added or removed empty directory changes
+    the inventory)."""
     out: dict[str, str] = {}
     entries = 0
-    for here, dirs, files in os.walk(root):
+    for here, dirs, files in os.walk(root, onerror=_unlisted):
         entries += len(dirs) + len(files)
         if entries > MAX_RETAINED_ENTRIES:
             raise TrustError(f"the retained evidence has more than {MAX_RETAINED_ENTRIES} entries")
         for name in (*dirs, *files):
             if Path(here, name).is_symlink():
                 raise TrustError(f"{name} is a symbolic link in the retained evidence")
+        for name in dirs:
+            out[Path(here, name).relative_to(root).as_posix()] = DIRECTORY
         for name in files:
             full = Path(here, name)
             out[full.relative_to(root).as_posix()] = sha256_file(full)
