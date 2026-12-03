@@ -26,6 +26,7 @@ head to an older genuine copy, or changes by someone who holds the key (root).
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -33,6 +34,7 @@ import json
 import os
 import secrets
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +134,240 @@ def _read(path: Path, what: str) -> bytes:
         while chunk := os.read(fd, 1 << 20):
             chunks.append(chunk)
         return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- D91-D (C2)
+
+_READ_CHUNK = 1 << 16  # how much one read asks for (an implementation detail, not a bound)
+_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY
+
+
+@dataclass(frozen=True)
+class FileIdentity:
+    """A file's identity on this host: ``(st_dev, st_ino)``."""
+
+    dev: int
+    ino: int
+
+    def __post_init__(self) -> None:
+        if type(self.dev) is not int or type(self.ino) is not int:
+            raise TypeError("a file identity is two ints")
+
+    @classmethod
+    def of(cls, info: os.stat_result) -> FileIdentity:
+        return cls(info.st_dev, info.st_ino)
+
+
+@dataclass(frozen=True)
+class OwnershipPolicy:
+    """D91-D: who must own an acquired file and which permission bits must
+    be clear. INJECTED by the caller: there is no default and no value here
+    is an approved production assignment."""
+
+    uid: int
+    forbidden_mode: int
+
+    def __post_init__(self) -> None:
+        if type(self.uid) is not int or type(self.forbidden_mode) is not int:
+            raise TypeError("an ownership policy is a uid and a mode mask (ints)")
+        if self.uid < 0:
+            raise ValueError("the uid is not negative")
+        if not 0 <= self.forbidden_mode <= 0o7777:
+            raise ValueError("the forbidden mode is a permission mask (0..0o7777)")
+
+
+@dataclass(frozen=True)
+class AcquiredBytes:
+    """D91-D: the bytes ``read_at`` read and the file they came from (its
+    identity, size and times when it was opened, unchanged after reading)."""
+
+    data: bytes
+    identity: FileIdentity
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def _component(name: object) -> str:
+    """D91-D: exactly one path component."""
+    if type(name) is not str:
+        raise TypeError("the name is a str")
+    if name in ("", ".", "..") or "/" in name or "\x00" in name:
+        raise ValueError(f"the name is not one path component: {name!r}")
+    return name
+
+
+def _directory(dir_fd: object, dir_identity: FileIdentity | None) -> int:
+    """D91-D: ``dir_fd`` is an open directory (the expected one when
+    ``dir_identity`` is given). The descriptor is borrowed: never closed."""
+    if type(dir_fd) is not int:
+        raise TypeError("the directory descriptor is an int")
+    if dir_identity is not None and type(dir_identity) is not FileIdentity:
+        raise TypeError("the directory identity is a FileIdentity")
+    try:
+        info = os.fstat(dir_fd)
+    except OSError as exc:
+        raise SupervisorRecordError(f"the directory descriptor is not usable: {exc}") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise SupervisorRecordError("the directory descriptor is not a directory")
+    if dir_identity is not None and FileIdentity.of(info) != dir_identity:
+        raise SupervisorRecordError("the directory descriptor is not the expected directory")
+    return dir_fd
+
+
+def _entry(dir_fd: int, name: str, what: str) -> os.stat_result:
+    """D91-D: the directory entry, looked up without following a link."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError as exc:
+        raise SupervisorRecordError(f"the {what} is missing") from exc
+    except OSError as exc:
+        raise SupervisorRecordError(f"the {what} cannot be looked up: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise SupervisorRecordError(f"the {what} is a symbolic link")
+    if not stat.S_ISREG(info.st_mode):
+        raise SupervisorRecordError(f"the {what} is not a regular file")
+    return info
+
+
+def _open_entry(dir_fd: int, name: str, what: str, flags: int) -> int:
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        raise SupervisorRecordError(f"the {what} is missing") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SupervisorRecordError(f"the {what} is a symbolic link") from exc
+        raise SupervisorRecordError(f"the {what} cannot be opened: {exc}") from exc
+
+
+def _check_opened(
+    info: os.stat_result,
+    looked_up: os.stat_result,
+    what: str,
+    policy: OwnershipPolicy,
+    expected: FileIdentity | None,
+) -> None:
+    """D91-D/E: the opened file is the entry looked up, one regular file with
+    one link, owned and permissioned as the policy says, and ``expected``."""
+    if not stat.S_ISREG(info.st_mode):
+        raise SupervisorRecordError(f"the {what} is not a regular file")
+    if FileIdentity.of(info) != FileIdentity.of(looked_up):
+        raise SupervisorRecordError(f"the {what} was replaced while it was opened")
+    if info.st_nlink != 1:
+        raise SupervisorRecordError(f"the {what} has more than one link")
+    if info.st_uid != policy.uid:
+        raise SupervisorRecordError(f"the {what} is not owned by the expected user")
+    if stat.S_IMODE(info.st_mode) & policy.forbidden_mode:
+        raise SupervisorRecordError(f"the {what} has a forbidden permission bit")
+    if expected is not None and FileIdentity.of(info) != expected:
+        raise SupervisorRecordError(f"the {what} is not the expected file")
+
+
+def read_at(
+    dir_fd: int,
+    name: str,
+    what: str,
+    *,
+    limit: int,
+    policy: OwnershipPolicy,
+    expected: FileIdentity | None = None,
+    dir_identity: FileIdentity | None = None,
+) -> AcquiredBytes:
+    """D91-D (C2, OD-87-6): read the regular file ``name`` in the directory
+    ``dir_fd`` -- relative to the descriptor, bounded, and checked before,
+    during and after reading. Additive: no caller uses it yet.
+
+    Arguments (``TypeError``/``ValueError`` when wrong):
+    - ``dir_fd``: an open directory descriptor the caller holds and TRUSTS.
+      It is BORROWED: never closed here. ``dir_identity``, when given, is
+      the directory it must be.
+    - ``name``: ONE path component -- not empty, ``.`` or ``..``, without
+      ``/`` or NUL. ``what``: the file's name in messages.
+    - ``limit``: at most this many bytes (an ``int`` of at least 1, injected;
+      no default, not an approved threshold).
+    - ``policy``: the required owner and the permission bits that must be
+      clear (injected). ``expected``: the identity the file must have.
+
+    Acquisition: the entry is looked up without following a link and must
+    be a regular file (a link, directory, FIFO, socket or device is refused
+    WITHOUT being opened); it is opened relative to ``dir_fd`` with
+    ``O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC|O_NOCTTY`` (no create,
+    truncate or append); the opened file must be the inode looked up, a
+    regular file with one link, owned by ``policy.uid`` with no bit of
+    ``policy.forbidden_mode``, and ``expected`` when given. A size above
+    ``limit`` is refused before reading; reads ask for at most
+    ``limit + 1`` bytes in all, are continued after short reads, and more
+    than ``limit`` bytes is refused (growth). After reading, the directory
+    entry must still name the same inode, and the opened file must have the
+    same identity, one link, the size it had when opened (equal to the bytes
+    read) and the same modification and change times.
+
+    Errors: ``SupervisorRecordLimitError`` for the size bounds;
+    ``SupervisorRecordError`` for everything else (an ``OSError`` is its
+    cause). The descriptor opened here is closed on every exit.
+
+    Not guaranteed (the caller's prerequisites): the directory is trusted and
+    the file's producer cooperates. An open descriptor does not stop a writer
+    with access from changing the contents; equal metadata before and after
+    does not prove that a same-UID writer did not change and restore them in
+    between (or within the timestamps' resolution). ``O_NONBLOCK`` keeps the
+    open of a FIFO from waiting but is not an I/O deadline: a read of a
+    regular file on a slow or stalled filesystem can still block."""
+    _directory(dir_fd, dir_identity)
+    _component(name)
+    if type(what) is not str:
+        raise TypeError("what is a str")
+    limit = _bound("limit", limit)
+    if type(policy) is not OwnershipPolicy:
+        raise TypeError("the policy is an OwnershipPolicy")
+    if expected is not None and type(expected) is not FileIdentity:
+        raise TypeError("the expected identity is a FileIdentity")
+    looked_up = _entry(dir_fd, name, what)
+    fd = _open_entry(dir_fd, name, what, _OPEN_FLAGS)
+    try:
+        info = os.fstat(fd)
+        _check_opened(info, looked_up, what, policy, expected)
+        if info.st_size > limit:
+            raise SupervisorRecordLimitError(f"the {what} exceeds {limit} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(fd, min(_READ_CHUNK, limit + 1 - total))
+            except OSError as exc:
+                raise SupervisorRecordError(f"the {what} cannot be read: {exc}") from exc
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise SupervisorRecordLimitError(
+                    f"the {what} grew past {limit} bytes while it was read"
+                )
+        try:
+            now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise SupervisorRecordError(f"the {what} was replaced while it was read") from exc
+        if FileIdentity.of(now) != FileIdentity.of(info):
+            raise SupervisorRecordError(f"the {what} was replaced while it was read")
+        after = os.fstat(fd)
+        if (
+            FileIdentity.of(after) != FileIdentity.of(info)
+            or after.st_nlink != 1
+            or after.st_size != info.st_size
+            or total != info.st_size
+            or after.st_mtime_ns != info.st_mtime_ns
+            or after.st_ctime_ns != info.st_ctime_ns
+        ):
+            raise SupervisorRecordError(f"the {what} changed while it was read")
+        return AcquiredBytes(
+            b"".join(chunks), FileIdentity.of(info), total, info.st_mtime_ns, info.st_ctime_ns
+        )
+    except OSError as exc:  # fstat of the opened descriptor
+        raise SupervisorRecordError(f"the {what} cannot be checked: {exc}") from exc
     finally:
         os.close(fd)
 
