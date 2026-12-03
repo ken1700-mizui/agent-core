@@ -48,6 +48,19 @@ class SupervisorRecordBusyError(SupervisorRecordError):
     pass
 
 
+class SupervisorRecordLimitError(SupervisorRecordError):
+    """D89-B (C1): bytes given to ``SupervisorRecord.verify_bytes`` exceed
+    a bound the caller injected; nothing of them was parsed."""
+
+
+def _bound(name: str, value: object) -> int:
+    if type(value) is not int:
+        raise TypeError(f"{name} is an int")
+    if value < 1:
+        raise ValueError(f"{name} is at least 1")
+    return value
+
+
 def head_path(path: Path) -> Path:
     return path.with_name(path.name + ".head")
 
@@ -214,6 +227,67 @@ class SupervisorRecord:
             raise ValueError("the record key is at least 16 bytes")
         record = cls(path, key, -1, -1, [])
         record._load(_read(path, "record"), _read(head_path(path), "head"))
+        return record.record_id, record.entries, record.repaired_partial_tail
+
+    @classmethod
+    def verify_bytes(
+        cls,
+        data: bytes,
+        head_raw: bytes,
+        key: bytes,
+        *,
+        max_record_bytes: int,
+        max_head_bytes: int,
+        max_lines: int,
+    ) -> tuple[str, list[dict[str, Any]], bool]:
+        """D89-B (C1, OD-87-6): verify a record and its head that the caller
+        ALREADY holds as bytes -- the same validation as ``inspect``
+        (``_load``: structure, chain, MACs, genesis, head MAC, record id,
+        head correspondence, a head one line behind, a partial last line)
+        and the same result ``(record_id, events, partial)``.
+
+        Pure: it opens no path, takes no lock, writes or repairs nothing
+        (a partial last line is reported, never cut; a head one line behind
+        is accepted, never moved) and holds no operational authority.
+
+        Input contract (checked BEFORE any parsing):
+        - ``data``, ``head_raw`` and ``key`` are ``bytes``; otherwise
+          ``TypeError``. A key shorter than 16 bytes is ``ValueError``.
+        - The bounds are injected by the caller (no default is an approved
+          production threshold): each is an ``int`` of at least 1
+          (``TypeError``/``ValueError``). ``len(data) > max_record_bytes``,
+          ``len(head_raw) > max_head_bytes`` or more than ``max_lines``
+          complete lines is ``SupervisorRecordLimitError``.
+        - The bounds limit what is parsed here. They do NOT limit how the
+          caller acquired or allocated the bytes: that is the caller's
+          bound.
+
+        Results: verified bytes return as ``inspect`` does; anything that is
+        not a verified record raises ``SupervisorRecordError`` with the same
+        message as ``inspect`` for the same bytes. One deliberate difference
+        for this interface only: a parser resource failure (JSON nesting
+        beyond the parser's recursion bound) is ``SupervisorRecordError``,
+        where ``inspect`` lets ``RecursionError`` through (unchanged)."""
+        if type(data) is not bytes or type(head_raw) is not bytes:
+            raise TypeError("the record and its head are bytes")
+        if type(key) is not bytes:
+            raise TypeError("the record key is bytes")
+        if len(key) < 16:
+            raise ValueError("the record key is at least 16 bytes")
+        max_record_bytes = _bound("max_record_bytes", max_record_bytes)
+        max_head_bytes = _bound("max_head_bytes", max_head_bytes)
+        max_lines = _bound("max_lines", max_lines)
+        if len(data) > max_record_bytes:
+            raise SupervisorRecordLimitError(f"the record exceeds {max_record_bytes} bytes")
+        if len(head_raw) > max_head_bytes:
+            raise SupervisorRecordLimitError(f"the head exceeds {max_head_bytes} bytes")
+        if data.count(b"\n") > max_lines:
+            raise SupervisorRecordLimitError(f"the record exceeds {max_lines} lines")
+        record = cls(Path(), key, -1, -1, [])
+        try:
+            record._load(data, head_raw)
+        except RecursionError as exc:
+            raise SupervisorRecordError("a line nesting exceeds the parser's bound") from exc
         return record.record_id, record.entries, record.repaired_partial_tail
 
     def _load(self, data: bytes, head_raw: bytes) -> None:
