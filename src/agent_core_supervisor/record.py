@@ -489,9 +489,13 @@ def acquire_lock_at(
     - ``flock(LOCK_EX|LOCK_NB)``: contention fails at once, closing only this
       call's descriptor (another holder's lock is never touched). After
       locking, the entry must still name the locked inode.
-    - Ownership: ``dir_fd`` is borrowed and never closed. Every failure
-      closes the descriptor this call opened. On success the returned
-      ``RecordLock`` alone owns it until ``release``.
+    - Ownership: ``dir_fd`` is borrowed and never closed. This call owns
+      the descriptor it opened until the ``RecordLock`` is constructed
+      (D93-B): every failure up to and including the construction closes it
+      exactly once (which releases this call's lock only), the original
+      exception propagates and a failed close is a note, never retried.
+      Once constructed, the returned ``RecordLock`` alone owns it until
+      ``release``.
 
     Not guaranteed: a ``flock`` is cooperative and per inode. Two different
     inodes with the same name do not exclude each other, so the holder must
@@ -532,13 +536,18 @@ def acquire_lock_at(
             raise SupervisorRecordError(f"the {_LOCK_WHAT} cannot be checked: {exc}") from exc
         if named is None or stat.S_ISLNK(named.st_mode) or FileIdentity.of(named) != identity:
             raise SupervisorRecordError(f"the {_LOCK_WHAT} was replaced while it was acquired")
+        # D93-B (D92-02): this call owns the descriptor until the handle is
+        # built; a failure while building it is cleaned up here, once.
+        held = RecordLock._own(fd, identity, lock_name)
     except BaseException as failure:
         try:
             os.close(fd)  # this call's descriptor (and so its lock, if taken)
         except OSError as close_failure:
-            failure.add_note(f"closing the {_LOCK_WHAT} descriptor also failed: {close_failure}")
+            failure.add_note(
+                f"closing the {_LOCK_WHAT} descriptor also failed (not retried): {close_failure}"
+            )
         raise
-    return RecordLock._own(fd, identity, lock_name)
+    return held  # the transfer: from here only the handle closes the descriptor
 
 
 class SupervisorRecord:
