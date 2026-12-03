@@ -172,7 +172,7 @@ def test_d83_b_release_close_and_failure_end_every_hold(
     u = unverified
     before = _fds()
     first, second = _verify(u), _verify(u)
-    assert _fds() == before + 2
+    assert _fds() == before + 4  # D85-B: a lock and a directory object per bundle
     assert u["launcher"].release(first) is True
     u["launcher"].close()
     assert _fds() == before
@@ -186,4 +186,4 @@ def test_d83_b_release_close_and_failure_end_every_hold(
         _verify(u)
     assert _fds() == before
     assert list(u["root"].iterdir()) == []
-    assert u["launcher"].ledger._locks == {}
+    assert (u["launcher"].ledger._locks, u["launcher"].ledger._dirs) == ({}, {})
