@@ -28,7 +28,11 @@
 | `4fa6a68eaa03f99cdaed23ebc555a11f2c6e1d51` | B | 上の `cherry-pick -x`（patch-id `f7a6c09791e0` が A と一致） |
 | `bcd307ad31643e83cb82087d2db532fb569a7518` | B | B だけの試験。実の replay での lease（`tests/unit/test_d87_b_lease_real_replay.py`） |
 
-- この文書と `docs/STATUS.md` は、上の後の文書のコミットに入る。文書のコミットの SHA は報告に書く。
+- この文書と `docs/STATUS.md` は、上の後の文書のコミットに入る。
+  - A：`13d0ee8aa118fd2613bf0000089e0a3071b90123`。
+  - B：`e9c022e95d7cf5b29b7683c4c80ad5ee63c28fd1`。
+  - この二つは cherry-pick ではなく、別々のコミットである。`docs/STATUS.md` の内容が枝ごとに違うため。この文書は A と B でバイト単位で同じ。
+- D87 の preservation の許可（D88 の審査の準備）による、この文書だけの訂正は、A の文書だけのコミット一つで行い、B へ `cherry-pick -x` で移す。SHA は報告に書く。
 - 並行の試作の枝と、並行の W28 の開発には触れていない（読んだのは設計の参照 `39d929f` だけ）。
 
 ---
@@ -128,6 +132,22 @@ D87 の指示から確かめた要件：
 - sleep は使わない。
 
 **独立の lock の検査**：`_independent_lock_is_held(bundle)` は、別の OFD で `sr.acquire_lock(record)` を試みる。`SupervisorRecordBusyError` なら保持中、取れたら閉じて False を返す。
+
+**実際の `formal_acceptance` の経路での再現**：
+
+- 一つ目と二つ目の呼び出しは、どちらも試験の helper の `_formal` を通る。この helper は `trust.formal_acceptance(spec, bundle, anchor=…, collector=…, ledger=…)` を、launcher の保持者（`ledger`）で直接呼ぶ。
+  - A：`tests/unit/test_d76_a_shared.py` の `_formal`。D81・D83 の試験から引き継ぐ。
+  - B：`tests/unit/test_d76_b_corrections.py` の `_formal`。
+- 止めるのは、`formal_acceptance` の中の `_accept`（受入の利用者）と `_remove_copy`（複製の後始末）だけ。照合の経路そのものは変えていない。
+- 重なりの再現の順：
+  1. 一つ目の `formal_acceptance` を worker の thread で始める。
+  2. 一つ目が `_accept` か `_remove_copy` に着いたら、event で止める。
+  3. 主 thread で、同じ bundle に二つ目の `formal_acceptance` を呼ぶ（`bounded()` の下）。
+  4. 二つ目が戻った後に、別の OFD で `sr.acquire_lock` を試みる。
+  5. 一つ目を再開し、`join(LIMIT)` で終わりを待つ。
+  6. もう一度 `sr.acquire_lock` を試みる。
+- 訂正の前は、4 で独立のロックが取れた。二つ目の呼び出しの `LOCK_UN` が、共有の OFD のロックを外したため。D86 の指摘の結果そのもの。
+- 訂正の後は、4 で `SupervisorRecordBusyError`、二つ目は FAIL `IN_PROGRESS`、一つ目は UNCONFIRMED、6 でロックが取れる。
 
 A の 11 件：
 
@@ -744,6 +764,7 @@ D87-B の 2.2・2.5 のとおり。
 ### 7.1 環境
 
 - Python 3.12.3（各 worktree の `.venv`、`uv.lock` で固定、`uv run --offline`）。Linux 6.18.44。
+- `uv.lock` で固定した版：pytest 9.2.0、ruff 0.17.6、mypy 1.20.2、import-linter 2.17。Python の `sqlite3` の SQLite は 3.45.1。
 - マーカー：`-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`。
 - 実効 UID を印字して確かめた。
   - UID 1000：`SESSION euid=1000 uid=1000 egid=1000`（`setpriv`、venv の python）
@@ -759,7 +780,11 @@ session の scratchpad の 2 つのスクリプトを使った。ファイルだ
   `PYTHONPATH=/tmp/d81-nonroot uv run --offline python -B -m pytest -q -s -p no:cacheprovider -p euidplug -m "<上のマーカー>" -W error::ResourceWarning <選んだファイル>`
 - `euidplug` は、session と各試験の実効 UID を印字する小さな pytest のプラグイン。
 - 訂正の前の B の結果は、基準 `3a46a0e` の一時の worktree に D87 の 2 ファイルを置いて得た。
-  - その worktree では、先に UID 0 のスクリプトを実行した。これが `.venv` を作る。
+  - **環境の準備の問題と、その解決**：
+    - 新しい一時の worktree には `.venv` が無い。そのため、UID 1000 のスクリプト（`<worktree>/.venv/bin/python` を直接使う）が、最初は試験の前に失敗した。
+    - 試験の結果ではないので、訂正の前の結果には数えていない。
+    - 解決として、先に UID 0 のスクリプトを実行した。`uv run --offline` が `uv.lock` から `.venv` を作る。その後に UID 1000 のスクリプトを実行した。
+    - 上の訂正の前の B の結果（8 failed / 7 passed）は、どちらもこの後の実行の結果。
   - 実行の後、`git worktree remove` と `prune` で消した。
 
 ### 7.3 時間の上限
@@ -822,7 +847,25 @@ session の scratchpad の 2 つのスクリプトを使った。ファイルだ
   - 保管先
   - 起動の部品の host と鍵の配送
 
-## 9. 状態
+## 9. 明示の開示（D87 の preservation の許可の項目）
+
+1. lease は**プロセスの中だけ**のもの（`threading.Lock` と集合）。別のプロセスとの排除は flock だけに依る。
+2. 重なった照合は、**待たずに拒否**する（FAIL `IN_PROGRESS`）。
+3. 照合の間の release は拒否する（`BundleInUseError`）。進行中の bundle は何も変わらない。
+4. 照合の間の close は、**進行中でない他の bundle を先に解放してから**、進行中の bundle を拒否する。
+5. 同じ実効 UID の敵対的な変更は、確立した保護の**外**にある。
+6. 端から端までの照合の期限は**実装していない**。
+7. 本番の記述子の入口（D87-C の C1〜C6）と、封印した snapshot（D87-B）は**提案**である。
+   - 別の UID による所有、memfd の封印、記述子による本番の reader は、どれも**実装していない**。
+8. 照合の全体の予算（D87-D）は**実装していない**。
+9. OD-87-1〜14 の **14 項目は、すべて未承認**である。
+10. 過去の E-5 の受入は、受け入れた実行とその証拠に限られる（OWNER_DECISIONS の D53）。
+    - 実行の対象 `893f4e64195df7d731fd60db331ed09986e9f721`、run `46296763971`、artifact `15323849764`。
+    - それ以後のコードや、提案した変更には及ばない。
+11. 本番の資格と実の launcher は**未完了**である。
+12. DR-1・DR-2 は、**正式には解決していない**。
+
+## 10. 状態
 
 - **DR-1・DR-2**：正式には未解決のまま。D87-A は D86 の MEDIUM（DR-1 の合成の境界の同時性の欠け）への合成の訂正で、独立の審査の前。
 - **HT-SQL-1**：別に追跡する。
