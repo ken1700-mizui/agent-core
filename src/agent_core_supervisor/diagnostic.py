@@ -50,6 +50,13 @@ D61 (D60-R02, R07, R08):
 - Rows are sized BEFORE they are queued; pending seals are bounded;
   ``flush`` never waits past its timeout; ``close`` stops the writer and
   closes the file under the writer's own lock, with a bounded wait.
+
+D89-C (C4): acquisition is separated from validation. ``_load`` reads the
+files and hands the bytes to the pure ``_parse_lines``/``_parse_head``; the
+verdict is the pure ``_judge``. ``verify_diagnostic_bytes`` runs the same
+validation over bytes the caller already holds, with injected input bounds,
+and touches no file. ``verify_diagnostic`` is unchanged in results,
+exceptions and (absent) locking.
 """
 
 from __future__ import annotations
@@ -556,12 +563,9 @@ def _well_formed(line: Any) -> bool:
     )
 
 
-def _load(
-    record_path: Path, key: bytes
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool]:
-    """Every complete line (structure, chain and MAC checked), the head (None
-    when missing, malformed or forged) and whether a cut last line follows."""
-    data = _read(diag_path(record_path))
+def _parse_lines(data: bytes, key: bytes) -> tuple[list[dict[str, Any]], bool]:
+    """D89-C: every complete line of ``data`` (structure, chain and MAC
+    checked) and whether a cut last line follows. Pure: no I/O."""
     partial = bool(data) and not data.endswith(b"\n")
     lines: list[dict[str, Any]] = []
     prev = "0" * 64
@@ -580,9 +584,16 @@ def _load(
         prev = _hash(json.dumps(line, sort_keys=True).encode())
     if not lines or lines[0]["row"]["kind"] != "genesis":
         raise DiagnosticError("the diagnostic file has no genesis")
+    return lines, partial
+
+
+def _parse_head(head_raw: bytes | None, key: bytes) -> dict[str, Any] | None:
+    """D89-C: the head (None when absent, malformed or forged). Pure."""
+    if head_raw is None:
+        return None
     head: dict[str, Any] | None = None
     try:
-        doc = json.loads(_read(diag_head_path(record_path)))
+        doc = json.loads(head_raw)
         if (
             isinstance(doc, dict)
             and set(doc) == {"record_id", "seq", "hash", "mac"}
@@ -593,7 +604,24 @@ def _load(
                 head = doc
     except (OSError, ValueError, DiagnosticError):
         head = None
-    return lines, head, partial
+    return head
+
+
+def _load(
+    record_path: Path, key: bytes
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool]:
+    """Every complete line (structure, chain and MAC checked), the head (None
+    when missing, malformed or forged) and whether a cut last line follows.
+    D89-C: acquisition (``_read``) is separated from validation
+    (``_parse_lines``/``_parse_head``); the order -- the file, its lines, then
+    the head -- and every result and exception are unchanged."""
+    lines, partial = _parse_lines(_read(diag_path(record_path)), key)
+    head_raw: bytes | None
+    try:
+        head_raw = _read(diag_head_path(record_path))
+    except (OSError, ValueError, DiagnosticError):
+        head_raw = None
+    return lines, _parse_head(head_raw, key), partial
 
 
 @dataclass(frozen=True)
@@ -623,6 +651,102 @@ def verify_diagnostic(
         return DiagnosticVerdict(False, (f"unreadable: {type(exc).__name__}: {exc}"[:300],), ())
 
 
+def _positive(value: Any) -> bool:
+    return type(value) is int and value >= 1
+
+
+def verify_diagnostic_bytes(
+    data: bytes,
+    head_raw: bytes | None,
+    key: bytes,
+    record_id: str,
+    scope: str,
+    *,
+    max_diagnostic_bytes: int,
+    max_head_bytes: int,
+    max_lines: int,
+    required: Iterable[RequiredObservation] | None = None,
+    approved_empty: bool = False,
+    run_id: str = "",
+) -> DiagnosticVerdict:
+    """D89-C (C4, OD-87-6): ``verify_diagnostic`` over bytes the caller
+    already holds -- the diagnostic file's ``data`` and its head's
+    ``head_raw`` (``None``: the caller holds no head, so there is no valid
+    head). The same validation and the same ``DiagnosticVerdict``: line
+    structure, chain and MACs, genesis, the head's structure and MAC,
+    record identity, the cut last line, the head naming the last line, the
+    scope's single begin and seal, the run and inventory binding, required
+    observations and coverage, approved-empty semantics. Like
+    ``verify_diagnostic``, it never raises: anything unproven is incomplete.
+
+    Pure: it opens no path, takes no lock, writes, repairs or continues
+    nothing and holds no authority. A verdict says only that THESE bytes are
+    (in)complete evidence; that they are the bytes of a particular file at a
+    particular time is the acquirer's responsibility (not checked here).
+
+    Input contract (checked BEFORE any parsing; a failure is an incomplete
+    verdict whose single problem starts with ``rejected:``):
+    - ``data`` is ``bytes``; ``head_raw`` is ``bytes`` or ``None``; ``key`` is
+      ``bytes`` (other types are rejected, unlike ``verify_diagnostic``,
+      which reports them as unreadable);
+    - each limit is an ``int`` (not ``bool``) of at least 1, injected by the
+      caller: none has a default and none is an approved production
+      threshold;
+    - ``len(data) <= max_diagnostic_bytes``, ``len(head_raw) <=
+      max_head_bytes`` and ``data.count(b"\\n") <= max_lines`` (complete
+      lines; a cut last line is bounded by the byte limit only).
+
+    The limits bound what this function parses. They do not bound how the
+    caller acquired or allocated ``data`` and ``head_raw``: those bytes are
+    already in memory when it is called. A parser resource failure (JSON
+    nesting beyond the parser's recursion bound) is an incomplete verdict,
+    exactly as in ``verify_diagnostic``."""
+    try:
+        rejected = _rejected(data, head_raw, key, max_diagnostic_bytes, max_head_bytes, max_lines)
+        if rejected is not None:
+            return DiagnosticVerdict(False, (f"rejected: {rejected}",), ())
+        try:
+            lines, partial = _parse_lines(data, key)
+            head = _parse_head(head_raw, key)
+        except (OSError, DiagnosticError) as exc:
+            return DiagnosticVerdict(False, (f"unreadable: {exc}",), ())
+        return _judge(lines, head, partial, record_id, scope, required, approved_empty, run_id)
+    except Exception as exc:  # noqa: BLE001 -- as verify_diagnostic: unproven is incomplete
+        return DiagnosticVerdict(False, (f"unreadable: {type(exc).__name__}: {exc}"[:300],), ())
+
+
+def _rejected(
+    data: Any,
+    head_raw: Any,
+    key: Any,
+    max_diagnostic_bytes: Any,
+    max_head_bytes: Any,
+    max_lines: Any,
+) -> str | None:
+    """D89-C: the input contract of ``verify_diagnostic_bytes`` (no parsing)."""
+    if type(data) is not bytes:
+        return "data must be bytes"
+    if head_raw is not None and type(head_raw) is not bytes:
+        return "head_raw must be bytes or None"
+    if type(key) is not bytes:
+        return "key must be bytes"
+    limits = {
+        "max_diagnostic_bytes": max_diagnostic_bytes,
+        "max_head_bytes": max_head_bytes,
+        "max_lines": max_lines,
+    }
+    for name, value in limits.items():
+        if not _positive(value):
+            return f"{name} must be a positive int"
+    if len(data) > max_diagnostic_bytes:
+        return f"the diagnostic exceeds {max_diagnostic_bytes} bytes"
+    if head_raw is not None and len(head_raw) > max_head_bytes:
+        return f"the head exceeds {max_head_bytes} bytes"
+    if data.count(b"\n") > max_lines:
+        return f"the diagnostic exceeds {max_lines} lines"
+    return None
+
+
 def _verify(
     record_path: Path,
     key: bytes,
@@ -632,11 +756,27 @@ def _verify(
     approved_empty: bool,
     run_id: str,
 ) -> DiagnosticVerdict:
-    problems: list[str] = []
     try:
         lines, head, partial = _load(record_path, key)
     except (OSError, DiagnosticError) as exc:
         return DiagnosticVerdict(False, (f"unreadable: {exc}",), ())
+    return _judge(lines, head, partial, record_id, scope, required, approved_empty, run_id)
+
+
+def _judge(
+    lines: list[dict[str, Any]],
+    head: dict[str, Any] | None,
+    partial: bool,
+    record_id: str,
+    scope: str,
+    required: Iterable[RequiredObservation] | None,
+    approved_empty: bool,
+    run_id: str,
+) -> DiagnosticVerdict:
+    """D89-C: the verdict over already-validated lines and head (record
+    identity, cut line, head correspondence, scope, inventory, coverage).
+    Pure; shared by ``verify_diagnostic`` and ``verify_diagnostic_bytes``."""
+    problems: list[str] = []
     if lines[0]["row"].get("record_id") != record_id:
         return DiagnosticVerdict(False, ("bound to another main record",), ())
     if partial:
