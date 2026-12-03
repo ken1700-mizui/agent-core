@@ -736,7 +736,15 @@ class SyntheticLauncher:
         atomic step under the ledger's mutex, together with the D87-A lease
         check (``_claim_disposal``); only the owner recovers the retained
         descriptors and removes the directory, both OUTSIDE the mutex. A
-        caller that is not the owner changes nothing."""
+        caller that is not the owner changes nothing.
+
+        D91-B (D90-02): the disposal is complete only when the directory is
+        CONFIRMED absent (``_confirmed_absent``); an error that prevents
+        telling (a parent without search permission, EIO) is a
+        ``DisposalError`` and the retry stays recorded (``failed``). A
+        descriptor whose close failed is dropped and never closed again (its
+        number may already be reused); the retry only re-attempts the
+        removal."""
         where = str(work)
         claimed = self._ledger._claim_disposal(where, self._live)  # may refuse
         if claimed is None:
@@ -751,22 +759,41 @@ class SyntheticLauncher:
                     except OSError as exc:
                         problems.append(exc)
             try:
-                if os.path.lexists(work):
+                if not _confirmed_absent(work):
                     shutil.rmtree(work)
             except OSError as exc:
                 problems.append(exc)
-            remains = os.path.lexists(work)
+            try:  # D91-B: completion needs CONFIRMED absence
+                remains = not _confirmed_absent(work)
+            except OSError as exc:  # cannot tell: not complete, the retry stays recorded
+                problems.append(exc)
+                remains = True
         finally:
             self._ledger._end_disposal(where, failed=remains)
         if problems or remains:
             detail = "; ".join(f"{type(p).__name__}: {p}" for p in problems)
             if remains:
-                detail += "; the evidence directory remains (a later release retries)"
+                detail += (
+                    "; the evidence directory remains or its absence is not confirmed"
+                    " (a later release retries)"
+                )
             error = DisposalError(
                 f"the disposal of {where} did not complete: {detail.lstrip('; ')}"
             )
             raise error from (problems[0] if problems else None)
         return True
+
+
+def _confirmed_absent(path: Path) -> bool:
+    """D91-B (D90-02): True only when ``path`` is CONFIRMED absent
+    (``FileNotFoundError``); False when it exists. Any other error (EACCES on
+    a parent, EIO, ...) means the answer is unknown and is raised, never
+    read as absence (``os.path.lexists`` would answer False)."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def _approved_spec(data: bytes, grant: LaunchGrant, run_id: str) -> None:
