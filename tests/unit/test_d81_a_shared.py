@@ -15,13 +15,11 @@ removed with the bundle. Every other retained file stays exactly 0400.
 
 Content integrity is not file identity: the inventory detects a write to
 the lock or its removal, and a symbolic link or a directory in its place is
-refused, but content hashes do not establish inode or file identity. A
-replacement by an equivalent empty regular file owned by the same effective
-UID (mode 0600) may remain undetected, and these tests do not claim
-otherwise. The checks hold at verification, not continuously until use
-(DR-1, unresolved); the implication of a replaced lock file for mutual
-exclusion needs the independent D82 assessment; special files remain a
-disclosed limitation.
+refused, but content hashes do not establish inode or file identity, and
+these tests do not claim otherwise. D83 (``test_d83_a_shared.py``) adds the
+lock OBJECT's identity from retention to verification (D82-01) and bounded
+special-file rejection (D82-02). The checks hold at verification, not
+continuously until use (DR-1, unresolved).
 
 A's tests stand in for the independent replay (it lives on B). Here the
 stand-in also VERIFIES its copy of the record the way the real replay does
