@@ -129,6 +129,7 @@ def runspec_input(spec: RunSpec) -> bytes:
 # D83 (D82-02): the bounds of hashing and of the retained-evidence inventory
 MAX_RETAINED_FILE = 256 << 20  # bytes per file (the replay's own copy bound)
 MAX_RETAINED_ENTRIES = 4096  # files and directories under one retained bundle
+MAX_GRANTED_INPUT = 16 << 20  # bytes of one granted input (D83-R1)
 
 
 def sha256_file(path: Path) -> str:
@@ -610,14 +611,20 @@ def read_verified(root: Path, name: str, grant: LaunchGrant) -> bytes:
     """Verification-to-use: the input ``name`` under ``root`` is opened ONCE
     without following a symlink, must be a regular, non-writable file, and
     the bytes read through that one descriptor must have the granted digest;
-    those same bytes are returned (no second open, no time-of-check gap)."""
+    those same bytes are returned (no second open, no time-of-check gap).
+    D83-R1: the open never blocks (a FIFO or other special file is refused
+    by the opened descriptor, never waited on) and at most
+    ``MAX_GRANTED_INPUT`` bytes are read."""
     want = grant.inputs.get(name)
     if want is None:
         raise TrustError(f"{name} is not a granted input")
     if "/" in name or name in ("", ".", ".."):
         raise TrustError(f"{name} is not a plain input name")
     try:
-        fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(
+            root / name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+        )
     except OSError as exc:
         raise TrustError(f"{name} cannot be opened safely: {exc.strerror}") from exc
     try:
@@ -627,10 +634,14 @@ def read_verified(root: Path, name: str, grant: LaunchGrant) -> bytes:
         if st.st_mode & 0o222:
             raise TrustError(f"{name} is writable: not a read-only input")
         chunks: list[bytes] = []
+        size = 0
         while True:
             chunk = os.read(fd, 1 << 16)
             if not chunk:
                 break
+            size += len(chunk)
+            if size > MAX_GRANTED_INPUT:
+                raise TrustError(f"{name} is larger than its bound")
             chunks.append(chunk)
     finally:
         os.close(fd)
