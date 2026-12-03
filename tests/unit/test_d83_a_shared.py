@@ -25,6 +25,7 @@ by ``_accept`` remains DR-1 (unresolved).
 
 from __future__ import annotations
 
+import gc
 import importlib
 import os
 import shutil
@@ -79,7 +80,10 @@ def bounded(seconds: float = LIMIT) -> Iterator[None]:
 
 
 def _fds() -> int:
-    """The number of descriptors this process holds open."""
+    """The number of descriptors this process holds open. D85: earlier
+    tests' unreleased ledgers are collected first, so that their finalizers
+    (which close the objects they hold) cannot run in the middle of a count."""
+    gc.collect()
     return len(os.listdir("/proc/self/fd"))
 
 
@@ -294,9 +298,9 @@ def test_d83_release_and_close_end_every_hold(verifying_replay: Any) -> None:
     a = verifying_replay
     before = _fds()
     first, second = _verify(a), _verify(a)
-    assert _fds() == before + 2  # one held lock object per retained bundle
+    assert _fds() == before + 4  # D85-B: the lock and directory objects of each bundle
     assert a["launcher"].release(first) is True
-    assert _fds() == before + 1
+    assert _fds() == before + 2
     a["launcher"].close()
     assert _fds() == before
     assert a["launcher"].ledger.retained_lock(second.evidence_dir) is None

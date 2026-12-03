@@ -30,6 +30,8 @@ fail-closed state until the owner approves and builds a launcher.
 
 from __future__ import annotations
 
+import dataclasses
+import fcntl
 import hashlib
 import hmac
 import importlib
@@ -37,6 +39,7 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -45,7 +48,7 @@ from types import MappingProxyType
 from typing import Any
 
 from agent_core_supervisor.record import lock_path as record_lock_path
-from support.e6_cases import RunEvidence, _accept
+from support.e6_cases import DiagnosticSource, RunEvidence, _accept
 from support.e6_evidence import FAIL, PASS, UNCONFIRMED, RunSpec, Verdict
 from support.e6_identity import TrustAnchor
 from support.e6_observations import CollectorTrust, ObservationError, digest, encode
@@ -132,6 +135,66 @@ MAX_RETAINED_ENTRIES = 4096  # files and directories under one retained bundle
 MAX_GRANTED_INPUT = 16 << 20  # bytes of one granted input (D83-R1)
 
 
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_NEW_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_regular(
+    name: str, seen: os.stat_result, dir_fd: int | None, target: str | None = None
+) -> tuple[int, os.stat_result]:
+    """D83 (D82-02): open an entry examined as ``seen`` (``lstat``) without
+    following a link and without blocking; anything but a regular file is
+    refused, BEFORE it is opened when the examination already shows it, by
+    the opened descriptor otherwise. The descriptor must be the examined
+    object. ``target`` (default ``name``) is what is opened, relative to
+    ``dir_fd``; refusals name ``name``. Returns the open descriptor (the
+    caller closes it) and its ``fstat``."""
+    if not (stat.S_ISREG(seen.st_mode) or stat.S_ISLNK(seen.st_mode)):
+        raise TrustError(f"{name} is not a regular file")
+    try:
+        fd = os.open(name if target is None else target, _FILE_FLAGS, dir_fd=dir_fd)  # no link
+    except OSError as exc:
+        raise TrustError(f"{name} cannot be opened safely: {exc.strerror}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise TrustError(f"{name} is not a regular file")
+        if (before.st_dev, before.st_ino) != (seen.st_dev, seen.st_ino):
+            raise TrustError(f"{name} changed while it was examined")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, before
+
+
+def _hash_fd(fd: int, before: os.stat_result, name: str, sink: int | None = None) -> str:
+    """The SHA-256 of the open regular file ``fd``, read within
+    ``MAX_RETAINED_FILE`` bytes; it must not change while it is read.
+    D85-B: with ``sink``, the SAME bytes that are hashed are written there
+    (the copy is made from what is verified, never read again)."""
+    if before.st_size > MAX_RETAINED_FILE:
+        raise TrustError(f"{name} is larger than its bound")
+    h = hashlib.sha256()
+    size = 0
+    while chunk := os.read(fd, 1 << 16):
+        size += len(chunk)
+        if size > MAX_RETAINED_FILE:
+            raise TrustError(f"{name} is larger than its bound")
+        h.update(chunk)
+        if sink is not None:
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(sink, view) :]
+    after = os.fstat(fd)
+    if size != before.st_size or (after.st_size, after.st_mtime_ns) != (
+        before.st_size,
+        before.st_mtime_ns,
+    ):
+        raise TrustError(f"{name} changed while it was read")
+    return h.hexdigest()
+
+
 def sha256_file(path: Path) -> str:
     """The SHA-256 of a regular file; raises ``TrustError``.
 
@@ -147,45 +210,142 @@ def sha256_file(path: Path) -> str:
         seen = os.lstat(path)
     except OSError as exc:
         raise TrustError(f"{path.name} cannot be examined: {exc.strerror}") from exc
-    if not (stat.S_ISREG(seen.st_mode) or stat.S_ISLNK(seen.st_mode)):
-        raise TrustError(f"{path.name} is not a regular file")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    fd, before = _open_regular(path.name, seen, None, str(path))
     try:
-        fd = os.open(path, flags)  # a link is refused here (ELOOP), as before
-    except OSError as exc:
-        raise TrustError(f"{path.name} cannot be opened safely: {exc.strerror}") from exc
-    try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise TrustError(f"{path.name} is not a regular file")
-        if (before.st_dev, before.st_ino) != (seen.st_dev, seen.st_ino):
-            raise TrustError(f"{path.name} changed while it was examined")
-        if before.st_size > MAX_RETAINED_FILE:
-            raise TrustError(f"{path.name} is larger than its bound")
-        h = hashlib.sha256()
-        size = 0
-        while chunk := os.read(fd, 1 << 16):
-            size += len(chunk)
-            if size > MAX_RETAINED_FILE:
-                raise TrustError(f"{path.name} is larger than its bound")
-            h.update(chunk)
-        after = os.fstat(fd)
+        try:
+            return _hash_fd(fd, before, path.name)
+        except OSError as exc:
+            raise TrustError(f"{path.name} cannot be read: {exc.strerror}") from exc
     finally:
         os.close(fd)
-    if size != before.st_size or (after.st_size, after.st_mtime_ns) != (
-        before.st_size,
-        before.st_mtime_ns,
-    ):
-        raise TrustError(f"{path.name} changed while it was read")
-    return h.hexdigest()
 
 
 DIRECTORY = "directory"  # D85-A: a directory's inventory value (a file's is its SHA-256)
 
 
+MAX_RETAINED_DEPTH = 32  # D85-B: directory nesting below one retained bundle
+
+
 def _unlisted(exc: OSError) -> None:
     """D85-A: a directory that cannot be listed is never skipped silently."""
     raise TrustError(f"the retained evidence cannot be listed: {exc.strerror}") from exc
+
+
+@dataclass
+class _Pass:
+    """One pass over a retained tree (D85-A/B): the inventory, and the first
+    protection and lock-identity problems found on the way."""
+
+    content: dict[str, str] = field(default_factory=dict)
+    protection: str = ""
+    identity: str = ""
+    entries: int = 0
+
+
+def _walk(
+    top: int,
+    *,
+    sink: int | None = None,
+    lock_rel: str = "",
+    held: _HeldLock | None = None,
+) -> _Pass:
+    """Every entry below the OPEN directory ``top``, through descriptors
+    only (no path is reopened): a regular file by its SHA-256, a directory
+    as ``DIRECTORY``; a symlink, a special file, an unlistable directory,
+    more than ``MAX_RETAINED_ENTRIES`` entries or ``MAX_RETAINED_DEPTH``
+    levels are refused (``TrustError``). D85-B: with ``sink`` (an open
+    directory), the tree is reproduced there from the same bytes that are
+    hashed; ``lock_rel`` names the verification lock (mode 0600, compared
+    to the ``held`` object), every other file must be 0400; files must be
+    the effective user's."""
+    out = _Pass()
+    euid = os.geteuid()
+
+    def visit(src: int, dst: int | None, prefix: str, depth: int) -> None:
+        if depth > MAX_RETAINED_DEPTH:
+            raise TrustError(f"the retained evidence is nested deeper than {MAX_RETAINED_DEPTH}")
+        try:
+            names = sorted(os.listdir(src))
+        except OSError as exc:
+            _unlisted(exc)
+        out.entries += len(names)
+        if out.entries > MAX_RETAINED_ENTRIES:
+            raise TrustError(f"the retained evidence has more than {MAX_RETAINED_ENTRIES} entries")
+        for name in names:
+            rel = prefix + name
+            try:
+                seen = os.stat(name, dir_fd=src, follow_symlinks=False)
+            except OSError as exc:
+                raise TrustError(f"{rel} cannot be examined: {exc.strerror}") from exc
+            if stat.S_ISLNK(seen.st_mode):
+                raise TrustError(f"{name} is a symbolic link in the retained evidence")
+            if stat.S_ISDIR(seen.st_mode):
+                out.content[rel] = DIRECTORY
+                directory(src, dst, name, rel, seen, depth)
+            else:
+                regular(src, dst, name, rel, seen)
+
+    def directory(
+        src: int, dst: int | None, name: str, rel: str, seen: os.stat_result, depth: int
+    ) -> None:
+        try:
+            sub = os.open(name, _DIR_FLAGS | os.O_NONBLOCK, dir_fd=src)
+        except OSError as exc:
+            raise TrustError(f"{rel} cannot be opened safely: {exc.strerror}") from exc
+        try:
+            now = os.fstat(sub)
+            if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
+                raise TrustError(f"{rel} changed while it was examined")
+            if dst is None:
+                visit(sub, None, rel + "/", depth + 1)
+                return
+            try:
+                os.mkdir(name, 0o700, dir_fd=dst)
+                made = os.open(name, _DIR_FLAGS, dir_fd=dst)
+            except OSError as exc:
+                raise TrustError(f"the verified copy cannot be made: {exc.strerror}") from exc
+            try:
+                visit(sub, made, rel + "/", depth + 1)
+            finally:
+                os.close(made)
+        finally:
+            os.close(sub)
+
+    def regular(src: int, dst: int | None, name: str, rel: str, seen: os.stat_result) -> None:
+        fd, before = _open_regular(name, seen, src)
+        try:
+            copy: int | None = None
+            if dst is not None:
+                try:
+                    copy = os.open(name, _NEW_FLAGS, 0o600, dir_fd=dst)
+                except OSError as exc:
+                    raise TrustError(f"the verified copy cannot be made: {exc.strerror}") from exc
+            try:
+                try:
+                    out.content[rel] = _hash_fd(fd, before, name, copy)
+                    if copy is not None:
+                        os.fchmod(copy, LOCK_MODE if rel == lock_rel else EVIDENCE_MODE)
+                except OSError as exc:
+                    raise TrustError(f"{rel} cannot be read or copied: {exc.strerror}") from exc
+            finally:
+                if copy is not None:
+                    os.close(copy)
+        finally:
+            os.close(fd)
+        want = LOCK_MODE if rel == lock_rel else EVIDENCE_MODE
+        if not out.protection:
+            if before.st_uid != euid:
+                out.protection = f"{rel} is not owned by the effective user"
+            elif stat.S_IMODE(before.st_mode) != want:
+                out.protection = (
+                    f"{rel} has permission {stat.S_IMODE(before.st_mode):o}, not {want:o}"
+                )
+        moved = held is not None and (before.st_dev, before.st_ino) != (held.dev, held.ino)
+        if rel == lock_rel and moved and not out.identity:
+            out.identity = "the verification lock is not the retained lock object"
+
+    visit(top, sink, "", 0)
+    return out
 
 
 def _contents(root: Path) -> dict[str, str]:
@@ -194,22 +354,15 @@ def _contents(root: Path) -> dict[str, str]:
     file is refused, a directory that cannot be listed is refused, and at
     most ``MAX_RETAINED_ENTRIES`` entries are examined (D83, D82-02; D85-A:
     directories are entries, so an added or removed empty directory changes
-    the inventory)."""
-    out: dict[str, str] = {}
-    entries = 0
-    for here, dirs, files in os.walk(root, onerror=_unlisted):
-        entries += len(dirs) + len(files)
-        if entries > MAX_RETAINED_ENTRIES:
-            raise TrustError(f"the retained evidence has more than {MAX_RETAINED_ENTRIES} entries")
-        for name in (*dirs, *files):
-            if Path(here, name).is_symlink():
-                raise TrustError(f"{name} is a symbolic link in the retained evidence")
-        for name in dirs:
-            out[Path(here, name).relative_to(root).as_posix()] = DIRECTORY
-        for name in files:
-            full = Path(here, name)
-            out[full.relative_to(root).as_posix()] = sha256_file(full)
-    return out
+    the inventory). The tree is read through descriptors (``_walk``)."""
+    try:
+        top = os.open(root, _DIR_FLAGS)
+    except OSError as exc:
+        raise TrustError(f"the retained evidence cannot be opened: {exc.strerror}") from exc
+    try:
+        return _walk(top).content
+    finally:
+        os.close(top)
 
 
 # D81 (D80-01): the retained-evidence protection model. Every retained file
@@ -236,11 +389,13 @@ def _contents(root: Path) -> dict[str, str]:
 # path, content, owner and mode. The hold ends with the bundle (release,
 # close, or a failure while making it).
 #
-# This is retention-to-verification identity only. It does NOT establish
-# that the object verified is the object ``_accept`` then opens to take the
-# supervisor's lock: verification-to-use consistency is DR-1, unresolved.
-# The supervisor's mutual exclusion itself (flock on the lock object) is
-# unchanged; the authority's descriptor holds no flock.
+# This is retention-to-verification identity only. D85-B (DR-1, see
+# ``_use_verified``) adds the verification-to-use boundary: the retained
+# DIRECTORY object is held too; acceptance takes the supervisor's lock on
+# the HELD lock object (its descriptor holds the flock only for the
+# verification and the use), reads every entry once through the held
+# directory and uses only a private copy made from those bytes. The
+# supervisor's own mutual exclusion (flock on the lock object) is unchanged.
 EVIDENCE_MODE = 0o400
 LOCK_MODE = 0o600
 
@@ -253,7 +408,9 @@ def verification_lock(evidence: RunEvidence) -> Path:
 @dataclass(frozen=True)
 class _HeldLock:
     """D83 (D82-01): the retained lock object the authority holds open
-    (read-only, no flock) and its identity when the bundle was made."""
+    (read-only) and its identity when the bundle was made; D85-B: also the
+    retained directory object. The lock descriptor holds the supervisor's
+    flock only while ``formal_acceptance`` verifies and uses the evidence."""
 
     fd: int
     dev: int
@@ -288,6 +445,24 @@ def _prepare_lock(lock: Path) -> _HeldLock:
     return _HeldLock(fd, info.st_dev, info.st_ino)
 
 
+def _prepare_dir(work: Path) -> _HeldLock:
+    """D85-B: open the retained directory (never through a link) and keep
+    the descriptor; the path must name the object opened."""
+    try:
+        fd = os.open(work, _DIR_FLAGS)
+    except OSError as exc:
+        raise TrustError(f"the evidence directory cannot be opened safely: {exc.strerror}") from exc
+    try:
+        info = os.fstat(fd)
+        named = os.lstat(work)
+        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+            raise TrustError("the evidence directory changed while it was opened")
+    except BaseException:
+        os.close(fd)
+        raise
+    return _HeldLock(fd, info.st_dev, info.st_ino)
+
+
 def _close_held(locks: dict[str, _HeldLock]) -> None:
     """End every hold; every descriptor is closed, and the first failure
     is raised after all of them (with the others as notes)."""
@@ -303,27 +478,6 @@ def _close_held(locks: dict[str, _HeldLock]) -> None:
                 failure.add_note(f"closing the held lock of {where} also failed: {exc}")
     if failure is not None:
         raise failure
-
-
-def _protection_problem(work: Path, lock: Path) -> str:
-    """Why the retained files are not protected as retained ("" when they
-    are): each is the effective user's; the lock is exactly 0600 and every
-    other file exactly 0400."""
-    euid = os.geteuid()
-    for here, _, files in os.walk(work):
-        for name in files:
-            path = Path(here, name)
-            rel = path.relative_to(work).as_posix()
-            try:
-                info = path.lstat()
-            except OSError as exc:
-                return f"{rel} cannot be examined: {exc.strerror}"
-            if info.st_uid != euid:
-                return f"{rel} is not owned by the effective user"
-            want = LOCK_MODE if path == lock else EVIDENCE_MODE
-            if stat.S_IMODE(info.st_mode) != want:
-                return f"{rel} has permission {stat.S_IMODE(info.st_mode):o}, not {want:o}"
-    return ""
 
 
 class SyntheticLauncher:
@@ -481,6 +635,9 @@ class SyntheticLauncher:
         # D81: the one mutable file (see EVIDENCE_MODE); D83: held from here
         # until the bundle ends (a later failure ends it in ``_discard``)
         self._ledger._hold(str(work), _prepare_lock(lock))
+        # D85-B: the retained DIRECTORY object too, so that verification
+        # and use read the object retained, never a path reopened
+        self._ledger._hold_dir(str(work), _prepare_dir(work))
         for here, _, files in os.walk(work):
             for name in files:
                 path = Path(here, name)
@@ -674,9 +831,12 @@ class ExportLedger:
 
     _digests: dict[str, str] = field(default_factory=dict)
     _locks: dict[str, _HeldLock] = field(default_factory=dict, repr=False, compare=False)
+    # D85-B: the retained directory object held for each bundle
+    _dirs: dict[str, _HeldLock] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         weakref.finalize(self, _close_held, self._locks)
+        weakref.finalize(self, _close_held, self._dirs)
 
     def retained_lock(self, where: str) -> tuple[int, int] | None:
         """The (device, inode) of the lock object held for ``where``."""
@@ -689,26 +849,44 @@ class ExportLedger:
             raise TrustError(f"a lock object is already held for {where}")
         self._locks[where] = held
 
+    def _hold_dir(self, where: str, held: _HeldLock) -> None:
+        if where in self._dirs:
+            os.close(held.fd)
+            raise TrustError(f"a directory object is already held for {where}")
+        self._dirs[where] = held
+
     def _end(self, where: str) -> None:
         held = self._locks.pop(where, None)
-        if held is not None:
-            os.close(held.fd)
+        kept = self._dirs.pop(where, None)
+        try:
+            if held is not None:
+                os.close(held.fd)
+        finally:
+            if kept is not None:
+                os.close(kept.fd)
 
-    def _identity_problem(self, where: str, lock: Path) -> str:
-        """Why ``lock`` is not the lock object held for ``where`` ("" when
-        it is): retention-to-verification identity, not DR-1."""
+    def _held_problem(self, where: str) -> str:
+        """Why the objects held for ``where`` cannot be used ("" when they
+        can): the lock and directory objects are held (D83, D85-B), and the
+        path ``where`` still names the held directory object
+        (retention-to-verification identity; the lock's is checked in the
+        verification pass)."""
         held = self._locks.get(where)
-        if held is None:
+        kept = self._dirs.get(where)
+        if held is None or kept is None:
             return "the verification lock is not retained by the authority"
         try:
-            kept = os.fstat(held.fd)
-            named = os.lstat(lock)
+            lock_now = os.fstat(held.fd)
+            dir_now = os.fstat(kept.fd)
+            named = os.lstat(where)
         except OSError as exc:
-            return f"the verification lock cannot be examined: {exc.strerror}"
-        if (kept.st_dev, kept.st_ino) != (held.dev, held.ino):
+            return f"the retained objects cannot be examined: {exc.strerror}"
+        if (lock_now.st_dev, lock_now.st_ino) != (held.dev, held.ino):
             return "the held lock object is not the one retained"
-        if (named.st_dev, named.st_ino) != (held.dev, held.ino):
-            return "the verification lock is not the retained lock object"
+        if (dir_now.st_dev, dir_now.st_ino) != (kept.dev, kept.ino):
+            return "the held directory object is not the one retained"
+        if (named.st_dev, named.st_ino) != (kept.dev, kept.ino):
+            return "the evidence directory is not the retained directory object"
         return ""
 
     def retain(self, run_id: str, export_digest: str) -> None:
@@ -790,7 +968,11 @@ def formal_acceptance(
     problem = _retained_problem(bundle, ledger)
     if problem:
         return Verdict(FAIL, (f"the retained evidence: {problem}",), values)
-    verdict = _accept(spec, bundle.evidence, collector, formal=True)
+    # D85-B (DR-1): acceptance uses ONLY the verified copy
+    used = _use_verified(bundle, ledger, lambda ev: _accept(spec, ev, collector, formal=True))
+    if isinstance(used, str):
+        return Verdict(FAIL, (f"the retained evidence: {used}",), values)
+    verdict = used
     if verdict.result != PASS:
         return Verdict(verdict.result, verdict.reasons, values)
     if collector.provenance != "real":
@@ -801,7 +983,8 @@ def formal_acceptance(
 
 
 def _retained_problem(bundle: VerifiedRun, ledger: ExportLedger) -> str:
-    """Why the bundle's retained evidence cannot be used ("" when it can)."""
+    """Why the bundle's retained evidence cannot be used ("" when it can,
+    pending the verification pass of ``_use_verified``)."""
     where: object = bundle.evidence_dir
     if not (isinstance(where, str) and where and bundle.retained):
         return "the bundle retains no evidence"
@@ -810,11 +993,196 @@ def _retained_problem(bundle: VerifiedRun, ledger: ExportLedger) -> str:
         return "unavailable (released or removed)"
     try:
         _inside(bundle.evidence, work)
-        content = _contents(work)
     except TrustError as exc:
         return str(exc)
-    if content != dict(bundle.retained):
+    return ledger._held_problem(where)
+
+
+# D85-B (DR-1): the verification-to-use boundary. ``formal_acceptance``
+# takes the supervisor's exclusive record lock on the HELD lock object (a
+# supervisor contending for the record is refused, and cannot take it until
+# the use is over); then ONE pass through the HELD directory descriptor
+# reads every retained entry once, hashes it and writes the same bytes into
+# a new private directory acceptance creates and holds (``tempfile``,
+# 0700, the effective user's); the inventory, protection and lock identity
+# are checked in that pass. ``_accept`` then uses ONLY that copy, named
+# through its held descriptor (``/proc/self/fd/N/...``): renaming or
+# replacing any path after the pass does not change what it reads. After
+# the use the copy is inventoried again through the descriptor (a lasting
+# change while it was used is a FAIL), emptied and removed, and the lock
+# released -- on every path, a failure included; an exception from the use
+# propagates after the cleanup.
+#
+# Not established: protection from unrestricted interference by the same
+# effective user (it can change the private copy while ``_accept`` reads it
+# and restore it before the final inventory), production adversaries, or
+# platforms without ``/proc/self/fd``. Content hashes are not identity:
+# identity is the HELD objects; the hashes bind the copied bytes to the
+# verified inventory.
+
+
+@dataclass
+class _Copy:
+    """Acceptance's private copy: its path, held directory and identity."""
+
+    path: str
+    fd: int
+    dev: int
+    ino: int
+
+
+def _make_copy() -> _Copy:
+    try:
+        path = tempfile.mkdtemp(prefix="e6-accept-")
+    except OSError as exc:
+        raise TrustError(f"the verified copy cannot be made: {exc.strerror or exc}") from exc
+    try:
+        fd = os.open(path, _DIR_FLAGS)
+    except OSError as exc:
+        os.rmdir(path)
+        raise TrustError(f"the verified copy cannot be made: {exc.strerror}") from exc
+    try:
+        info = os.fstat(fd)
+        named = os.lstat(path)
+        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+            raise TrustError("the verified copy cannot be made: its directory changed")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise TrustError("the verified copy cannot be made: its directory is not private")
+        if not os.path.isdir(f"/proc/self/fd/{fd}"):
+            raise TrustError("the verified copy cannot be used: no /proc/self/fd")
+    except BaseException:
+        os.close(fd)
+        os.rmdir(path)
+        raise
+    return _Copy(path, fd, info.st_dev, info.st_ino)
+
+
+def _empty(fd: int) -> None:
+    """Remove everything below the open directory ``fd``, by descriptor."""
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            sub = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            try:
+                _empty(sub)
+            finally:
+                os.close(sub)
+            os.rmdir(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+
+
+def _remove_copy(copy: _Copy) -> str:
+    """Empty and remove the copy; a problem text when its directory is no
+    longer at its path (it is then left, empty, where it was moved)."""
+    try:
+        _empty(copy.fd)
+        named = os.lstat(copy.path)
+        if (named.st_dev, named.st_ino) != (copy.dev, copy.ino):
+            return "the verified copy changed while it was used"
+        os.rmdir(copy.path)
+        return ""
+    finally:
+        os.close(copy.fd)
+
+
+def _relocated(evidence: RunEvidence, work: Path, base: Path) -> RunEvidence:
+    """The evidence, every file it reads moved from ``work`` to ``base``:
+    the record, the P1 snapshots and every diagnostic source that IS the
+    run's record (an authorized relocation; any other source is left as it
+    is, and acceptance refuses it as an unauthorized location)."""
+
+    def moved(path: Any) -> Path:
+        return base / Path(path).relative_to(work)
+
+    record = moved(evidence.record_path)
+    own = os.path.abspath(evidence.record_path)
+
+    def source(value: Any) -> Any:
+        if isinstance(value, DiagnosticSource) and os.path.abspath(str(value.record_path)) == own:
+            return dataclasses.replace(value, record_path=record)
+        return value
+
+    return dataclasses.replace(
+        evidence,
+        record_path=record,
+        p1_snapshots=tuple(
+            dataclasses.replace(s, path=moved(s.path)) for s in evidence.p1_snapshots
+        ),
+        executions=tuple(
+            dataclasses.replace(x, diagnostic=source(x.diagnostic))
+            if isinstance(x.diagnostic, DiagnosticSource)
+            else x
+            for x in evidence.executions
+        ),
+        independents=tuple(
+            dataclasses.replace(ix, evidence=source(ix.evidence))
+            if isinstance(getattr(ix, "evidence", None), DiagnosticSource)
+            else ix
+            for ix in evidence.independents
+        ),
+    )
+
+
+def _verify_and_use(
+    bundle: VerifiedRun,
+    kept: _HeldLock,
+    held: _HeldLock,
+    copy: _Copy,
+    lock_rel: str,
+    work: Path,
+    use: Callable[[RunEvidence], Verdict],
+) -> Verdict | str:
+    """The locked pass, the use of the copy, and the check after it."""
+    try:
+        found = _walk(kept.fd, sink=copy.fd, lock_rel=lock_rel, held=held)
+    except TrustError as exc:
+        return str(exc)
+    if found.content != dict(bundle.retained):
         return "its content is not the verified content"
-    lock = verification_lock(bundle.evidence)
-    # D83 (D82-01): content and protection, then the lock OBJECT's identity
-    return _protection_problem(work, lock) or ledger._identity_problem(str(work), lock)
+    if found.protection or found.identity:
+        return found.protection or found.identity
+    verdict = use(_relocated(bundle.evidence, work, Path(f"/proc/self/fd/{copy.fd}")))
+    try:
+        after = _walk(copy.fd).content
+    except TrustError as exc:
+        return f"the verified copy changed while it was used: {exc}"
+    if after != dict(bundle.retained):
+        return "the verified copy changed while it was used"
+    return verdict
+
+
+def _use_verified(
+    bundle: VerifiedRun, ledger: ExportLedger, use: Callable[[RunEvidence], Verdict]
+) -> Verdict | str:
+    """D85-B: verify the retained evidence and use the verified bytes
+    (see above). A problem text, or the use's verdict."""
+    where = bundle.evidence_dir
+    held, kept = ledger._locks[where], ledger._dirs[where]
+    work = Path(where)
+    lock_rel = verification_lock(bundle.evidence).relative_to(work).as_posix()
+    try:
+        fcntl.flock(held.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "the record is held by another supervisor (SupervisorRecordBusyError)"
+    except OSError as exc:
+        return f"the verification lock cannot be taken: {exc.strerror}"
+    try:
+        try:
+            copy = _make_copy()
+        except TrustError as exc:
+            return str(exc)
+        try:
+            result = _verify_and_use(bundle, kept, held, copy, lock_rel, work, use)
+        except BaseException as exc:
+            try:
+                _remove_copy(copy)
+            except OSError as cleanup:
+                exc.add_note(f"removing the verified copy also failed: {cleanup!r}")
+            raise
+        removed = _remove_copy(copy)
+        if isinstance(result, str):
+            return f"{result}; {removed}" if removed else result
+        return removed or result
+    finally:
+        fcntl.flock(held.fd, fcntl.LOCK_UN)
