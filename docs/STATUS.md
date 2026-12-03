@@ -1,6 +1,6 @@
 # 進捗状況（進捗の正本）
 
-> 文書の状態：**DRAFT**　最終更新：2026-12-03（D79-F：D79 の残りの訂正 D79-01（B のみ）。詳細は `docs/reviews/D79F_D79_CORRECTION.md`。それ以前の D78 は `docs/reviews/D78_D77_CORRECTIONS.md`。B のコミット：実装と文書を 1 つ。push はしていない）
+> 文書の状態：**DRAFT**　最終更新：2026-12-03（D81：D80-01 の訂正（非特権の有効 UID での、保持した証拠の照合）。詳細は `docs/reviews/D81_D80_CORRECTION.md`。それ以前の D79-F は `docs/reviews/D79F_D79_CORRECTION.md`。B のコミット：共有の訂正の cherry-pick（`60b1abf`）、B の回帰（`ce4f2ad`）の後に文書。push はしていない）
 >
 > D42指摘対応：指定Progressの受理・DONEを実行で再現し、履歴から求める未解消キーの一致検査を修正。検査結果と元ZIP未取得の詳細は `docs/reviews/D42_REVIEW_FIXES.md`。
 >
@@ -13,8 +13,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| 今の段階 | **Phase 2：D79-F（D79 の予備審査の残り D79-01（LOW）を B で訂正。D79 の判定は A が PASS、B が CONDITIONAL_PASS）。D78・D79-F は独立に受け入れられていない。** D79-F は D79 の審査者（Claude Code B）がオーナーの指示で実装したので、D80 の独立の審査が要る。A（`04799c3`）と参照（`39d929f`）は変えていない。E-5 は受入済みのまま。SG-1 は未受入のまま。Phase 2 は 9/15 のまま。E-6 は未受入のまま。B：D79-F の回帰と D78・D76 の該当 5 ファイルで 93 passed（`D79F_D79_CORRECTION.md` 5章）。ローカルにコミット済み（push はしていない） |
-| 次の作業 | 別に許可された push の後、またはローカルのコミットの SHA で、D80（最終の独立の審査）。push・merge はしない。D80 で確認すること：finalization の順序の提案の契約（final の P1 outcome は、その最終の読み取りの完了の記録の前。D78 で加えた設計上の判断。`D79F_D79_CORRECTION.md` 4章）。延期した要求 DR-1（証拠の照合と利用の一貫性：実の authority の有効化と正式の E-6 の受入の前に解消）と DR-2（DIAG-01 の再配置の隙：正式の E-6 の受入の前に解消）は未解決のまま（`D78_D77_CORRECTIONS.md` 6章）。古いテストの SQLite の後片付け HT-SQL-1 は E-6 と別に追跡（`D79F_D79_CORRECTION.md` 7章） |
+| 今の段階 | **Phase 2：D81（D80 の判定は A が PASS 70/70、B が FAIL 124/126。D80-01（MEDIUM）：保持した合成の証拠が、有効 UID 1000 では記録のロック `<record>.lock` を開けず `PermissionError` で FAIL。共有の `tests/support/e6_trust.py` で、変わらない証拠（`0o400`）と、ただ 1 つの可変の照合のロック（`record.lock_path(record_path)`、空、`0o600`、有効 UID の所有、在庫に入る）とを区別して訂正。A が先（`ca21267`）、B へ `cherry-pick -x`（`60b1abf`）、B のみの実の replay での回帰（`ce4f2ad`）。D81 は独立に受け入れられていない。** 本番のスーパーバイザと記録の形式は変えていない。D79-F の挙動は保った。E-5 は受入済みのまま。SG-1 は未受入のまま。Phase 2 は 9/15 のまま。E-6 は未受入のまま。有効 UID 1000 と 0 の両方で：A の影響範囲 93 passed、B の影響範囲 186 passed、D80 で失敗した 2 つのテストは UID 1000 で FAIL→PASS（`D81_D80_CORRECTION.md` 7・8章）。ローカルにコミット済み（push はしていない） |
+| 次の作業 | 別に許可された push の後、またはローカルのコミットの SHA で、Codex の焦点を絞った再審査（`D81_D80_CORRECTION.md` 12章）。push・merge はしない。順序の契約：D80 の推奨どおり、final の P1 outcome の順序の規則は今の最終の読み取りが 1 つのモデルに合う。読み取りが複数のモデルには outcome と読み取りの明示の対応が要る（同 9章）。延期した要求 DR-1（証拠の照合と利用の一貫性）・DR-2（DIAG-01 の再配置の一貫性）・HT-SQL-1（古いテストの SQLite の後片付け）・実の launcher と本番の資格は未解決のまま追跡（同 10章）。E-6 の正式の受入は宣言しない |
 | Phase 1 の開始の条件 | **満たした**。Codex の監査（CONDITIONAL_PASS のまま）と、修正の後の ChatGPT の審査を、オーナーが受け入れた。承認の時点の設計の SHA は `0d930d6` |
 | 作業ブランチ | 設計：`docs/phase-0-design`（Draft PR #1。マージしない）。Phase 1 の実装：`impl/phase-1-foundation`（Phase 1 の完了の時点は `92c18c4`。変えない）。**Phase 2：`impl/phase-2-evaluation`（`cfb31bf` から作成、2026-11-28、D15。WP2-01・02 を実装、D16。B1A の修正と WP2-03・04 を実装、D17）**。タグ `phase-1-complete`（注釈付き、`92c18c4`）：手元で作成済み。**リモートへの Push はセッションの proxy に HTTP 403 で拒否された（再試行していない）。オーナーによる Push か作成が要る**。`main` は `d0b8635`（変えていない） |
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
