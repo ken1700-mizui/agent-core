@@ -43,6 +43,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from agent_core_supervisor.record import lock_path as record_lock_path
 from support.e6_cases import RunEvidence, _accept
 from support.e6_evidence import FAIL, PASS, UNCONFIRMED, RunSpec, Verdict
 from support.e6_identity import TrustAnchor
@@ -154,6 +155,66 @@ def _contents(root: Path) -> dict[str, str]:
             full = Path(here, name)
             out[full.relative_to(root).as_posix()] = sha256_file(full)
     return out
+
+
+# D81 (D80-01): the retained-evidence protection model. Every retained file
+# is IMMUTABLE evidence (owner-read only, 0400) except ONE: the verification
+# lock of the main record, ``record_lock_path(evidence.record_path)`` (the
+# supervisor's ``<record>.lock``). Verifying the record takes that lock, and
+# the supervisor opens it read-write, so it is MUTABLE LOCK STATE: an empty
+# regular file owned by the effective user with the supervisor's own mode
+# 0600. It is created at retention when the replay did not create it, kept
+# IN the content inventory (its digest is that of the empty file: a write,
+# a removal or a replacement is a change), and removed with the bundle.
+EVIDENCE_MODE = 0o400
+LOCK_MODE = 0o600
+
+
+def verification_lock(evidence: RunEvidence) -> Path:
+    """The one mutable file a retained bundle permits."""
+    return record_lock_path(Path(evidence.record_path))
+
+
+def _prepare_lock(lock: Path) -> None:
+    """Create the verification lock at retention when absent; refuse one
+    that is not an empty regular file of the effective user."""
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(lock, flags | getattr(os, "O_CLOEXEC", 0), LOCK_MODE)
+    except OSError as exc:
+        raise TrustError(f"the verification lock cannot be opened safely: {exc.strerror}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise TrustError("the verification lock is not a regular file")
+        if info.st_uid != os.geteuid():
+            raise TrustError("the verification lock is not owned by the effective user")
+        if info.st_size != 0:
+            raise TrustError("the verification lock is not empty")
+        os.fchmod(fd, LOCK_MODE)
+    finally:
+        os.close(fd)
+
+
+def _protection_problem(work: Path, lock: Path) -> str:
+    """Why the retained files are not protected as retained ("" when they
+    are): each is the effective user's; the lock is exactly 0600 and every
+    other file exactly 0400."""
+    euid = os.geteuid()
+    for here, _, files in os.walk(work):
+        for name in files:
+            path = Path(here, name)
+            rel = path.relative_to(work).as_posix()
+            try:
+                info = path.lstat()
+            except OSError as exc:
+                return f"{rel} cannot be examined: {exc.strerror}"
+            if info.st_uid != euid:
+                return f"{rel} is not owned by the effective user"
+            want = LOCK_MODE if path == lock else EVIDENCE_MODE
+            if stat.S_IMODE(info.st_mode) != want:
+                return f"{rel} has permission {stat.S_IMODE(info.st_mode):o}, not {want:o}"
+    return ""
 
 
 class SyntheticLauncher:
@@ -307,9 +368,15 @@ class SyntheticLauncher:
         if of != {(grant.spec_digest, run_id)}:
             raise TrustError("the evidence is not of the approved spec and run")
         _inside(evidence, work)
+        lock = verification_lock(evidence)
+        _prepare_lock(lock)  # D81: the one mutable file (see EVIDENCE_MODE)
         for here, _, files in os.walk(work):
             for name in files:
-                os.chmod(Path(here, name), 0o400)  # owner-read only: never written again
+                path = Path(here, name)
+                if path.is_symlink():
+                    raise TrustError(f"{name} is a symbolic link in the retained evidence")
+                if path != lock:
+                    os.chmod(path, EVIDENCE_MODE)  # owner-read only: never written again
         content = _contents(work)
         try:
             bound = digest(evidence)
@@ -584,4 +651,4 @@ def _retained_problem(bundle: VerifiedRun) -> str:
         return str(exc)
     if content != dict(bundle.retained):
         return "its content is not the verified content"
-    return ""
+    return _protection_problem(work, verification_lock(bundle.evidence))
