@@ -61,6 +61,22 @@ def _bound(name: str, value: object) -> int:
     return value
 
 
+def _complete_lines(data: bytes) -> int:
+    """D91-A (D90-01): the number of lines ``SupervisorRecord._load`` will
+    parse in ``data``, counted without copying or splitting it. ``_load``
+    parses ``data[:good_end]`` (``good_end`` = one past the last LF; the
+    rest is a partial tail it never parses) split by ``bytes.splitlines``,
+    which ends a line at LF, CR or CRLF (and at nothing else for bytes).
+    That slice ends with LF, so every line in it is terminated: the count
+    is its LFs plus its CRs minus its CRLF pairs (each pair ends one line)."""
+    good_end = data.rfind(b"\n") + 1
+    return (
+        data.count(b"\n", 0, good_end)
+        + data.count(b"\r", 0, good_end)
+        - data.count(b"\r\n", 0, good_end)
+    )
+
+
 def head_path(path: Path) -> Path:
     return path.with_name(path.name + ".head")
 
@@ -257,7 +273,11 @@ class SupervisorRecord:
           production threshold): each is an ``int`` of at least 1
           (``TypeError``/``ValueError``). ``len(data) > max_record_bytes``,
           ``len(head_raw) > max_head_bytes`` or more than ``max_lines``
-          complete lines is ``SupervisorRecordLimitError``.
+          complete lines is ``SupervisorRecordLimitError``. D91-A: a
+          complete line is one the parser parses -- ended by LF, CR or CRLF
+          before the last LF (``_complete_lines``); bytes after the last LF
+          are a partial tail, bounded by ``max_record_bytes`` only. The count
+          is taken before any JSON parsing and before any line list exists.
         - The bounds limit what is parsed here. They do NOT limit how the
           caller acquired or allocated the bytes: that is the caller's
           bound.
@@ -281,7 +301,7 @@ class SupervisorRecord:
             raise SupervisorRecordLimitError(f"the record exceeds {max_record_bytes} bytes")
         if len(head_raw) > max_head_bytes:
             raise SupervisorRecordLimitError(f"the head exceeds {max_head_bytes} bytes")
-        if data.count(b"\n") > max_lines:
+        if _complete_lines(data) > max_lines:  # D91-A: the lines the parser parses
             raise SupervisorRecordLimitError(f"the record exceeds {max_lines} lines")
         record = cls(Path(), key, -1, -1, [])
         try:
