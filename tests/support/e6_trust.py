@@ -164,8 +164,19 @@ def _contents(root: Path) -> dict[str, str]:
 # the supervisor opens it read-write, so it is MUTABLE LOCK STATE: an empty
 # regular file owned by the effective user with the supervisor's own mode
 # 0600. It is created at retention when the replay did not create it, kept
-# IN the content inventory (its digest is that of the empty file: a write,
-# a removal or a replacement is a change), and removed with the bundle.
+# IN the content inventory and removed with the bundle.
+#
+# The inventory establishes CONTENT INTEGRITY, not FILE IDENTITY. The
+# empty-file digest detects a write to the lock or its removal, and the
+# walk refuses a symbolic link or a directory in its place; but content
+# hashes do not establish inode or file identity, and none is recorded: a
+# replacement by an equivalent empty regular file owned by the same
+# effective UID (mode 0600) may remain undetected. The checks hold when the
+# bundle is verified; they do not establish continuous identity between
+# verification and use (DR-1, unresolved). An flock is held on the file it
+# was taken on, so what a replaced lock file means for mutual exclusion is
+# NOT resolved here and needs the independent D82 assessment. Special files
+# (e.g. a FIFO) in the retained directory remain a disclosed limitation.
 EVIDENCE_MODE = 0o400
 LOCK_MODE = 0o600
 
