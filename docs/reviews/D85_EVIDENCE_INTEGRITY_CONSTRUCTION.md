@@ -43,6 +43,7 @@
 - 入れ子の構造（`nested/deeper/item.txt`、`nested/empty`）を保持し、2 回とも受け入れる（UNCONFIRMED、合成の出所）。
 - 根・入れ子・空のディレクトリの中に加えた空のディレクトリ、保持したディレクトリの削除、種類の変更（2 通り）を FAIL にする。
 - ディレクトリのシンボリックリンク、入れ子の中の FIFO・ソケットは、引き続きブロックせずに拒否する。
+- ソケットの試験の範囲（正確に）：`os.mknod(<保持の証拠>/nested/empty/sock, stat.S_IFSOCK | 0o600)` で、合成の、使われないソケットの inode を 1 つ作るだけである。ソケットのオブジェクトは作らず、bind・connect・通信はしない。デバイスのノード（`S_IFCHR`・`S_IFBLK`）は作らない。試験の環境の制限（`tests/conftest.py` が socket の API を止める）は迂回していない（`mknod` はファイルシステムの操作）。確かめたのは、bundle を作った**後**の照合し直し（A の stand-in の replay の fixture。B では同じ共有の試験を cherry-pick して実行）で、入れ子のディレクトリの中のソケットの項目が `not a regular file` として、D83 のハードアラーム（10 秒）の中で拒否されることだけである。保持のときのソケット、待ち受けている実のソケット、実の replay の証拠の中のソケットは試験していない。
 - 保持のときに replay が作った空のディレクトリも一覧に入り、bundle とともに後始末される（記述子・ディレクトリが残らない）。
 
 ### 3.4 回帰の結果（訂正の前と後）
@@ -107,7 +108,7 @@
 | 試験 | 訂正の前 | 訂正の後 |
 |---|---|---|
 | A `test_d85_a_use.py`（UID 1000・0） | 8 failed / 5 passed（両 UID） | 15 passed（両 UID） |
-| B `test_d85_b_real_replay.py`（UID 1000・0） | 7 failed / 1 passed（`79d976e` に試験だけを置いた一時の worktree。両 UID） | 8 passed（両 UID） |
+| B `test_d85_b_real_replay.py`（UID 1000・0） | 7 failed / 1 passed（両 UID。注：この実行は、DR-1 と DR-2 の試験を 1 つのファイルに入れていた分割の前の版（15 試験）を、`79d976e` に試験だけを置いた一時の worktree で実行したもので、結果は 7 failed / 8 passed。失敗の 7 件はすべて DR-1 の試験で、DR-1 の 8 試験（euid の試験を含む）の内訳が 7 failed / 1 passed） | 8 passed（両 UID） |
 | B `test_d83_b_real_replay.py::test_d83_b_release_close_and_failure_end_every_hold` | 共有の cherry-pick の後に 1 failed（`246 == 242 + 2`） | 期待を「bundle ごとにロックとディレクトリの 2 つの記述子」（`+4`）に直し、保持者のディレクトリの保持も空になることを加えて passed |
 
 - 共有の変更の結果として、D81・D83 の試験の期待を 2 つ直した（A `test_d83_a_shared.py`：記述子の数を `+4`／`+2` にし、数える前に `gc.collect()` で finalizer の時機を揃える。D81 の所有者の試験（`geteuid` を差し替える）が、新しく加えた私的な複製の所有者の検査に当たったので、複製の検査は権限（0700）だけにした。保持した証拠の所有者の検査は変えていない）。基準は下げていない（検査する性質は同じで、記述子の数が設計どおり増えた）。
@@ -162,7 +163,7 @@
 | 試験 | 訂正の前 | 訂正の後 |
 |---|---|---|
 | A `test_d85_a_diag.py`（UID 1000・0） | 2 failed / 9 passed（保持での拒否、照合での拒否）（両 UID） | 11 passed（両 UID） |
-| B `test_d85_b_diag_codec.py`（UID 1000・0） | `79d976e` で 7 passed（codec の再配置は D71-07 で既に正しかった。euid の試験は分割の後に加えた） | 8 passed（両 UID） |
+| B `test_d85_b_diag_codec.py`（UID 1000・0） | `79d976e` で 7 passed（4.4 と同じ分割の前の実行の中の、DR-2 の 7 試験。codec の再配置は D71-07 で既に正しかった。euid の試験は分割の後に加えた） | 8 passed（両 UID） |
 
 ### 5.5 残る制限
 
@@ -186,8 +187,13 @@
 
 ## 6. 試験の環境
 
-- Python 3.12（`uv.lock` で固定、`uv run --offline`）。マーカー `-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`。
+- Python 3.12.3（各 worktree の `.venv`、`uv.lock` で固定、`uv run --offline`）。Linux 6.18.44。マーカー `-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`。
 - 有効 UID 1000（`setpriv`、venv の python。セッションと各試験で実効 UID を印字して確かめた：`SESSION euid=1000 uid=1000 egid=1000`）と、UID 0（`SESSION euid=0 uid=0 egid=0`）。
+- 実際の命令（セッションの scratchpad の 2 つのスクリプト。ファイルだけを受け付け、存在しないファイルは拒否する）：
+  - UID 1000：`setpriv --reuid=1000 --regid=1000 --clear-groups env -i PATH=/usr/bin:/bin HOME=/tmp/d81-nonroot PYTHONPATH=/tmp/d81-nonroot <worktree>/.venv/bin/python -B -m pytest -q -s -p no:cacheprovider -p euidplug -m "<上のマーカー>" -W error::ResourceWarning <選んだファイル>`
+  - UID 0：`PYTHONPATH=/tmp/d81-nonroot uv run --offline python -B -m pytest -q -s -p no:cacheprovider -p euidplug -m "<上のマーカー>" -W error::ResourceWarning <選んだファイル>`
+  - `euidplug` は、セッションと各試験の実効 UID を印字する小さな pytest のプラグインである。D80 の 2 件だけの実行は、2 つのファイルを選び `-k` で 2 つの試験を選んだ。
+- 外側の時間の上限（`timeout`）：単独のファイルと小さな選択は 300 秒、A の影響範囲（156 件・157 件の実行）は 900 秒、B の影響範囲は 1200〜1500 秒。どれも上限に達していない（A の影響範囲は約 7〜9 秒、B は約 20〜27 秒）。ブロックしうる場合は、試験の中の D83 のハードアラーム（10 秒）の下で実行した。
 - 選んだファイルだけを実行し、外側の時間の上限（`timeout`）をかけた。リポジトリ全体・ディレクトリ全体の実行、資源を使い果たす実験はしていない。ブロックしうる場合は D83 のハードアラームの下で実行した。
 
 | 実行 | UID 1000 | UID 0 |
@@ -196,14 +202,15 @@
 | B：基準 `79d976e`（`e6_trust` を使う 13 ファイル） | 219 passed | 219 passed |
 | B：共有の cherry-pick の直後（同じ 13 ファイルと D85 の共有の 3 ファイル） | 1 failed / 258 passed（4.4 の記述子の数） | 同じ |
 | B：最終（`e6_trust`・`e6_replay` を使う 18 ファイル） | 276 passed | 276 passed |
-| B：D80 の 2 件（`test_d75c_02_…retained_then_synthetic`、`test_d73_05_…from_the_real_replay`） | 2 passed | 2 passed |
+| B：D80 の 2 件（`test_d75c_02_…retained_then_synthetic`、`test_d73_05_…from_the_real_replay`）を `-k` で個別に実行（共有の cherry-pick と、分割の前の B の D85 の試験を入れた後） | 2 passed | 2 passed |
 
+- 最終の実行の時点：A は `af400ed`、B は `e633ca2`（その後は文書のコミットだけ）。D80 の 2 件は、B の最終の 276 件の実行にも含まれ、失敗はなかった。
 - 静的な検査：`ruff check`・`ruff format --check`・`mypy`（変更したファイル）、`lint-imports`（10 kept、0 broken。A・B）、`tools/secret_scan.py`（index と各コミット。A・B とも 0）。
 
 ## 7. 資源の後始末の結果
 
 - 試験の中で、記述子の数が元に戻ること、私的な複製の置き場が空であること、保持者の根が空であること、保持者のロックとディレクトリの保持（`_locks`・`_dirs`）が空であることを確かめた。`ResourceWarning` は誤りとして扱い、出なかった。
-- 全実行の後、既定の一時ディレクトリに `e6-accept-*` は残っていない（0 件）。訂正の前の B の結果を得るための一時の worktree（`79d976e`）は、実行の後に `git worktree remove` と `prune` で消した。
+- 全実行の後、既定の一時ディレクトリに `e6-accept-*` は残っていない（0 件）。訂正の前の B の結果を得るための一時の worktree（`79d976e`）は、実行の後に `git worktree remove` と `prune` で消した。各試験の `tmp_path` の下のファイル（保持の根・合成の記録・ソケットの inode を含む）は、pytest の既定の basetemp（`/tmp/pytest-of-<user>/`）に、pytest 自身の保持の決まりのとおりに残る。
 
 ## 8. 本番の照合の予算（**未解決の本番の資格の要件**。解決したとは言わない）
 
@@ -259,7 +266,20 @@
 - DR-1 の脅威のモデル：同じ実効ユーザーの干渉を範囲外にすること、`/proc` への依存。
 - 9.1 の製品のコードの変更の許可。
 
-### 9.3 正式な状態（変えない）
+### 9.3 残る制限（明示）
+
+1. DR-1 は、同じ実効ユーザーによる無制限の干渉からの保護を確立しない。
+2. 使用の後の比較は、使用の間の一時的な変更と、その後の元への復元を、すべて検出するわけではない（最後の走査の前に戻された変更は見えない）。
+3. 私的な複製の実装は Linux の `/proc`（`/proc/self/fd`）に依存する。
+4. 本番の記述子による入口（`agent_core_supervisor` の `record`・`diagnostic`、9.1）は実装していない。
+5. 脅威のモデルは、オーナーの承認を待つ。
+6. DR-2 は、合成の証拠と合成の鍵でだけ確かめた。
+7. 再配置の digest の元の問題（パスを含む同一性）は、D85 ではなく、以前に D71-07 で訂正されていた。
+8. 合計の照合の予算と、端から端までの期限は実装していない（8 章）。
+9. HT-SQL-1 は未解決である。
+10. 実の launcher と本番の資格の確認は終わっていない。
+
+### 9.4 正式な状態（変えない）
 
 - **DR-1・DR-2 は正式には未解決のまま**とする。D85 は合成の支援と試験の範囲での構築であり、独立の受入はしていない。
 - HT-SQL-1 は未解決で、別に追跡する。
