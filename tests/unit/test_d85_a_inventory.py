@@ -180,4 +180,4 @@ def test_d85_a_a_directory_that_cannot_be_listed_is_never_skipped(nested: Any) -
         assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
     else:
         assert verdict.result == e6.FAIL
-        assert "cannot be listed" in verdict.reasons[0]
+        assert "Permission denied" in verdict.reasons[0]  # refused, with the error
