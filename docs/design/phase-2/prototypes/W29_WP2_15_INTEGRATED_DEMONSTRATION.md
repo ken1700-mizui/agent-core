@@ -459,3 +459,14 @@ W37 の後の値：W37 の試験 136 passed、W35 178・W33 171・W31 70・W29 5
 | W38-03 最終の JSON の必須の欄（LOW） | `scoring.evaluated` が null・{}・[]・欠けでも検査を通った | 道ごとの必須・null 可・禁止と容器の形の検査 |
 
 W39 の後の値：実演の出力は W35・W37 と1バイトも違わない（JSON `c941ff397a342b5c7304772f293b1ce1ede79a7c652350238fce703a9d60c79b`、文 `53b759d02a460d8adb8b292d4b5d0dded99ae50ee513ccb8717b31b4706d8982`）。W24〜W29 は仮のもので、受け入れられていない。
+
+## 19. W41 の訂正（W40 の指摘。2026-12-04 追記）
+
+詳細と証拠は `docs/reviews/W41_W40_VERIFIED_PUBLICATION_CORRECTIONS.md`。上の 1〜18 章の値は書き換えていない。
+
+| 指摘 | W39 の時点（W40 が見つけた限界） | W41 の後 |
+|---|---|---|
+| W40-01 検証済みの公開の迂回（HIGH） | 公開の構成子や `dataclasses.replace` で作った `VerifiedPublication`（`scenario_id` を変え、`scoring.evaluated=987`）を `render_verified` が描いた | `VerifiedPublication` は run からだけ作る。`render_verified` は run だけを取る。どちらの迂回も `TypeError` |
+| W40-02 必須の JSON の欄（MEDIUM） | `integrity.ok` の欠け・null・{}、`cases[0].attempts_applied=[]`、`cases[0].executed_corrections={}` が検査を通った | 必須の記録を道で検査して拒む |
+
+実演の出力は W39 と1バイトも違わない（JSON `c941ff397a342b5c7304772f293b1ce1ede79a7c652350238fce703a9d60c79b`、文 `53b759d02a460d8adb8b292d4b5d0dded99ae50ee513ccb8717b31b4706d8982`）。文は `render_verified(run)` から作る。W24〜W29 は仮のもので、受け入れられていない。
