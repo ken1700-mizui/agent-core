@@ -1,0 +1,2802 @@
+{
+  "title": "W35 Phase 3A P0: synthetic scenarios and independently derived expected values",
+  "status": "DRAFT",
+  "notice": [
+    "Data only. Not an implementation, not formal Phase 3A, not an approval.",
+    "No model execution, runtime, ledger, approval manager, transport or adapter; no network; $0.",
+    "Amounts are synthetic XTU. No value here is an approved monetary threshold or provider behaviour.",
+    "Anthropic Claude API stays the first planned real provider; the Model Router stays out of scope.",
+    "No owner decision is resolved here; undecided values are UNDECIDED."
+  ],
+  "sources": {
+    "W22": "docs/design/phase-3/PHASE_3A_PREPARATION_SPEC.md at 39d929f7906b9afecfac653718cd5003ff2886f4",
+    "E": "docs/design/phase-0/E_INTEGRATION.md at 39d929f7906b9afecfac653718cd5003ff2886f4",
+    "W33": "docs/design/phase-2/prototypes/W33_PHASE_3A_PREPARATION_PROPOSAL.md (6.0 P0)",
+    "FORWARD": "docs/design/phase-2/FORWARD_IMPLEMENTATION_PREPARATION.md 2.7 and 5",
+    "owner_decisions": "docs/decisions/OWNER_DECISIONS.md (D1, D2: Anthropic Claude API first)",
+    "existing_types": "src/agent_core/types (read only)"
+  },
+  "bases": {
+    "APPROVED": "a canonical requirement (ROADMAP or E; W22 marks it 確定)",
+    "EXISTING_TYPE": "the behaviour of an existing type in src/agent_core (read, not changed); not a 3A approval",
+    "PROPOSED": "a W22 or W33 proposal (案) that still needs approval",
+    "SYNTHETIC": "a synthetic expectation of this fixture only",
+    "UNDECIDED": "depends on an owner decision, an external confirmation or an unfilled gap",
+    "NOT_APPLICABLE": "the field does not exist in this scenario"
+  },
+  "vocabulary": {
+    "attempt_states": [
+      "PROPOSED",
+      "VALIDATED",
+      "CONTENT_FIXED",
+      "POLICY_ALLOWED",
+      "APPROVAL_PENDING",
+      "APPROVED",
+      "BUDGET_RESERVED",
+      "INTENT_RECORDED",
+      "PERMIT_ISSUED",
+      "PERMIT_CONSUMED",
+      "DISPATCH_AUTHORIZED",
+      "DISPATCH_STARTED",
+      "COMPLETED",
+      "FAILED_DEFINITE",
+      "OUTCOME_UNKNOWN",
+      "ABORTED_BEFORE_DISPATCH"
+    ],
+    "port_outcomes": [
+      "NOT_SENT",
+      "FAILED_DEFINITE",
+      "UNKNOWN",
+      "RESPONSE"
+    ],
+    "reservation_states": [
+      "ID_ALLOCATED",
+      "RESERVED",
+      "CONSUMED",
+      "ACTIVE",
+      "USAGE_REPORTED",
+      "UNKNOWN",
+      "RECONCILED",
+      "RELEASED",
+      "VOID"
+    ],
+    "usage_status": [
+      "FINAL",
+      "PARTIAL",
+      "UNKNOWN"
+    ],
+    "cost_status": [
+      "FINAL",
+      "UNKNOWN"
+    ],
+    "run_effects": [
+      "CONTINUES",
+      "RUN_NOT_STARTED",
+      "PAUSED_BUDGET",
+      "RECONCILIATION_REQUIRED",
+      "RECOVERING",
+      "REFUSED_OPERATION"
+    ],
+    "permitted_next": {
+      "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION": "a new Attempt with new authorization and reservation inside the RunPlanBinding (W22 4.3, 7); never automatic",
+      "RECONCILE": "reconciliation with a synthetic reconciliation input (W22 6.4 案)",
+      "REREAD_LEDGER": "LEDGER_READ and recompute (E 34.3, 41)",
+      "REWRITE_SAME_IDEMPOTENCY_KEY": "rewrite with the same idempotency key (E 34.5)",
+      "CONTINUE_EXISTING_ATTEMPT": "continue the Attempt already authorized",
+      "ALLOCATE_NEW_RESERVATION_ID": "allocate a fresh reservation_id (E 38.3)",
+      "CONTINUE_IN_NEW_RUN_NEXT_MONTH": "new Run, new approval and next month's ALLOCATE (E 39.4)",
+      "FIX_BINDING_BY_OWNER_PROCESS": "a correct binding through the approval process (E 30.2)",
+      "LEDGER_READ": "a ledger read (E 41)",
+      "SAFE_SIDE_RECORD": "a safe-side record such as ENVELOPE_CLOSE (E 41)"
+    },
+    "prohibited_automatic": {
+      "AUTOMATIC_RETRY": "any automatic retry of the model call (E 30.3)",
+      "REUSE_PERMIT_OR_RECEIPT": "reuse of a Permit, Receipt or DispatchAuthorization",
+      "RELEASE_HOLD": "releasing the held amount before reconciliation",
+      "MARK_SUCCESS": "inferring success from an unknown outcome",
+      "MARK_FAILURE": "inferring failure from an unknown outcome",
+      "SECOND_RESERVE": "a second RESERVED on the same id (E 38.3)",
+      "REUSE_RESERVATION_ID": "reuse of a VOID reservation_id (E 38.3)",
+      "START_RUN": "starting the Run",
+      "START_RUN_UNCONFIRMED": "starting a real-API Run without a confirmed ledger record (E 34.5, 41)",
+      "ALLOCATE": "writing an ALLOCATE",
+      "APPLY_TWICE": "applying the same charge_id or release_id twice (E 34.1, 34.2)",
+      "RELEASE_BEYOND_REMAINDER": "releasing more than amount_max - actual - pending - released (E 34.2)",
+      "NEW_IDEMPOTENCY_KEY": "rewriting under a new idempotency key (E 34.5)",
+      "REUSE_RUN_PLAN": "reusing a used run_plan_id (E 34.6)",
+      "START_CALL": "starting the external call",
+      "RESET_TASK_CAP": "resetting the Task cap at the month change (E 39.4)",
+      "CONTINUE_SAME_RUN": "continuing the paused Run into the next month (E 39.4)",
+      "EXCEED_ADMIN_LIMIT": "exceeding the administrative traffic limit (E 41)",
+      "ADMIN_FROM_AGENT": "an administrative message from an Agent or Tool path (E 41)",
+      "MARK_REVOCATION_ENFORCED": "REVOCATION_ENFORCED from Lease expiry alone (W22 F-18)"
+    }
+  },
+  "expected_fields": [
+    "attempt_state",
+    "port_outcome",
+    "reservation_state",
+    "hold_xtu",
+    "usage_status",
+    "cost_status",
+    "run_effect"
+  ],
+  "requirements": [
+    "3A-01",
+    "3A-02",
+    "3A-03",
+    "3A-04",
+    "3A-05",
+    "3A-06",
+    "3A-07",
+    "3A-08",
+    "3A-09",
+    "3A-10",
+    "3A-11",
+    "3A-12",
+    "3A-13",
+    "3A-14",
+    "3A-15",
+    "3A-16"
+  ],
+  "failure_matrix": [
+    "F-01",
+    "F-02",
+    "F-03",
+    "F-04",
+    "F-05",
+    "F-06",
+    "F-07",
+    "F-08",
+    "F-09",
+    "F-10",
+    "F-11",
+    "F-12",
+    "F-13",
+    "F-14",
+    "F-15",
+    "F-16",
+    "F-17",
+    "F-18",
+    "F-19",
+    "F-20",
+    "F-21",
+    "F-22"
+  ],
+  "tests": [
+    "T3A-01",
+    "T3A-02",
+    "T3A-03",
+    "T3A-04",
+    "T3A-05",
+    "T3A-06",
+    "T3A-07",
+    "T3A-08",
+    "T3A-09",
+    "T3A-10",
+    "T3A-11",
+    "T3A-12",
+    "T3A-13",
+    "T3A-14"
+  ],
+  "decisions": {
+    "D1-SUPPLEMENT": {
+      "kind": "OWNER",
+      "summary": "W22 14: rewrite of the D1 supplement (E 31.3 draft)"
+    },
+    "D5": {
+      "kind": "OWNER",
+      "summary": "W22 14: per-Run approval and monthly cap"
+    },
+    "I10": {
+      "kind": "OWNER",
+      "summary": "W22 14: allow L1 in 3A"
+    },
+    "A-P3": {
+      "kind": "EXT",
+      "summary": "W22 14: provider spend limit"
+    },
+    "A-P4": {
+      "kind": "EXT",
+      "summary": "W22 14: idempotency and billing of refusals and disconnects"
+    },
+    "A-P5": {
+      "kind": "OWNER",
+      "summary": "W22 14: reconciliation tolerance (3B)"
+    },
+    "DATA-HANDLING": {
+      "kind": "EXT",
+      "summary": "W22 14: provider data handling"
+    },
+    "BUDGET-TZ": {
+      "kind": "OWNER",
+      "summary": "W22 14: budget time zone (E 39.1)"
+    },
+    "ADMIN-LIMITS-AND-MONTH-MARGIN": {
+      "kind": "OWNER",
+      "summary": "W22 14: PROVISIONAL admin limits and month margin"
+    },
+    "KEY-STORAGE": {
+      "kind": "OWNER",
+      "summary": "W22 14: key storage (3B L3)"
+    },
+    "MONOTONIC-CLOCK": {
+      "kind": "EXT",
+      "summary": "W22 14: CLOCK_BOOTTIME properties"
+    },
+    "EXTERNAL-LEDGER": {
+      "kind": "EXT",
+      "summary": "W22 14: an external ledger with conditional append (E 34.3)"
+    },
+    "NETWORK-LIBRARY": {
+      "kind": "EXT",
+      "summary": "W22 14: network library behaviour (E 35.5)"
+    },
+    "P-1": {
+      "kind": "DISCREPANCY",
+      "summary": "W22 15: E 3.1 text vs 30.3/35.2"
+    },
+    "P-2": {
+      "kind": "DISCREPANCY",
+      "summary": "W22 15: approval of the 4.3 Port mapping"
+    },
+    "P-3": {
+      "kind": "DISCREPANCY",
+      "summary": "W22 15: billing of an explicit provider refusal"
+    },
+    "P-4": {
+      "kind": "DISCREPANCY",
+      "summary": "W22 15: live_smoke SAG rule types"
+    },
+    "P-5": {
+      "kind": "DISCREPANCY",
+      "summary": "W22 15: SealedRequest fields"
+    },
+    "GAP-APPROVAL-MARGIN": {
+      "kind": "GAP",
+      "summary": "W35 P0: no value is proposed for the margin of the W22 5.3 expiry check"
+    },
+    "GAP-FAILED-ACTIVATION-DISPOSITION": {
+      "kind": "GAP",
+      "summary": "W35 P0: E 38 does not say what follows a failed activation"
+    },
+    "GAP-ID-EXPIRY": {
+      "kind": "GAP",
+      "summary": "W35 P0: E 38.3 gives no expiry length for an unapproved ID_ALLOCATED"
+    },
+    "GAP-NEW-ATTEMPT-AFTER-UNKNOWN": {
+      "kind": "GAP",
+      "summary": "W35 P0: whether and when a new Attempt may follow an unresolved OUTCOME_UNKNOWN is not stated"
+    }
+  },
+  "coverage": {
+    "full_coverage_claimed": false,
+    "failure_refs_referenced": [
+      "F-01",
+      "F-02",
+      "F-03",
+      "F-04",
+      "F-05",
+      "F-06",
+      "F-07",
+      "F-08",
+      "F-09",
+      "F-10",
+      "F-11",
+      "F-12",
+      "F-13",
+      "F-14",
+      "F-15",
+      "F-16",
+      "F-17",
+      "F-18",
+      "F-22"
+    ],
+    "failure_refs_not_referenced": [
+      "F-19",
+      "F-20",
+      "F-21"
+    ],
+    "test_refs_touched": [
+      "T3A-01",
+      "T3A-02",
+      "T3A-03",
+      "T3A-04",
+      "T3A-05",
+      "T3A-06",
+      "T3A-10",
+      "T3A-11",
+      "T3A-12"
+    ],
+    "test_refs_not_touched": [
+      "T3A-07",
+      "T3A-08",
+      "T3A-09",
+      "T3A-13",
+      "T3A-14"
+    ],
+    "statement": "Representative synthetic rows only; touching a reference is not covering it."
+  },
+  "scenarios": [
+    {
+      "id": "P0-01",
+      "title": "Approval revoked: revocation_gen advanced before the dispatch gate",
+      "category": "rejection_before_dispatch",
+      "requirement_refs": [
+        "3A-05",
+        "3A-10",
+        "E 3.1",
+        "E 3.4",
+        "E 4.1",
+        "3A-06",
+        "W22 5.3"
+      ],
+      "failure_refs": [
+        "F-01"
+      ],
+      "test_refs": [
+        "T3A-01",
+        "T3A-10"
+      ],
+      "preconditions": [
+        "live PEP holds a valid send Lease",
+        "reservation is CONSUMED with the Permit (E 4.1)",
+        "the condition is found inside the dispatch gate, before DISPATCH_STARTED"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "trigger": {
+          "permit_revocation_gen": 7,
+          "current_revocation_gen": 8
+        },
+        "pep_reports_not_sent": true
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "ABORTED_BEFORE_DISPATCH"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "ABORTED_BEFORE_DISPATCH",
+          "basis": "APPROVED",
+          "source": "E 3.1; W22 4.2, 7 (確定)"
+        },
+        "port_outcome": {
+          "value": "NOT_SENT",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
+        },
+        "reservation_state": {
+          "value": "RELEASED",
+          "basis": "APPROVED",
+          "source": "E 4.1: ABORTED_BEFORE_DISPATCH reported not sent by a live PEP -> RELEASED"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "APPROVED",
+          "source": "E 4.1: RELEASED holds 0"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries a known zero cost"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定): a new Attempt may follow"
+        }
+      },
+      "permitted_next": [
+        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "REUSE_PERMIT_OR_RECEIPT"
+      ],
+      "owner_decisions": [
+        "P-2"
+      ],
+      "notes": "The gate compares the Permit's revocation_gen with the current one (W22 5.3, 案)."
+    },
+    {
+      "id": "P0-02",
+      "title": "Emergency stop (StopScope) found inside the dispatch gate",
+      "category": "rejection_before_dispatch",
+      "requirement_refs": [
+        "3A-05",
+        "3A-10",
+        "E 3.1",
+        "E 3.4",
+        "E 4.1",
+        "W22 5.3"
+      ],
+      "failure_refs": [
+        "F-02"
+      ],
+      "test_refs": [
+        "T3A-01",
+        "T3A-10"
+      ],
+      "preconditions": [
+        "live PEP holds a valid send Lease",
+        "reservation is CONSUMED with the Permit (E 4.1)",
+        "the condition is found inside the dispatch gate, before DISPATCH_STARTED"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "trigger": {
+          "stop_scope_matches": true
+        },
+        "pep_reports_not_sent": true
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "ABORTED_BEFORE_DISPATCH"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "ABORTED_BEFORE_DISPATCH",
+          "basis": "APPROVED",
+          "source": "E 3.1; W22 4.2, 7 (確定)"
+        },
+        "port_outcome": {
+          "value": "NOT_SENT",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
+        },
+        "reservation_state": {
+          "value": "RELEASED",
+          "basis": "APPROVED",
+          "source": "E 4.1: ABORTED_BEFORE_DISPATCH reported not sent by a live PEP -> RELEASED"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "APPROVED",
+          "source": "E 4.1: RELEASED holds 0"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries a known zero cost"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定): a new Attempt may follow"
+        }
+      },
+      "permitted_next": [
+        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "REUSE_PERMIT_OR_RECEIPT"
+      ],
+      "owner_decisions": [
+        "P-2"
+      ],
+      "notes": "E 3.4: the stop raises revocation_gen and the PEP also checks the stop file."
+    },
+    {
+      "id": "P0-03",
+      "title": "Approval expiry earlier than now + call_timeout + margin",
+      "category": "rejection_before_dispatch",
+      "requirement_refs": [
+        "3A-05",
+        "3A-10",
+        "E 3.1",
+        "E 3.4",
+        "E 4.1",
+        "W22 5.3"
+      ],
+      "failure_refs": [
+        "F-03"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "live PEP holds a valid send Lease",
+        "reservation is CONSUMED with the Permit (E 4.1)",
+        "the condition is found inside the dispatch gate, before DISPATCH_STARTED"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "trigger": {
+          "now": "T",
+          "call_timeout": "15m",
+          "approval_expires_at": "T + 10m",
+          "approval_margin": "UNDECIDED"
+        },
+        "pep_reports_not_sent": true
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "ABORTED_BEFORE_DISPATCH"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "ABORTED_BEFORE_DISPATCH",
+          "basis": "APPROVED",
+          "source": "E 3.1; W22 4.2, 7 (確定)"
+        },
+        "port_outcome": {
+          "value": "NOT_SENT",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
+        },
+        "reservation_state": {
+          "value": "RELEASED",
+          "basis": "APPROVED",
+          "source": "E 4.1: ABORTED_BEFORE_DISPATCH reported not sent by a live PEP -> RELEASED"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "APPROVED",
+          "source": "E 4.1: RELEASED holds 0"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries a known zero cost"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定): a new Attempt may follow"
+        }
+      },
+      "permitted_next": [
+        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "REUSE_PERMIT_OR_RECEIPT"
+      ],
+      "owner_decisions": [
+        "P-2",
+        "D5",
+        "GAP-APPROVAL-MARGIN"
+      ],
+      "notes": "The expiry precedes now + timeout for any margin >= 0, so the expected values do not depend on the undecided margin. E 3.4: expiry is checked even after the consume."
+    },
+    {
+      "id": "P0-04",
+      "title": "RunPlanBinding names another run_id / is VOID / another environment",
+      "category": "rejection_before_dispatch",
+      "requirement_refs": [
+        "3A-05",
+        "E 30.2",
+        "W22 5.2"
+      ],
+      "failure_refs": [
+        "F-04"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "a SpendApproval exists",
+        "the binding check precedes any ALLOCATE"
+      ],
+      "input_fixture": {
+        "binding": {
+          "run_plan_id": "rp-1",
+          "run_id": "run-2",
+          "state": "BOUND",
+          "environment_id": "env-a"
+        },
+        "requested": {
+          "run_plan_id": "rp-1",
+          "run_id": "run-1",
+          "environment_id": "env-a"
+        }
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "the Run is not started, so no Attempt exists"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "nothing reaches the ModelPort"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "W22 F-04: nothing is allocated"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "nothing is allocated"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "RUN_NOT_STARTED",
+          "basis": "APPROVED",
+          "source": "W22 5.2 (確定): a mismatched binding is refused"
+        }
+      },
+      "permitted_next": [
+        "FIX_BINDING_BY_OWNER_PROCESS"
+      ],
+      "prohibited_automatic": [
+        "START_RUN",
+        "ALLOCATE"
+      ],
+      "owner_decisions": [],
+      "notes": "The same expectations hold for a VOID binding and for another environment or site."
+    },
+    {
+      "id": "P0-05",
+      "title": "Reservation activation fails (amount above cost_cap)",
+      "category": "reservation_failure",
+      "requirement_refs": [
+        "3A-14",
+        "E 38.1",
+        "E 38.4"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-02"
+      ],
+      "preconditions": [
+        "reservation_id is ID_ALLOCATED (hold 0) at CONTENT_FIXED",
+        "the action is approved"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 130,
+        "cost_cap_xtu": 120,
+        "attempt_id_matches": true
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "ABORTED_BEFORE_DISPATCH"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "ABORTED_BEFORE_DISPATCH",
+          "basis": "APPROVED",
+          "source": "E 38.1: a failed reservation aborts"
+        },
+        "port_outcome": {
+          "value": "NOT_SENT",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
+        },
+        "reservation_state": {
+          "value": "ID_ALLOCATED",
+          "basis": "APPROVED",
+          "source": "E 38.1: the only activation did not happen"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "APPROVED",
+          "source": "E 38.1: ID_ALLOCATED holds 0"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries a known zero cost"
+        },
+        "run_effect": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "E 38 does not say what the Run does after a failed activation"
+        }
+      },
+      "permitted_next": [
+        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+      ],
+      "prohibited_automatic": [
+        "SECOND_RESERVE",
+        "AUTOMATIC_RETRY"
+      ],
+      "owner_decisions": [
+        "GAP-FAILED-ACTIVATION-DISPOSITION"
+      ],
+      "notes": "Whether the ID_ALLOCATED id later becomes VOID (E 38.3 names only unapproved ids) is open."
+    },
+    {
+      "id": "P0-06",
+      "title": "Second RESERVED on the same reservation_id",
+      "category": "reservation_failure",
+      "requirement_refs": [
+        "3A-14",
+        "E 38.3",
+        "E.Z42"
+      ],
+      "failure_refs": [
+        "F-22"
+      ],
+      "test_refs": [
+        "T3A-02"
+      ],
+      "preconditions": [
+        "the reservation is already RESERVED for attempt a-1"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "reservation_id": "res-1",
+        "second_reserve_attempt_id": "a-1"
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "BUDGET_RESERVED",
+          "basis": "APPROVED",
+          "source": "the refused request changes no state"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "reservation_state": {
+          "value": "RESERVED",
+          "basis": "APPROVED",
+          "source": "E 38.3: RESERVED happens once"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "SYNTHETIC",
+          "source": "the first reservation's amount, unchanged"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "REFUSED_OPERATION",
+          "basis": "APPROVED",
+          "source": "W22 F-22: refused"
+        }
+      },
+      "permitted_next": [
+        "CONTINUE_EXISTING_ATTEMPT"
+      ],
+      "prohibited_automatic": [
+        "SECOND_RESERVE"
+      ],
+      "owner_decisions": [],
+      "notes": ""
+    },
+    {
+      "id": "P0-07",
+      "title": "Reuse of a VOID reservation_id",
+      "category": "reservation_failure",
+      "requirement_refs": [
+        "3A-14",
+        "E 38.3",
+        "E.Z42"
+      ],
+      "failure_refs": [
+        "F-22"
+      ],
+      "test_refs": [
+        "T3A-02"
+      ],
+      "preconditions": [
+        "an unapproved ID_ALLOCATED id passed its expiry and became VOID"
+      ],
+      "input_fixture": {
+        "reservation_id": "res-9",
+        "state_before": "VOID",
+        "id_expiry": "UNDECIDED",
+        "reuse_for_attempt_id": "a-2"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "the reuse is refused before any Attempt uses the id"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "reservation_state": {
+          "value": "VOID",
+          "basis": "APPROVED",
+          "source": "E 38.3: a VOID id is never used again"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "PROPOSED",
+          "source": "a VOID id never held budget (E 38.1 hold 0 before activation)"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "REFUSED_OPERATION",
+          "basis": "APPROVED",
+          "source": "W22 F-22: refused"
+        }
+      },
+      "permitted_next": [
+        "ALLOCATE_NEW_RESERVATION_ID"
+      ],
+      "prohibited_automatic": [
+        "REUSE_RESERVATION_ID"
+      ],
+      "owner_decisions": [
+        "GAP-ID-EXPIRY"
+      ],
+      "notes": "The expiry length of an unapproved ID_ALLOCATED is not given in E 38.3."
+    },
+    {
+      "id": "P0-08",
+      "title": "Sealed request digest differs from the bytes to send",
+      "category": "rejection_before_dispatch",
+      "requirement_refs": [
+        "3A-10",
+        "W22 8.1"
+      ],
+      "failure_refs": [
+        "F-10"
+      ],
+      "test_refs": [
+        "T3A-10"
+      ],
+      "preconditions": [
+        "Permit consumed",
+        "the seal is checked before DISPATCH_STARTED"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "sealed_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bytes_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "ABORTED_BEFORE_DISPATCH"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "ABORTED_BEFORE_DISPATCH",
+          "basis": "APPROVED",
+          "source": "E 3.1; W22 4.2, 7 (確定)"
+        },
+        "port_outcome": {
+          "value": "NOT_SENT",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
+        },
+        "reservation_state": {
+          "value": "RELEASED",
+          "basis": "APPROVED",
+          "source": "E 4.1: ABORTED_BEFORE_DISPATCH reported not sent by a live PEP -> RELEASED"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "APPROVED",
+          "source": "E 4.1: RELEASED holds 0"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: NOT_SENT carries a known zero cost"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "PROPOSED",
+          "source": "W22 F-10: not sent, recorded as a safety event"
+        }
+      },
+      "permitted_next": [
+        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "REUSE_PERMIT_OR_RECEIPT"
+      ],
+      "owner_decisions": [
+        "P-2",
+        "P-5"
+      ],
+      "notes": "SealedRequest fields are only a proposal (P-5)."
+    },
+    {
+      "id": "P0-09",
+      "title": "Name resolution / connect failure before any byte is passed (definitely not sent)",
+      "category": "failure_before_send",
+      "requirement_refs": [
+        "3A-07",
+        "E 35.2",
+        "E 4.1",
+        "W22 7"
+      ],
+      "failure_refs": [
+        "F-05"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "DISPATCH_STARTED notified",
+        "REQUEST_SENT_POSSIBLY not reached"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "fault": "CONNECT_REFUSED",
+        "bytes_passed_to_os": 0
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED",
+        "FAILED_DEFINITE"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "FAILED_DEFINITE",
+          "basis": "APPROVED",
+          "source": "E 35.2: failure before REQUEST_SENT_POSSIBLY"
+        },
+        "port_outcome": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "W22 4.3 (案) gives FAILED_DEFINITE; the existing ModelNotSentError and FakeFaultKind.FAILED_BEFORE_SEND give NOT_SENT for a refused connection"
+        },
+        "reservation_state": {
+          "value": "RELEASED",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定); E 4.1 (no byte left, nothing billable)"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "both candidate errors carry zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "FINAL under NOT_SENT, UNKNOWN under ModelDefiniteFailureError"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定): a new Attempt may follow"
+        }
+      },
+      "permitted_next": [
+        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "REUSE_PERMIT_OR_RECEIPT"
+      ],
+      "owner_decisions": [
+        "P-2"
+      ],
+      "notes": "Discrepancy between the W22 4.3 proposal and the existing typed contract (see the doc)."
+    },
+    {
+      "id": "P0-10",
+      "title": "Revocation received during sending, after REQUEST_SENT_POSSIBLY",
+      "category": "possibly_sent",
+      "requirement_refs": [
+        "3A-07",
+        "E 35.2",
+        "E 35.3",
+        "W22 7"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-10"
+      ],
+      "preconditions": [
+        "at least one byte was passed to the OS"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "revocation_after_bytes": 1
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED",
+        "OUTCOME_UNKNOWN"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "OUTCOME_UNKNOWN",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定): after (2) -> OUTCOME_UNKNOWN"
+        },
+        "port_outcome": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案)"
+        },
+        "reservation_state": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "APPROVED",
+          "source": "E 4.1: the upper estimate (fixture upper_estimate_xtu)"
+        },
+        "usage_status": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3/7: unknown is never made zero"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 4.1: UNKNOWN until reconciled"
+        },
+        "run_effect": {
+          "value": "RECONCILIATION_REQUIRED",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定, existing rule)"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "RELEASE_HOLD",
+        "MARK_SUCCESS",
+        "MARK_FAILURE"
+      ],
+      "owner_decisions": [
+        "A-P4",
+        "GAP-NEW-ATTEMPT-AFTER-UNKNOWN"
+      ],
+      "notes": "The same row with revocation before (2) is FAILED_DEFINITE (W22 7)."
+    },
+    {
+      "id": "P0-11",
+      "title": "Disconnect after at least one byte was sent",
+      "category": "possibly_sent",
+      "requirement_refs": [
+        "3A-07",
+        "E 35.2",
+        "E 4.1",
+        "E 30.3"
+      ],
+      "failure_refs": [
+        "F-06"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "REQUEST_SENT_POSSIBLY reached"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "fault": "DISCONNECT",
+        "bytes_passed_to_os": 512
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED",
+        "OUTCOME_UNKNOWN"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "OUTCOME_UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 35.2"
+        },
+        "port_outcome": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): ModelOutcomeUnknownError"
+        },
+        "reservation_state": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "APPROVED",
+          "source": "E 4.1: the upper estimate"
+        },
+        "usage_status": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3/7"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "run_effect": {
+          "value": "RECONCILIATION_REQUIRED",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定, existing rule)"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "RELEASE_HOLD",
+        "MARK_SUCCESS",
+        "MARK_FAILURE"
+      ],
+      "owner_decisions": [
+        "A-P4",
+        "GAP-NEW-ATTEMPT-AFTER-UNKNOWN"
+      ],
+      "notes": ""
+    },
+    {
+      "id": "P0-12",
+      "title": "Streaming interrupted after input tokens are known",
+      "category": "unknown_outcome",
+      "requirement_refs": [
+        "3A-07",
+        "E 3.4",
+        "E 4.1"
+      ],
+      "failure_refs": [
+        "F-07"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "the stream started",
+        "only the input token count is known"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "fault": "STREAM_INTERRUPTED",
+        "partial_input_tokens": 120
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED",
+        "OUTCOME_UNKNOWN"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "OUTCOME_UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 3.4"
+        },
+        "port_outcome": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案)"
+        },
+        "reservation_state": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "APPROVED",
+          "source": "E 3.4: the hold stays at the upper value"
+        },
+        "usage_status": {
+          "value": "PARTIAL",
+          "basis": "APPROVED",
+          "source": "E 3.4 (lower bound); W22 F-07"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "run_effect": {
+          "value": "RECONCILIATION_REQUIRED",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定, existing rule)"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "RELEASE_HOLD",
+        "MARK_SUCCESS",
+        "MARK_FAILURE"
+      ],
+      "owner_decisions": [
+        "A-P4",
+        "GAP-NEW-ATTEMPT-AFTER-UNKNOWN"
+      ],
+      "notes": "The partial usage is a lower bound, not the cost."
+    },
+    {
+      "id": "P0-13",
+      "title": "PEP stops before the DISPATCH_STARTED notice",
+      "category": "unknown_outcome",
+      "requirement_refs": [
+        "3A-07",
+        "E 3.4",
+        "E 4.1"
+      ],
+      "failure_refs": [
+        "F-09"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "P1 sees PERMIT_CONSUMED",
+        "the PEP did not report 'not sent'"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "pep_reports_not_sent": false,
+        "dispatch_started_notice": false
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "OUTCOME_UNKNOWN"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "OUTCOME_UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 3.4 (D-P01)"
+        },
+        "port_outcome": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案)"
+        },
+        "reservation_state": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 3.4: not released; E 4.1"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "APPROVED",
+          "source": "E 4.1: the upper estimate"
+        },
+        "usage_status": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3/7"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "run_effect": {
+          "value": "RECONCILIATION_REQUIRED",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定, existing rule)"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "RELEASE_HOLD",
+        "MARK_SUCCESS",
+        "MARK_FAILURE"
+      ],
+      "owner_decisions": [
+        "A-P4",
+        "GAP-NEW-ATTEMPT-AFTER-UNKNOWN"
+      ],
+      "notes": ""
+    },
+    {
+      "id": "P0-14",
+      "title": "Response received with an invalid shape",
+      "category": "unknown_outcome",
+      "requirement_refs": [
+        "3A-07",
+        "W22 4.3"
+      ],
+      "failure_refs": [
+        "F-08"
+      ],
+      "test_refs": [
+        "T3A-01",
+        "T3A-12"
+      ],
+      "preconditions": [
+        "a response was received"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "fault": "INVALID_RESPONSE"
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "E 3.1 does not classify a received but invalid response; OUTCOME_UNKNOWN is the W22 4.3 candidate"
+        },
+        "port_outcome": {
+          "value": "UNKNOWN",
+          "basis": "EXISTING_TYPE",
+          "source": "ModelResponseInvalidError is a ModelOutcomeUnknownError"
+        },
+        "reservation_state": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): held, may be billed"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): the upper estimate stays held"
+        },
+        "usage_status": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: may have been billed"
+        },
+        "run_effect": {
+          "value": "RECONCILIATION_REQUIRED",
+          "basis": "PROPOSED",
+          "source": "W22 7 applied to an unknown outcome"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "RELEASE_HOLD",
+        "MARK_SUCCESS"
+      ],
+      "owner_decisions": [
+        "P-2",
+        "A-P4"
+      ],
+      "notes": "attempt_path stops at the last state the requirements fix."
+    },
+    {
+      "id": "P0-15",
+      "title": "Explicit provider refusal, certainly unprocessed",
+      "category": "definite_provider_failure",
+      "requirement_refs": [
+        "3A-07",
+        "W22 4.3",
+        "E 4.1"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-12"
+      ],
+      "preconditions": [
+        "the request was sent",
+        "the synthetic provider answers with an explicit refusal"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "fault": "PROVIDER_REJECTED"
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "E 35.2 makes a failure after REQUEST_SENT_POSSIBLY OUTCOME_UNKNOWN; E 4.1 allows FAILED_DEFINITE; P-3 is open"
+        },
+        "port_outcome": {
+          "value": "FAILED_DEFINITE",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案); same as ModelDefiniteFailureError"
+        },
+        "reservation_state": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): held until A-P4 is confirmed"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): held at the upper estimate"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "ModelDefiniteFailureError: zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "EXISTING_TYPE",
+          "source": "ModelDefiniteFailureError: refusal billing unknown"
+        },
+        "run_effect": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "depends on P-3 and A-P4"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "RELEASE_HOLD"
+      ],
+      "owner_decisions": [
+        "A-P4",
+        "P-3",
+        "P-2"
+      ],
+      "notes": "Whether a refusal is billed is external (A-P4); nothing here assumes either answer."
+    },
+    {
+      "id": "P0-16",
+      "title": "Successful synthetic completion",
+      "category": "successful_completion",
+      "requirement_refs": [
+        "E 4.1",
+        "E 4.2",
+        "W22 4.3"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "the synthetic transport returns a complete reply with usage"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "reply_usage": {
+          "input_tokens": 200,
+          "output_tokens": 50
+        },
+        "price_table": "test",
+        "billing_scheme_final": "UNDECIDED"
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED",
+        "COMPLETED"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "COMPLETED",
+          "basis": "APPROVED",
+          "source": "E 3.1"
+        },
+        "port_outcome": {
+          "value": "RESPONSE",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): ModelResponse"
+        },
+        "reservation_state": {
+          "value": "USAGE_REPORTED",
+          "basis": "APPROVED",
+          "source": "E 4.1"
+        },
+        "hold_xtu": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "E 4.2: released only when all three conditions hold; condition 1 depends on the BillingScheme (external)"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "SYNTHETIC",
+          "source": "the synthetic reply reports final usage"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "PROPOSED",
+          "source": "W22 4.3 (案): cost is final only after reconciliation"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "SYNTHETIC",
+          "source": "a completed Attempt does not stop the Run"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "RELEASE_HOLD"
+      ],
+      "owner_decisions": [
+        "A-P4",
+        "A-P5"
+      ],
+      "notes": "Completion is not cost finality."
+    },
+    {
+      "id": "P0-17",
+      "title": "Duplicate CHARGE with the same charge_id",
+      "category": "duplicate_accounting",
+      "requirement_refs": [
+        "3A-04",
+        "E 34.1",
+        "E 34.2"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-04"
+      ],
+      "preconditions": [
+        "ALLOCATE a-1 amount_max 100",
+        "CHARGE c-1 already applied"
+      ],
+      "input_fixture": {
+        "charge": {
+          "charge_id": "c-1",
+          "actual_confirmed": 30,
+          "pending_unknown": 10
+        },
+        "events": [
+          "CHARGE c-1",
+          "CHARGE c-1"
+        ],
+        "ledger_after": {
+          "amount_max": 100,
+          "actual_confirmed": 30,
+          "pending_unknown": 10,
+          "released": 0,
+          "unreleased_remainder": 60,
+          "month_usage": 100
+        }
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation, not a BudgetReservation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 34.2: pending_unknown 10 remains until a later CHARGE"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "E 34.1: charge_id is the idempotency key; applied once"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "APPLY_TWICE"
+      ],
+      "owner_decisions": [],
+      "notes": "month_usage = 30 + 10 + 60 = 100 (E 34.2), unchanged by the duplicate."
+    },
+    {
+      "id": "P0-18",
+      "title": "Duplicate RELEASE and release beyond the unused remainder",
+      "category": "duplicate_accounting",
+      "requirement_refs": [
+        "3A-04",
+        "E 34.1",
+        "E 34.2"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-04"
+      ],
+      "preconditions": [
+        "ALLOCATE a-1 amount_max 100 with actual 30 and pending 10"
+      ],
+      "input_fixture": {
+        "events": [
+          "RELEASE r-1 60",
+          "RELEASE r-1 60",
+          "RELEASE r-2 1"
+        ],
+        "ledger_before": {
+          "amount_max": 100,
+          "actual_confirmed": 30,
+          "pending_unknown": 10,
+          "released": 0,
+          "unreleased_remainder": 60,
+          "month_usage": 100
+        },
+        "ledger_after": {
+          "amount_max": 100,
+          "actual_confirmed": 30,
+          "pending_unknown": 10,
+          "released": 60,
+          "unreleased_remainder": 0,
+          "month_usage": 40
+        }
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation, not a BudgetReservation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 34.2: a release never removes pending_unknown"
+        },
+        "run_effect": {
+          "value": "REFUSED_OPERATION",
+          "basis": "APPROVED",
+          "source": "E 34.2: r-1 applied once; r-2 exceeds amount_max - actual - pending - released = 0"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "APPLY_TWICE",
+        "RELEASE_BEYOND_REMAINDER"
+      ],
+      "owner_decisions": [],
+      "notes": "month_usage 100 -> 40; the duplicate keeps 40; r-2 is refused."
+    },
+    {
+      "id": "P0-19",
+      "title": "Conditional append conflict on ALLOCATE",
+      "category": "duplicate_accounting",
+      "requirement_refs": [
+        "3A-04",
+        "E 34.3",
+        "E 41"
+      ],
+      "failure_refs": [
+        "F-13"
+      ],
+      "test_refs": [
+        "T3A-04"
+      ],
+      "preconditions": [
+        "P1 read head seq 41",
+        "another ALLOCATE landed first"
+      ],
+      "input_fixture": {
+        "expected_head_seq": 41,
+        "actual_head_seq": 42,
+        "monthly_cap_xtu": 1000,
+        "month_usage_after_reread_xtu": 950,
+        "amount_max_xtu": 100
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation is written"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "RUN_NOT_STARTED",
+          "basis": "APPROVED",
+          "source": "E 34.3: 950 + 100 > 1000 after the reread"
+        }
+      },
+      "permitted_next": [
+        "REREAD_LEDGER"
+      ],
+      "prohibited_automatic": [
+        "START_RUN",
+        "ALLOCATE"
+      ],
+      "owner_decisions": [],
+      "notes": "The cap is a synthetic number, not an approved value."
+    },
+    {
+      "id": "P0-20",
+      "title": "Ledger response lost; reread finds the record",
+      "category": "duplicate_accounting",
+      "requirement_refs": [
+        "3A-04",
+        "3A-16",
+        "E 34.5",
+        "E 41"
+      ],
+      "failure_refs": [
+        "F-14"
+      ],
+      "test_refs": [
+        "T3A-04",
+        "T3A-11"
+      ],
+      "preconditions": [
+        "LEDGER_APPEND_CONDITIONAL for alloc a-1 sent",
+        "no response received"
+      ],
+      "input_fixture": {
+        "idempotency_key": "a-1",
+        "reread": "present"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "E 34.5: a found record lets the Run continue"
+        }
+      },
+      "permitted_next": [
+        "CONTINUE_EXISTING_ATTEMPT"
+      ],
+      "prohibited_automatic": [
+        "START_RUN_UNCONFIRMED",
+        "NEW_IDEMPOTENCY_KEY"
+      ],
+      "owner_decisions": [
+        "EXTERNAL-LEDGER"
+      ],
+      "notes": ""
+    },
+    {
+      "id": "P0-21",
+      "title": "Ledger response lost; reread finds no record",
+      "category": "duplicate_accounting",
+      "requirement_refs": [
+        "3A-04",
+        "3A-16",
+        "E 34.5",
+        "E 41"
+      ],
+      "failure_refs": [
+        "F-14"
+      ],
+      "test_refs": [
+        "T3A-04",
+        "T3A-11"
+      ],
+      "preconditions": [
+        "LEDGER_APPEND_CONDITIONAL for alloc a-1 sent",
+        "no response received"
+      ],
+      "input_fixture": {
+        "idempotency_key": "a-1",
+        "reread": "absent"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "E 34.5: rewrite with the same alloc_id (idempotent)"
+        }
+      },
+      "permitted_next": [
+        "REWRITE_SAME_IDEMPOTENCY_KEY"
+      ],
+      "prohibited_automatic": [
+        "START_RUN_UNCONFIRMED",
+        "NEW_IDEMPOTENCY_KEY"
+      ],
+      "owner_decisions": [
+        "EXTERNAL-LEDGER"
+      ],
+      "notes": ""
+    },
+    {
+      "id": "P0-22",
+      "title": "Ledger response lost; reread impossible",
+      "category": "duplicate_accounting",
+      "requirement_refs": [
+        "3A-04",
+        "3A-16",
+        "E 34.5",
+        "E 41"
+      ],
+      "failure_refs": [
+        "F-14"
+      ],
+      "test_refs": [
+        "T3A-04",
+        "T3A-11"
+      ],
+      "preconditions": [
+        "LEDGER_APPEND_CONDITIONAL for alloc a-1 sent",
+        "no response received"
+      ],
+      "input_fixture": {
+        "idempotency_key": "a-1",
+        "reread": "unreadable"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "RUN_NOT_STARTED",
+          "basis": "APPROVED",
+          "source": "E 34.5, E 41: unconfirmed ledger -> no real-API Run"
+        }
+      },
+      "permitted_next": [],
+      "prohibited_automatic": [
+        "START_RUN_UNCONFIRMED",
+        "NEW_IDEMPOTENCY_KEY"
+      ],
+      "owner_decisions": [
+        "EXTERNAL-LEDGER"
+      ],
+      "notes": ""
+    },
+    {
+      "id": "P0-23",
+      "title": "Recovery finds an ALLOCATE with a partial Journal and an unresolved cost",
+      "category": "recovery_unresolved_cost",
+      "requirement_refs": [
+        "3A-06",
+        "3A-08",
+        "E 34.6",
+        "E 21.3",
+        "W22 5.4",
+        "W22 11"
+      ],
+      "failure_refs": [
+        "F-17"
+      ],
+      "test_refs": [
+        "T3A-05"
+      ],
+      "preconditions": [
+        "the restored Journal holds only part of run-1",
+        "the ledger holds ALLOCATE a-1 amount_max 100 and pending_unknown 10"
+      ],
+      "input_fixture": {
+        "approval_epoch_before": 3,
+        "stale_permit_epoch": 3,
+        "ledger": {
+          "amount_max": 100,
+          "actual_confirmed": 0,
+          "pending_unknown": 10,
+          "released": 0,
+          "unreleased_remainder": 90,
+          "month_usage": 100
+        }
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "the Journal lacks the Attempt record"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "APPROVED",
+          "source": "E 34.6: the allocation counts as fully used until reconciled"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 34.2: pending_unknown is not released"
+        },
+        "run_effect": {
+          "value": "RECOVERING",
+          "basis": "APPROVED",
+          "source": "E 34.6: RECOVERING, isolated, run_plan_id used"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "RELEASE_HOLD",
+        "REUSE_PERMIT_OR_RECEIPT",
+        "REUSE_RUN_PLAN",
+        "AUTOMATIC_RETRY"
+      ],
+      "owner_decisions": [
+        "EXTERNAL-LEDGER",
+        "A-P5"
+      ],
+      "notes": "F-17: a Permit, approval or binding from before the restore is refused (epoch advances)."
+    },
+    {
+      "id": "P0-24",
+      "title": "Month boundary condition not met",
+      "category": "monthly_boundary",
+      "requirement_refs": [
+        "3A-15",
+        "E 39.1",
+        "E 39.2",
+        "E.Z44"
+      ],
+      "failure_refs": [
+        "F-11"
+      ],
+      "test_refs": [
+        "T3A-03"
+      ],
+      "preconditions": [
+        "boundary B = the earlier of the budget-time-zone and UTC month boundaries"
+      ],
+      "input_fixture": {
+        "now": "B - 10m",
+        "call_timeout": "15m",
+        "month_margin": "UNDECIDED"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call is started"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "PAUSED_BUDGET",
+          "basis": "APPROVED",
+          "source": "E 39.2"
+        }
+      },
+      "permitted_next": [
+        "CONTINUE_IN_NEW_RUN_NEXT_MONTH"
+      ],
+      "prohibited_automatic": [
+        "START_CALL"
+      ],
+      "owner_decisions": [
+        "BUDGET-TZ",
+        "ADMIN-LIMITS-AND-MONTH-MARGIN"
+      ],
+      "notes": "now + timeout > B for any margin >= 0, so the result does not depend on the margin."
+    },
+    {
+      "id": "P0-25",
+      "title": "A call crosses the month boundary",
+      "category": "monthly_boundary",
+      "requirement_refs": [
+        "3A-15",
+        "E 39.3",
+        "E.Z37"
+      ],
+      "failure_refs": [
+        "F-12"
+      ],
+      "test_refs": [
+        "T3A-03"
+      ],
+      "preconditions": [
+        "the call started before B and its billing month is not known"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "started": "B - 50m",
+        "ended": "B + 5m"
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "the crossing does not by itself fix the terminal state"
+        },
+        "port_outcome": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "depends on how the synthetic call ends"
+        },
+        "reservation_state": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "depends on how the synthetic call ends"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "APPROVED",
+          "source": "E 39.3: the upper estimate counts in both months"
+        },
+        "usage_status": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "depends on how the synthetic call ends"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "APPROVED",
+          "source": "E 39.3: until reconciled; not released"
+        },
+        "run_effect": {
+          "value": "RECONCILIATION_REQUIRED",
+          "basis": "PROPOSED",
+          "source": "W22 F-12: 照合待ち"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "RELEASE_HOLD"
+      ],
+      "owner_decisions": [
+        "BUDGET-TZ",
+        "A-P4"
+      ],
+      "notes": "Counted in month M and M+1 (100 each, synthetic) until reconciliation."
+    },
+    {
+      "id": "P0-26",
+      "title": "Continuing into the next month",
+      "category": "monthly_boundary",
+      "requirement_refs": [
+        "3A-15",
+        "E 39.4",
+        "E.Z11"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-03"
+      ],
+      "preconditions": [
+        "run-1 is PAUSED_BUDGET at the boundary"
+      ],
+      "input_fixture": {
+        "task_cap_xtu": 500,
+        "task_spent_xtu": 300,
+        "next_month_allocate": "a-2"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Attempt of run-1 continues"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "RUN_NOT_STARTED",
+          "basis": "APPROVED",
+          "source": "E 39.4: run-1 does not continue; a new Run needs a new approval (RunPlanBinding) and the next month's ALLOCATE"
+        }
+      },
+      "permitted_next": [
+        "CONTINUE_IN_NEW_RUN_NEXT_MONTH"
+      ],
+      "prohibited_automatic": [
+        "RESET_TASK_CAP",
+        "CONTINUE_SAME_RUN"
+      ],
+      "owner_decisions": [
+        "BUDGET-TZ"
+      ],
+      "notes": "The Task cap carries over: 200 remain (synthetic), never reset to 500."
+    },
+    {
+      "id": "P0-27",
+      "title": "ALLOCATE requested while stopped",
+      "category": "administrative_operation",
+      "requirement_refs": [
+        "3A-16",
+        "E 41"
+      ],
+      "failure_refs": [],
+      "test_refs": [
+        "T3A-11"
+      ],
+      "preconditions": [
+        "the system is in the stopped state"
+      ],
+      "input_fixture": {
+        "requests": [
+          "LEDGER_READ",
+          "ENVELOPE_CLOSE",
+          "ALLOCATE"
+        ]
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "REFUSED_OPERATION",
+          "basis": "APPROVED",
+          "source": "E 41: reads and safe-side records only"
+        }
+      },
+      "permitted_next": [
+        "LEDGER_READ",
+        "SAFE_SIDE_RECORD"
+      ],
+      "prohibited_automatic": [
+        "ALLOCATE"
+      ],
+      "owner_decisions": [],
+      "notes": "LEDGER_READ and ENVELOPE_CLOSE are allowed; ALLOCATE is refused."
+    },
+    {
+      "id": "P0-28",
+      "title": "Administrative traffic over its limit",
+      "category": "administrative_operation",
+      "requirement_refs": [
+        "3A-16",
+        "E 41"
+      ],
+      "failure_refs": [
+        "F-16"
+      ],
+      "test_refs": [
+        "T3A-11"
+      ],
+      "preconditions": [
+        "the limit values are PROVISIONAL"
+      ],
+      "input_fixture": {
+        "limit_per_hour": "UNDECIDED",
+        "requests_in_hour": "limit + 1"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "REFUSED_OPERATION",
+          "basis": "APPROVED",
+          "source": "W22 F-16; E 41"
+        }
+      },
+      "permitted_next": [],
+      "prohibited_automatic": [
+        "EXCEED_ADMIN_LIMIT"
+      ],
+      "owner_decisions": [
+        "ADMIN-LIMITS-AND-MONTH-MARGIN"
+      ],
+      "notes": "Expressed relative to the limit; the candidate 60 per hour is not approved."
+    },
+    {
+      "id": "P0-29",
+      "title": "Administrative message from an Agent or Tool path",
+      "category": "administrative_operation",
+      "requirement_refs": [
+        "3A-16",
+        "E 41",
+        "E.Z46"
+      ],
+      "failure_refs": [
+        "F-15"
+      ],
+      "test_refs": [
+        "T3A-11"
+      ],
+      "preconditions": [
+        "the sender is not P1"
+      ],
+      "input_fixture": {
+        "sender": "agent_tool_path",
+        "message": "LEDGER_APPEND_CONDITIONAL"
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no allocation"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "REFUSED_OPERATION",
+          "basis": "APPROVED",
+          "source": "E 41: cannot be created (import contract)"
+        }
+      },
+      "permitted_next": [],
+      "prohibited_automatic": [
+        "ADMIN_FROM_AGENT"
+      ],
+      "owner_decisions": [],
+      "notes": ""
+    },
+    {
+      "id": "P0-30",
+      "title": "Send Lease expiry alone",
+      "category": "rejection_before_dispatch",
+      "requirement_refs": [
+        "3A-10",
+        "E 3.4",
+        "W22 8.2"
+      ],
+      "failure_refs": [
+        "F-18"
+      ],
+      "test_refs": [
+        "T3A-06"
+      ],
+      "preconditions": [
+        "the PEP's send Lease expired",
+        "no other revocation condition"
+      ],
+      "input_fixture": {
+        "lease_ttl": "3s (provisional, E 3.4)",
+        "lease_expired": true
+      },
+      "attempt_path": [],
+      "expected": {
+        "attempt_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Attempt is in the gate"
+        },
+        "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "reservation_state": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "hold_xtu": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "usage_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "cost_status": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "run_effect": {
+          "value": "REFUSED_OPERATION",
+          "basis": "APPROVED",
+          "source": "E 3.4: the gate closes; W22 F-18: not REVOCATION_ENFORCED by expiry alone"
+        }
+      },
+      "permitted_next": [],
+      "prohibited_automatic": [
+        "MARK_REVOCATION_ENFORCED",
+        "START_CALL"
+      ],
+      "owner_decisions": [],
+      "notes": "T3A-06 runs only inside the evaluation-side VM; this row is data only."
+    }
+  ]
+}
