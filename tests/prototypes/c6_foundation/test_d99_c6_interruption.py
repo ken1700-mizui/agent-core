@@ -45,6 +45,7 @@ from prototypes.c6_foundation.foundation import (
     SourceDisposal,
     SyntheticOwner,
     Verification,
+    _Gate,
 )
 
 R = Resource
@@ -784,7 +785,8 @@ def test_a_forged_stale_owner_cannot_dispose_the_new_owners_source(own_gate: boo
     # D99 the gate stayed taken forever, which also stranded interrupted
     # disposals, D100-02). With either lock the forgery reaches the
     # registry, which binds the claim to the ORIGINAL owner object and
-    # refuses it: before any side effect.
+    # refuses it: before any side effect. D103: the gate is held by the
+    # running invocation only; shared or not, it refuses nothing here.
     registry = OwnershipRegistry()
     source = Source("x")
     first = _owner(source, registry=registry)
@@ -792,7 +794,7 @@ def test_a_forged_stale_owner_cannot_dispose_the_new_owners_source(own_gate: boo
     forged = object.__new__(SyntheticOwner)
     forged.__dict__.update(first.__dict__)
     if own_gate:
-        forged.__dict__["_busy"] = threading.Lock()
+        forged.__dict__["_gate"] = _Gate()  # D103: the gate of its own
     first.dispose()
     assert source.disposals == 1
     second = _owner(source, registry=registry)

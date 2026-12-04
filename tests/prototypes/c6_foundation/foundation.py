@@ -117,7 +117,7 @@ import enum
 import itertools
 import threading
 import types
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Final, NoReturn, Protocol
 
@@ -978,13 +978,73 @@ class _Life:
     source_disposal: SourceDisposal = SourceDisposal.NOT_ATTEMPTED
 
 
+def _running(invocation: Generator[None, None, None]) -> bool:
+    """The interpreter's own record: a claimed invocation is running until
+    the interpreter closes it (return or any exception)."""
+    if not isinstance(invocation, types.GeneratorType):
+        return True  # never expected: fail closed (the gate stays held)
+    return invocation.gi_frame is not None  # None once closed
+
+
+class _Gate:
+    """The owner's exclusive gate (D103, D102-01).
+
+    The gate is held by an *invocation*: a generator that runs exactly one
+    owner operation and then finishes. Holding is defined by the
+    interpreter's own record of that generator, never by a flag the owner
+    must clear: the gate is held while the generator has a frame (it is
+    running) and free once the interpreter has finished it, which happens
+    however the invocation ends (return or any exception). There is
+    therefore no release step that an interruption could skip.
+
+    Claiming is lock free. Slot ``epoch`` is claimed with one atomic
+    ``dict.setdefault`` (one C call under the GIL), so of any racers exactly
+    one wins each slot. A slot is passed only when its holder has finished,
+    and a finished generator never runs again, so the claimed slots form a
+    contiguous run in which only the last can be active: at most one
+    invocation holds the gate. ``_tip`` is only a hint (a stale value just
+    makes the walk longer). Finished holders stay in ``_slots`` (one small
+    object per call of this short-lived synthetic owner).
+
+    Not claimed: protection against a second interruption, interpreter
+    compromise, a generator resumed by foreign code, or process
+    termination.
+    """
+
+    __slots__ = ("_slots", "_tip")
+
+    def __init__(self) -> None:
+        self._slots: dict[int, Generator[None, None, None]] = {}
+        self._tip = 0
+
+    def enter(self, invocation: Generator[None, None, None]) -> None:
+        """Claim the gate for ``invocation``, which must be running."""
+        epoch = self._tip
+        while True:
+            holder = self._slots.setdefault(epoch, invocation)  # the claim
+            if holder is invocation:
+                self._tip = epoch
+                return
+            if _running(holder):  # an active call
+                raise InvalidTransition("the owner is busy: another operation is in progress")
+            epoch += 1  # that call has ended: it holds nothing
+
+    def active(self) -> bool:
+        epoch = self._tip
+        while epoch + 1 in self._slots:
+            epoch += 1
+        holder = self._slots.get(epoch)
+        return holder is not None and _running(holder)
+
+
 class SyntheticOwner:
     """One synthetic acquisition, verification and disposal.
 
     D101: the lifecycle is one immutable record (``_Life``) replaced at one
-    commit point, and every public operation runs under a per-call lock
-    that is released however the call ends. A call that is still running is
-    therefore distinguished from one that was interrupted, and ``dispose``
+    commit point. D103: every public operation runs as one invocation that
+    holds the exclusive gate (``_Gate``) exactly while it is running, so a
+    call that is still running is distinguished from one that has ended
+    (however it ended), and ``dispose``
     recovers an interrupted acquisition or disposal from the recorded facts
     and the exact claim's registry status: it never repeats a completed or
     possibly completed side effect. Process-local only; nothing survives
@@ -1009,7 +1069,7 @@ class SyntheticOwner:
         self._on_tick = on_tick
         self._assembler = assembler
         self._life = _Life()
-        self._busy = threading.Lock()  # held for the duration of ONE call
+        self._gate = _Gate()  # held by the running invocation only (D103)
         self._work_failures: list[str] = []
         self._verification_failures: list[str] = []
         self._cleanup_failures: list[str] = []
@@ -1075,19 +1135,27 @@ class SyntheticOwner:
         self._commit(state=target, **changes)
 
     def _exclusive(self, operation: Callable[[], None]) -> None:
-        """Run one owner operation at a time. The lock marks a CALL in
-        progress, not a lifecycle phase: it is released when the call ends,
-        normally or not, so an interrupted call leaves a recoverable owner
-        and a concurrent call is refused instead of mistaken for one."""
-        taken = False
-        try:
-            taken = self._busy.acquire(blocking=False)
-            if not taken:
-                raise InvalidTransition("the owner is busy: another operation is in progress")
-            operation()
-        finally:
-            if taken:
-                self._busy.release()
+        """Run one owner operation at a time (D103). The operation runs
+        inside one invocation generator that claims the gate itself, while
+        it is running; nothing releases it. An interruption before the
+        generator starts leaves nothing claimed; any interruption after it
+        started finishes the generator, which frees the gate."""
+        cell: list[Generator[None, None, None]] = []
+        invocation = self._invocation(cell, operation)
+        cell.append(invocation)
+        for _ in invocation:  # runs to completion: the invocation never yields
+            raise AssertionError("an owner invocation yielded")
+
+    def _invocation(
+        self, cell: list[Generator[None, None, None]], operation: Callable[[], None]
+    ) -> Generator[None, None, None]:
+        self._gate.enter(cell[0])  # cell[0] is this running generator
+        operation()
+        yield from ()  # a generator: the interpreter ends the invocation
+
+    def _gate_active(self) -> bool:
+        """True while an owner invocation is running (observation only)."""
+        return self._gate.active()
 
     def _fail_work(self, reason: str) -> None:
         self._work_failures.append(reason)

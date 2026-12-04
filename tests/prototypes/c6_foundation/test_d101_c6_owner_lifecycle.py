@@ -39,6 +39,7 @@ from prototypes.c6_foundation.foundation import (
     SourceDisposal,
     SyntheticOwner,
     Verification,
+    _Gate,
 )
 from prototypes.c6_foundation.test_d99_c6_interruption import (
     LIMITS,
@@ -536,7 +537,7 @@ DISPOSAL_BOUNDARIES = [
     pytest.param(
         Point(
             SyntheticOwner._exclusive,
-            "taken = self._busy.acquire(blocking=False)",
+            "cell.append(invocation)",  # D103: before the invocation starts
             KeyboardInterrupt(),
             when=_called_from(SyntheticOwner.dispose),
         ),
@@ -552,10 +553,10 @@ DISPOSAL_BOUNDARIES = [
     ),
     pytest.param(
         Point(
-            SyntheticOwner._exclusive,
-            "if not taken:",
+            _Gate.enter,
+            "self._tip = epoch",  # D103: just after the gate claim
             KeyboardInterrupt(),
-            when=_called_from(SyntheticOwner.dispose),
+            when=_called_from(SyntheticOwner._invocation),
         ),
         OwnerState.VERIFICATION_PENDING,
         ClaimStatus.HELD,
@@ -968,27 +969,31 @@ def test_disposal_is_refused_while_an_acquisition_is_in_progress() -> None:
 
 
 def test_an_interruption_while_releasing_the_call_lock_fails_closed() -> None:
-    # Documented limit: if the call lock itself is never released (an
-    # interruption delivered exactly at its release), every later owner
-    # operation is refused as busy. Nothing is repeated and nothing is
-    # reported clean: the claim stays held and visible.
+    # D101 documented this as a limit: an interruption delivered exactly as
+    # the call released its lock left the owner busy for ever (D102-01).
+    # D103: the gate is held by the running invocation itself, so the same
+    # interruption (the last line of the call, after its work) ends the
+    # invocation and frees the gate; recovery is no longer refused.
     w = _world()
     point = Point(
-        SyntheticOwner._exclusive,
-        "self._busy.release()",
+        SyntheticOwner._invocation,
+        "yield from ()",
         KeyboardInterrupt(),
-        when=_called_from(SyntheticOwner.acquire),
+        when=lambda frame: frame.f_locals.get("operation") == w.owner._acquire,
     )
     with _inject(point), pytest.raises(KeyboardInterrupt):
         w.owner.acquire()
     assert w.owner.state is OwnerState.RETAINED
-    with pytest.raises(InvalidTransition, match="busy"):
-        w.owner.dispose()
+    assert not w.owner._gate_active()
+    token = _token(w.owner)
+    w.owner.dispose()
+    assert _token(w.owner) is token
     done = w.owner.completion()
-    assert done.ownership_unresolved
-    assert not done.eligible_for_success
-    assert w.source.disposals == 0
-    assert w.registry.held() == ("x",)
+    assert done.state is OwnerState.DISPOSED
+    assert not done.ownership_unresolved
+    assert not done.eligible_for_success  # verification never passed
+    assert w.source.disposals == 1
+    assert w.registry.held() == ()
 
 
 def test_a_clean_lifecycle_makes_exactly_ten_owner_commits() -> None:
@@ -1147,10 +1152,8 @@ def _check(w: World, label: str) -> list[str]:
             bad.append(f"{label}: recoverable owner left CLEANUP_INCOMPLETE")
         if not done.ownership_unresolved or w.registry.held() != ("x",):
             bad.append(f"{label}: unresolved disposal without visible ownership")
-    elif not w.owner._busy.locked():  # the documented busy limit only
+    else:  # D103: no busy exemption remains (D102-01)
         bad.append(f"{label}: stranded in {done.state.value}")
-    elif not done.ownership_unresolved:
-        bad.append(f"{label}: busy owner reported its ownership resolved")
     if done.eligible_for_success and not (
         done.state is OwnerState.DISPOSED
         and done.source_disposal is SourceDisposal.CONFIRMED
