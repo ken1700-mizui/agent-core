@@ -159,13 +159,22 @@ _SELECT: Final = f"SELECT {_COLUMNS} FROM events "  # noqa: S608 (constant colum
 
 
 def _expected_schema_objects() -> list[tuple[Any, ...]]:
+    """The schema objects a fresh journal has, built on an auxiliary in-memory
+    connection that gets exactly one close attempt (D97-H, D96-01): on a
+    failure the failure stays the raised error and a close failure is a note
+    on it (an interruption raised by the close is not suppressed); after
+    success a close failure is raised, so nothing is verified against a
+    reference whose connection was not closed cleanly."""
     memory = sqlite3.connect(":memory:")
     try:
         for ddl in SCHEMA_DDL:
             memory.execute(ddl)
-        return memory.execute(_SCHEMA_OBJECTS_SQL).fetchall()
-    finally:
-        memory.close()
+        objects = memory.execute(_SCHEMA_OBJECTS_SQL).fetchall()
+    except BaseException as primary:
+        _close_after_failure(memory, primary, _SCHEMA_CLOSE_NOTE)
+        raise
+    memory.close()
+    return objects
 
 
 def _check_position_arguments(after: object, limit: object) -> tuple[int, int]:
@@ -384,13 +393,15 @@ class SqliteJournal:
         Errors: ``JournalArgumentError`` (types, the size bound),
         ``JournalSchemaError`` (an unsupported image or a foreign database),
         ``JournalCorruptionError`` (a malformed image or failed verification),
-        ``JournalStorageError`` (any SQLite error). The connection is closed on
-        every failure; other exceptions propagate unchanged.
+        ``JournalStorageError`` (any SQLite error). On every failure one close
+        of the connection is attempted (closure itself is not guaranteed: a
+        failed close is a note, never retried); other exceptions propagate
+        unchanged.
 
         Ownership (D95-A/B): this factory owns the connection until the
         snapshot is constructed, then the snapshot does. Any failure before
         that (``Exception`` or ``BaseException``, the construction included)
-        closes the connection with exactly one attempt; the original failure
+        makes exactly one attempt to close the connection; the original failure
         (or its ``JournalStorageError`` conversion) stays the raised error and
         a close failure is a note on it, never retried. An interruption
         raised by the close itself is not suppressed."""
@@ -1028,18 +1039,23 @@ _SNAPSHOT_PRAGMAS: Final = frozenset(
 _SNAPSHOT_FUNCTIONS: Final = frozenset({"count", "like"})
 _SNAPSHOT_TRANSACTIONS: Final = frozenset({"BEGIN", "COMMIT", "ROLLBACK"})
 _SNAPSHOT_CLOSE_NOTE: Final = "closing the snapshot connection also failed (not retried)"
+_SNAPSHOT_ROLLBACK_NOTE: Final = "rolling the snapshot read back also failed"
+_SCHEMA_CLOSE_NOTE: Final = "closing the schema reference connection also failed (not retried)"
 
 
-def _close_after_failure(conn: sqlite3.Connection | None, primary: BaseException) -> None:
-    """D95-A/B: one close attempt of a connection the factory still owns; a
+def _close_after_failure(
+    conn: sqlite3.Connection | None, primary: BaseException, note: str = _SNAPSHOT_CLOSE_NOTE
+) -> None:
+    """D95-A/B: one close attempt of a connection the caller still owns; a
     close failure is a note on ``primary``. A non-``Exception`` interruption
-    raised by the close propagates (``primary`` is its context)."""
+    raised by the close propagates (``primary`` is its context). An attempt
+    is not proof of reclamation: a reported failure may have left it open."""
     if conn is None:
         return
     try:
         conn.close()
     except Exception as failure:  # noqa: BLE001 -- noted on the raised primary
-        primary.add_note(f"{_SNAPSHOT_CLOSE_NOTE}: {failure!r}")
+        primary.add_note(f"{note}: {failure!r}")
 
 
 class VerifiedJournalSnapshot:
@@ -1052,9 +1068,13 @@ class VerifiedJournalSnapshot:
     ``close`` is idempotent (one close attempt; a failure is
     ``JournalStorageError``, not retried); afterwards every reader and both
     metadata properties raise ``JournalClosedError``, and entering it is
-    refused (D95-C). A fatal read error closes it (as for ``SqliteJournal``);
-    that error stays the raised one and a close failure is a note on it, as
-    for an exception leaving a ``with`` block (D95-B). Not thread-safe: one
+    refused (D95-C). A failed read rolls its transaction back, and a fatal
+    error, or a rollback that fails (its transaction state is then unknown),
+    stops it with one close attempt. The failure stays the raised error;
+    rollback and close failures are separate notes on that error (D95-B,
+    D97-H), as for an exception leaving a ``with`` block. Closure is
+    attempted, not guaranteed: a failed close is reported, never retried.
+    Not thread-safe: one
     thread (SQLite's same-thread check). It cannot be copied or pickled.
 
     No accessor stands in for a C6 lease: answering while open says nothing
@@ -1169,16 +1189,61 @@ class VerifiedJournalSnapshot:
         else:
             self._close_noting(primary)
 
-    def _read_transaction(
-        self, conn: sqlite3.Connection
-    ) -> contextlib.AbstractContextManager[sqlite3.Cursor]:
-        return SqliteJournal._read_transaction(self._as_journal(), conn)
+    @contextmanager
+    def _read_transaction(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Cursor]:
+        """C5's own read transaction (D97-H, D96-02). As ``SqliteJournal``'s,
+        except that rollback and close diagnostics are notes on the error the
+        caller receives (never dropped), and a failed rollback stops the
+        snapshot. ``SqliteJournal``'s own helpers are unchanged."""
+        try:
+            conn.execute("BEGIN DEFERRED")
+        except sqlite3.Error as exc:
+            error = JournalStorageError(f"cannot begin read: {type(exc).__name__}")
+            self._close_noting(error)
+            raise error from exc
+        try:
+            yield conn.cursor()
+        except JournalError as exc:
+            self._abort_read(exc, stop=exc.fatal)
+            raise
+        except sqlite3.Error as exc:
+            error = JournalStorageError(f"read failed: {type(exc).__name__}")
+            self._abort_read(error, stop=True)
+            raise error from exc
+        except BaseException as exc:
+            self._abort_read(exc, stop=True)
+            raise
+        try:
+            self._end_read()
+        except BaseException as exc:
+            if not isinstance(exc, sqlite3.Error):
+                self._abort_read(exc, stop=True)
+                raise
+            error = JournalStorageError(f"cannot end read: {type(exc).__name__}")
+            self._abort_read(error, stop=True)
+            raise error from exc
+
+    def _abort_read(self, primary: BaseException, *, stop: bool) -> None:
+        """One rollback attempt, then (if ``stop`` or the rollback failed) one
+        close attempt. Failures of either are notes on ``primary``; an
+        interruption from the rollback still gets the close attempt and then
+        propagates."""
+        conn = self._conn
+        rolled_back = True
+        if conn is not None and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception as failure:  # noqa: BLE001 -- noted on the raised primary
+                primary.add_note(f"{_SNAPSHOT_ROLLBACK_NOTE}: {failure!r}")
+                rolled_back = False
+            except BaseException:
+                self._close_noting(primary)
+                raise
+        if stop or not rolled_back:
+            self._close_noting(primary)
 
     def _end_read(self) -> None:
         self._require_open().execute("COMMIT")
-
-    def _rollback_quietly(self) -> None:
-        SqliteJournal._rollback_quietly(self._as_journal())
 
 
 def _u32(data: bytes, offset: int) -> int:
