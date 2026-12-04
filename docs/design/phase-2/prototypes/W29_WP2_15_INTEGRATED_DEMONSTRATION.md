@@ -447,3 +447,15 @@ W35 の後の値：W35 の試験 178 passed、W33 171・W31 70・W29 51 passed�
 | W36-03 有ることの判定（LOW） | REJECTED の `config_digest=""` を「無い」と見なした | 正規の sha256 か None。None と空の組だけが「無い」。JSON で禁止の欄はちょうど null |
 
 W37 の後の値：W37 の試験 136 passed、W35 178・W33 171・W31 70・W29 51 passed（変えていない）、W24〜W28 の5つの file も通過（UID 0 と UID 1000）。実演の出力は W35 と1バイトも違わない（JSON `c941ff397a342b5c7304772f293b1ce1ede79a7c652350238fce703a9d60c79b`、文 `53b759d02a460d8adb8b292d4b5d0dded99ae50ee513ccb8717b31b4706d8982`）。W24〜W29 は仮のもので、受け入れられていない。
+
+## 18. W39 の訂正（W38 の指摘。2026-12-04 追記）
+
+詳細と証拠は `docs/reviews/W39_W38_IMMUTABLE_PUBLICATION_AND_P0_CORRECTIONS.md`。上の 1〜17 章の値は書き換えていない。
+
+| 指摘 | W37 の時点（W38 が見つけた限界） | W39 の後 |
+|---|---|---|
+| W38-01 比較の区間（MEDIUM） | 要約に欠けのある比較（INCOMPLETE_EVIDENCE、`primary_bounds=(-0.5, 0.0)`）が `as_dict` と文で `PublicationError` になった | 区間を道で検査して公開する。JSON と文で `[-0.5, 0.0]` |
+| W38-02 一貫した入力（MEDIUM） | 可用性を読んだ後に変えると、(A0, P1) と (A1, P0) を混ぜた判定 `ok=True` を公開できた | 受け入れの時に入力を所有し深く不変にする。公開は1つの不変の run から一度だけ直列化 |
+| W38-03 最終の JSON の必須の欄（LOW） | `scoring.evaluated` が null・{}・[]・欠けでも検査を通った | 道ごとの必須・null 可・禁止と容器の形の検査 |
+
+W39 の後の値：実演の出力は W35・W37 と1バイトも違わない（JSON `c941ff397a342b5c7304772f293b1ce1ede79a7c652350238fce703a9d60c79b`、文 `53b759d02a460d8adb8b292d4b5d0dded99ae50ee513ccb8717b31b4706d8982`）。W24〜W29 は仮のもので、受け入れられていない。

@@ -46,27 +46,27 @@
 
 | ID | 場面 | F | T3A | Attempt | Port | 予約 | hold | usage | cost | Run | 許す次の操作 | 自動で禁じるもの | 未決 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| P0-01 | Approval revoked: revocation_gen advanced before the dispatch gate | F-01 | T3A-01・T3A-10 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
-| P0-02 | Emergency stop (StopScope) found inside the dispatch gate | F-02 | T3A-01・T3A-10 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
-| P0-03 | Approval expiry earlier than now + call_timeout + margin | F-03 | T3A-01 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2、D5、GAP-APPROVAL-MARGIN |
+| P0-01 **（W39 で訂正：11 章）** | Approval revoked: revocation_gen advanced before the dispatch gate | F-01 | T3A-01・T3A-10 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
+| P0-02 **（W39 で訂正：11 章）** | Emergency stop (StopScope) found inside the dispatch gate | F-02 | T3A-01・T3A-10 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
+| P0-03 **（W39 で訂正：11 章）** | Approval expiry earlier than now + call_timeout + margin | F-03 | T3A-01 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2、D5、GAP-APPROVAL-MARGIN |
 | P0-04 | RunPlanBinding names another run_id / is VOID / another environment | F-04 | T3A-01 | — | — | — | — | — | — | RUN_NOT_STARTED（確） | FIX_BINDING_BY_OWNER_PROCESS | START_RUN、ALLOCATE | — |
 | P0-05 | Reservation activation fails (amount above cost_cap) | — | T3A-02 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | ID_ALLOCATED（確） | 0（確） | FINAL（型） | FINAL（型） | **未決** | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | SECOND_RESERVE、AUTOMATIC_RETRY | GAP-FAILED-ACTIVATION-DISPOSITION |
 | P0-06 | Second RESERVED on the same reservation_id | F-22 | T3A-02 | BUDGET_RESERVED（確） | — | RESERVED（確） | 100（合） | — | — | REFUSED_OPERATION（確） | CONTINUE_EXISTING_ATTEMPT | SECOND_RESERVE | — |
 | P0-07 | Reuse of a VOID reservation_id | F-22 | T3A-02 | — | — | VOID（確） | 0（案） | — | — | REFUSED_OPERATION（確） | ALLOCATE_NEW_RESERVATION_ID | REUSE_RESERVATION_ID | GAP-ID-EXPIRY |
-| P0-08 | Sealed request digest differs from the bytes to send | F-10 | T3A-10 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（案） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2、P-5 |
-| P0-09 **（W37 で訂正：予約と hold は未決。10 章）** | Name resolution / connect failure before any byte is passed (definitely not sent) | F-05 | T3A-01 | FAILED_DEFINITE（確） | **未決** | RELEASED（確） | 0（確） | FINAL（型） | **未決** | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
+| P0-08 **（W39 で訂正：11 章）** | Sealed request digest differs from the bytes to send | F-10 | T3A-10 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（案） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2、P-5 |
+| P0-09 **（W37 で訂正：予約と hold は未決。10 章。W39 で訂正：11 章）** | Name resolution / connect failure before any byte is passed (definitely not sent) | F-05 | T3A-01 | FAILED_DEFINITE（確） | **未決** | RELEASED（確） | 0（確） | FINAL（型） | **未決** | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
 | P0-10 | Revocation received during sending, after REQUEST_SENT_POSSIBLY | — | T3A-10 | OUTCOME_UNKNOWN（確） | UNKNOWN（案） | UNKNOWN（確） | 100（確） | UNKNOWN（案） | UNKNOWN（確） | RECONCILIATION_REQUIRED（確） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS、MARK_FAILURE | A-P4、GAP-NEW-ATTEMPT-AFTER-UNKNOWN |
 | P0-11 | Disconnect after at least one byte was sent | F-06 | T3A-01 | OUTCOME_UNKNOWN（確） | UNKNOWN（案） | UNKNOWN（確） | 100（確） | UNKNOWN（案） | UNKNOWN（確） | RECONCILIATION_REQUIRED（確） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS、MARK_FAILURE | A-P4、GAP-NEW-ATTEMPT-AFTER-UNKNOWN |
 | P0-12 | Streaming interrupted after input tokens are known | F-07 | T3A-01 | OUTCOME_UNKNOWN（確） | UNKNOWN（案） | UNKNOWN（確） | 100（確） | PARTIAL（確） | UNKNOWN（確） | RECONCILIATION_REQUIRED（確） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS、MARK_FAILURE | A-P4、GAP-NEW-ATTEMPT-AFTER-UNKNOWN |
 | P0-13 | PEP stops before the DISPATCH_STARTED notice | F-09 | T3A-01 | OUTCOME_UNKNOWN（確） | UNKNOWN（案） | UNKNOWN（確） | 100（確） | UNKNOWN（案） | UNKNOWN（確） | RECONCILIATION_REQUIRED（確） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS、MARK_FAILURE | A-P4、GAP-NEW-ATTEMPT-AFTER-UNKNOWN |
 | P0-14 | Response received with an invalid shape | F-08 | T3A-01・T3A-12 | **未決** | UNKNOWN（型） | UNKNOWN（案） | 100（案） | UNKNOWN（案） | UNKNOWN（型） | RECONCILIATION_REQUIRED（案） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS | P-2、A-P4 |
 | P0-15 | Explicit provider refusal, certainly unprocessed | — | T3A-12 | **未決** | FAILED_DEFINITE（案） | UNKNOWN（案） | 100（案） | FINAL（型） | UNKNOWN（型） | **未決** | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD | A-P4、P-3、P-2 |
-| P0-16 | Successful synthetic completion | — | T3A-01 | COMPLETED（確） | RESPONSE（案） | USAGE_REPORTED（確） | **未決** | FINAL（合） | UNKNOWN（案） | CONTINUES（合） | RECONCILE | RELEASE_HOLD | A-P4、A-P5 |
-| P0-17 | Duplicate CHARGE with the same charge_id | — | T3A-04 | — | — | — | — | — | UNKNOWN（確） | CONTINUES（確） | RECONCILE | APPLY_TWICE | — |
-| P0-18 | Duplicate RELEASE and release beyond the unused remainder | — | T3A-04 | — | — | — | — | — | UNKNOWN（確） | REFUSED_OPERATION（確） | RECONCILE | APPLY_TWICE、RELEASE_BEYOND_REMAINDER | — |
+| P0-16 **（W39 で訂正：11 章）** | Successful synthetic completion | — | T3A-01 | COMPLETED（確） | RESPONSE（案） | USAGE_REPORTED（確） | **未決** | FINAL（合） | UNKNOWN（案） | CONTINUES（合） | RECONCILE | RELEASE_HOLD | A-P4、A-P5 |
+| P0-17 **（W39 で訂正：11 章）** | Duplicate CHARGE with the same charge_id | — | T3A-04 | — | — | — | — | — | UNKNOWN（確） | CONTINUES（確） | RECONCILE | APPLY_TWICE | — |
+| P0-18 **（W39 で訂正：11 章）** | Duplicate RELEASE and release beyond the unused remainder | — | T3A-04 | — | — | — | — | — | UNKNOWN（確） | REFUSED_OPERATION（確） | RECONCILE | APPLY_TWICE、RELEASE_BEYOND_REMAINDER | — |
 | P0-19 | Conditional append conflict on ALLOCATE | F-13 | T3A-04 | — | — | — | — | — | — | RUN_NOT_STARTED（確） | REREAD_LEDGER | START_RUN、ALLOCATE | — |
-| P0-20 | Ledger response lost; reread finds the record | F-14 | T3A-04・T3A-11 | — | — | — | — | — | — | CONTINUES（確） | CONTINUE_EXISTING_ATTEMPT | START_RUN_UNCONFIRMED、NEW_IDEMPOTENCY_KEY | EXTERNAL-LEDGER |
-| P0-21 | Ledger response lost; reread finds no record | F-14 | T3A-04・T3A-11 | — | — | — | — | — | — | CONTINUES（確） | REWRITE_SAME_IDEMPOTENCY_KEY | START_RUN_UNCONFIRMED、NEW_IDEMPOTENCY_KEY | EXTERNAL-LEDGER |
+| P0-20 **（W39 で訂正：11 章）** | Ledger response lost; reread finds the record | F-14 | T3A-04・T3A-11 | — | — | — | — | — | — | CONTINUES（確） | CONTINUE_EXISTING_ATTEMPT | START_RUN_UNCONFIRMED、NEW_IDEMPOTENCY_KEY | EXTERNAL-LEDGER |
+| P0-21 **（W39 で訂正：11 章）** | Ledger response lost; reread finds no record | F-14 | T3A-04・T3A-11 | — | — | — | — | — | — | CONTINUES（確） | REWRITE_SAME_IDEMPOTENCY_KEY | START_RUN_UNCONFIRMED、NEW_IDEMPOTENCY_KEY | EXTERNAL-LEDGER |
 | P0-22 | Ledger response lost; reread impossible | F-14 | T3A-04・T3A-11 | — | — | — | — | — | — | RUN_NOT_STARTED（確） | — | START_RUN_UNCONFIRMED、NEW_IDEMPOTENCY_KEY | EXTERNAL-LEDGER |
 | P0-23 | Recovery finds an ALLOCATE with a partial Journal and an unresolved cost | F-17 | T3A-05 | — | — | — | 100（確） | — | UNKNOWN（確） | RECOVERING（確） | RECONCILE | RELEASE_HOLD、REUSE_PERMIT_OR_RECEIPT、REUSE_RUN_PLAN、AUTOMATIC_RETRY | EXTERNAL-LEDGER、A-P5 |
 | P0-24 | Month boundary condition not met | F-11 | T3A-03 | — | — | — | — | — | — | PAUSED_BUDGET（確） | CONTINUE_IN_NEW_RUN_NEXT_MONTH | START_CALL | BUDGET-TZ、ADMIN-LIMITS-AND-MONTH-MARGIN |
@@ -161,3 +161,31 @@ GAP は W22 14 章の未決の一覧にない欠けで、オーナーの判断�
 | 網羅 | F 19/22、T 9/14 | 同じ（主張しない） |
 
 合成の BillingScheme は試験の条件であり、承認された課金の方針ではない（notice に加えた）。全ての OBS と GAP は残り、GAP-FAILED-DEFINITE-BILLING を加えた。P1 の準備は `W37_PHASE_3A_P1_READINESS.md`（DRAFT、文書だけ）。
+
+## 11. W39 の訂正（W38-04、W38-05。2026-12-04 追記）
+
+上の 1〜10 章の値は書き換えず、訂正した行に印を付けた。詳細と証拠は `docs/reviews/W39_W38_IMMUTABLE_PUBLICATION_AND_P0_CORRECTIONS.md` の 9 章。
+
+**分けたもの。** Attempt の結果（`attempt_state`）、Run の状態（`run_effect`）、台帳への効果（`ledger_effect`、新）、実行の認可（`execution_authorization`、新）を別の欄にした。期待の欄は 8 から 10 になった。
+
+- 将来の Attempt を作れること（W22 7「新しい Attempt なら可」）は、認可ではなく、Run の状態も決めない。新しい Attempt は、それ自身の承認・予約・Permit・送信の関門を通る（W22 4.2・4.3）。
+- 重複した台帳の操作が効果を持たないこと（E 34.1）は台帳への効果であり、Run の状態ではない。
+- 読み直して記録が見つかること（E 34.5「続けてよい」）は、Run の開始の手順のうち台帳の段階が満たされたことだけを意味する。RunPlanBinding（E 30.2）、月の境（E 39）、停止（E 3.4）の条件は残り、Attempt の認可と送信の許可は別の段階である。
+- 記録がないことは、条件付きの追記の成功ではない。同じ `alloc_id` での書き直し（台帳の再試行）は、モデルへの要求の認可ではない。不明の結果の後の自動の再試行の禁止（E 30.3）は変えない。
+
+| 行 | W35・W37 | W39 |
+|---|---|---|
+| P0-01・03・08・09・31 の Run | `CONTINUES`（P0-08 は案、他は確定） | **UNDECIDED**（GAP-RUN-STATE-AFTER-ATTEMPT-END）。W22 7 は Attempt の後に何が続けられるかを書くが、Run の状態は書かない |
+| P0-02 の Run と次の操作 | `CONTINUES`（確定）、`NEW_ATTEMPT_WITH_NEW_AUTHORIZATION` | **UNDECIDED**。停止が続く間は関門がどの送信も拒む（E 3.4）。次は `NEW_ATTEMPT_AFTER_STOP_LIFTED` だけ、`DISPATCH_WHILE_STOPPED` を禁止に加えた |
+| P0-16 の Run | `CONTINUES`（合成） | 同じ値。fixture の仮定であり、出所の節はないと明記した |
+| P0-17 の Run | `CONTINUES`（確定） | **NOT_APPLICABLE**。台帳への効果 `APPLIED_ONCE`（E 34.1） |
+| P0-18 の Run | `REFUSED_OPERATION`（確定） | **NOT_APPLICABLE**。台帳への効果 `APPLIED_ONCE_EXCESS_REFUSED`（E 34.2） |
+| P0-20 | Run `CONTINUES`、次は `CONTINUE_EXISTING_ATTEMPT` | Run `RUN_START_MAY_PROCEED`（確定、E 34.5）、台帳 `ALLOCATE_CONFIRMED`、次は `PROCEED_TO_REMAINING_RUN_START_CHECKS` |
+| P0-21 | Run `CONTINUES`、次は `REWRITE_SAME_IDEMPOTENCY_KEY` | Run `RUN_START_PENDING_LEDGER`（確定、E 34.5・W22 F-14）、台帳 `REWRITE_SAME_ALLOC_ID`、次は書き直しと読み直し |
+| P0-20〜22 の禁止 | `START_RUN_UNCONFIRMED`、`NEW_IDEMPOTENCY_KEY` | 加えて `TREAT_LEDGER_RECORD_AS_AUTHORIZATION`、`AUTOMATIC_RETRY` |
+| P0-19・22・23・27・29 | — | 台帳への効果を加えた（`NOT_WRITTEN`・`UNCONFIRMED`・`TREATED_AS_FULLY_USED`・`NOT_WRITTEN`・`NOT_WRITTEN`） |
+| 実行の認可 | — | 32 行すべて `NONE`（確定）。どの結果も、それだけではモデルへの要求を認可しない |
+| `CONTINUE_EXISTING_ATTEMPT` | P0-06・P0-20 | P0-06 だけ（経路が APPROVED と BUDGET_RESERVED を通り、認可が成り立っている）。語の説明を、Permit と関門の検査が残ることに改めた |
+| 構造の検査 | 331 件 | 401 件 |
+
+課金の区別（P0-09 は未決、P0-31 は合成で課金されない、P0-32 は合成で課金されうる）と、全ての OBS・GAP は変えない。GAP-RUN-STATE-AFTER-ATTEMPT-END を加えた。オーナーの判断は決めていない。
