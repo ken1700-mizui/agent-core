@@ -1,6 +1,6 @@
 """D99: interruption-safe accounting and exclusive ownership (D98-01..05).
 
-Faults are injected through ``sys.settrace`` at named source lines (the
+Faults are injected through ``sys.monitoring`` LINE events at named source lines (the
 ``# commit point`` / ``# after commit`` markers and a few call sites): the
 injector raises a catchable exception or ``KeyboardInterrupt`` exactly once,
 on the line event BEFORE that line runs. Nothing corrupts internal state;
@@ -779,10 +779,12 @@ def test_d98_03_an_owner_cannot_be_copied_or_pickled() -> None:
 @pytest.mark.parametrize("own_gate", [False, True], ids=["shared-gate", "own-gate"])
 def test_a_forged_stale_owner_cannot_dispose_the_new_owners_source(own_gate: bool) -> None:
     # D98-03 with the copy forged around the API (object.__new__ and the
-    # instance dictionary). With the original's gate it is refused as an
-    # already-started disposal; with a gate of its own it reaches the
+    # instance dictionary). D101: the per-call lock is released when a call
+    # ends, so a shared lock no longer refuses the forgery by itself (in
+    # D99 the gate stayed taken forever, which also stranded interrupted
+    # disposals, D100-02). With either lock the forgery reaches the
     # registry, which binds the claim to the ORIGINAL owner object and
-    # refuses it. Either way: before any side effect.
+    # refuses it: before any side effect.
     registry = OwnershipRegistry()
     source = Source("x")
     first = _owner(source, registry=registry)
@@ -790,20 +792,14 @@ def test_a_forged_stale_owner_cannot_dispose_the_new_owners_source(own_gate: boo
     forged = object.__new__(SyntheticOwner)
     forged.__dict__.update(first.__dict__)
     if own_gate:
-        forged.__dict__["_disposal_gate"] = threading.Lock()
+        forged.__dict__["_busy"] = threading.Lock()
     first.dispose()
     assert source.disposals == 1
     second = _owner(source, registry=registry)
     second.acquire()
-    if own_gate:
-        forged.dispose()  # an ordinary refusal is recorded, not raised
-        assert forged.state is OwnerState.CLEANUP_INCOMPLETE
-        assert "cleanup: ForeignOwnership('the token belongs to another owner')" in (
-            forged.failures
-        )
-    else:
-        with pytest.raises(InvalidTransition, match="disposal already started"):
-            forged.dispose()
+    forged.dispose()  # an ordinary refusal is recorded, not raised
+    assert forged.state is OwnerState.CLEANUP_INCOMPLETE
+    assert "cleanup: ForeignOwnership('the token belongs to another owner')" in (forged.failures)
     assert source.disposals == 1  # D97: 2 (the new owner's source)
     assert registry.held() == ("x",)
     assert _state(second) is OwnerState.RETAINED
@@ -856,7 +852,7 @@ def test_concurrent_disposal_and_acquisition_while_disposing() -> None:
     worker = threading.Thread(target=dispose)
     worker.start()
     assert source.entered.wait(timeout=10)
-    with pytest.raises(InvalidTransition, match="disposal already started"):
+    with pytest.raises(InvalidTransition, match="busy"):
         owner.dispose()  # a simultaneous second disposal does nothing
     contender = _owner(Source("x"), registry=registry)
     with pytest.raises(DuplicateOwnership):  # no acquisition while disposing
@@ -962,9 +958,22 @@ def test_an_interruption_at_each_disposal_point(
         assert registry.held() == ("x",)
         with pytest.raises(DuplicateOwnership):  # responsibility stays explicit
             _owner(Source("x"), registry=registry).acquire()
-    with pytest.raises(InvalidTransition):  # never a blind repeat
+    # D101 (D100-02): an interruption before the side effect started, or
+    # after it was confirmed, is recoverable by calling dispose again; an
+    # attempted-but-unconfirmed side effect and a committed release are
+    # refused. Either way the source is disposed at most once.
+    recoverable = (
+        source_state is not SourceDisposal.UNCONFIRMED and claim is not ClaimStatus.RELEASED
+    )
+    if recoverable:
         owner.dispose()
-    assert source.disposals == disposals
+        assert owner.completion().disposal is Disposal.DISPOSED
+        assert registry.held() == ()
+        assert source.disposals == 1
+    else:
+        with pytest.raises(InvalidTransition):  # never a blind repeat
+            owner.dispose()
+        assert source.disposals == disposals
 
 
 @pytest.mark.parametrize(

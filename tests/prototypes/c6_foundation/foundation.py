@@ -950,7 +950,7 @@ _ALLOWED: dict[OwnerState, frozenset[OwnerState]] = {
     OwnerState.FAILED: frozenset({OwnerState.DISPOSING}),
     OwnerState.DISPOSING: frozenset({OwnerState.DISPOSED, OwnerState.CLEANUP_INCOMPLETE}),
     OwnerState.DISPOSED: frozenset(),
-    OwnerState.CLEANUP_INCOMPLETE: frozenset(),
+    OwnerState.CLEANUP_INCOMPLETE: frozenset({OwnerState.DISPOSING}),  # D101: recovery
 }
 
 
@@ -962,7 +962,35 @@ def _join(parts: Sequence[bytes]) -> object:
     return b"".join(parts)
 
 
+@dataclass(frozen=True)
+class _Life:
+    """The owner's lifecycle record (D101). It is replaced as a whole at ONE
+    commit point, so a transition that changes several facts (the state, the
+    retained copy, the acquisition result) is never half applied."""
+
+    state: OwnerState = OwnerState.UNACQUIRED
+    attempted: bool = False  # an acquisition started; one attempt per owner
+    acquired: bool = False  # RETAINED was committed
+    identity: SourceIdentity | None = None
+    claim: OwnershipToken | None = None  # kept BEFORE the registration commit
+    retained: bytes | None = None
+    verification: Verification = Verification.NOT_RUN
+    source_disposal: SourceDisposal = SourceDisposal.NOT_ATTEMPTED
+
+
 class SyntheticOwner:
+    """One synthetic acquisition, verification and disposal.
+
+    D101: the lifecycle is one immutable record (``_Life``) replaced at one
+    commit point, and every public operation runs under a per-call lock
+    that is released however the call ends. A call that is still running is
+    therefore distinguished from one that was interrupted, and ``dispose``
+    recovers an interrupted acquisition or disposal from the recorded facts
+    and the exact claim's registry status: it never repeats a completed or
+    possibly completed side effect. Process-local only; nothing survives
+    process termination.
+    """
+
     def __init__(
         self,
         source: SyntheticSource,
@@ -980,14 +1008,8 @@ class SyntheticOwner:
         self._registry = registry
         self._on_tick = on_tick
         self._assembler = assembler
-        self._state = OwnerState.UNACQUIRED
-        self._identity: SourceIdentity | None = None
-        self._claim: OwnershipToken | None = None
-        self._retained: bytes | None = None
-        self._acquired = False
-        self._verification = Verification.NOT_RUN
-        self._source_disposal = SourceDisposal.NOT_ATTEMPTED
-        self._disposal_gate = threading.Lock()  # taken once: disposal started
+        self._life = _Life()
+        self._busy = threading.Lock()  # held for the duration of ONE call
         self._work_failures: list[str] = []
         self._verification_failures: list[str] = []
         self._cleanup_failures: list[str] = []
@@ -1006,7 +1028,7 @@ class SyntheticOwner:
 
     @property
     def state(self) -> OwnerState:
-        return self._state
+        return self._life.state
 
     @property
     def source(self) -> Any:
@@ -1018,15 +1040,15 @@ class SyntheticOwner:
 
     @property
     def identity(self) -> SourceIdentity | None:
-        return self._identity
+        return self._life.identity
 
     @property
     def retained(self) -> bytes | None:
-        return self._retained
+        return self._life.retained
 
     @property
     def verification(self) -> Verification:
-        return self._verification
+        return self._life.verification
 
     @property
     def failures(self) -> tuple[str, ...]:
@@ -1039,19 +1061,41 @@ class SyntheticOwner:
 
     # ---------------------------------------------------------- transitions
 
-    def _move(self, target: OwnerState) -> None:
-        if target not in _ALLOWED[self._state]:
-            raise InvalidTransition(f"{self._state.value} -> {target.value}")
-        self._state = target
+    def _commit(self, **changes: Any) -> None:
+        """Replace the lifecycle record. Everything before the assignment
+        changes nothing; the assignment applies every change at once."""
+        nxt = replace(self._life, **changes)
+        self._life = nxt  # owner commit point
+        return  # after owner commit
+
+    def _transition(self, target: OwnerState, **changes: Any) -> None:
+        state = self._life.state
+        if target not in _ALLOWED[state]:
+            raise InvalidTransition(f"{state.value} -> {target.value}")
+        self._commit(state=target, **changes)
+
+    def _exclusive(self, operation: Callable[[], None]) -> None:
+        """Run one owner operation at a time. The lock marks a CALL in
+        progress, not a lifecycle phase: it is released when the call ends,
+        normally or not, so an interrupted call leaves a recoverable owner
+        and a concurrent call is refused instead of mistaken for one."""
+        taken = False
+        try:
+            taken = self._busy.acquire(blocking=False)
+            if not taken:
+                raise InvalidTransition("the owner is busy: another operation is in progress")
+            operation()
+        finally:
+            if taken:
+                self._busy.release()
 
     def _fail_work(self, reason: str) -> None:
         self._work_failures.append(reason)
-        self._move(OwnerState.FAILED)
+        self._transition(OwnerState.FAILED)
 
     def _fail_verification(self, reason: str) -> None:
-        self._verification = Verification.FAILED
         self._verification_failures.append(reason)
-        self._move(OwnerState.FAILED)
+        self._transition(OwnerState.FAILED, verification=Verification.FAILED)
 
     def _recover(self, what: str, step: Callable[[], object]) -> None:
         """Run a recovery step inside a failure handler. Its own failure is
@@ -1063,10 +1107,11 @@ class SyntheticOwner:
 
     def _claim_status(self, what: str) -> ClaimStatus | None:
         """The exact claim's status; None if unknown (recorded)."""
-        if self._claim is None:
+        claim = self._life.claim
+        if claim is None:
             return None
         try:
-            return self._registry.status(self._claim, self)
+            return self._registry.status(claim, self)
         except BaseException as secondary:  # noqa: BLE001 -- recorded; primary kept
             self._recovery_failures.append(f"{what}: {secondary!r}")
             return None
@@ -1074,12 +1119,19 @@ class SyntheticOwner:
     # ----------------------------------------------------------- acquisition
 
     def acquire(self) -> None:
-        """UNACQUIRED -> ACQUIRING -> RETAINED, or FAILED. A refused claim
-        leaves this owner UNACQUIRED (it owns nothing). The claim token is
-        kept BEFORE the registration commit, so an interrupted commit is
-        recovered by its exact status."""
-        if self._state is not OwnerState.UNACQUIRED:
-            raise InvalidTransition(f"acquire from {self._state.value}")
+        """UNACQUIRED -> ACQUIRING -> RETAINED, or FAILED. One attempt per
+        owner: a repeated call is refused before it touches ownership, and
+        an interrupted attempt is recovered by ``dispose``. A refused claim
+        registers nothing, owns nothing and may be retried."""
+        self._exclusive(self._acquire)
+
+    def _acquire(self) -> None:
+        life = self._life
+        if life.state is not OwnerState.UNACQUIRED:
+            raise InvalidTransition(f"acquire from {life.state.value}")
+        if life.attempted:
+            raise InvalidTransition("an acquisition was already attempted: dispose to recover")
+        self._commit(attempted=True)
         try:
             identity = capture_source(self._source)
         except BaseException as exc:
@@ -1090,27 +1142,27 @@ class SyntheticOwner:
         except BaseException as exc:
             self._fail_work(f"claim preparation: {exc!r}")
             raise
-        self._claim = claim  # owner-bound identity, recorded before the commit
+        self._commit(claim=claim)  # owner-bound, recorded before the commit
         try:
             self._registry.commit_claim(claim, self)
         except DuplicateOwnership:
-            self._claim = None  # refused: the prepared claim registers nothing
+            self._commit(attempted=False, claim=None)  # refused: nothing registered
             raise
         except BaseException as exc:
             self._work_failures.append(f"during claim: {exc!r}")
-            if self._claim_status("claim recovery") is not ClaimStatus.UNCOMMITTED:
-                self._identity = identity  # committed (or unknown): it is ours
-            self._move(OwnerState.FAILED)
+            status = self._claim_status("claim recovery")
+            mine = None if status is ClaimStatus.UNCOMMITTED else identity
+            self._transition(OwnerState.FAILED, identity=mine)
             raise
-        self._identity = identity
-        self._state = OwnerState.ACQUIRING  # cleanup responsibility starts here
+        self._transition(OwnerState.ACQUIRING, identity=identity)
         try:
-            self._retained = self._acquire_claimed(identity)
+            data = self._acquire_claimed(identity)
+            self._transition(OwnerState.RETAINED, acquired=True, retained=data)
         except BaseException as exc:
-            self._fail_work(f"during acquisition: {exc!r}")
+            self._work_failures.append(f"during acquisition: {exc!r}")
+            if self._life.state is OwnerState.ACQUIRING:
+                self._transition(OwnerState.FAILED)
             raise
-        self._acquired = True
-        self._move(OwnerState.RETAINED)
 
     def _spend(self, resource: Resource, amount: int, purpose: Purpose = Purpose.WORK) -> None:
         """A pure counter, consumed in one commit with a handle kept first."""
@@ -1182,22 +1234,27 @@ class SyntheticOwner:
 
     def can_rescan(self) -> bool:
         """Optional preflight inquiry: would a rescan fit? Changes nothing."""
-        if self._state not in (OwnerState.RETAINED, OwnerState.VERIFICATION_PENDING):
+        life = self._life
+        if life.state not in (OwnerState.RETAINED, OwnerState.VERIFICATION_PENDING):
             return False
-        assert self._retained is not None
+        assert life.retained is not None
         return self._budget.remaining(Resource.SCANS) >= 1 and self._budget.remaining(
             Resource.READ_BYTES
-        ) >= len(self._retained)
+        ) >= len(life.retained)
 
     def rescan(self) -> None:
         """A MANDATORY verification rescan of the retained copy. Its failure
         is a verification failure (FAILED), never forgotten."""
-        if self._state not in (OwnerState.RETAINED, OwnerState.VERIFICATION_PENDING):
-            raise InvalidTransition(f"rescan from {self._state.value}")
-        assert self._retained is not None
+        self._exclusive(self._rescan)
+
+    def _rescan(self) -> None:
+        life = self._life
+        if life.state not in (OwnerState.RETAINED, OwnerState.VERIFICATION_PENDING):
+            raise InvalidTransition(f"rescan from {life.state.value}")
+        assert life.retained is not None
         try:
             self._spend(Resource.SCANS, 1)
-            self._spend(Resource.READ_BYTES, len(self._retained))
+            self._spend(Resource.READ_BYTES, len(life.retained))
         except BaseException as exc:
             self._fail_verification(f"mandatory rescan: {exc!r}")
             raise
@@ -1205,8 +1262,11 @@ class SyntheticOwner:
     def submit_for_verification(self, sqlite_units: object, temp_bytes: object) -> None:
         """RETAINED -> VERIFICATION_PENDING after accounting the verification
         allowances (mandatory). No verification happens here."""
-        if self._state is not OwnerState.RETAINED:
-            raise InvalidTransition(f"submit from {self._state.value}")
+        self._exclusive(lambda: self._submit(sqlite_units, temp_bytes))
+
+    def _submit(self, sqlite_units: object, temp_bytes: object) -> None:
+        if self._life.state is not OwnerState.RETAINED:
+            raise InvalidTransition(f"submit from {self._life.state.value}")
         try:
             units = _count(sqlite_units, "sqlite_units", minimum=1)
             temp = _count(temp_bytes, "temp_bytes", minimum=1)
@@ -1215,51 +1275,81 @@ class SyntheticOwner:
         except BaseException as exc:
             self._fail_verification(f"verification allowance: {exc!r}")
             raise
-        self._move(OwnerState.VERIFICATION_PENDING)
+        self._transition(OwnerState.VERIFICATION_PENDING)
 
     def pass_verification(self) -> None:
         """Synthetic stand-in for a verifier's positive result (tests only)."""
-        if self._state is not OwnerState.VERIFICATION_PENDING:
-            raise InvalidTransition(f"pass_verification from {self._state.value}")
-        if self._verification is not Verification.NOT_RUN:
-            raise InvalidTransition(f"verification is already {self._verification.value}")
-        self._verification = Verification.PASSED
+        self._exclusive(self._pass)
+
+    def _pass(self) -> None:
+        life = self._life
+        if life.state is not OwnerState.VERIFICATION_PENDING:
+            raise InvalidTransition(f"pass_verification from {life.state.value}")
+        if life.verification is not Verification.NOT_RUN:
+            raise InvalidTransition(f"verification is already {life.verification.value}")
+        self._commit(verification=Verification.PASSED)
 
     def fail_verification(self, reason: str) -> None:
-        if self._state is not OwnerState.VERIFICATION_PENDING:
-            raise InvalidTransition(f"fail_verification from {self._state.value}")
+        self._exclusive(lambda: self._fail(reason))
+
+    def _fail(self, reason: str) -> None:
+        if self._life.state is not OwnerState.VERIFICATION_PENDING:
+            raise InvalidTransition(f"fail_verification from {self._life.state.value}")
         self._fail_verification(f"verification: {reason}")
 
     # -------------------------------------------------------------- disposal
 
     def dispose(self) -> None:
-        """-> DISPOSING -> DISPOSED or CLEANUP_INCOMPLETE. Exclusive and run
-        at most once. The registry's disposal authority is taken for the
-        exact claim BEFORE the side effect; the claim is released only after
-        the source confirms reclamation. An interruption is recorded first,
-        then propagates."""
-        if not self._disposal_gate.acquire(blocking=False):
-            raise InvalidTransition("disposal already started")
-        try:
-            if self._state is OwnerState.UNACQUIRED:
-                self._fail_work("disposed before acquisition")
-            self._move(OwnerState.DISPOSING)
-        except BaseException:
-            self._disposal_gate.release()  # nothing started
-            raise
+        """-> DISPOSING -> DISPOSED or CLEANUP_INCOMPLETE, and the recovery
+        of any interrupted earlier call. What runs is decided from the
+        recorded facts and the exact claim's status, never from a guess:
+
+        - claim HELD: take the registry's exclusive disposal authority, then
+          dispose the source and release the claim;
+        - claim DISPOSING, source disposal NOT_ATTEMPTED: the authority is
+          ours and the side effect never started (the attempt is recorded
+          BEFORE the source is called): dispose the source now;
+        - claim DISPOSING, source disposal CONFIRMED: release only;
+        - claim DISPOSING, source disposal UNCONFIRMED: never repeated;
+        - claim RELEASED with a confirmed disposal: report DISPOSED;
+        - no claim, or an UNCOMMITTED one: nothing to reclaim.
+
+        A disposal that reached DISPOSED, or one whose source disposal was
+        attempted and is unconfirmed, is refused before any change. An
+        interruption is recorded first, then propagates; an ordinary failure
+        is recorded and leaves CLEANUP_INCOMPLETE (recoverable unless the
+        source disposal is unconfirmed)."""
+        self._exclusive(self._dispose)
+
+    def _dispose(self) -> None:
+        life = self._life
+        if life.state is OwnerState.DISPOSED:
+            raise InvalidTransition("disposal already completed")
+        if (
+            life.state is OwnerState.CLEANUP_INCOMPLETE
+            and life.source_disposal is SourceDisposal.UNCONFIRMED
+        ):
+            raise InvalidTransition(
+                "the source disposal was attempted and is unconfirmed: it is never repeated"
+            )
         budget = self._budget
-        claim = self._claim
         handle: ReservationHandle | None = None
         returned = False
         try:
+            self._enter_disposal()
+            life = self._life
+            claim = life.claim
             status = None if claim is None else self._registry.status(claim, self)
-            if status is ClaimStatus.HELD:
+            fresh = status is ClaimStatus.HELD
+            resumed = status is ClaimStatus.DISPOSING
+            if fresh or (resumed and life.source_disposal is SourceDisposal.NOT_ATTEMPTED):
                 assert claim is not None
                 handle = budget.prepare(Resource.SCANS, 1, Purpose.CLEANUP)
                 budget.commit_reservation(handle)
-                self._registry.begin_disposal(claim, self)  # exclusive authority
+                if fresh:
+                    self._registry.begin_disposal(claim, self)  # exclusive authority
                 budget.begin(handle)
-                self._source_disposal = SourceDisposal.UNCONFIRMED  # attempted
+                self._commit(source_disposal=SourceDisposal.UNCONFIRMED)  # attempted
                 confirmed = self._source.dispose()
                 returned = True
                 budget.settle(handle, 1)
@@ -1267,10 +1357,21 @@ class SyntheticOwner:
                     raise UnconfirmedReclamation(
                         f"the source did not confirm reclamation (returned {confirmed!r})"
                     )
-                self._source_disposal = SourceDisposal.CONFIRMED
+                self._commit(source_disposal=SourceDisposal.CONFIRMED)
                 self._registry.release(claim, self)
+            elif resumed and life.source_disposal is SourceDisposal.CONFIRMED:
+                assert claim is not None
+                self._registry.release(claim, self)  # the side effect is not repeated
+            elif resumed:
+                raise UnconfirmedReclamation(
+                    "the source disposal was attempted and is unconfirmed: it is never repeated"
+                )
+            elif status is ClaimStatus.RELEASED:
+                if life.source_disposal is not SourceDisposal.CONFIRMED:
+                    raise ForeignOwnership("the claim was released without a confirmed disposal")
             elif status is not None and status is not ClaimStatus.UNCOMMITTED:
                 raise ForeignOwnership(f"the claim is {status.value}: no disposal authority")
+            self._transition(OwnerState.DISPOSED, retained=None)
         except BaseException as exc:
             self._cleanup_failures.append(f"cleanup: {exc!r}")
             if handle is not None:
@@ -1279,39 +1380,56 @@ class SyntheticOwner:
                     "accounting recovery",
                     lambda: budget.abandon(cleanup, 1 if returned else None),
                 )
-            after = self._claim_status("cleanup recovery")
-            if after is ClaimStatus.RELEASED and self._source_disposal is SourceDisposal.CONFIRMED:
-                self._retained = None
-                self._move(OwnerState.DISPOSED)  # the release committed
-            else:
-                self._move(OwnerState.CLEANUP_INCOMPLETE)
+            self._settle_failed_disposal()
             if not isinstance(exc, Exception):
                 raise
+
+    def _enter_disposal(self) -> None:
+        """Record an acquisition that was interrupted before it committed
+        RETAINED or FAILED, then commit DISPOSING (if not already there)."""
+        life = self._life
+        if life.state is OwnerState.UNACQUIRED and not life.attempted:
+            self._fail_work("disposed before acquisition")
+        elif life.state in (OwnerState.UNACQUIRED, OwnerState.ACQUIRING):
+            self._fail_work(f"the acquisition was interrupted: {life.state.value}")
+        if self._life.state is not OwnerState.DISPOSING:
+            self._transition(OwnerState.DISPOSING)
+
+    def _settle_failed_disposal(self) -> None:
+        """After a failed or interrupted disposal: derive the truthful state.
+        Before DISPOSING nothing started (the owner stays as it was); after a
+        terminal commit nothing changes; otherwise DISPOSED only if the
+        source disposal was confirmed AND the release committed."""
+        if self._life.state is not OwnerState.DISPOSING:
             return
-        self._retained = None
-        self._move(OwnerState.DISPOSED)
+        after = self._claim_status("cleanup recovery")
+        if after is ClaimStatus.RELEASED and self._life.source_disposal is SourceDisposal.CONFIRMED:
+            self._transition(OwnerState.DISPOSED, retained=None)
+        else:
+            self._transition(OwnerState.CLEANUP_INCOMPLETE)
 
     # ------------------------------------------------------------ completion
 
     def completion(self) -> Outcome:
+        life = self._life  # one consistent record
         reasons = list(self.failures)
-        if self._state is OwnerState.DISPOSED:
+        if life.state is OwnerState.DISPOSED:
             disposal = Disposal.DISPOSED
-        elif self._state is OwnerState.CLEANUP_INCOMPLETE:
+        elif life.state is OwnerState.CLEANUP_INCOMPLETE:
             disposal = Disposal.CLEANUP_INCOMPLETE
         else:
             disposal = Disposal.NOT_DISPOSED
-            reasons.append(f"not disposed: {self._state.value}")
-        operation_ok = self._acquired and not self._work_failures
-        if not self._acquired:
+            reasons.append(f"not disposed: {life.state.value}")
+        operation_ok = life.acquired and not self._work_failures
+        if not life.acquired:
             reasons.append("the acquisition did not complete")
-        if self._verification is Verification.NOT_RUN:
+        if life.verification is Verification.NOT_RUN:
             reasons.append("verification did not run")
         claim: ClaimStatus | None = None
         ownership = False
-        if self._claim is not None:
+        if life.claim is not None:
             try:
-                claim = self._registry.status(self._claim, self)
+                claim = self._registry.status(life.claim, self)
             except Exception as exc:  # noqa: BLE001 -- reported as unknown, fail closed
                 reasons.append(f"ownership status unknown: {exc!r}")
                 ownership = True
@@ -1332,21 +1450,21 @@ class SyntheticOwner:
             reasons.append("the deadline passed")
         eligible = (
             operation_ok
-            and self._verification is Verification.PASSED
+            and life.verification is Verification.PASSED
             and disposal is Disposal.DISPOSED
-            and self._source_disposal is SourceDisposal.CONFIRMED
+            and life.source_disposal is SourceDisposal.CONFIRMED
             and not ownership
             and not accounting
             and expired is False
             and not self.failures
         )
         return Outcome(
-            state=self._state,
+            state=life.state,
             operation_succeeded=operation_ok,
-            verification=self._verification,
+            verification=life.verification,
             disposal=disposal,
             claim=claim,
-            source_disposal=self._source_disposal,
+            source_disposal=life.source_disposal,
             ownership_unresolved=ownership,
             accounting_unresolved=accounting,
             deadline_expired=expired,
