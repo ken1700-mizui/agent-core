@@ -1,4 +1,9 @@
-"""D95-F: tests of the isolated synthetic C6-A foundation.
+"""D95-F / D97: tests of the isolated synthetic C6-A foundation.
+
+D97 adapted these D95 tests to the corrected API (budget-bound reservation
+handles, complete immutable policy, ownership tokens, explicit outcome)
+without dropping any of their intents; the D97 review document maps each
+change. The D96 regressions are in ``test_d97_c6_corrections.py``.
 
 Every expected value below is a literal worked out by hand from the policy
 table in this file (``LIMITS``/``RESERVE``), not recomputed with the
@@ -25,12 +30,14 @@ from prototypes.c6_foundation.foundation import (
     InvalidAmount,
     InvalidPolicy,
     InvalidTransition,
-    OwnerSlots,
+    OutstandingConsumption,
+    OwnershipRegistry,
     OwnerState,
     Purpose,
     ReservationClosed,
     Resource,
     SyntheticOwner,
+    Verification,
 )
 
 R = Resource
@@ -46,7 +53,17 @@ LIMITS = {
     R.SQLITE_UNITS: 12,
     R.TEMP_STORAGE_BYTES: 24,
 }
-RESERVE = {R.SCANS: 1, R.TEMP_STORAGE_BYTES: 4, R.READ_BYTES: 10}
+# D97: every resource is declared explicitly (no silent zero).
+RESERVE = {
+    R.INPUT_BYTES: 0,
+    R.READ_BYTES: 10,
+    R.WRITE_COPY_BYTES: 0,
+    R.INVENTORY_ENTRIES: 0,
+    R.TRAVERSAL_DEPTH: 0,
+    R.SCANS: 1,
+    R.SQLITE_UNITS: 0,
+    R.TEMP_STORAGE_BYTES: 4,
+}
 DEADLINE = 1000
 
 # Hand-derived: the most ordinary work may take (limit - reserve), and the
@@ -105,23 +122,24 @@ class Source:
             raise OSError("synthetic read failure")
         return bytes((offset + i) % 251 for i in range(length))
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         self.disposals += 1
         if self.fail_dispose:
             raise OSError("synthetic dispose failure")
+        return True  # D97: reclamation is confirmed explicitly
 
 
 def _owner(
     source: Source | None = None,
     budget: Budget | None = None,
-    slots: OwnerSlots | None = None,
+    registry: OwnershipRegistry | None = None,
     chunk: int = 8,
     **kwargs: object,
 ) -> SyntheticOwner:
     return SyntheticOwner(
         source=source or Source(),
         budget=budget or _budget(),
-        slots=slots or OwnerSlots(),
+        registry=registry or OwnershipRegistry(),
         chunk=chunk,
         **kwargs,  # type: ignore[arg-type]
     )
@@ -136,12 +154,13 @@ def _retained(owner: SyntheticOwner) -> bytes | None:
     return owner.retained
 
 
-def _snapshot(budget: Budget) -> tuple[tuple[int, ...], tuple[int, ...], int]:
-    return (
-        tuple(budget.remaining(r) for r in R),
-        tuple(budget.consumed(r) for r in R),
-        budget.outstanding(),
-    )
+def _snapshot(budget: Budget) -> object:
+    # D97: the complete budget state (every balance and every reservation).
+    return budget.snapshot()
+
+
+def _eligible(owner: SyntheticOwner) -> bool:
+    return owner.completion().eligible_for_success
 
 
 # --- policy -------------------------------------------------------------
@@ -151,7 +170,7 @@ def test_every_limit_is_explicit() -> None:
     limits = dict(LIMITS)
     del limits[R.SCANS]
     with pytest.raises(InvalidPolicy, match="every resource"):
-        AcquisitionPolicy(limits=limits, cleanup_reserve={}, deadline=1)
+        AcquisitionPolicy(limits=limits, cleanup_reserve=dict(RESERVE), deadline=1)
 
 
 @pytest.mark.parametrize(
@@ -162,17 +181,21 @@ def test_every_limit_is_explicit() -> None:
 def test_policy_numbers_are_exact_non_negative_ints(bad: object) -> None:
     limits = dict(LIMITS)
     limits[R.SCANS] = bad  # type: ignore[assignment]
-    with pytest.raises(InvalidPolicy):
-        AcquisitionPolicy(limits=limits, cleanup_reserve={}, deadline=1)
-    with pytest.raises(InvalidPolicy):
-        AcquisitionPolicy(limits=dict(LIMITS), cleanup_reserve={R.SCANS: bad}, deadline=1)  # type: ignore[dict-item]
-    with pytest.raises(InvalidPolicy):
-        AcquisitionPolicy(limits=dict(LIMITS), cleanup_reserve={}, deadline=bad)  # type: ignore[arg-type]
+    with pytest.raises(InvalidPolicy, match="scans"):
+        AcquisitionPolicy(limits=limits, cleanup_reserve=dict(RESERVE), deadline=1)
+    reserve = dict(RESERVE)
+    reserve[R.SCANS] = bad  # type: ignore[assignment]
+    with pytest.raises(InvalidPolicy, match="scans"):
+        AcquisitionPolicy(limits=dict(LIMITS), cleanup_reserve=reserve, deadline=1)
+    with pytest.raises(InvalidPolicy, match="deadline"):
+        AcquisitionPolicy(limits=dict(LIMITS), cleanup_reserve=dict(RESERVE), deadline=bad)
 
 
 def test_a_cleanup_reserve_above_its_limit_is_refused() -> None:
+    reserve = dict(RESERVE)
+    reserve[R.SCANS] = 5
     with pytest.raises(InvalidPolicy, match="exceeds"):
-        AcquisitionPolicy(limits=dict(LIMITS), cleanup_reserve={R.SCANS: 5}, deadline=1)
+        AcquisitionPolicy(limits=dict(LIMITS), cleanup_reserve=reserve, deadline=1)
 
 
 def test_the_policy_has_no_defaults() -> None:
@@ -189,12 +212,14 @@ def test_the_policy_has_no_defaults() -> None:
 def test_exact_allowance_and_one_unit_overflow(resource: Resource) -> None:
     budget = _budget()
     exact = WORK_BOUND[resource]
-    budget.reserve(resource, exact)
-    before = _snapshot(budget)
-    if resource is R.TRAVERSAL_DEPTH:
+    if resource is R.TRAVERSAL_DEPTH:  # a ceiling is checked, not reserved
+        budget.check_ceiling(resource, exact)
+        before = _snapshot(budget)
         with pytest.raises(BudgetExceeded):
-            budget.reserve(resource, exact + 1)
+            budget.check_ceiling(resource, exact + 1)
     else:
+        budget.reserve(resource, exact)
+        before = _snapshot(budget)
         with pytest.raises(BudgetExceeded):
             budget.reserve(resource, 1)
     assert _snapshot(budget) == before
@@ -204,8 +229,9 @@ def test_exact_allowance_and_one_unit_overflow(resource: Resource) -> None:
 def test_one_unit_over_the_allowance_is_refused_at_once(resource: Resource) -> None:
     budget = _budget()
     before = _snapshot(budget)
+    check = budget.check_ceiling if resource is R.TRAVERSAL_DEPTH else budget.reserve
     with pytest.raises(BudgetExceeded):
-        budget.reserve(resource, WORK_BOUND[resource] + 1)
+        check(resource, WORK_BOUND[resource] + 1)
     assert _snapshot(budget) == before
 
 
@@ -232,34 +258,43 @@ def test_cumulative_overflow_of_read_bytes() -> None:
 def test_the_traversal_depth_is_a_ceiling_not_a_sum() -> None:
     budget = _budget()
     for _ in range(5):
-        budget.spend(R.TRAVERSAL_DEPTH, 3)
+        budget.check_ceiling(R.TRAVERSAL_DEPTH, 3)
     assert budget.consumed(R.TRAVERSAL_DEPTH) == 0
     assert budget.outstanding() == 0
     with pytest.raises(BudgetExceeded):
-        budget.spend(R.TRAVERSAL_DEPTH, 4)
+        budget.check_ceiling(R.TRAVERSAL_DEPTH, 4)
+    with pytest.raises(InvalidAmount, match="ceiling"):
+        budget.reserve(R.TRAVERSAL_DEPTH, 1)
 
 
 # --- reservation semantics ----------------------------------------------
 
 
-def test_reserve_consume_release() -> None:
+def test_reserve_begin_settle_and_release() -> None:
     budget = _budget()
     held = budget.reserve(R.WRITE_COPY_BYTES, 40)
     assert budget.remaining(R.WRITE_COPY_BYTES) == 24
-    budget.consume(held, 25)
-    assert held.remaining == 15
+    assert budget.held(R.WRITE_COPY_BYTES) == 40
+    budget.begin(held)
+    with pytest.raises(OutstandingConsumption):  # begun: not releasable as unused
+        budget.release(held)
+    with pytest.raises(BudgetExceeded):  # more than reserved
+        budget.settle(held, 41)
+    assert budget.held(R.WRITE_COPY_BYTES) == 40
+    budget.settle(held, 25)  # the unused 15 return to the pool
     assert budget.consumed(R.WRITE_COPY_BYTES) == 25
-    assert budget.remaining(R.WRITE_COPY_BYTES) == 24
-    with pytest.raises(BudgetExceeded):
-        budget.consume(held, 16)
-    assert held.remaining == 15
-    budget.release(held)
+    assert budget.held(R.WRITE_COPY_BYTES) == 0
     assert budget.remaining(R.WRITE_COPY_BYTES) == 39
     assert budget.outstanding() == 0
     with pytest.raises(ReservationClosed):
         budget.release(held)
     with pytest.raises(ReservationClosed):
-        budget.consume(held, 1)
+        budget.settle(held, 1)
+    unused = budget.reserve(R.WRITE_COPY_BYTES, 10)
+    assert budget.remaining(R.WRITE_COPY_BYTES) == 29
+    budget.release(unused)
+    with pytest.raises(ReservationClosed):
+        budget.release(unused)
     assert budget.remaining(R.WRITE_COPY_BYTES) == 39
     assert budget.consumed(R.WRITE_COPY_BYTES) == 25
 
@@ -281,11 +316,12 @@ def test_invalid_amounts_are_refused_without_effect(bad: object) -> None:
 def test_invalid_consumption_is_refused_without_effect(bad: object) -> None:
     budget = _budget()
     held = budget.reserve(R.READ_BYTES, 5)
+    budget.begin(held)
     before = _snapshot(budget)
     with pytest.raises(InvalidAmount):
-        budget.consume(held, bad)
+        budget.settle(held, bad)
     assert _snapshot(budget) == before
-    assert held.remaining == 5
+    assert budget.held(R.READ_BYTES) == 5
 
 
 def test_resource_and_purpose_must_be_the_enums() -> None:
@@ -294,6 +330,8 @@ def test_resource_and_purpose_must_be_the_enums() -> None:
         budget.reserve("read_bytes", 1)  # type: ignore[arg-type]
     with pytest.raises(InvalidAmount):
         budget.reserve(R.READ_BYTES, 1, "cleanup")  # type: ignore[arg-type]
+    with pytest.raises(InvalidAmount):
+        budget.check_ceiling("traversal_depth", 1)  # type: ignore[arg-type]
 
 
 # --- the cleanup reserve ------------------------------------------------
@@ -352,16 +390,19 @@ def test_work_is_refused_at_and_after_the_deadline_but_cleanup_is_not() -> None:
     assert budget.expired()
 
 
-def test_consuming_a_work_reservation_after_the_deadline_is_refused() -> None:
+def test_starting_work_on_a_reservation_after_the_deadline_is_refused() -> None:
+    # D97: the deadline refuses NEW work (begin); settling work that already
+    # began is allowed after it (test_d97_c6_corrections, D96-08).
     clock = Clock(0)
     budget = Budget(_policy(deadline=5), clock)
     held = budget.reserve(R.READ_BYTES, 10)
     clock.t = 5
     with pytest.raises(DeadlineExpired):
-        budget.consume(held, 1)
+        budget.begin(held)
     assert budget.consumed(R.READ_BYTES) == 0
-    budget.release(held)
+    budget.release(held)  # never began: demonstrably unused
     assert budget.outstanding() == 0
+    assert budget.held(R.READ_BYTES) == 0
 
 
 # --- owner lifecycle ----------------------------------------------------
@@ -383,22 +424,24 @@ CLEAN_CONSUMED = {
 
 def test_the_clean_path_and_its_exact_accounting() -> None:
     source = Source()
-    slots = OwnerSlots()
-    owner = _owner(source, slots=slots)
+    registry = OwnershipRegistry()
+    owner = _owner(source, registry=registry)
     owner.acquire()
     assert _state(owner) is OwnerState.RETAINED
     assert source.reads == [(0, 8), (8, 8), (16, 8), (24, 6)]
     assert owner.retained == bytes(range(30))
     owner.submit_for_verification(sqlite_units=12, temp_bytes=20)
     assert _state(owner) is OwnerState.VERIFICATION_PENDING
+    owner.pass_verification()
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED
     assert source.disposals == 1
     assert _retained(owner) is None
-    assert not slots.held("src-1")
+    assert not registry.holds("src-1")
     assert {r: owner.budget.consumed(r) for r in R} == CLEAN_CONSUMED
+    assert all(owner.budget.held(r) == 0 and owner.budget.unresolved(r) == 0 for r in R)
     done = owner.completion()
-    assert done.clean
+    assert done.eligible_for_success
     assert done.reasons == ()
 
 
@@ -413,7 +456,7 @@ def test_input_bytes_are_accounted_before_any_read() -> None:
     assert owner.budget.consumed(R.READ_BYTES) == 0
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED
-    assert not owner.completion().clean
+    assert not _eligible(owner)
 
 
 def test_too_deep_an_inventory_fails_before_any_read() -> None:
@@ -433,12 +476,16 @@ def test_a_failure_during_acquisition() -> None:
     assert _state(owner) is OwnerState.FAILED
     assert source.reads == [(0, 8), (8, 8)]
     assert owner.retained is None
-    assert owner.budget.consumed(R.READ_BYTES) == 16
+    # D97: chunk 1 is settled (8); chunk 2 began and failed, so its use is
+    # unknown and kept as a conservative unresolved hold (8).
+    assert owner.budget.consumed(R.READ_BYTES) == 8
+    assert owner.budget.unresolved(R.READ_BYTES) == 8
     assert owner.budget.outstanding() == 0
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED
     done = owner.completion()
-    assert not done.clean
+    assert not done.eligible_for_success
+    assert done.accounting_unresolved
     assert any("during acquisition" in reason for reason in done.reasons)
 
 
@@ -462,7 +509,7 @@ def test_the_deadline_already_expired() -> None:
     assert source.reads == []
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED
-    assert not owner.completion().clean
+    assert not _eligible(owner)
 
 
 def test_the_deadline_expires_during_work() -> None:
@@ -479,11 +526,13 @@ def test_the_deadline_expires_during_work() -> None:
         owner.acquire()
     assert _state(owner) is OwnerState.FAILED
     assert source.reads == [(0, 8), (8, 8)]
+    # chunk 2 was settled at t=2 (after the deadline): incurred, not erased
     assert owner.budget.consumed(R.READ_BYTES) == 16
     owner.dispose()  # cleanup is still allowed after the deadline
     assert _state(owner) is OwnerState.DISPOSED
     done = owner.completion()
-    assert not done.clean
+    assert not done.eligible_for_success
+    assert done.deadline_expired
     assert "the deadline passed" in done.reasons
 
 
@@ -492,10 +541,11 @@ def test_finishing_after_the_deadline_is_not_clean() -> None:
     owner = _owner(budget=Budget(_policy(deadline=50), clock))
     owner.acquire()
     owner.submit_for_verification(sqlite_units=1, temp_bytes=1)
+    owner.pass_verification()
     clock.t = 50
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED
-    assert not owner.completion().clean
+    assert not _eligible(owner)
 
 
 def test_repeated_scans_are_each_accounted() -> None:
@@ -509,6 +559,9 @@ def test_repeated_scans_are_each_accounted() -> None:
     with pytest.raises(BudgetExceeded):
         owner.rescan()
     assert owner.budget.consumed(R.SCANS) == 3
+    # D97 (D96-07): a refused mandatory rescan is a verification failure.
+    assert _state(owner) is OwnerState.FAILED
+    assert owner.verification is Verification.FAILED
     owner.dispose()  # the cleanup scan comes from the reserve
     assert owner.budget.consumed(R.SCANS) == 4
     assert _state(owner) is OwnerState.DISPOSED
@@ -520,6 +573,7 @@ def test_a_verification_allowance_over_its_limit_fails() -> None:
     with pytest.raises(BudgetExceeded):
         owner.submit_for_verification(sqlite_units=13, temp_bytes=1)
     assert _state(owner) is OwnerState.FAILED
+    assert owner.verification is Verification.FAILED
 
 
 def test_a_failed_verification_never_completes_cleanly() -> None:
@@ -530,27 +584,30 @@ def test_a_failed_verification_never_completes_cleanly() -> None:
     assert _state(owner) is OwnerState.FAILED
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED
-    assert not owner.completion().clean
+    done = owner.completion()
+    assert not done.eligible_for_success
+    assert done.verification is Verification.FAILED
 
 
 def test_a_failed_disposal_leaves_cleanup_incomplete() -> None:
     source = Source(fail_dispose=True)
-    slots = OwnerSlots()
-    owner = _owner(source, slots=slots)
+    registry = OwnershipRegistry()
+    owner = _owner(source, registry=registry)
     owner.acquire()
     owner.dispose()
     assert _state(owner) is OwnerState.CLEANUP_INCOMPLETE
     assert source.disposals == 1
     done = owner.completion()
-    assert not done.clean
+    assert not done.eligible_for_success
+    assert done.ownership_unresolved
     assert any(reason.startswith("cleanup:") for reason in done.reasons)
     # No blind retry, and the source stays claimed: its state is uncertain.
     with pytest.raises(InvalidTransition):
         owner.dispose()
     assert source.disposals == 1
-    assert slots.held("src-1")
+    assert registry.holds("src-1")
     with pytest.raises(DuplicateOwnership):
-        _owner(Source(), slots=slots).acquire()
+        _owner(Source(), registry=registry).acquire()
 
 
 def test_an_outstanding_reservation_prevents_clean_completion() -> None:
@@ -559,15 +616,18 @@ def test_an_outstanding_reservation_prevents_clean_completion() -> None:
     owner.budget.reserve(R.SQLITE_UNITS, 1)
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED
-    assert not owner.completion().clean
+    done = owner.completion()
+    assert not done.eligible_for_success
+    assert done.accounting_unresolved
 
 
 def test_completion_before_disposal_is_not_clean() -> None:
     owner = _owner()
     owner.acquire()
     done = owner.completion()
-    assert not done.clean
+    assert not done.eligible_for_success
     assert done.state is OwnerState.RETAINED
+    assert "not disposed: retained" in done.reasons
 
 
 @pytest.mark.parametrize(
@@ -576,8 +636,11 @@ def test_completion_before_disposal_is_not_clean() -> None:
         ([], "submit"),
         ([], "rescan"),
         ([], "fail"),
+        ([], "pass"),
         (["acquire"], "acquire"),
         (["acquire"], "fail"),
+        (["acquire"], "pass"),
+        (["acquire", "submit", "pass"], "pass"),
         (["acquire", "dispose"], "dispose"),
         (["acquire", "dispose"], "submit"),
     ],
@@ -590,6 +653,7 @@ def test_invalid_transitions_are_refused(setup: list[str], action: str) -> None:
         "submit": lambda: owner.submit_for_verification(1, 1),
         "rescan": owner.rescan,
         "fail": lambda: owner.fail_verification("x"),
+        "pass": owner.pass_verification,
     }
     for step in setup:
         calls[step]()
@@ -603,24 +667,24 @@ def test_invalid_transitions_are_refused(setup: list[str], action: str) -> None:
 
 
 def test_a_duplicate_owner_is_rejected_immediately() -> None:
-    slots = OwnerSlots()
-    first = _owner(Source(), slots=slots)
+    registry = OwnershipRegistry()
+    first = _owner(Source(), registry=registry)
     first.acquire()
     second_source = Source()
-    second = _owner(second_source, slots=slots)
+    second = _owner(second_source, registry=registry)
     with pytest.raises(DuplicateOwnership):
         second.acquire()
     assert _state(second) is OwnerState.UNACQUIRED
     assert second_source.reads == []
     assert _state(first) is OwnerState.RETAINED
     first.dispose()
-    third = _owner(Source(), slots=slots)
+    third = _owner(Source(), registry=registry)
     third.acquire()
     assert _state(third) is OwnerState.RETAINED
 
 
 def test_concurrent_claims_have_exactly_one_winner() -> None:
-    slots = OwnerSlots()
+    registry = OwnershipRegistry()
     gate = threading.Barrier(8)
     won: list[int] = []
     lost: list[int] = []
@@ -628,7 +692,7 @@ def test_concurrent_claims_have_exactly_one_winner() -> None:
     def claim(index: int) -> None:
         gate.wait()
         try:
-            slots.claim("shared")
+            registry.claim("shared", object())
         except DuplicateOwnership:
             lost.append(index)
         else:
@@ -641,6 +705,7 @@ def test_concurrent_claims_have_exactly_one_winner() -> None:
         thread.join(timeout=10)
     assert len(won) == 1
     assert len(lost) == 7
+    assert registry.held() == ("shared",)
 
 
 def test_concurrent_reservations_never_exceed_the_bound() -> None:
@@ -668,6 +733,7 @@ def test_concurrent_reservations_never_exceed_the_bound() -> None:
     assert len(refused) == 7
     assert budget.remaining(R.READ_BYTES) == 0
     assert budget.outstanding() == 9
+    assert budget.held(R.READ_BYTES) == 90
 
 
 # --- isolation ----------------------------------------------------------
@@ -697,14 +763,23 @@ def test_the_prototype_imports_no_production_code_and_issues_no_authority() -> N
             imported |= {alias.name.split(".")[0] for alias in node.names}
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
-    assert imported <= {"__future__", "enum", "threading", "collections", "dataclasses", "typing"}
+    assert imported <= {
+        "__future__",
+        "enum",
+        "itertools",
+        "threading",
+        "types",
+        "collections",
+        "dataclasses",
+        "typing",
+    }
     public = {name for name in vars(f) if not name.startswith("_")}
     assert not {n for n in public if "Evidence" in n or "Authority" in n or "Lease" in n}
 
 
 def test_an_interruption_during_disposal_is_recorded_then_propagates() -> None:
     class Interrupting(Source):
-        def dispose(self) -> None:
+        def dispose(self) -> bool:
             raise KeyboardInterrupt
 
     owner = _owner(Interrupting())
@@ -712,4 +787,6 @@ def test_an_interruption_during_disposal_is_recorded_then_propagates() -> None:
     with pytest.raises(KeyboardInterrupt):
         owner.dispose()
     assert _state(owner) is OwnerState.CLEANUP_INCOMPLETE
-    assert not owner.completion().clean
+    done = owner.completion()
+    assert not done.eligible_for_success
+    assert done.ownership_unresolved
