@@ -42,6 +42,7 @@ import contextlib
 import os
 import sqlite3
 import stat
+import sys
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -384,7 +385,15 @@ class SqliteJournal:
         ``JournalSchemaError`` (an unsupported image or a foreign database),
         ``JournalCorruptionError`` (a malformed image or failed verification),
         ``JournalStorageError`` (any SQLite error). The connection is closed on
-        every failure; other exceptions propagate unchanged."""
+        every failure; other exceptions propagate unchanged.
+
+        Ownership (D95-A/B): this factory owns the connection until the
+        snapshot is constructed, then the snapshot does. Any failure before
+        that (``Exception`` or ``BaseException``, the construction included)
+        closes the connection with exactly one attempt; the original failure
+        (or its ``JournalStorageError`` conversion) stays the raised error and
+        a close failure is a note on it, never retried. An interruption
+        raised by the close itself is not suppressed."""
         if type(max_bytes) is not int or max_bytes < 1:
             raise JournalArgumentError("max_bytes must be a positive int")
         if type(data) is not bytes:
@@ -403,13 +412,16 @@ class SqliteJournal:
             conn.execute("PRAGMA query_only = ON")
             conn.set_authorizer(_snapshot_authorizer)
             epoch, instance_id = _verify_snapshot(conn)
+            # D95-A: the factory owns the connection until the handle exists.
+            snapshot = VerifiedJournalSnapshot(_SNAPSHOT_TOKEN, conn, epoch, instance_id)
         except sqlite3.Error as exc:
-            _close_quietly(conn)
-            raise JournalStorageError(f"cannot read the snapshot: {type(exc).__name__}") from exc
-        except BaseException:
-            _close_quietly(conn)
+            error = JournalStorageError(f"cannot read the snapshot: {type(exc).__name__}")
+            _close_after_failure(conn, error)
+            raise error from exc
+        except BaseException as failure:
+            _close_after_failure(conn, failure)
             raise
-        return VerifiedJournalSnapshot(_SNAPSHOT_TOKEN, conn, epoch, instance_id)
+        return snapshot
 
     @classmethod
     def repair_projections(
@@ -1015,6 +1027,19 @@ _SNAPSHOT_PRAGMAS: Final = frozenset(
 )
 _SNAPSHOT_FUNCTIONS: Final = frozenset({"count", "like"})
 _SNAPSHOT_TRANSACTIONS: Final = frozenset({"BEGIN", "COMMIT", "ROLLBACK"})
+_SNAPSHOT_CLOSE_NOTE: Final = "closing the snapshot connection also failed (not retried)"
+
+
+def _close_after_failure(conn: sqlite3.Connection | None, primary: BaseException) -> None:
+    """D95-A/B: one close attempt of a connection the factory still owns; a
+    close failure is a note on ``primary``. A non-``Exception`` interruption
+    raised by the close propagates (``primary`` is its context)."""
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception as failure:  # noqa: BLE001 -- noted on the raised primary
+        primary.add_note(f"{_SNAPSHOT_CLOSE_NOTE}: {failure!r}")
 
 
 class VerifiedJournalSnapshot:
@@ -1024,10 +1049,17 @@ class VerifiedJournalSnapshot:
     Readers: ``read_tenant``, ``read_run``, ``head``, ``verify_tenant`` (the
     same verified readers as ``SqliteJournal``), ``owner_epoch``,
     ``instance_id``. No write, SQL, path, file, lock or capacity operation.
-    ``close`` is idempotent; afterwards every reader raises
-    ``JournalClosedError``. A fatal read error closes it (as for
-    ``SqliteJournal``). Not thread-safe: one thread (SQLite's same-thread
-    check). It cannot be copied or pickled.
+    ``close`` is idempotent (one close attempt; a failure is
+    ``JournalStorageError``, not retried); afterwards every reader and both
+    metadata properties raise ``JournalClosedError``, and entering it is
+    refused (D95-C). A fatal read error closes it (as for ``SqliteJournal``);
+    that error stays the raised one and a close failure is a note on it, as
+    for an exception leaving a ``with`` block (D95-B). Not thread-safe: one
+    thread (SQLite's same-thread check). It cannot be copied or pickled.
+
+    No accessor stands in for a C6 lease: answering while open says nothing
+    about later. Metadata needed after closing must be captured while it is
+    open by the owner of the evidence.
 
     It is evidence of what the bytes contain, not of where they came from:
     binding it to an expected journal, head or digest, approving its use and
@@ -1071,10 +1103,12 @@ class VerifiedJournalSnapshot:
 
     @property
     def owner_epoch(self) -> int:
+        self._require_open()  # D95-C: never served after close
         return self._owner_epoch
 
     @property
     def instance_id(self) -> str:
+        self._require_open()  # D95-C: never served after close
         return self._instance_id
 
     @property
@@ -1082,16 +1116,33 @@ class VerifiedJournalSnapshot:
         return self._conn is None
 
     def close(self) -> None:
+        """Idempotent. One close attempt: the snapshot is closed afterwards
+        even if SQLite reports an error (``JournalStorageError``, not retried)."""
         conn, self._conn = self._conn, None
-        if conn is not None:
+        if conn is None:
+            return
+        try:
             conn.close()
+        except sqlite3.Error as exc:
+            raise JournalStorageError(
+                f"cannot close the snapshot (not retried): {type(exc).__name__}"
+            ) from exc
 
     def __enter__(self) -> VerifiedJournalSnapshot:
         self._require_open()
         return self
 
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
+    def __exit__(self, _type: object, exc: BaseException | None, _tb: object) -> None:
+        if exc is None:
+            self.close()
+        else:
+            self._close_noting(exc)  # D95-B: the body's exception stays primary
+
+    def _close_noting(self, primary: BaseException) -> None:
+        try:
+            self.close()
+        except Exception as failure:  # noqa: BLE001 -- noted on the raised primary
+            primary.add_note(f"{_SNAPSHOT_CLOSE_NOTE}: {failure!r}")
 
     def __copy__(self) -> VerifiedJournalSnapshot:
         raise TypeError("a VerifiedJournalSnapshot cannot be copied")
@@ -1110,7 +1161,13 @@ class VerifiedJournalSnapshot:
         return self._conn
 
     def _stop(self) -> None:
-        self.close()
+        # Called by the reading protocol only while it handles a fatal failure,
+        # which it then raises: that failure stays primary (D95-B).
+        primary = sys.exception()
+        if primary is None:
+            self.close()
+        else:
+            self._close_noting(primary)
 
     def _read_transaction(
         self, conn: sqlite3.Connection
@@ -1193,28 +1250,40 @@ def _verify_snapshot(conn: sqlite3.Connection) -> tuple[int, str]:
     """The verification of ``open_read_only``, on the snapshot connection."""
     conn.execute("BEGIN DEFERRED")
     try:
-        if _inspect_schema(conn):
-            raise JournalSchemaError("no journal to read")
-        cur = conn.cursor()
-        _check_database(cur)
-        tenants = cur.execute(
-            "SELECT tenant_id FROM tenant_head UNION SELECT tenant_id FROM events "
-            "UNION SELECT tenant_id FROM run_head ORDER BY 1"
-        ).fetchall()
-        for (tenant,) in tenants:
-            try:
-                tenant_id = TenantId(tenant)
-            except (InvalidIdError, TypeError) as exc:
-                raise JournalCorruptionError("stored tenant_id is invalid") from exc
-            _verify_tenant(cur, tenant_id)
-        sqlite_ledger.verify_consistency(cur)
-        rows = cur.execute("SELECT epoch, instance_id FROM runtime_owner").fetchall()
-        if len(rows) != 1:
-            raise JournalCorruptionError("runtime_owner must have exactly one row")
-        return int(rows[0][0]), str(rows[0][1])
-    finally:
+        result = _verify_snapshot_in_transaction(conn)
+    except BaseException as primary:
+        # D95-B: a rollback failure must not replace the verification failure.
         if conn.in_transaction:
-            conn.execute("ROLLBACK")
+            try:
+                conn.execute("ROLLBACK")
+            except Exception as failure:  # noqa: BLE001 -- noted on the raised primary
+                primary.add_note(f"rolling the snapshot back also failed: {failure!r}")
+        raise
+    conn.execute("ROLLBACK")  # a failure here is a failure: no evidence
+    return result
+
+
+def _verify_snapshot_in_transaction(conn: sqlite3.Connection) -> tuple[int, str]:
+    """The checks of ``open_read_only``, inside the caller's read transaction."""
+    if _inspect_schema(conn):
+        raise JournalSchemaError("no journal to read")
+    cur = conn.cursor()
+    _check_database(cur)
+    tenants = cur.execute(
+        "SELECT tenant_id FROM tenant_head UNION SELECT tenant_id FROM events "
+        "UNION SELECT tenant_id FROM run_head ORDER BY 1"
+    ).fetchall()
+    for (tenant,) in tenants:
+        try:
+            tenant_id = TenantId(tenant)
+        except (InvalidIdError, TypeError) as exc:
+            raise JournalCorruptionError("stored tenant_id is invalid") from exc
+        _verify_tenant(cur, tenant_id)
+    sqlite_ledger.verify_consistency(cur)
+    rows = cur.execute("SELECT epoch, instance_id FROM runtime_owner").fetchall()
+    if len(rows) != 1:
+        raise JournalCorruptionError("runtime_owner must have exactly one row")
+    return int(rows[0][0]), str(rows[0][1])
 
 
 # ---------------------------------------------------------------- open helpers
