@@ -435,3 +435,15 @@ W33 の後の値：W33 の試験 171 passed、W31 の試験 70・W29 の試験 5
 W35 の後の値：W35 の試験 178 passed、W33 171・W31 70・W29 51 passed（変えていない）、W24〜W28 の5つの file は変えておらず通過（UID 0 と UID 1000）。実演の JSON の sha256 `c941ff397a342b5c7304772f293b1ce1ede79a7c652350238fce703a9d60c79b`、文の sha256 `53b759d02a460d8adb8b292d4b5d0dded99ae50ee513ccb8717b31b4706d8982`（hash seed に依らない）。状態・所見・得点・比較は W29 と同じで、変わったのは公開の契約の文とそれを含む再現の digest だけ。
 
 変わらないもの：共通の誤りの限界（`admit`、`replay_population`、`evaluation_findings`、`compare_stage` を共有。手で書いた表で補う）、要求ごと一貫した差し替えは検証を通る、digest は認証ではない、REJECTED の理由と withheld の digest は内容で確かめない、合成の安全の宣言は証拠ではない、予算は強制しない、W28 の採点は合成の規則、統計の結論はない、オーナーの未決の判断。W24〜W29 は仮のもので、受け入れられていない。
+
+## 17. W37 の訂正（W36 の指摘。2026-12-04 追記）
+
+詳細と証拠は `docs/reviews/W37_W36_PUBLICATION_AND_P0_CORRECTIONS.md`。上の 1〜16 章の値は書き換えていない。
+
+| 指摘 | W35 の時点（W36 が見つけた限界） | W37 の後 |
+|---|---|---|
+| W36-01 得点の数の型（MEDIUM） | `evaluated=2.0`・`excluded_invalid=False` が構成と reverify を通り、JSON に出た | 構成の型の門（厳密な int ≥ 0）、入れ子の厳密な型の比較、最終の JSON の型の検査 |
+| W36-02 公開の時の保存の判定（MEDIUM） | `replace` で偽の所見を加えた run を `as_dict`・文が `ok=True` で公開した | 全ての公開の入口が今の内容を検証し、違えば `PublicationError`（迂回の引数なし） |
+| W36-03 有ることの判定（LOW） | REJECTED の `config_digest=""` を「無い」と見なした | 正規の sha256 か None。None と空の組だけが「無い」。JSON で禁止の欄はちょうど null |
+
+W37 の後の値：W37 の試験 136 passed、W35 178・W33 171・W31 70・W29 51 passed（変えていない）、W24〜W28 の5つの file も通過（UID 0 と UID 1000）。実演の出力は W35 と1バイトも違わない（JSON `c941ff397a342b5c7304772f293b1ce1ede79a7c652350238fce703a9d60c79b`、文 `53b759d02a460d8adb8b292d4b5d0dded99ae50ee513ccb8717b31b4706d8982`）。W24〜W29 は仮のもので、受け入れられていない。

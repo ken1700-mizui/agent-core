@@ -10,7 +10,7 @@
 
 | file | 中身 |
 |---|---|
-| `tests/prototypes/phase3a_p0/w35_p0_scenarios.json` | 30 の合成の場面と期待値の表（データだけ） |
+| `tests/prototypes/phase3a_p0/w35_p0_scenarios.json` | 30 の合成の場面と期待値の表（データだけ）。W37 で 32 に（10 章） |
 | `tests/prototypes/phase3a_p0/test_w35_phase3a_p0_expected_values.py` | 表の構造の整合の検査だけ（実装を実行しない。実装はない） |
 
 - **独立に取り除ける**：この directory を消せば P0 はなくなる。W24〜W29 のどの module もこの directory を import しない（試験 `test_p0_is_data_and_is_imported_by_nothing_in_w24_to_w29` が確かめる）。
@@ -54,7 +54,7 @@
 | P0-06 | Second RESERVED on the same reservation_id | F-22 | T3A-02 | BUDGET_RESERVED（確） | — | RESERVED（確） | 100（合） | — | — | REFUSED_OPERATION（確） | CONTINUE_EXISTING_ATTEMPT | SECOND_RESERVE | — |
 | P0-07 | Reuse of a VOID reservation_id | F-22 | T3A-02 | — | — | VOID（確） | 0（案） | — | — | REFUSED_OPERATION（確） | ALLOCATE_NEW_RESERVATION_ID | REUSE_RESERVATION_ID | GAP-ID-EXPIRY |
 | P0-08 | Sealed request digest differs from the bytes to send | F-10 | T3A-10 | ABORTED_BEFORE_DISPATCH（確） | NOT_SENT（案） | RELEASED（確） | 0（確） | FINAL（型） | FINAL（型） | CONTINUES（案） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2、P-5 |
-| P0-09 | Name resolution / connect failure before any byte is passed (definitely not sent) | F-05 | T3A-01 | FAILED_DEFINITE（確） | **未決** | RELEASED（確） | 0（確） | FINAL（型） | **未決** | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
+| P0-09 **（W37 で訂正：予約と hold は未決。10 章）** | Name resolution / connect failure before any byte is passed (definitely not sent) | F-05 | T3A-01 | FAILED_DEFINITE（確） | **未決** | RELEASED（確） | 0（確） | FINAL（型） | **未決** | CONTINUES（確） | NEW_ATTEMPT_WITH_NEW_AUTHORIZATION | AUTOMATIC_RETRY、REUSE_PERMIT_OR_RECEIPT | P-2 |
 | P0-10 | Revocation received during sending, after REQUEST_SENT_POSSIBLY | — | T3A-10 | OUTCOME_UNKNOWN（確） | UNKNOWN（案） | UNKNOWN（確） | 100（確） | UNKNOWN（案） | UNKNOWN（確） | RECONCILIATION_REQUIRED（確） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS、MARK_FAILURE | A-P4、GAP-NEW-ATTEMPT-AFTER-UNKNOWN |
 | P0-11 | Disconnect after at least one byte was sent | F-06 | T3A-01 | OUTCOME_UNKNOWN（確） | UNKNOWN（案） | UNKNOWN（確） | 100（確） | UNKNOWN（案） | UNKNOWN（確） | RECONCILIATION_REQUIRED（確） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS、MARK_FAILURE | A-P4、GAP-NEW-ATTEMPT-AFTER-UNKNOWN |
 | P0-12 | Streaming interrupted after input tokens are known | F-07 | T3A-01 | OUTCOME_UNKNOWN（確） | UNKNOWN（案） | UNKNOWN（確） | 100（確） | PARTIAL（確） | UNKNOWN（確） | RECONCILIATION_REQUIRED（確） | RECONCILE | AUTOMATIC_RETRY、RELEASE_HOLD、MARK_SUCCESS、MARK_FAILURE | A-P4、GAP-NEW-ATTEMPT-AFTER-UNKNOWN |
@@ -94,7 +94,7 @@
 
 | # | 内容 | 扱い |
 |---|---|---|
-| OBS-1 | 送る前の接続の失敗の Port の結果：W22 4.3（案）は `ModelDefiniteFailureError`（FAILED_DEFINITE）。既存の `ModelNotSentError` の説明（「接続が拒否された」）と `FakeFaultKind.FAILED_BEFORE_SEND` は NOT_SENT。費用の状態も分かれる（NOT_SENT は既知の 0、FAILED_DEFINITE は UNKNOWN） | P0-09 の Port と cost を **未決**（P-2 の承認に依る）。Attempt の状態 FAILED_DEFINITE（E 35.2）と予約の解放（W22 7 の確定）は決まっている |
+| OBS-1 | 送る前の接続の失敗の Port の結果：W22 4.3（案）は `ModelDefiniteFailureError`（FAILED_DEFINITE）。既存の `ModelNotSentError` の説明（「接続が拒否された」）と `FakeFaultKind.FAILED_BEFORE_SEND` は NOT_SENT。費用の状態も分かれる（NOT_SENT は既知の 0、FAILED_DEFINITE は UNKNOWN） | P0-09 の Port と cost を **未決**（P-2 の承認に依る）。Attempt の状態 FAILED_DEFINITE（E 35.2）と予約の解放（W22 7 の確定）は決まっている（**W37 で訂正：予約の解放は E 4.1 で BillingScheme に依る条件付き。10 章**） |
 | OBS-2 | 提供者の明示の拒否の Attempt の状態：E 35.2 では REQUEST_SENT_POSSIBLY の後の失敗は OUTCOME_UNKNOWN、E 4.1 は FAILED_DEFINITE を BillingScheme で分ける | P0-15 の Attempt の状態を **未決**（P-3、A-P4）。予約の保留は W22 4.3 の案 |
 | OBS-3 | 受け取った応答の形が不正な時の Attempt の状態を E 3.1 は分類しない | P0-14 を **未決**（候補は W22 4.3 の OUTCOME_UNKNOWN） |
 | GAP-APPROVAL-MARGIN | W22 5.3 の承認の期限の検査の margin に値の案がない | P0-03 は margin に依らない入力にした |
@@ -144,3 +144,20 @@ GAP は W22 14 章の未決の一覧にない欠けで、オーナーの判断�
 ## 9. しないこと
 
 - 実装、Runtime、Spend Ledger、Approval Manager、Transport、Adapter、ネットワーク、認証情報、API の呼び出し、有料の利用、基盤、未決の判断の決定、正式な Phase 3A の開始、ロードマップと Gate の変更。
+
+## 10. W37 の訂正（W36-04。2026-12-04 追記）
+
+上の 1〜9 章の値（W35 の時点）は書き換えず、訂正した行に印を付けた。詳細と証拠は `docs/reviews/W37_W36_PUBLICATION_AND_P0_CORRECTIONS.md` の 7 章。
+
+| 項目 | W35 | W37 |
+|---|---|---|
+| 期待の欄 | 7（Attempt、Port、予約、hold、使用量、費用、Run） | 8（**課金の可能性**を Port の次に加えた：`NOT_BILLABLE`・`MAY_BE_BILLED`・UNDECIDED・NOT_APPLICABLE） |
+| P0-09 の予約・hold | `RELEASED`・0（APPROVED） | **UNDECIDED**。E 4.1 は BillingScheme が「課金されうる」とする時は `UNKNOWN`（上限の保留）。承認された BillingScheme は無い。保留の解放を禁止に加えた。判断に A-P4 と GAP-FAILED-DEFINITE-BILLING を加えた |
+| P0-31（新） | — | P0-09 を合成の BillingScheme（課金されない）の下で：`RELEASED`・0（SYNTHETIC） |
+| P0-32（新） | — | P0-09 を合成の BillingScheme（課金されうる）の下で：`UNKNOWN`・100（SYNTHETIC）、費用 UNKNOWN、次は `RECONCILE` だけ、Run は UNDECIDED |
+| P0-05 | 次に許すもの `NEW_ATTEMPT_WITH_NEW_AUTHORIZATION`、判断は GAP-FAILED-ACTIVATION-DISPOSITION | 4つの問い（有効化の失敗・予約の扱い・ID の生涯・別の Attempt の認可）を分けた。次に許すもの `NEW_ATTEMPT_NEW_RESERVATION_ID_NEW_APPROVAL`（E 38.3）、`REUSE_RESERVATION_ID` を禁止に、GAP-ID-EXPIRY を判断に加えた |
+| 場面の数 | 30 | 32（番号は変えない） |
+| 構造の検査 | 249 件 | 331 件（構造の検査だけで、実装の振る舞いの試験ではない） |
+| 網羅 | F 19/22、T 9/14 | 同じ（主張しない） |
+
+合成の BillingScheme は試験の条件であり、承認された課金の方針ではない（notice に加えた）。全ての OBS と GAP は残り、GAP-FAILED-DEFINITE-BILLING を加えた。P1 の準備は `W37_PHASE_3A_P1_READINESS.md`（DRAFT、文書だけ）。
