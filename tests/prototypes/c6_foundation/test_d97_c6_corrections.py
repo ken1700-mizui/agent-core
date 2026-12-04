@@ -12,6 +12,7 @@ import copy
 import pickle
 import threading
 from collections.abc import Callable, Iterator, Mapping
+from typing import Any
 
 import pytest
 
@@ -124,7 +125,7 @@ def _owner(
     registry: OwnershipRegistry | None = None,
     on_tick: Callable[[], None] | None = None,
 ) -> SyntheticOwner:
-    kwargs = {} if on_tick is None else {"on_tick": on_tick}
+    kwargs: dict[str, Any] = {} if on_tick is None else {"on_tick": on_tick}
     return SyntheticOwner(
         source or Source(),  # type: ignore[arg-type]
         budget or _budget(),
@@ -643,19 +644,21 @@ class FaultClock:
         return 0
 
 
-# Hand-derived clock readings for size 30, chunk 8, entries (1, 2, 3):
-# INPUT reserve/begin 1-2, INVENTORY 3-4, three depth checks 5-7, SCANS
-# 8-9, chunk k (1..4) reserve/begin 10+2(k-1) and 11+2(k-1), WRITE_COPY
-# 18-19. A failure at reading n leaves this many reads done:
-READS_BEFORE = {n: 0 for n in range(1, 12)} | {
-    12: 1,
-    13: 1,
-    14: 2,
-    15: 2,
-    16: 3,
-    17: 3,
-    18: 4,
-    19: 4,
+# Hand-derived clock readings for size 30, chunk 8, entries (1, 2, 3).
+# D99 changed the order (D99-F: the copy is authorized before any read) and
+# made each pure counter one commit (one deadline reading): INPUT 1,
+# INVENTORY 2, three depth checks 3-5, SCANS 6, WRITE_COPY reservation 7,
+# chunk k (1..4) reservation/begin 8+2(k-1) and 9+2(k-1), WRITE_COPY begin
+# (immediately before assembly) 16. A failure at reading n leaves this many
+# reads done:
+READS_BEFORE = {n: 0 for n in range(1, 10)} | {
+    10: 1,
+    11: 1,
+    12: 2,
+    13: 2,
+    14: 3,
+    15: 3,
+    16: 4,
 }
 # ... and this many READ_BYTES settled (chunks of 8, 8, 8, 6):
 READ_SETTLED = {0: 0, 1: 8, 2: 16, 3: 24, 4: 30}
@@ -692,6 +695,15 @@ def test_a_failure_at_every_acquisition_stage_is_cleaned_up(
     assert not done.operation_succeeded
     assert not done.eligible_for_success
     assert done.reasons[0] == f"during acquisition: {error!r}"
+
+
+def test_the_clean_acquisition_reads_the_clock_exactly_sixteen_times() -> None:
+    # D99: pins the stage table above, so the failure cases cover every
+    # clock reading (16) and no reading is left untested.
+    clock = FaultClock(0, RuntimeError("never"))
+    owner = _owner(budget=Budget(_policy(), clock))
+    owner.acquire()
+    assert clock.calls == 16 == max(READS_BEFORE)
 
 
 @pytest.mark.parametrize(
