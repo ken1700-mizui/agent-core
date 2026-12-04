@@ -45,7 +45,7 @@ import stat
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from agent_core.adapters import sqlite_ledger
 from agent_core.adapters.runtime_lock import RuntimeLock
@@ -344,6 +344,72 @@ class SqliteJournal:
         )
         journal._read_only = True
         return journal
+
+    @classmethod
+    def open_verified_bytes(cls, data: bytes, *, max_bytes: int) -> VerifiedJournalSnapshot:
+        """D93-E (C5): verify ONE journal snapshot held in memory and read it.
+
+        Input: ``data`` is an exact ``bytes`` object of at most ``max_bytes``
+        (an exact ``int`` >= 1, injected by the caller) bytes: one standalone
+        SQLite 3 database image in rollback-journal format (header bytes 18
+        and 19 equal 1), whole pages matching the header's valid page count,
+        schema format 4, UTF-8, this journal's application id and schema
+        version. A WAL-mode image (18/19 equal 2, what copying a WAL
+        database's main file or serializing it gives) is refused, never
+        patched: its committed WAL content may be missing. Database and WAL
+        bytes are never combined.
+
+        Output: a ``VerifiedJournalSnapshot`` that owns a dedicated in-memory
+        connection (SQLite's deserialize; one copy of ``data``) after the same
+        whole-journal verification as ``open_read_only`` (schema objects,
+        ``quick_check``, ``foreign_key_check``, every tenant chain, the
+        ledger's agreement, one ``runtime_owner`` row) in one read
+        transaction. It exposes the verified readers only.
+
+        Isolation (defense in depth, none of it alone is the claim): no path,
+        no file, no lock, no producer connection; the connection allows no
+        attached database, runs in SQLite's defensive mode without triggers,
+        views, extension loading or a writable schema, with ``query_only``
+        on, and an authorizer that allows reads, the read transaction, the
+        functions and the argument-less pragmas the verification uses and
+        denies everything else. Its connection is not reachable through the
+        snapshot's interface.
+
+        Not checked here (the trusted acquirer's and C6's job): how the bytes
+        were collected, from which journal, and whether they are its current
+        state; a consistent image of an older committed state verifies. A
+        successful open is not provenance and grants no authority.
+
+        Errors: ``JournalArgumentError`` (types, the size bound),
+        ``JournalSchemaError`` (an unsupported image or a foreign database),
+        ``JournalCorruptionError`` (a malformed image or failed verification),
+        ``JournalStorageError`` (any SQLite error). The connection is closed on
+        every failure; other exceptions propagate unchanged."""
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise JournalArgumentError("max_bytes must be a positive int")
+        if type(data) is not bytes:
+            raise JournalArgumentError("the snapshot must be bytes")
+        if len(data) > max_bytes:
+            raise JournalArgumentError(f"the snapshot exceeds {max_bytes} bytes")
+        if sqlite3.sqlite_version_info < MIN_SQLITE_VERSION:
+            raise JournalSchemaError("SQLite 3.37 or newer is required")
+        _check_snapshot_image(data)
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=True)
+            _restrict_snapshot_connection(conn)
+            conn.deserialize(data)
+            _configure_before_inspection(conn)
+            conn.execute("PRAGMA query_only = ON")
+            conn.set_authorizer(_snapshot_authorizer)
+            epoch, instance_id = _verify_snapshot(conn)
+        except sqlite3.Error as exc:
+            _close_quietly(conn)
+            raise JournalStorageError(f"cannot read the snapshot: {type(exc).__name__}") from exc
+        except BaseException:
+            _close_quietly(conn)
+            raise
+        return VerifiedJournalSnapshot(_SNAPSHOT_TOKEN, conn, epoch, instance_id)
 
     @classmethod
     def repair_projections(
@@ -937,6 +1003,218 @@ class SqliteJournal:
             except sqlite3.Error:
                 # The caller is already raising a fatal error and closes the connection.
                 return
+
+
+# ---------------------------------------------------------------- C5 snapshot (D93-E)
+
+_SNAPSHOT_TOKEN: Final = object()
+_SQLITE_MAGIC: Final = b"SQLite format 3\x00"
+_SQLITE_HEADER_BYTES: Final = 100
+_SNAPSHOT_PRAGMAS: Final = frozenset(
+    {"application_id", "user_version", "quick_check", "foreign_key_check"}
+)
+_SNAPSHOT_FUNCTIONS: Final = frozenset({"count", "like"})
+_SNAPSHOT_TRANSACTIONS: Final = frozenset({"BEGIN", "COMMIT", "ROLLBACK"})
+
+
+class VerifiedJournalSnapshot:
+    """A verified, read-only journal snapshot (C5). Made only by
+    ``SqliteJournal.open_verified_bytes``; it owns its in-memory connection.
+
+    Readers: ``read_tenant``, ``read_run``, ``head``, ``verify_tenant`` (the
+    same verified readers as ``SqliteJournal``), ``owner_epoch``,
+    ``instance_id``. No write, SQL, path, file, lock or capacity operation.
+    ``close`` is idempotent; afterwards every reader raises
+    ``JournalClosedError``. A fatal read error closes it (as for
+    ``SqliteJournal``). Not thread-safe: one thread (SQLite's same-thread
+    check). It cannot be copied or pickled.
+
+    It is evidence of what the bytes contain, not of where they came from:
+    binding it to an expected journal, head or digest, approving its use and
+    leasing it are C6's job."""
+
+    __slots__ = ("_conn", "_instance_id", "_owner_epoch")
+
+    def __init__(
+        self, token: object, conn: sqlite3.Connection, owner_epoch: int, instance_id: str
+    ) -> None:
+        if token is not _SNAPSHOT_TOKEN:
+            raise TypeError("a VerifiedJournalSnapshot is made by open_verified_bytes only")
+        self._conn: sqlite3.Connection | None = conn
+        self._owner_epoch = owner_epoch
+        self._instance_id = instance_id
+
+    def _as_journal(self) -> SqliteJournal:
+        # The verified readers of SqliteJournal run unchanged on this object: they use
+        # only _require_open, _read_transaction (with _stop, _end_read,
+        # _rollback_quietly) and _conn, which this class provides. Nothing else of
+        # SqliteJournal (writes, path, lock, file checks) is reachable from here.
+        return cast("SqliteJournal", self)
+
+    def read_tenant(
+        self, tenant_id: TenantId, *, after_tenant_seq: int, limit: int
+    ) -> tuple[Event, ...]:
+        return SqliteJournal.read_tenant(
+            self._as_journal(), tenant_id, after_tenant_seq=after_tenant_seq, limit=limit
+        )
+
+    def read_run(self, run_id: RunId, *, after_run_seq: int, limit: int) -> tuple[Event, ...]:
+        return SqliteJournal.read_run(
+            self._as_journal(), run_id, after_run_seq=after_run_seq, limit=limit
+        )
+
+    def head(self, tenant_id: TenantId) -> JournalHead | None:
+        return SqliteJournal.head(self._as_journal(), tenant_id)
+
+    def verify_tenant(self, tenant_id: TenantId) -> JournalHead | None:
+        return SqliteJournal.verify_tenant(self._as_journal(), tenant_id)
+
+    @property
+    def owner_epoch(self) -> int:
+        return self._owner_epoch
+
+    @property
+    def instance_id(self) -> str:
+        return self._instance_id
+
+    @property
+    def closed(self) -> bool:
+        return self._conn is None
+
+    def close(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            conn.close()
+
+    def __enter__(self) -> VerifiedJournalSnapshot:
+        self._require_open()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __copy__(self) -> VerifiedJournalSnapshot:
+        raise TypeError("a VerifiedJournalSnapshot cannot be copied")
+
+    def __deepcopy__(self, _memo: object) -> VerifiedJournalSnapshot:
+        raise TypeError("a VerifiedJournalSnapshot cannot be copied")
+
+    def __reduce_ex__(self, _protocol: object) -> Any:
+        raise TypeError("a VerifiedJournalSnapshot cannot be pickled")
+
+    # the parts of SqliteJournal's reading protocol (see _as_journal)
+
+    def _require_open(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise JournalClosedError("snapshot is closed")
+        return self._conn
+
+    def _stop(self) -> None:
+        self.close()
+
+    def _read_transaction(
+        self, conn: sqlite3.Connection
+    ) -> contextlib.AbstractContextManager[sqlite3.Cursor]:
+        return SqliteJournal._read_transaction(self._as_journal(), conn)
+
+    def _end_read(self) -> None:
+        self._require_open().execute("COMMIT")
+
+    def _rollback_quietly(self) -> None:
+        SqliteJournal._rollback_quietly(self._as_journal())
+
+
+def _u32(data: bytes, offset: int) -> int:
+    return int.from_bytes(data[offset : offset + 4], "big")
+
+
+def _check_snapshot_image(data: bytes) -> None:
+    """The accepted image format, checked on the bytes before SQLite reads them."""
+    if len(data) < _SQLITE_HEADER_BYTES:
+        raise JournalCorruptionError("the snapshot is shorter than an SQLite header")
+    if data[:16] != _SQLITE_MAGIC:
+        raise JournalSchemaError("the snapshot is not an SQLite 3 database image")
+    raw = int.from_bytes(data[16:18], "big")
+    page_size = 65536 if raw == 1 else raw
+    if not 512 <= page_size <= 65536 or page_size & (page_size - 1):
+        raise JournalCorruptionError("the snapshot has an invalid page size")
+    if (data[18], data[19]) == (2, 2):
+        raise JournalSchemaError(
+            "a WAL-mode image is not accepted: its committed WAL content may be missing"
+        )
+    if (data[18], data[19]) != (1, 1):
+        raise JournalSchemaError("the snapshot has an unsupported SQLite file format version")
+    if data[21:24] != b"\x40\x20\x20":
+        raise JournalCorruptionError("the snapshot has invalid payload fractions")
+    if len(data) % page_size:
+        raise JournalCorruptionError("the snapshot is not a whole number of pages")
+    if _u32(data, 92) != _u32(data, 24):
+        raise JournalCorruptionError("the snapshot's page count is not valid for its header")
+    if _u32(data, 28) != len(data) // page_size:
+        raise JournalCorruptionError("the snapshot's length does not match its page count")
+    if _u32(data, 44) != 4:
+        raise JournalSchemaError("the snapshot has an unsupported schema format")
+    if _u32(data, 56) != 1:
+        raise JournalSchemaError("the snapshot's text encoding is not UTF-8")
+    if _u32(data, 68) != APPLICATION_ID:
+        raise JournalSchemaError("file is not an Agent Core journal")
+    version = _u32(data, 60)
+    if version != JOURNAL_SCHEMA_VERSION:
+        raise JournalSchemaError(f"unsupported journal schema version {version}")
+
+
+def _restrict_snapshot_connection(conn: sqlite3.Connection) -> None:
+    """Before the image is loaded: no attached database, defensive mode, no
+    triggers, views (the journal has none), extensions or writable schema."""
+    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_TRUSTED_SCHEMA, False)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, False)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_WRITABLE_SCHEMA, False)
+
+
+def _snapshot_authorizer(
+    action: int, arg1: str | None, arg2: str | None, db_name: str | None, _trigger: str | None
+) -> int:
+    """Allow-list for the snapshot connection; everything else is denied."""
+    allowed = (
+        action == sqlite3.SQLITE_SELECT
+        or (action == sqlite3.SQLITE_READ and db_name == "main")
+        or (action == sqlite3.SQLITE_FUNCTION and arg2 in _SNAPSHOT_FUNCTIONS)
+        or (action == sqlite3.SQLITE_PRAGMA and arg1 in _SNAPSHOT_PRAGMAS and arg2 is None)
+        or (action == sqlite3.SQLITE_TRANSACTION and arg1 in _SNAPSHOT_TRANSACTIONS)
+    )
+    return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+
+
+def _verify_snapshot(conn: sqlite3.Connection) -> tuple[int, str]:
+    """The verification of ``open_read_only``, on the snapshot connection."""
+    conn.execute("BEGIN DEFERRED")
+    try:
+        if _inspect_schema(conn):
+            raise JournalSchemaError("no journal to read")
+        cur = conn.cursor()
+        _check_database(cur)
+        tenants = cur.execute(
+            "SELECT tenant_id FROM tenant_head UNION SELECT tenant_id FROM events "
+            "UNION SELECT tenant_id FROM run_head ORDER BY 1"
+        ).fetchall()
+        for (tenant,) in tenants:
+            try:
+                tenant_id = TenantId(tenant)
+            except (InvalidIdError, TypeError) as exc:
+                raise JournalCorruptionError("stored tenant_id is invalid") from exc
+            _verify_tenant(cur, tenant_id)
+        sqlite_ledger.verify_consistency(cur)
+        rows = cur.execute("SELECT epoch, instance_id FROM runtime_owner").fetchall()
+        if len(rows) != 1:
+            raise JournalCorruptionError("runtime_owner must have exactly one row")
+        return int(rows[0][0]), str(rows[0][1])
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 # ---------------------------------------------------------------- open helpers
