@@ -12,6 +12,12 @@ selection, plan, configured capabilities and the execution's configuration claim
 and the status that follows. The orchestrator runs it once; the integrity check
 runs it again from the run's own request. Being the same function, an error in it
 is shared by both (common mode); the W33 tests compare it with hand-derived values.
+
+W35 (W34 findings): ``replay_population`` and ``evaluation_findings`` are the
+authoritative synthetic sources of a completed run's case records and findings;
+the orchestrator and the integrity check both use them (common mode again; the W35
+tests compare the findings with hand-derived values). ``intake_findings`` now lives
+in ``model.py`` so the publication contract can use it.
 """
 
 from __future__ import annotations
@@ -45,6 +51,7 @@ from prototypes.wp2_12.model import (
     BenchmarkCase,
     BenchmarkObservation,
     BenchmarkSuite,
+    CaseStatus,
     EvaluationReport,
     ExecutionRecord,
     GradingObservation,
@@ -87,6 +94,7 @@ from prototypes.wp2_14.runner import (
 )
 from prototypes.wp2_15.model import (
     Attempt,
+    CaseRun,
     ComparisonSpec,
     ComparisonStage,
     ExecutionCase,
@@ -96,6 +104,7 @@ from prototypes.wp2_15.model import (
     IntegrationRequest,
     PipelineStatus,
     StructuredTask,
+    intake_findings,
 )
 
 OPEN = frozenset({RunStatus.RUNNING, RunStatus.VERIFYING})  # states an attempt may continue
@@ -173,51 +182,6 @@ def planning_findings(planning: PlanningResult) -> list[Finding]:
 
 
 # ---------------------------------------------------------------- admission (W33-A)
-
-
-def intake_findings(request: IntegrationRequest) -> list[Finding]:
-    """Every case of the population has exactly one execution record; grading
-    records may be missing (that case is then incomplete), never duplicate or foreign."""
-    found: list[Finding] = []
-    population = set(request.case_ids)
-    for name, ids, may_miss in (
-        ("execution", [c.case_id for c in request.execution.cases], False),
-        ("grading", [c.case_id for c in request.grading.cases], True),
-    ):
-        counts: dict[str, int] = {}
-        for cid in ids:
-            counts[cid] = counts.get(cid, 0) + 1
-        for cid in sorted(c for c, n in counts.items() if n > 1):
-            found.append(
-                Finding(
-                    FindingCode.RECORD_DUPLICATE, "intake", f"{name}: {cid} x{counts[cid]}", cid
-                )
-            )
-        for cid in sorted(set(ids) - population):
-            found.append(
-                Finding(
-                    FindingCode.RECORD_FOREIGN,
-                    "intake",
-                    f"{name}: {cid} is not in the population",
-                    cid,
-                )
-            )
-        if not may_miss:
-            for cid in sorted(population - set(ids)):
-                found.append(
-                    Finding(
-                        FindingCode.RECORD_MISSING, "intake", f"{name}: {cid} has no record", cid
-                    )
-                )
-    if request.execution.source_id == request.grading.source_id:
-        found.append(
-            Finding(
-                FindingCode.PROVENANCE_NOT_SEPARATE,
-                "intake",
-                f"grading and execution come from the same source {request.grading.source_id!r}",
-            )
-        )
-    return found
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +312,51 @@ def replay_case(
         limits_hit=(),
     )
     return record, applied, len(case.attempts) - applied
+
+
+def replay_population(
+    request: IntegrationRequest, plan_: VerificationPlan, selection_digest: str
+) -> tuple[tuple[CaseRun, ...], tuple[BenchmarkObservation, ...], tuple[Finding, ...]]:
+    """Every case of the population, in the population's order: its case run, its
+    observation and its lifecycle findings. Needs one execution fixture per case
+    (the request passed intake); grading fixtures may be missing."""
+    executions = {c.case_id: c for c in request.execution.cases}
+    gradings = {c.case_id: c for c in request.grading.cases}
+    case_runs: list[CaseRun] = []
+    observations: list[BenchmarkObservation] = []
+    findings: list[Finding] = []
+    for cid in request.case_ids:
+        record, applied, not_applied = replay_case(plan_, selection_digest, executions[cid])
+        findings += case_findings(cid, record, not_applied, request.task.max_repairs)
+        case_runs.append(CaseRun(cid, applied, not_applied))
+        observations.append(observation(record, executions[cid], gradings.get(cid)))
+    return tuple(case_runs), tuple(observations), tuple(findings)
+
+
+def evaluation_findings(report: EvaluationReport) -> list[Finding]:
+    """The evaluation's findings, in the report's case order: an incomplete grading
+    stays a finding (never success, never zero points)."""
+    found: list[Finding] = []
+    for case in report.cases:
+        if case.status is CaseStatus.INCOMPLETE:
+            found.append(
+                Finding(
+                    FindingCode.GRADING_INCOMPLETE,
+                    "evaluation",
+                    "; ".join(case.reasons) or "incomplete",
+                    case.case_id,
+                )
+            )
+        elif case.status is not CaseStatus.EVALUATED:
+            found.append(
+                Finding(
+                    FindingCode.RECORD_INCONSISTENT,
+                    "evaluation",
+                    f"{case.status}: {'; '.join(case.reasons)}",
+                    case.case_id,
+                )
+            )
+    return found
 
 
 def grading_observation(grading: GradingCase | None) -> GradingObservation | None:

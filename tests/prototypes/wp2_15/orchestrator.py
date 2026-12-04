@@ -23,14 +23,11 @@ from __future__ import annotations
 
 from prototypes.wp2_09.model import SelectionResult
 from prototypes.wp2_10.model import PlanningResult
-from prototypes.wp2_12.model import CaseStatus
 from prototypes.wp2_12.scoring import score
 from prototypes.wp2_13.model import RegistrationResult
 from prototypes.wp2_15.integrity import publish, verify_integration
 from prototypes.wp2_15.model import (
-    CaseRun,
     Finding,
-    FindingCode,
     IntegratedRun,
     IntegrationRequest,
     IntegrityResult,
@@ -39,13 +36,12 @@ from prototypes.wp2_15.model import (
 from prototypes.wp2_15.stages import (
     admit,
     bind,
-    case_findings,
     compare_stage,
     evaluate_suite,
+    evaluation_findings,
     freeze,
     new_registry,
-    observation,
-    replay_case,
+    replay_population,
 )
 
 
@@ -109,38 +105,12 @@ def run_integrated(request: IntegrationRequest) -> IntegratedRun:
     plan = None if planning is None else planning.plan
     if registration is None or selection is None or plan is None or digest is None:
         raise RuntimeError("an admitted request lacks its registration, selection or plan")
-    findings: list[Finding] = []
-
-    executions = {c.case_id: c for c in request.execution.cases}  # one-to-one (intake)
-    gradings = {c.case_id: c for c in request.grading.cases}
-    case_runs, observations = [], []
-    for cid in request.case_ids:
-        record, applied, not_applied = replay_case(plan, selection.decision_digest, executions[cid])
-        findings += case_findings(cid, record, not_applied, request.task.max_repairs)
-        case_runs.append(CaseRun(cid, applied, not_applied))
-        observations.append(observation(record, executions[cid], gradings.get(cid)))
-
+    # W35: the same sources the integrity check re-derives the findings from
+    case_runs, observations, lifecycle = replay_population(request, plan, selection.decision_digest)
+    findings: list[Finding] = list(lifecycle)
     suite = freeze(request.task, digest, request.case_ids)
-    report = evaluate_suite(suite, tuple(observations))
-    for case in report.cases:
-        if case.status is CaseStatus.INCOMPLETE:
-            findings.append(
-                Finding(
-                    FindingCode.GRADING_INCOMPLETE,
-                    "evaluation",
-                    "; ".join(case.reasons) or "incomplete",
-                    case.case_id,
-                )
-            )
-        elif case.status is not CaseStatus.EVALUATED:
-            findings.append(
-                Finding(
-                    FindingCode.RECORD_INCONSISTENT,
-                    "evaluation",
-                    f"{case.status}: {'; '.join(case.reasons)}",
-                    case.case_id,
-                )
-            )
+    report = evaluate_suite(suite, observations)
+    findings += evaluation_findings(report)
     scored = score(report, request.scoring_policy)
     binding = bind(registry, request, digest, suite, report)
 
@@ -156,8 +126,8 @@ def run_integrated(request: IntegrationRequest) -> IntegratedRun:
         registration=registration,
         selection=selection,
         planning=planning,
-        case_runs=tuple(case_runs),
-        observations=tuple(observations),
+        case_runs=case_runs,
+        observations=observations,
         suite=suite,
         report=report,
         score=scored,

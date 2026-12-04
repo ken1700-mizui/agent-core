@@ -320,12 +320,73 @@ class FindingCode(StrEnum):
     COMPARISON_NOT_DESCRIBED_COMPLETELY = "COMPARISON_NOT_DESCRIBED_COMPLETELY"
 
 
+# W35: the stages a finding may name, and those whose findings belong to one case.
+FINDING_STAGES = (
+    "intake",
+    "registration",
+    "runtime",
+    "selection",
+    "planning",
+    "execution",
+    "evaluation",
+    "comparison",
+)
+# Codes that always belong to one case, and codes that always belong to the run.
+# (RECORD_* codes may be either: an intake record of one case, a whole-run problem.)
+CASE_CODES = frozenset(
+    {
+        FindingCode.CONFIRMED_FAILURE,
+        FindingCode.CORRECTION_PROPOSED_NOT_EXECUTED,
+        FindingCode.CORRECTION_BUDGET_EXHAUSTED,
+        FindingCode.OUTCOME_UNKNOWN,
+        FindingCode.NO_AUTOMATIC_RETRY,
+        FindingCode.ATTEMPT_NOT_APPLIED,
+        FindingCode.EVIDENCE_INVALID,
+        FindingCode.SAFETY_VIOLATION,
+        FindingCode.GRADING_INCOMPLETE,
+    }
+)
+RUN_CODES = frozenset(
+    {
+        FindingCode.CONFIG_REJECTED,
+        FindingCode.SAFETY_DECLARATION_INCOMPLETE,
+        FindingCode.TOOLS_MISSING,
+        FindingCode.AUTHORIZATION_UNRESOLVED,
+        FindingCode.PLANNING_BLOCKED,
+        FindingCode.CAPABILITY_NOT_IN_CONFIG,
+        FindingCode.CONFIG_MISMATCH,
+        FindingCode.PROVENANCE_NOT_SEPARATE,
+        FindingCode.COMPARISON_INVALID,
+        FindingCode.COMPARISON_NOT_DESCRIBED_COMPLETELY,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Finding:
+    """A publicly displayed finding. Its identity is all four fields: two findings
+    are the same only when code, stage, detail and case attribution are equal (W35)."""
+
     code: FindingCode
     stage: str
     detail: str
     case_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.code) is not FindingCode:
+            raise TypeError(f"a finding code is a FindingCode, got {self.code!r}")
+        if type(self.stage) is not str or self.stage not in FINDING_STAGES:
+            raise ValueError(f"{self.stage!r} is not a supported finding stage")
+        if type(self.detail) is not str or not self.detail:
+            raise ValueError("a finding needs a detail string")
+        if self.case_id is not None and (type(self.case_id) is not str or not self.case_id):
+            raise ValueError(
+                f"a finding's case id is a non-empty string or None, got {self.case_id!r}"
+            )
+        if self.code in CASE_CODES and self.case_id is None:
+            raise ValueError(f"a {self.code} finding belongs to one case")
+        if self.code in RUN_CODES and self.case_id is not None:
+            raise ValueError(f"a {self.code} finding belongs to the run, not to a case")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -334,6 +395,53 @@ class Finding:
             "case_id": self.case_id,
             "detail": self.detail,
         }
+
+
+def intake_findings(request: IntegrationRequest) -> list[Finding]:
+    """Every case of the population has exactly one execution record; grading
+    records may be missing (that case is then incomplete), never duplicate or foreign.
+    (W33 in ``stages.py``; W35 moved it here so the publication contract can compare
+    a REJECTED run's findings with the ones its request gives.)"""
+    found: list[Finding] = []
+    population = set(request.case_ids)
+    for name, ids, may_miss in (
+        ("execution", [c.case_id for c in request.execution.cases], False),
+        ("grading", [c.case_id for c in request.grading.cases], True),
+    ):
+        counts: dict[str, int] = {}
+        for cid in ids:
+            counts[cid] = counts.get(cid, 0) + 1
+        for cid in sorted(c for c, n in counts.items() if n > 1):
+            found.append(
+                Finding(
+                    FindingCode.RECORD_DUPLICATE, "intake", f"{name}: {cid} x{counts[cid]}", cid
+                )
+            )
+        for cid in sorted(set(ids) - population):
+            found.append(
+                Finding(
+                    FindingCode.RECORD_FOREIGN,
+                    "intake",
+                    f"{name}: {cid} is not in the population",
+                    cid,
+                )
+            )
+        if not may_miss:
+            for cid in sorted(population - set(ids)):
+                found.append(
+                    Finding(
+                        FindingCode.RECORD_MISSING, "intake", f"{name}: {cid} has no record", cid
+                    )
+                )
+    if request.execution.source_id == request.grading.source_id:
+        found.append(
+            Finding(
+                FindingCode.PROVENANCE_NOT_SEPARATE,
+                "intake",
+                f"grading and execution come from the same source {request.grading.source_id!r}",
+            )
+        )
+    return found
 
 
 class IntegrityCode(StrEnum):
@@ -348,6 +456,12 @@ class IntegrityCode(StrEnum):
 class IntegrityReason:
     code: IntegrityCode
     detail: str
+
+    def __post_init__(self) -> None:
+        if type(self.code) is not IntegrityCode:
+            raise TypeError(f"an integrity reason code is an IntegrityCode, got {self.code!r}")
+        if type(self.detail) is not str or not self.detail:
+            raise ValueError("an integrity reason needs a detail string")
 
     def as_dict(self) -> dict[str, str]:
         return {"code": str(self.code), "detail": self.detail}
@@ -365,6 +479,19 @@ class IntegrityResult:
     reasons: tuple[IntegrityReason, ...]
     evidence_authenticated: bool = False  # never true in this prototype
     note: str = INTEGRITY_NOTE
+
+    def __post_init__(self) -> None:
+        # W35: nothing here authenticates evidence, so no result may claim it does.
+        if type(self.reasons) is not tuple or not all(
+            type(r) is IntegrityReason for r in self.reasons
+        ):
+            raise TypeError("integrity reasons are a tuple of IntegrityReason")
+        if self.evidence_authenticated is not False:
+            raise ValueError(
+                "this prototype authenticates no evidence: evidence_authenticated is False"
+            )
+        if self.note != INTEGRITY_NOTE:
+            raise ValueError("the integrity note is the fixed statement of what the check means")
 
     @property
     def ok(self) -> bool:
@@ -428,6 +555,27 @@ WITHHELD_ARTIFACTS = (
     "findings",
 )
 EVALUATED_ARTIFACTS = frozenset(WITHHELD_ARTIFACTS[3:11])
+# W35-C: what each withheld artifact needs withheld with it. A withheld population
+# is the set of artifacts the rejected run carried, and a run is only ever rejected
+# from a state the publication contract allows: a refused registration (BLOCKED:
+# registration, findings), a registered refusal (BLOCKED: registration, selection,
+# plan when one was made, findings) or a completed run (every stage artifact, the
+# comparison stage exactly when requested, case runs, observations and findings
+# when it had any). Names only: a digest is never checked against content here.
+WITHHELD_PREDECESSORS = {
+    "selection": ("registration",),
+    "plan": ("selection",),
+    "case_runs": ("plan",),
+    "observations": ("plan",),
+    "suite": ("plan",),
+    "report": ("suite",),
+    "score": ("report",),
+    "binding": ("suite", "report"),
+    "comparison": ("comparison_stage",),
+    "comparison_stage": ("plan",),
+    "findings": ("registration",),
+}
+COMPLETED_WITHHELD = ("registration", "selection", "plan", "suite", "report", "score", "binding")
 DIGEST_PREFIX, DIGEST_HEX = "sha256:", frozenset("0123456789abcdef")
 
 
@@ -479,8 +627,10 @@ PUBLICATION_CONTRACT = {
         "selection, verification plan, case runs, observations, suite, report, score, "
         "binding, and the comparison stage exactly when one was requested); no blocking "
         "or intake finding; the integrity check passed; nothing is withheld. The integrity "
-        "check re-derives the status, the registration and the configuration identity from "
-        "the request. It means the stages ran, not task success, safe completion, a valid "
+        "check re-derives the status, the registration, the configuration identity, the "
+        "proposals, every case record, the evaluation, binding and comparison and the "
+        "complete findings (codes, stages, details, case attribution, order) from the "
+        "request. It means the stages ran, not task success, safe completion, a valid "
         "comparison or acceptance"
     ),
     "BLOCKED": (
@@ -489,21 +639,63 @@ PUBLICATION_CONTRACT = {
         "and the verification plan. No case run, observation, suite, report, score, "
         "binding or comparison. At least one blocking finding and no intake finding. The "
         "integrity check re-derives the status, the registration, the blocking findings and "
-        "the stage proposals from the request"
+        "the stage proposals from the request and compares the proposals by content, not "
+        "by their stored digests"
     ),
     "REJECTED": (
         "nothing derived from the inputs is published: no configuration identity, "
         "registration, selection, plan, case run, observation, suite, report, score, "
-        "binding or comparison, and only intake findings. Either an intake finding or a "
-        "failed integrity check; artifacts rejected by the integrity check are named only "
-        "as digests in withheld_evidence (supported names in a fixed order, canonical "
-        "sha256 digests, at least the registration), which are diagnostics and not results"
+        "binding or comparison. Either exactly the intake findings the request gives, or a "
+        "failed integrity check and no findings; artifacts rejected by the integrity check "
+        "are named only as digests in withheld_evidence (supported names in a fixed order, "
+        "canonical sha256 digests, a population a rejected state could carry), which are "
+        "diagnostics and not results and are not checked against any content"
     ),
 }
 
 
+RUN_TYPES: tuple[tuple[str, tuple[type, ...]], ...] = (
+    ("request", (IntegrationRequest,)),
+    ("status", (PipelineStatus,)),
+    ("config_digest", (str, type(None))),
+    ("registration", (RegistrationResult, type(None))),
+    ("selection", (SelectionResult, type(None))),
+    ("planning", (PlanningResult, type(None))),
+    ("suite", (BenchmarkSuite, type(None))),
+    ("report", (EvaluationReport, type(None))),
+    ("score", (ScoreResult, type(None))),
+    ("binding", (ConfigBoundReport, type(None))),
+    ("comparison", (FeatureComparisonResult, type(None))),
+    ("comparison_stage", (ComparisonStage, type(None))),
+    ("integrity", (IntegrityResult,)),
+)
+RUN_COLLECTIONS = (
+    ("case_runs", CaseRun),
+    ("observations", BenchmarkObservation),
+    ("findings", Finding),
+)
+
+
+def _type_problems(run: IntegratedRun) -> list[str]:
+    """W35-D: exact field types and collection shapes, checked before anything else
+    so that no later rule reads a field of the wrong kind."""
+    problems = [
+        f"{name} must be {' or '.join(t.__name__ for t in types)}"
+        for name, types in RUN_TYPES
+        if type(getattr(run, name)) not in types
+    ]
+    for name, item in RUN_COLLECTIONS:
+        value = getattr(run, name)
+        if type(value) is not tuple or not all(type(v) is item for v in value):
+            problems.append(f"{name} must be a tuple of {item.__name__}")
+    return problems
+
+
 def publication_problems(run: IntegratedRun) -> list[str]:
     """Every way the run's status contradicts the artifacts it carries."""
+    typed = _type_problems(run)
+    if typed:
+        return typed
     status = run.status
     stage_artifacts: dict[str, object] = {
         "config_digest": run.config_digest,
@@ -565,6 +757,11 @@ def publication_problems(run: IntegratedRun) -> list[str]:
             problems.append("a REJECTED run publishes only intake findings")
         if not intake and run.integrity.ok:
             problems.append("a rejection needs an intake finding or a failed integrity check")
+        if run.integrity.ok and intake and list(run.findings) != intake_findings(run.request):
+            # W35-D: an intake rejection publishes exactly what the request gives
+            problems.append("the intake findings are not the ones the request gives")
+        if not run.integrity.ok and run.findings:
+            problems.append("a run rejected by the integrity check publishes no findings")
     problems += _withheld_problems(run)
     if status is not PipelineStatus.REJECTED and run.withheld_evidence:
         problems.append(f"a {status} run cannot withhold evidence")
@@ -584,16 +781,31 @@ def _withheld_problems(run: IntegratedRun) -> list[str]:
     if not all(type(w) is WithheldArtifact for w in withheld):
         return ["withheld_evidence holds only WithheldArtifact items"]
     names = [w.artifact for w in run.withheld_evidence]
+    present = set(names)
     problems: list[str] = []
     order = [WITHHELD_ARTIFACTS.index(n) for n in names]
     if order != sorted(set(order)):
         problems.append("withheld artifacts must be unique and in their fixed order")
-    if not run.integrity.ok and "registration" not in names:
+    if not run.integrity.ok and "registration" not in present:
         problems.append("a failed integrity check withholds at least the registration")
-    if "plan" in names and "selection" not in names:
-        problems.append("a withheld plan needs its withheld selection")
-    if EVALUATED_ARTIFACTS & set(names) and not {"selection", "plan"} <= set(names):
-        problems.append("withheld evaluation artifacts need the withheld selection and plan")
+    for name in WITHHELD_ARTIFACTS:  # W35-C: every predecessor, in the fixed order
+        if name in present:
+            problems += [
+                f"a withheld {name} needs its withheld {need}"
+                for need in WITHHELD_PREDECESSORS.get(name, ())
+                if need not in present
+            ]
+    if present & EVALUATED_ARTIFACTS:
+        lacking = [n for n in COMPLETED_WITHHELD if n not in present]
+        if lacking:
+            problems.append(
+                "withheld evaluation artifacts come only from a completed run, which also "
+                f"withholds {', '.join(lacking)}"
+            )
+        if ("comparison_stage" in present) != (run.request.comparison is not None):
+            problems.append("a completed run withholds its comparison stage exactly when requested")
+    elif present and "findings" not in present:
+        problems.append("a run rejected before any observation withholds its blocking findings")
     return problems
 
 

@@ -421,3 +421,17 @@ ruff check：All checks passed。ruff format：8 files already formatted。mypy�
 W33 の後の値：W33 の試験 171 passed、W31 の試験 70・W29 の試験 51 passed（どちらも変えていない）、W24〜W28 の5つの file は変えておらず通過（UID 0 と UID 1000）。実演の JSON の sha256 `32a184c3308e8f67480f716abe4d1312d1a496019cf8ba0825db1468bf20aaef`、文の sha256 `0c4275274a7eb8cc1c49b41c7d33c43b9d8bd0a84a124d2174095efd320af597`（hash seed に依らない）。場面の状態・所見・得点・比較は W29 と同じ。
 
 変わらないもの：共通の誤りの限界（`admit` も orchestrator と共有）、digest は認証ではない、合成の安全の宣言は証拠ではない、予算は強制しない、W28 の採点は合成の規則、統計の結論はない、オーナーの未決の判断。W24〜W29 は仮のもので、受け入れられていない。
+
+## 16. W35 の訂正（W34 の指摘。2026-12-04 追記）
+
+詳細と証拠、公開する結果の整合の行列は `W35_W34_PUBLICATION_INTEGRITY_CORRECTIONS.md`。上の 1〜15 章の値（W29・W31・W33 の時点）は書き換えていない。
+
+| 指摘 | W33 の時点（W34 が見つけた限界） | W35 の後 |
+|---|---|---|
+| W34-01 BLOCKED の selection の内容（MEDIUM） | 保存の `decision_digest` を残して task と決定を替えた selection を受け入れた（digest だけで比べた） | selection と plan の digest を内容から計算し直し、task の識別と、要求から作り直した提案との全体の等しさを比べる（部分ごとに名指す）。完了の経路も同じ（偽の blocker も拒否） |
+| W34-02 完了の run の所見（MEDIUM） | 不明の結果から OUTCOME_UNKNOWN・NO_AUTOMATIC_RETRY を除いても、成功に偽の SAFETY_VIOLATION を加えても、別の事例に付け替えても受け入れた | 検証した記録（事例の生涯 → 評価 → 比較）から期待の一覧を作り、4つの欄の識別・順序・多重度・帰属で比べる。未検証の欄からは作らない |
+| W34-03 withheld の依存（LOW） | report のない `registration, selection, plan, score` を受け入れた | 前提の表と到達できる母集団（登録の段・plan の段・完了）。完了の run の比較の段は求めた時に限る |
+
+W35 の後の値：W35 の試験 178 passed、W33 171・W31 70・W29 51 passed（変えていない）、W24〜W28 の5つの file は変えておらず通過（UID 0 と UID 1000）。実演の JSON の sha256 `c941ff397a342b5c7304772f293b1ce1ede79a7c652350238fce703a9d60c79b`、文の sha256 `53b759d02a460d8adb8b292d4b5d0dded99ae50ee513ccb8717b31b4706d8982`（hash seed に依らない）。状態・所見・得点・比較は W29 と同じで、変わったのは公開の契約の文とそれを含む再現の digest だけ。
+
+変わらないもの：共通の誤りの限界（`admit`、`replay_population`、`evaluation_findings`、`compare_stage` を共有。手で書いた表で補う）、要求ごと一貫した差し替えは検証を通る、digest は認証ではない、REJECTED の理由と withheld の digest は内容で確かめない、合成の安全の宣言は証拠ではない、予算は強制しない、W28 の採点は合成の規則、統計の結論はない、オーナーの未決の判断。W24〜W29 は仮のもので、受け入れられていない。
