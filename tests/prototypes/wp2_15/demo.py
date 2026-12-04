@@ -24,9 +24,11 @@ from prototypes.wp2_15.model import (
     Attempt,
     GradingCase,
     IntegrationRequest,
+    VerifiedPublication,
+    publish_verified,
 )
 from prototypes.wp2_15.orchestrator import run_integrated
-from prototypes.wp2_15.render import render_text
+from prototypes.wp2_15.render import render_verified
 from prototypes.wp2_15.scenarios import (
     BASE_CONFIG,
     FAIL,
@@ -203,9 +205,11 @@ def _scenario(name: str, description: str, report: dict[str, Any]) -> dict[str, 
     }
 
 
-def build() -> dict[str, Any]:
-    scenarios = [
-        _scenario(name, description, run_integrated(_named(req, name)).as_dict())
+def publications() -> list[tuple[str, str, VerifiedPublication]]:
+    """W39-C: one verified publication per scenario; the JSON and the text output
+    are both decoded from it."""
+    published = [
+        (name, description, publish_verified(run_integrated(_named(req, name))))
         for name, description, req in requests()
     ]
     run = run_integrated(_named(base_request(), "substituted_record_rejected"))
@@ -219,28 +223,36 @@ def build() -> dict[str, Any]:
         *obs[1:],
     )
     tampered = reverify(dataclasses.replace(run, observations=swapped))
-    scenario = _scenario(
-        "substituted_record_rejected",
-        "a completed run whose first grading record is replaced afterwards: the integrity "
-        "check re-derives it from the grading fixture and rejects the run",
-        tampered.as_dict(),
+    published.append(
+        (
+            "substituted_record_rejected",
+            "a completed run whose first grading record is replaced afterwards: the "
+            "integrity check re-derives it from the grading fixture and rejects the run",
+            publish_verified(tampered),
+        )
     )
-    scenario["integrity"] = tampered.integrity.as_dict()
-    scenarios.append(scenario)
+    return published
+
+
+def build(published: list[tuple[str, str, VerifiedPublication]] | None = None) -> dict[str, Any]:
+    items = publications() if published is None else published
+    scenarios = [_scenario(name, description, pub.as_dict()) for name, description, pub in items]
+    # the rejected substitution also shows its integrity verdict at the top level
+    scenarios[-1]["integrity"] = items[-1][2].as_dict()["integrity"]
     return {"notice": SYNTHETIC_NOTICE, "scenarios": scenarios}
 
 
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
-    data = build()
+    published = publications()
     if "--json" in args:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print(json.dumps(build(published), indent=2, ensure_ascii=False))
         return
-    print(data["notice"])
-    for s in data["scenarios"]:
-        print(f"\n==================== {s['name']} ====================")
-        print(s["description"])
-        print(render_text(s["report"]))
+    print(SYNTHETIC_NOTICE)
+    for name, description, pub in published:
+        print(f"\n==================== {name} ====================")
+        print(f"SYNTHETIC: {description}")
+        print(render_verified(pub))
 
 
 if __name__ == "__main__":

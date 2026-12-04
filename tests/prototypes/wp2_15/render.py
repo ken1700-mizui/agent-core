@@ -2,11 +2,26 @@
 
 Renders the structured report (``IntegratedRun.as_dict()``) as plain text. It
 adds nothing: every line comes from the structured report, in a fixed order.
+
+W39-C: two entry points. ``render_verified`` is the verified text publication: it
+renders a ``VerifiedPublication`` (or publishes a run first), so the text and the
+JSON come from the same verified serialization. ``render_text`` only formats a
+dict a caller holds: it refuses a dict whose form is not a published report
+(``published_problems``) but cannot know whether the values came from a verified
+publication, so its output is a formatting of that dict, not a verified result.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+from prototypes.wp2_15.model import (
+    IntegratedRun,
+    PublicationError,
+    VerifiedPublication,
+    publish_verified,
+    published_problems,
+)
 
 
 def _yn(value: object) -> str:
@@ -17,7 +32,23 @@ def _section(title: str, lines: list[str]) -> list[str]:
     return ["", f"## {title}", *[f"  {line}" for line in lines]]
 
 
+def render_verified(source: VerifiedPublication | IntegratedRun) -> str:
+    """The verified text publication of a run (W39-C)."""
+    publication = publish_verified(source) if isinstance(source, IntegratedRun) else source
+    if type(publication) is not VerifiedPublication:
+        raise TypeError("render_verified takes a VerifiedPublication or an IntegratedRun")
+    return _format(publication.as_dict())
+
+
 def render_text(report: dict[str, Any]) -> str:
+    """Raw formatting of a report dict (not a verification; see the module note)."""
+    problems = published_problems(report)
+    if problems:
+        raise PublicationError(f"not a published report: {'; '.join(problems[:3])}")
+    return _format(report)
+
+
+def _format(report: dict[str, Any]) -> str:
     out: list[str] = [report["notice"], "", f"Scenario: {report['scenario_id']}"]
     out.append(f"Status: {report['status']} (stages only; nothing is accepted)")
     absent = "none"

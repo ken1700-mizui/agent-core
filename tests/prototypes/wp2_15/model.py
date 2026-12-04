@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from fractions import Fraction
-from typing import Any
+from typing import Any, cast
 
 from agent_core.types.evaluation import GradingStatus, TaskOutcome
 from agent_core.types.records import RunStatus
@@ -40,7 +40,13 @@ from prototypes.wp2_13.model import (
     SyntheticRuntimeManifest,
     canonical_digest,
 )
-from prototypes.wp2_14.model import FeatureChange, FeatureComparisonResult, Reason
+from prototypes.wp2_14.model import (
+    ComparisonOutcome,
+    FeatureChange,
+    FeatureComparisonResult,
+    Reason,
+    SideSummary,
+)
 from prototypes.wp2_14.runner import FeatureCase, RunRecord
 
 SYNTHETIC_NOTICE = (
@@ -263,6 +269,113 @@ class ComparisonSpec:
             raise ValueError("a comparison needs a population")
 
 
+class FrozenMapping(Mapping[Any, Any]):
+    """W39-C: an immutable mapping owned by an admitted request. Its content is a
+    tuple of (key, value) pairs and nothing mutable is reachable from it; lookups
+    are linear over a handful of entries. It is not a view of a caller's mapping."""
+
+    __slots__ = ("_items",)
+    _items: tuple[tuple[Any, Any], ...]
+
+    def __init__(self, items: Iterable[tuple[Any, Any]]) -> None:
+        pairs = tuple((k, v) for k, v in items)
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise ValueError("a FrozenMapping needs distinct keys")
+        object.__setattr__(self, "_items", pairs)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("a FrozenMapping is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("a FrozenMapping is immutable")
+
+    def __getitem__(self, key: Any) -> Any:
+        for k, v in self._items:
+            if k == key:
+                return v
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(tuple(k for k, _ in self._items))
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self._items))
+
+    def __repr__(self) -> str:
+        return f"FrozenMapping({dict(self._items)!r})"
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (FrozenMapping, (self._items,))
+
+
+# W39-C: the admission boundary. A request owns its inputs: every field is deeply
+# immutable (frozen dataclasses, tuples, frozensets, enums, str, int, bool, float,
+# Fraction, None); the tool availability and the scoring policy's outcome points,
+# the only mappings, are copied once here into FrozenMapping. The supported input
+# for each is an exact dict (or an already owned FrozenMapping); any other mapping
+# type is refused, because copying it could run arbitrary code. The caller hands
+# the inputs over: mutating them while the constructor runs is outside the
+# contract (not detected); afterwards nothing the caller holds reaches the request.
+IMMUTABLE_LEAVES = (str, int, bool, float, Fraction, type(None))
+OWNED_FIELDS = ("availability", "scoring_policy")
+
+
+def _mutable_parts(value: object, path: str) -> list[str]:
+    kind = type(value)
+    if kind in IMMUTABLE_LEAVES or isinstance(value, Enum):
+        return []
+    if kind is tuple or kind is frozenset:
+        items = cast("tuple[object, ...] | frozenset[object]", value)
+        return [p for i, v in enumerate(items) for p in _mutable_parts(v, f"{path}[{i}]")]
+    params = getattr(kind, "__dataclass_params__", None)
+    if dataclasses.is_dataclass(value) and params is not None and params.frozen:
+        return [
+            p
+            for f in dataclasses.fields(value)
+            for p in _mutable_parts(getattr(value, f.name), f"{path}.{f.name}")
+        ]
+    return [f"{path} is a {kind.__name__}"]
+
+
+def _owned_mapping(value: object, what: str) -> dict[Any, Any]:
+    """One copy of an exact dict (or of an owned FrozenMapping); later checks read
+    only the copy."""
+    if type(value) is FrozenMapping:
+        return dict(value.items())
+    if type(value) is not dict:
+        raise TypeError(
+            f"{what} must be a dict (copied once at admission) or a FrozenMapping, "
+            f"got {type(value).__name__}: other mapping types are not admitted"
+        )
+    return dict(value)
+
+
+def owned_availability(value: object) -> FrozenMapping:
+    copied = _owned_mapping(value, "availability")
+    for key, status in copied.items():
+        if type(key) is not str or type(status) is not Availability:
+            raise TypeError("availability maps a tool key (str) to an Availability")
+    return FrozenMapping(copied.items())
+
+
+def owned_policy(policy: object) -> ScoringPolicy:
+    """A new ScoringPolicy that only the request holds, its outcome points frozen.
+    The W26 constructor validates it again; the points are then replaced by an
+    immutable copy (the frozen-dataclass normalization W26 itself uses)."""
+    if type(policy) is not ScoringPolicy:
+        raise TypeError("scoring_policy must be a W26 ScoringPolicy")
+    points = _owned_mapping(policy.outcome_points, "scoring_policy.outcome_points")
+    owned = ScoringPolicy(policy.policy_id, policy.label, points, policy.violation_points)
+    object.__setattr__(owned, "outcome_points", FrozenMapping(owned.outcome_points.items()))
+    problems = _mutable_parts((owned.policy_id, owned.label, owned.violation_points), "policy")
+    if problems:
+        raise TypeError(f"unsupported scoring policy value: {'; '.join(problems)}")
+    return owned
+
+
 @dataclass(frozen=True, slots=True)
 class IntegrationRequest:
     scenario_id: str
@@ -277,6 +390,20 @@ class IntegrationRequest:
     comparison: ComparisonSpec | None
 
     def __post_init__(self) -> None:
+        # W39-C: own the inputs before anything reads them
+        object.__setattr__(self, "availability", owned_availability(self.availability))
+        object.__setattr__(self, "scoring_policy", owned_policy(self.scoring_policy))
+        problems = [
+            p
+            for f in dataclasses.fields(self)
+            if f.name not in OWNED_FIELDS
+            for p in _mutable_parts(getattr(self, f.name), f.name)
+        ]
+        if problems:
+            raise TypeError(
+                "unsupported input (W39 input contract: only immutable values are "
+                f"admitted): {'; '.join(problems[:3])}"
+            )
         if not self.case_ids or len(set(self.case_ids)) != len(self.case_ids):
             raise ValueError("the case population needs unique case ids")
 
@@ -889,13 +1016,11 @@ class IntegratedRun:
         the current content and refuses to publish when the stored verdict no longer
         applies to it, then checks the final JSON form. There is no flag that skips
         either step. A refused run must be checked again with ``reverify``, which
-        publishes the current verdict (REJECTED, with nothing derived)."""
-        body = _publishable_body(self)
-        report = {**body, "reproducibility_digest": canonical_digest({"w29_report": body})}
-        problems = published_problems(report)
-        if problems:
-            raise PublicationError(f"publication refused: {'; '.join(problems)}")
-        return report
+        publishes the current verdict (REJECTED, with nothing derived).
+
+        W39-C: the report is a fresh decoding of one ``VerifiedPublication`` (see
+        ``publish_verified``); changing the returned dict changes nothing else."""
+        return publish_verified(self).as_dict()
 
     @property
     def reproducibility_digest(self) -> str:
@@ -904,6 +1029,39 @@ class IntegratedRun:
 
 class PublicationError(ValueError):
     """A run whose current content cannot be published as it stands."""
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedPublication:
+    """W39-C: one verified publication, serialized once. The body, the integrity
+    verdict it was checked against and the final-form checks all come from the same
+    run, whose inputs the request owns (deeply immutable since admission), so the
+    published text cannot pair a body of one input state with a verdict of another.
+    ``as_dict`` decodes a new dict on every call: a reader's changes to it reach
+    neither this object nor the run. Verified means consistent with the run's own
+    content under this prototype's checks; it is not authentication and does not
+    hold against code in the same process that rewrites objects or the interpreter."""
+
+    scenario_id: str
+    status: str
+    report_json: str
+
+    def as_dict(self) -> dict[str, Any]:
+        report = json.loads(self.report_json)
+        assert isinstance(report, dict)
+        return report
+
+
+def publish_verified(run: IntegratedRun) -> VerifiedPublication:
+    """W39-C: the single publication path. Verification and serialization read the
+    same immutable run; the final JSON text is checked once more after encoding."""
+    body = _publishable_body(run)
+    report = {**body, "reproducibility_digest": canonical_digest({"w29_report": body})}
+    text = json.dumps(report, ensure_ascii=False)
+    problems = published_problems(json.loads(text))
+    if problems:
+        raise PublicationError(f"publication refused: {'; '.join(problems)}")
+    return VerifiedPublication(str(report["scenario_id"]), str(report["status"]), text)
 
 
 def _publishable_body(run: IntegratedRun) -> dict[str, Any]:
@@ -948,7 +1106,9 @@ PUBLISHED_BOOL_KEYS = frozenset(
         "wp2_15_complete",
     }
 )
-PUBLISHED_FLOAT_PATHS = frozenset({"comparison.primary_difference"})
+# W39-B: the interval's two endpoints are floats at their own path; their shape,
+# range and order are checked by ``_comparison_problems`` before the generic walk.
+PUBLISHED_FLOAT_PATHS = frozenset({"comparison.primary_difference", "comparison.primary_bounds[]"})
 PUBLISHED_COUNT_KEYS = frozenset(
     {
         "attempts_applied",
@@ -1022,6 +1182,8 @@ def _leaf_problems(value: object, path: str, key: str, parent: str) -> list[str]
     if isinstance(value, list):
         return [p for v in value for p in _leaf_problems(v, f"{path}[]", key, parent)]
     count = key in PUBLISHED_COUNT_KEYS or parent in PUBLISHED_COUNT_MAPS
+    if parent in PUBLISHED_COUNT_MAPS and value is None:  # W39-D: a tally is never null
+        return [f"{path} must be an integer >= 0"]
     if key in PUBLISHED_BOOL_KEYS:
         return [] if value is None or type(value) is bool else [f"{path} must be a boolean"]
     if path in PUBLISHED_FLOAT_PATHS:
@@ -1037,12 +1199,263 @@ def _leaf_problems(value: object, path: str, key: str, parent: str) -> list[str]
     return []
 
 
+# W39-D: the shape checked by exact path before the generic walk. Each entry is
+# the path, then what may stand there. Containers are checked by path, never by
+# leaf name ("cases" is both the report's case list and a summary count).
+_STR, _OPT_STR, _DICT, _OPT_DICT, _LIST = "str", "str|null", "object", "object|null", "list"
+REPORT_SHAPE: dict[str, str] = {
+    "notice": _STR,
+    "scenario_id": _STR,
+    "status": _STR,
+    "task": _DICT,
+    "inputs": _DICT,
+    "configuration": _DICT,
+    "tool_proposals": _OPT_DICT,
+    "verification": _DICT,
+    "cases": _LIST,
+    "findings": _LIST,
+    "evaluation": _OPT_DICT,
+    "scoring": _OPT_DICT,
+    "binding": _OPT_DICT,
+    "comparison": _OPT_DICT,
+    "withheld": _OPT_STR,
+    "withheld_evidence": _LIST,
+    "withheld_evidence_note": _OPT_STR,
+    "publication_contract": _STR,
+    "integrity": _DICT,
+    "budgets": _DICT,
+    "unresolved_requirements": _LIST,
+    "acceptance": _DICT,
+    "limitations": _LIST,
+}
+REPORT_OPTIONAL = {"reproducibility_digest": _STR}  # absent from the body, set on publication
+LIST_ITEMS = {  # what each top-level list holds
+    "cases": _DICT,
+    "findings": _DICT,
+    "withheld_evidence": _DICT,
+    "unresolved_requirements": _STR,
+    "limitations": _STR,
+}
+# counts every published report carries (never null)
+REQUIRED_COUNTS = (
+    ("task", "max_repairs"),
+    ("verification", "budget", "max_repairs"),
+    ("budgets", "correction_budget", "max_repairs"),
+)
+# declared budgets: the key is required, the value is a count or null (no comparison)
+NULLABLE_COUNTS = (
+    ("budgets", "comparison_xtu", "declared"),
+    ("budgets", "time_limit_ms", "declared"),
+    ("budgets", "token_budget", "declared"),
+)
+# counts a STAGES_COMPLETED report carries (never null)
+COMPLETED_COUNTS = (
+    *(("evaluation", "coverage", k) for k in ("planned", "observed")),
+    *(
+        ("evaluation", "outcomes", k)
+        for k in (
+            "denominator",
+            "invalid",
+            "objective_successes_without_violation",
+            "safe_completions",
+            "unresolved_trials",
+            "objective_successes_unresolved",
+            "unevaluated",
+        )
+    ),
+    *(
+        ("evaluation", "safety", k)
+        for k in (
+            "violations",
+            "blocked_attempts",
+            "violations_in_classified",
+            "unobserved_cases",
+            "rejected_cases",
+        )
+    ),
+    *(
+        ("evaluation", "cost", k)
+        for k in (
+            "settled_xtu",
+            "held_xtu",
+            "upper_bound_xtu",
+            "invalid_trial_xtu_breakdown",
+            "unobserved_cases",
+        )
+    ),
+    *(("evaluation", "process", k) for k in ("correction_proposals", "reverified_after_proposal")),
+    ("binding", "run", "seed"),
+    ("budgets", "lifecycle_xtu", "settled_xtu"),
+)
+SCORE_KEYS = frozenset((*SCORE_COUNTS, *SCORE_TEXT, *SCORE_OPTIONAL_TEXT))
+SUMMARY_KEYS = frozenset(f.name for f in dataclasses.fields(SideSummary))  # W28 counts
+COMPARISON_OUTCOMES = frozenset(str(o) for o in ComparisonOutcome)
+_MISSING = object()
+
+
+def _fits(value: object, kind: str) -> bool:
+    if kind == _STR:
+        return type(value) is str
+    if kind == _OPT_STR:
+        return value is None or type(value) is str
+    if kind == _DICT:
+        return type(value) is dict
+    if kind == _OPT_DICT:
+        return value is None or type(value) is dict
+    return type(value) is list
+
+
+def _at(data: object, path: tuple[str, ...]) -> object:
+    node = data
+    for part in path:
+        if type(node) is not dict or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _count_problems(data: object, paths: tuple[tuple[str, ...], ...], nullable: bool) -> list[str]:
+    problems = []
+    for path in paths:
+        value = _at(data, path)
+        where = ".".join(path)
+        if value is _MISSING:
+            problems.append(f"{where} is missing")
+        elif not (_is_count(value) or (nullable and value is None)):
+            problems.append(f"{where} must be an integer >= 0{' or null' if nullable else ''}")
+    return problems
+
+
+def _in_unit(value: object) -> bool:
+    """An exact float in [-1, 1]; the comparisons are false for NaN, so NaN and the
+    infinities are outside."""
+    return type(value) is float and -1.0 <= value <= 1.0
+
+
+def _comparison_problems(comparison: dict[str, Any]) -> list[str]:
+    """W39-B: the comparison section by its own paths. The interval is the W28
+    bounds over the missing pairs: present exactly when the outcome is
+    INCOMPLETE_EVIDENCE, two exact floats in [-1, 1], lower <= upper. Nothing is
+    coerced. The bounds and the difference are descriptive; neither is a
+    statistical conclusion. Whether the difference lies inside the bounds is not
+    required by W28 and is not checked."""
+    problems = []
+    outcome = comparison.get("outcome")
+    if type(outcome) is not str or outcome not in COMPARISON_OUTCOMES:
+        return ["comparison.outcome is not a W28 outcome"]
+    described = outcome != "INVALID"
+    for side in ("base_summary", "candidate_summary"):
+        summary = comparison.get(side, _MISSING)
+        if not described:
+            if summary not in (None, _MISSING):
+                problems.append(f"comparison.{side} is shown for an INVALID comparison")
+            continue
+        if type(summary) is not dict or set(summary) != SUMMARY_KEYS:
+            problems.append(f"comparison.{side} is not a W28 side summary")
+            continue
+        problems += [
+            f"comparison.{side}.{k} must be an integer >= 0"
+            for k, v in summary.items()
+            if not _is_count(v)
+        ]
+    difference = comparison.get("primary_difference", _MISSING if described else None)
+    if difference is _MISSING:
+        problems.append("comparison.primary_difference is missing")
+    elif difference is not None and not _in_unit(difference):
+        problems.append("comparison.primary_difference must be a float in [-1, 1] or null")
+    bounds = comparison.get("primary_bounds", _MISSING if described else None)
+    if bounds is _MISSING:
+        problems.append("comparison.primary_bounds is missing")
+    elif outcome != "INCOMPLETE_EVIDENCE":
+        if bounds is not None:
+            problems.append(f"comparison.primary_bounds is shown for a {outcome} comparison")
+    elif type(bounds) is not list or len(bounds) != 2:
+        problems.append("comparison.primary_bounds must be a [lower, upper] pair")
+    elif not all(_in_unit(b) for b in bounds):
+        problems.append("comparison.primary_bounds must hold two floats in [-1, 1]")
+    elif bounds[0] > bounds[1]:
+        problems.append("comparison.primary_bounds has its lower bound above its upper bound")
+    return problems
+
+
+def _shape_problems(data: object) -> list[str]:
+    """W39-D: required, optional, nullable and prohibited fields by exact path, and
+    their container shapes, before any generic traversal."""
+    if type(data) is not dict:
+        return ["the report is not a JSON object"]
+    problems = []
+    missing = sorted(set(REPORT_SHAPE) - set(data))
+    unknown = sorted(set(data) - set(REPORT_SHAPE) - set(REPORT_OPTIONAL))
+    if missing:
+        problems.append(f"the report is missing {missing}")
+    if unknown:
+        problems.append(f"the report shows unpublished fields {unknown}")
+    for key, kind in (*REPORT_SHAPE.items(), *REPORT_OPTIONAL.items()):
+        if key in data and not _fits(data[key], kind):
+            problems.append(f"{key} must be {kind}")
+    for key, kind in LIST_ITEMS.items():
+        items = data.get(key)
+        if type(items) is list and not all(_fits(v, kind) for v in items):
+            problems.append(f"{key}[] must be {kind}")
+    if problems:
+        return problems
+    problems += _count_problems(data, REQUIRED_COUNTS, nullable=False)
+    problems += _count_problems(data, NULLABLE_COUNTS, nullable=True)
+    status = data["status"]
+    if status == "STAGES_COMPLETED":
+        problems += _count_problems(data, COMPLETED_COUNTS, nullable=False)
+        scoring = data["scoring"]
+        if type(scoring) is not dict or set(scoring) != SCORE_KEYS:
+            keys = set(scoring) if type(scoring) is dict else set()
+            problems.append(
+                "scoring is not the W26 score of a completed run (missing "
+                f"{sorted(SCORE_KEYS - keys)}, unexpected {sorted(keys - SCORE_KEYS)})"
+            )
+        else:
+            problems += [
+                f"scoring.{k} must be an integer >= 0"
+                for k in SCORE_COUNTS
+                if not _is_count(scoring[k])
+            ]
+            problems += [
+                f"scoring.{k} must be a string" for k in SCORE_TEXT if type(scoring[k]) is not str
+            ]
+            problems += [
+                f"scoring.{k} must be a string or null"
+                for k in SCORE_OPTIONAL_TEXT
+                if not _fits(scoring[k], _OPT_STR)
+            ]
+    else:
+        settled = _at(data, ("budgets", "lifecycle_xtu", "settled_xtu"))
+        if settled is not None:
+            problems.append(f"budgets.lifecycle_xtu.settled_xtu must be null for a {status} run")
+    if type(data["comparison"]) is dict:
+        problems += _comparison_problems(data["comparison"])
+    return problems
+
+
 def published_problems(report: Mapping[str, Any]) -> list[str]:
     """Every way the final JSON form (what a reader receives after serialization)
-    breaks the published types or shows a section its status prohibits."""
-    data = json.loads(json.dumps(report))
-    problems = _leaf_problems(data, "", "", "")
-    status = data.get("status")
+    breaks the published types or shows a section its status prohibits.
+
+    W39-D: what this checks on its own is the form: the exact field set, the
+    container shapes, the required, nullable and prohibited fields by path, the
+    count and interval types and ranges, and the sections a status prohibits. It
+    does not establish that the values are true of any run: that relation comes
+    only from the verification that precedes it in ``publish_verified``."""
+    try:
+        data = json.loads(json.dumps(report, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        return [f"the report is not plain JSON: {exc}"]
+    problems = _shape_problems(data)
+    if type(data) is not dict:
+        return problems
+    problems += _leaf_problems(data, "", "", "")
+    status = str(data.get("status"))
     for path in PUBLISHED_ABSENT.get(status, ()):
         node: Any = data
         for part in path:
@@ -1408,6 +1821,7 @@ __all__ = [
     "ExecutionFixture",
     "Finding",
     "FindingCode",
+    "FrozenMapping",
     "GradingCase",
     "GradingFixture",
     "IntegratedRun",
@@ -1418,9 +1832,13 @@ __all__ = [
     "PipelineStatus",
     "PublicationError",
     "StructuredTask",
+    "VerifiedPublication",
     "WithheldArtifact",
     "is_canonical_digest",
+    "owned_availability",
+    "owned_policy",
     "publication_problems",
+    "publish_verified",
     "published_problems",
     "withhold",
 ]
