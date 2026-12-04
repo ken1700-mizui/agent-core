@@ -135,6 +135,8 @@ kept では、C5 の handle は閉じた状態になるが、接続は回収さ�
 | 明示の close | handle | 参照を外す（以後は閉じた状態） | 一回だけ試みる。冪等 | handle | `JournalStorageError("cannot close the snapshot (not retried)")` |
 | 主と二次の例外 | — | — | 主を送出。二次の `Exception` は注記。二次の `BaseException` は伝え、`__context__` に主 | — | — |
 
+**D97 の訂正**：この表は二つの経路を欠いていた（D96-01・D96-02）。(1) schema の照合のための補助の `:memory:` 接続（`_expected_schema_objects`）：D95 では `finally` で close しており、close の失敗が元の誤り（主）を置き換えた。(2) `verify_tenant` などの読みの ROLLBACK の失敗：D95 では共有の `_rollback_quietly` が黙って捨て、診断が残らなかった。また表の「一回の close」「handle が一回閉じる」は、close を一回**試みる**ことを意味し、回収の保証ではない。訂正後の表は D97 の 8 節。
+
 ### 5.1 保った性質
 
 - バイトの上限（`max_bytes`、呼び出し元の注入、本番の値は未承認）。

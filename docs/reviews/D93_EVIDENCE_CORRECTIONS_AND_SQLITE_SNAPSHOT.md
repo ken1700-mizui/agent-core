@@ -140,7 +140,7 @@ D93-A の並行の性質の試験（書き手のスレッドが母集団を増�
 
 **所有**：snapshot は自分専用の記憶の中の接続を所有する。`close` は冪等で、後の読みは `JournalClosedError`。致命の読みの誤りは snapshot を閉じる（`SqliteJournal` と同じ）。同じスレッドだけ（SQLite の同じスレッドの検査）。生産者の DB の接続、パス、ロックは一度も持たない。
 
-**誤り**：`JournalArgumentError`（型・上限）、`JournalSchemaError`（扱わない形式、別の DB、schema の版）、`JournalCorruptionError`（壊れた像、検証の失敗）、`JournalStorageError`（SQLite のすべての誤り）。失敗のすべての経路で接続を閉じる。ほかの例外（例：注入した `RuntimeError`）はそのまま伝える。修復も、黙った代わりの経路もない。
+**誤り**：`JournalArgumentError`（型・上限）、`JournalSchemaError`（扱わない形式、別の DB、schema の版）、`JournalCorruptionError`（壊れた像、検証の失敗）、`JournalStorageError`（SQLite のすべての誤り）。失敗のすべての経路で接続を閉じる（**D97 の訂正**：これは過大な主張だった。正しくは「失敗の経路では close を一回**試みる**」。試みは回収の証明ではない。close が失敗すれば、主の誤りに注記を付け、再試行しない。また schema の照合に使う補助の `:memory:` 接続（`_expected_schema_objects`）は `finally` で close しており、close が失敗すると、その誤りが元の誤りを置き換えた（D96-01）。D97-H の 8 節を参照）。ほかの例外（例：注入した `RuntimeError`）はそのまま伝える。修復も、黙った代わりの経路もない。
 
 **D87 の案との違い**：D87 の表は `open_verified_bytes(data: bytes, *, clock, keys=None)` だった。D93 は `(data, *, max_bytes)` にした。理由：snapshot の界面は時刻を使う操作（書く・時刻の観測）と鍵を使う操作（owner の操作・permit）を出さないので、`clock` と `keys` は使われない入力になる。上限は必須の注入にした。返り値は `SqliteJournal` ではなく、読むだけの別の型にした（書く method を構造として持たないため）。この違いはオーナーの確認の対象である。
 
