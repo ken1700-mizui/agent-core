@@ -125,7 +125,10 @@ D98-05 は最終の拒否だけでなく、拒否の直前のフレームの局�
 ### 6.4 呼び出し元から見た確定と回復
 
 - handle を持つ操作は、結果を受け取れなくても `state_of(handle)` で確定したかが分かる。二度目の適用は拒否されるので、同じ操作を「念のため」繰り返しても二重にならない。
-- 確定の後に handle を受け取る前の中断（`reserve`・`spend`）：handle は失われるが、記録は RESERVED（保持）または SETTLED（消費）として残る。容量は生まれず、`outstanding()` が 0 にならないので会計は未解決と報告される。handle が要る呼び出し元は先に `prepare` で handle を受け取り、`commit_reservation`・`consume` で確定する（持ち主の実装はすべてこちら）。
+- 確定の後に handle を受け取る前の中断（`reserve`・`spend`）：handle は失われる。二つの帰結は異なる（D101 で訂正、D100-03）。
+  - `reserve`：記録は RESERVED（保持）として残る。`held` が 10、`outstanding()` が 1 のままで、会計は未解決（`accounting_unresolved=True`）と報告される。容量は生まれない。
+  - `spend`：記録は SETTLED（消費）として閉じている。`consumed` が 10、`outstanding()` は 0 で、会計は未解決と報告されない（`accounting_unresolved=False`）。消費は記録に残り、閉じる必要のある記録が無いので、これは正しい振る舞いで欠陥ではない。
+  - handle が要る呼び出し元は先に `prepare` で handle を受け取り、`commit_reservation`・`consume` で確定する（持ち主の実装はすべてこちら）。
 - 持ち主の回復の手順自体の失敗（例：`abandon` の中断）は `accounting recovery: …` として別に記録し、元の例外を置き換えない。その時の予約は IN_PROGRESS（保持）のまま残る（`test_a_secondary_accounting_recovery_failure_is_recorded`）。
 
 ### 6.5 プロセスの中の回復の限界
@@ -138,7 +141,8 @@ D98-05 は最終の拒否だけでなく、拒否の直前のフレームの局�
 |---|---|---|---|---|
 | 各会計の操作の commit point の前 | `RuntimeError`・`KeyboardInterrupt` | なし | 操作の前と同じ | handle で状態を知り `abandon` |
 | 各会計の操作の commit の後（戻りの前） | 同上 | あり | 操作の後と同じ | 同上。二度目の適用は拒否 |
-| `reserve`・`spend` の確定の後 | `KeyboardInterrupt` | あり | 保持／消費として残る（handle は失われる） | 会計は未解決と報告。容量は生まれない |
+| `reserve` の確定の後 | `KeyboardInterrupt` | あり | 保持として残る（handle は失われる）：held 10、outstanding 1 | 会計は未解決と報告。容量は生まれない |
+| `spend` の確定の後 | `KeyboardInterrupt` | あり | 消費として閉じる（handle は失われる）：consumed 10、outstanding 0 | 未解決ではない（閉じる記録が無い）。消費は残る（D101 で訂正、D100-03） |
 | 取得の 26 の commit のどれか（前・後） | `KeyboardInterrupt` | 位置による | FAILED、claim HELD、outstanding 0 | 処分で DISPOSED |
 | 写しの精算の確定の前 | `KeyboardInterrupt` | なし | 実際の量が既知なので `abandon` が SETTLED に | WRITE (30,0,0) |
 | 組み立ての失敗・不正な戻り値 | `MemoryError`・`InvalidSource` | — | WRITE (0,0,30) の保留 | 解かない、不適格 |
@@ -325,7 +329,7 @@ D95 7.5 節に同じ追記を入れた。D97 の 5・6・13 章の D98 に関係
 
 - C6-A は試験の側の合成の試作で、実の資源（メモリ、ディスク、記述子、時間）を強制しない。証拠も権威も出さない。
 - 回復はプロセスの中だけ。プロセスの終了の後は何も残らない。
-- `reserve`・`spend` の便宜は、確定の後に handle を受け取れないと記録を閉じる手段が無い（保守的に保持・消費として残り、会計は未解決と報告される）。回復が要る呼び出し元は `prepare` を使う必要がある（持ち主はそうしている）。
+- `reserve` の便宜は、確定の後に handle を受け取れないと記録を閉じる手段が無い（保守的に保持として残り、outstanding 1 で会計は未解決と報告される）。`spend` の便宜は確定の時に記録を SETTLED で閉じるので、handle を失っても消費は残り、outstanding 0 で未解決とは報告されない（D101 で訂正、D100-03：以前の版は二つを同じに扱っていた）。回復が要る呼び出し元は `prepare` を使う必要がある（持ち主はそうしている）。
 - UNRESOLVED の保留は解かない（照合の方針は入れない）。共有の Budget では他の持ち主の未解決も `accounting_unresolved` に効く（保守的）。
 - 持ち主は単一のスレッドで使う前提（処分だけは並行の呼び出しを排他にする）。取得と処分の並行の呼び出しは対象外（処分は ACQUIRING からの遷移を拒否し、印を戻す）。
 - `sys.monitoring` の道具の番号 4 を試験で使う。他の道具が同じ番号を使う環境では試験が失敗する（黙って通ることはない）。
