@@ -632,12 +632,14 @@ def test_render_verified_is_the_text_of_the_verified_publication() -> None:
     for name, request in REQUESTS.items():
         run = run_integrated(request)
         publication = publish_verified(run)
-        assert render_verified(run) == render_verified(publication), name
+        # W41-B: a publication object is not accepted as evidence (W40-01)
+        with pytest.raises(TypeError, match="render_verified takes an IntegratedRun"):
+            render_verified(publication)  # type: ignore[arg-type]
         assert render_verified(run) == render_text(publication.as_dict()), name
 
 
 def test_render_verified_takes_only_a_publication_or_a_run() -> None:
-    with pytest.raises(TypeError, match="takes a VerifiedPublication or an IntegratedRun"):
+    with pytest.raises(TypeError, match="render_verified takes an IntegratedRun"):
         render_verified(run_integrated(REQUESTS[DONE]).as_dict())  # type: ignore[arg-type]
 
 
@@ -665,8 +667,8 @@ def test_the_demo_text_is_rendered_from_the_verified_publications(
 ) -> None:
     demo.main([])
     text = capsys.readouterr().out
-    for name, _, publication in demo.publications():
-        assert render_verified(publication) in text, name
+    for name, _, run in demo.runs():  # W41-B: the verified text is rendered from runs
+        assert render_verified(run) in text, name
 
 
 # ---------------------------------------------------------------- W39-D JSON form

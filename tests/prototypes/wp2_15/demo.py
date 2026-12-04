@@ -23,6 +23,7 @@ from prototypes.wp2_15.model import (
     SYNTHETIC_NOTICE,
     Attempt,
     GradingCase,
+    IntegratedRun,
     IntegrationRequest,
     VerifiedPublication,
     publish_verified,
@@ -205,11 +206,11 @@ def _scenario(name: str, description: str, report: dict[str, Any]) -> dict[str, 
     }
 
 
-def publications() -> list[tuple[str, str, VerifiedPublication]]:
-    """W39-C: one verified publication per scenario; the JSON and the text output
-    are both decoded from it."""
-    published = [
-        (name, description, publish_verified(run_integrated(_named(req, name))))
+def runs() -> list[tuple[str, str, IntegratedRun]]:
+    """One run per displayed scenario (W41-B: the verified text is rendered from the
+    run, never from a publication object)."""
+    out = [
+        (name, description, run_integrated(_named(req, name)))
         for name, description, req in requests()
     ]
     run = run_integrated(_named(base_request(), "substituted_record_rejected"))
@@ -223,15 +224,20 @@ def publications() -> list[tuple[str, str, VerifiedPublication]]:
         *obs[1:],
     )
     tampered = reverify(dataclasses.replace(run, observations=swapped))
-    published.append(
+    out.append(
         (
             "substituted_record_rejected",
             "a completed run whose first grading record is replaced afterwards: the "
             "integrity check re-derives it from the grading fixture and rejects the run",
-            publish_verified(tampered),
+            tampered,
         )
     )
-    return published
+    return out
+
+
+def publications() -> list[tuple[str, str, VerifiedPublication]]:
+    """W39-C: one verified JSON publication per scenario."""
+    return [(name, description, publish_verified(run)) for name, description, run in runs()]
 
 
 def build(published: list[tuple[str, str, VerifiedPublication]] | None = None) -> dict[str, Any]:
@@ -244,15 +250,14 @@ def build(published: list[tuple[str, str, VerifiedPublication]] | None = None) -
 
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
-    published = publications()
     if "--json" in args:
-        print(json.dumps(build(published), indent=2, ensure_ascii=False))
+        print(json.dumps(build(), indent=2, ensure_ascii=False))
         return
     print(SYNTHETIC_NOTICE)
-    for name, description, pub in published:
+    for name, description, run in runs():
         print(f"\n==================== {name} ====================")
         print(f"SYNTHETIC: {description}")
-        print(render_verified(pub))
+        print(render_verified(run))
 
 
 if __name__ == "__main__":

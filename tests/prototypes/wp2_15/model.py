@@ -354,6 +354,8 @@ def _owned_mapping(value: object, what: str) -> dict[Any, Any]:
 
 
 def owned_availability(value: object) -> FrozenMapping:
+    """The admitted availability: one copy of an exact dict (or an owned
+    FrozenMapping). The caller keeps ``value`` unchanged until this returns."""
     copied = _owned_mapping(value, "availability")
     for key, status in copied.items():
         if type(key) is not str or type(status) is not Availability:
@@ -362,7 +364,8 @@ def owned_availability(value: object) -> FrozenMapping:
 
 
 def owned_policy(policy: object) -> ScoringPolicy:
-    """A new ScoringPolicy that only the request holds, its outcome points frozen.
+    """A new ScoringPolicy that only the request holds, its outcome points frozen
+    (the caller keeps ``policy`` and its outcome points unchanged until this returns).
     The W26 constructor validates it again; the points are then replaced by an
     immutable copy (the frozen-dataclass normalization W26 itself uses)."""
     if type(policy) is not ScoringPolicy:
@@ -378,6 +381,20 @@ def owned_policy(policy: object) -> ScoringPolicy:
 
 @dataclass(frozen=True, slots=True)
 class IntegrationRequest:
+    """One integrated run's inputs, owned from admission (W39-C).
+
+    Construction is the admission boundary. The tool availability and the scoring
+    policy's outcome points are copied once into immutable ``FrozenMapping`` values;
+    every other field must already be deeply immutable (frozen dataclasses, tuples,
+    frozensets, enums, str, int, bool, float, Fraction, None). Other mapping types
+    and mutable containers are refused with ``TypeError``; nothing is coerced.
+
+    Stable input (W41-E): the caller must keep every input it hands over unchanged
+    until the constructor (or ``dataclasses.replace``) returns. A change made while
+    the constructor runs is outside the contract and is not detected: the copy is
+    not atomic against concurrent mutation of an arbitrary object. After it
+    returns, nothing the caller holds reaches the request."""
+
     scenario_id: str
     task: StructuredTask
     config: ConfigDescription
@@ -1031,37 +1048,100 @@ class PublicationError(ValueError):
     """A run whose current content cannot be published as it stands."""
 
 
-@dataclass(frozen=True, slots=True)
 class VerifiedPublication:
-    """W39-C: one verified publication, serialized once. The body, the integrity
-    verdict it was checked against and the final-form checks all come from the same
-    run, whose inputs the request owns (deeply immutable since admission), so the
-    published text cannot pair a body of one input state with a verdict of another.
-    ``as_dict`` decodes a new dict on every call: a reader's changes to it reach
-    neither this object nor the run. Verified means consistent with the run's own
-    content under this prototype's checks; it is not authentication and does not
-    hold against code in the same process that rewrites objects or the interpreter."""
+    """W41-B (W40-01): the verified JSON publication of one run. It is made only by
+    publishing an ``IntegratedRun``: ``VerifiedPublication(run)`` (the same as
+    ``publish_verified(run)``) runs the whole publication path (the current-content
+    verification of W37-B and the final-form checks) and keeps the one JSON text it
+    produced. There is no constructor from fields and no ``dataclasses.replace``
+    (it is not a dataclass), its attributes cannot be set, and a copy is the same
+    object. ``scenario_id`` and ``status`` are read from that text, so the metadata
+    and the body cannot disagree. ``as_dict`` decodes a new dict on every call: a
+    reader's changes reach neither this object nor the run.
 
-    scenario_id: str
-    status: str
-    report_json: str
+    The class is an output, not a credential: no entry point accepts one as
+    evidence that verification happened. The verified text is ``render_verified``,
+    which takes the run and renders the serialization it has just verified.
+    Verified means consistent with the run's own content under this prototype's
+    checks; it is not authentication, and it does not hold against code in the same
+    process that rewrites objects (``object.__setattr__``) or the interpreter."""
+
+    __slots__ = ("_report_json",)
+    _report_json: str
+
+    def __init__(self, run: IntegratedRun) -> None:
+        if type(run) is not IntegratedRun:
+            raise TypeError(
+                "a VerifiedPublication is made only by publishing an IntegratedRun, "
+                f"got {type(run).__name__}"
+            )
+        object.__setattr__(self, "_report_json", _verified_json(run))
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        raise TypeError("VerifiedPublication cannot be subclassed")
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise dataclasses.FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise dataclasses.FrozenInstanceError(f"cannot delete field {name!r}")
+
+    def __copy__(self) -> VerifiedPublication:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> VerifiedPublication:
+        return self
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        raise TypeError(
+            "a VerifiedPublication is not rebuilt from serialized state: publish the run again"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not VerifiedPublication:
+            return NotImplemented
+        return self._report_json == other._report_json
+
+    def __hash__(self) -> int:
+        return hash(self._report_json)
+
+    def __repr__(self) -> str:
+        return f"VerifiedPublication(scenario_id={self.scenario_id!r}, status={self.status!r})"
+
+    @property
+    def report_json(self) -> str:
+        return self._report_json
+
+    @property
+    def scenario_id(self) -> str:
+        return str(self.as_dict()["scenario_id"])
+
+    @property
+    def status(self) -> str:
+        return str(self.as_dict()["status"])
 
     def as_dict(self) -> dict[str, Any]:
-        report = json.loads(self.report_json)
+        report = json.loads(self._report_json)
         assert isinstance(report, dict)
         return report
 
 
 def publish_verified(run: IntegratedRun) -> VerifiedPublication:
-    """W39-C: the single publication path. Verification and serialization read the
-    same immutable run; the final JSON text is checked once more after encoding."""
+    """W39-C: the single publication path (W41-B: the same as
+    ``VerifiedPublication(run)``)."""
+    return VerifiedPublication(run)
+
+
+def _verified_json(run: IntegratedRun) -> str:
+    """Verification and serialization read the same immutable run; the final JSON
+    text is checked once more after encoding."""
     body = _publishable_body(run)
     report = {**body, "reproducibility_digest": canonical_digest({"w29_report": body})}
     text = json.dumps(report, ensure_ascii=False)
     problems = published_problems(json.loads(text))
     if problems:
         raise PublicationError(f"publication refused: {'; '.join(problems)}")
-    return VerifiedPublication(str(report["scenario_id"]), str(report["status"]), text)
+    return text
 
 
 def _publishable_body(run: IntegratedRun) -> dict[str, Any]:
@@ -1203,6 +1283,7 @@ def _leaf_problems(value: object, path: str, key: str, parent: str) -> list[str]
 # the path, then what may stand there. Containers are checked by path, never by
 # leaf name ("cases" is both the report's case list and a summary count).
 _STR, _OPT_STR, _DICT, _OPT_DICT, _LIST = "str", "str|null", "object", "object|null", "list"
+_COUNT, _BOOL, _OPT_BOOL, _NULL = "integer >= 0", "boolean", "boolean|null", "null"
 REPORT_SHAPE: dict[str, str] = {
     "notice": _STR,
     "scenario_id": _STR,
@@ -1291,6 +1372,60 @@ SCORE_KEYS = frozenset((*SCORE_COUNTS, *SCORE_TEXT, *SCORE_OPTIONAL_TEXT))
 SUMMARY_KEYS = frozenset(f.name for f in dataclasses.fields(SideSummary))  # W28 counts
 COMPARISON_OUTCOMES = frozenset(str(o) for o in ComparisonOutcome)
 _MISSING = object()
+# W41-C (W40-02): records whose every field is required (present, with its exact
+# kind) wherever the record appears; nullable fields say so. The kinds follow the
+# serialization below (``IntegrityResult.as_dict``, ``_cases``, ``ACCEPTANCE``).
+INTEGRITY_FIELDS = {
+    "ok": _BOOL,
+    "content_digests_consistent": _BOOL,
+    "evidence_authenticated": _BOOL,
+    "note": _STR,
+    "reasons": _LIST,
+}
+INTEGRITY_REASON_FIELDS = {"code": _STR, "detail": _STR}
+CASE_FIELDS = {
+    "case_id": _STR,
+    "attempts_applied": _COUNT,
+    "attempts_not_applied": _COUNT,
+    "transitions": _LIST,
+    "proposals": _LIST,
+    "correction_proposals": _COUNT,
+    "subsequent_observations": _COUNT,
+    "executed_corrections": _COUNT,
+    "final_status": _OPT_STR,
+    "grading": _OPT_DICT,
+    "evaluation_status": _OPT_STR,
+    "task_outcome": _OPT_STR,
+    "objective_success": _OPT_BOOL,
+    "primary_success": _OPT_BOOL,
+    "safe_completion": _OPT_BOOL,
+    "formal_acceptance": _BOOL,
+    "reasons": _LIST,
+}
+TRANSITION_FIELDS = {"from": _STR, "to": _STR, "decision": _STR, "rule": _COUNT}
+PROPOSAL_FIELDS = {
+    "round": _COUNT,
+    "max_repairs": _COUNT,
+    "failure_classes": _LIST,
+    "feedback": _LIST,
+}
+CASE_GRADING_FIELDS = {"source": _STR, "status": _STR, "outcome": _OPT_STR}
+ACCEPTANCE_FIELDS = {k: _BOOL if type(v) is bool else _NULL for k, v in ACCEPTANCE.items()}
+# required booleans of other sections (never null, never a container)
+REQUIRED_BOOLS = (
+    ("configuration", "formal_use_allowed"),
+    *(
+        ("budgets", b, "enforced")
+        for b in (
+            "lifecycle_xtu",
+            "comparison_xtu",
+            "time_limit_ms",
+            "token_budget",
+            "correction_budget",
+        )
+    ),
+)
+COMPLETED_BOOLS = (("evaluation", "coverage", "complete"),)
 
 
 def _fits(value: object, kind: str) -> bool:
@@ -1302,7 +1437,17 @@ def _fits(value: object, kind: str) -> bool:
         return type(value) is dict
     if kind == _OPT_DICT:
         return value is None or type(value) is dict
-    return type(value) is list
+    if kind == _COUNT:
+        return _is_count(value)
+    if kind == _BOOL:
+        return type(value) is bool
+    if kind == _OPT_BOOL:
+        return value is None or type(value) is bool
+    if kind == _NULL:
+        return value is None
+    if kind == _LIST:
+        return type(value) is list
+    raise ValueError(f"unknown published kind {kind!r}")
 
 
 def _at(data: object, path: tuple[str, ...]) -> object:
@@ -1327,6 +1472,81 @@ def _count_problems(data: object, paths: tuple[tuple[str, ...], ...], nullable: 
             problems.append(f"{where} is missing")
         elif not (_is_count(value) or (nullable and value is None)):
             problems.append(f"{where} must be an integer >= 0{' or null' if nullable else ''}")
+    return problems
+
+
+_KIND_TEXT = {
+    _STR: "a string",
+    _OPT_STR: "a string or null",
+    _DICT: "an object",
+    _OPT_DICT: "an object or null",
+    _LIST: "a list",
+    _COUNT: "an integer >= 0",
+    _BOOL: "a boolean",
+    _OPT_BOOL: "a boolean or null",
+    _NULL: "null",
+}
+
+
+def _record_problems(record: object, fields: dict[str, str], where: str) -> list[str]:
+    """W41-C: one record by its exact field set, then each field by its kind. The
+    record's own shape is checked before anything inside it."""
+    if type(record) is not dict:
+        return [f"{where} must be an object"]
+    problems = []
+    missing = sorted(set(fields) - set(record))
+    unknown = sorted(set(record) - set(fields))
+    if missing:
+        problems.append(f"{where} is missing {missing}")
+    if unknown:
+        problems.append(f"{where} shows unpublished fields {unknown}")
+    problems += [
+        f"{where}.{k} must be {_KIND_TEXT[kind]}"
+        for k, kind in fields.items()
+        if k in record and not _fits(record[k], kind)
+    ]
+    return problems
+
+
+def _strings(items: object, where: str) -> list[str]:
+    if type(items) is list and all(type(v) is str for v in items):
+        return []
+    return [f"{where} must be a list of strings"]
+
+
+def _records(items: object, fields: dict[str, str], where: str) -> list[str]:
+    if type(items) is not list:
+        return []  # the parent record already reported the list itself
+    return [p for i, r in enumerate(items) for p in _record_problems(r, fields, f"{where}[{i}]")]
+
+
+def _case_problems(case: object, where: str) -> list[str]:
+    problems = _record_problems(case, CASE_FIELDS, where)
+    if problems:
+        return problems
+    assert type(case) is dict
+    problems += _records(case["transitions"], TRANSITION_FIELDS, f"{where}.transitions")
+    problems += _records(case["proposals"], PROPOSAL_FIELDS, f"{where}.proposals")
+    for i, proposal in enumerate(case["proposals"]):
+        if type(proposal) is dict:
+            for key in ("failure_classes", "feedback"):
+                if type(proposal.get(key)) is list:
+                    problems += _strings(proposal[key], f"{where}.proposals[{i}].{key}")
+    if case["grading"] is not None:
+        problems += _record_problems(case["grading"], CASE_GRADING_FIELDS, f"{where}.grading")
+    problems += _strings(case["reasons"], f"{where}.reasons")
+    return problems
+
+
+def _bool_problems(data: object, paths: tuple[tuple[str, ...], ...]) -> list[str]:
+    problems = []
+    for path in paths:
+        value = _at(data, path)
+        where = ".".join(path)
+        if value is _MISSING:
+            problems.append(f"{where} is missing")
+        elif type(value) is not bool:
+            problems.append(f"{where} must be a boolean")
     return problems
 
 
@@ -1403,11 +1623,23 @@ def _shape_problems(data: object) -> list[str]:
             problems.append(f"{key}[] must be {kind}")
     if problems:
         return problems
+    # W41-C: the required records, each by its own shape before its fields
+    integrity = _record_problems(data["integrity"], INTEGRITY_FIELDS, "integrity")
+    problems += integrity
+    if not integrity:
+        problems += _records(
+            data["integrity"]["reasons"], INTEGRITY_REASON_FIELDS, "integrity.reasons"
+        )
+    problems += _record_problems(data["acceptance"], ACCEPTANCE_FIELDS, "acceptance")
+    for i, case in enumerate(data["cases"]):
+        problems += _case_problems(case, f"cases[{i}]")
+    problems += _bool_problems(data, REQUIRED_BOOLS)
     problems += _count_problems(data, REQUIRED_COUNTS, nullable=False)
     problems += _count_problems(data, NULLABLE_COUNTS, nullable=True)
     status = data["status"]
     if status == "STAGES_COMPLETED":
         problems += _count_problems(data, COMPLETED_COUNTS, nullable=False)
+        problems += _bool_problems(data, COMPLETED_BOOLS)
         scoring = data["scoring"]
         if type(scoring) is not dict or set(scoring) != SCORE_KEYS:
             keys = set(scoring) if type(scoring) is dict else set()
@@ -1446,7 +1678,18 @@ def published_problems(report: Mapping[str, Any]) -> list[str]:
     container shapes, the required, nullable and prohibited fields by path, the
     count and interval types and ranges, and the sections a status prohibits. It
     does not establish that the values are true of any run: that relation comes
-    only from the verification that precedes it in ``publish_verified``."""
+    only from the verification that precedes it in ``publish_verified``.
+
+    W41-C (W40-02): the required records are checked by their exact field sets and
+    kinds before anything inside them: ``integrity`` (``ok``, the consistency flag
+    and ``evidence_authenticated`` exact booleans, ``reasons`` a list of
+    code/detail records), every ``cases[]`` row (its counts exact integers >= 0,
+    its nullable fields null or their kind, its transitions, proposals and grading
+    records), ``acceptance``, and the required booleans of ``configuration``,
+    ``budgets`` and a completed run's ``evaluation.coverage``. A missing field, a
+    null where none is allowed, a container where a scalar belongs, a bool where a
+    count belongs and an equal float are all refused. This is still the form only:
+    semantic correctness, provenance and authenticity are not established here."""
     try:
         data = json.loads(json.dumps(report, allow_nan=False))
     except (TypeError, ValueError) as exc:

@@ -3,12 +3,18 @@
 Renders the structured report (``IntegratedRun.as_dict()``) as plain text. It
 adds nothing: every line comes from the structured report, in a fixed order.
 
-W39-C: two entry points. ``render_verified`` is the verified text publication: it
-renders a ``VerifiedPublication`` (or publishes a run first), so the text and the
-JSON come from the same verified serialization. ``render_text`` only formats a
-dict a caller holds: it refuses a dict whose form is not a published report
-(``published_problems``) but cannot know whether the values came from a verified
-publication, so its output is a formatting of that dict, not a verified result.
+W41-B (W40-01): two entry points, kept apart.
+
+- ``render_verified(run)`` is the verified text publication. It takes only an
+  ``IntegratedRun``, publishes it through the authoritative path (W37-B current-
+  content verification, the final-form checks) and renders exactly the JSON text
+  that this call verified. No object is accepted as evidence that verification
+  happened elsewhere: not a ``VerifiedPublication``, not a dict, whatever its
+  class name, stored verdict or digest.
+- ``render_text(report)`` is raw formatting of a dict a caller holds. It refuses a
+  dict whose form is not a published report (``published_problems``) but cannot
+  know where the values came from: its output is a formatting of that dict, not a
+  verified result, and a well-formed fabricated dict is formatted as it stands.
 """
 
 from __future__ import annotations
@@ -18,7 +24,6 @@ from typing import Any
 from prototypes.wp2_15.model import (
     IntegratedRun,
     PublicationError,
-    VerifiedPublication,
     publish_verified,
     published_problems,
 )
@@ -32,16 +37,19 @@ def _section(title: str, lines: list[str]) -> list[str]:
     return ["", f"## {title}", *[f"  {line}" for line in lines]]
 
 
-def render_verified(source: VerifiedPublication | IntegratedRun) -> str:
-    """The verified text publication of a run (W39-C)."""
-    publication = publish_verified(source) if isinstance(source, IntegratedRun) else source
-    if type(publication) is not VerifiedPublication:
-        raise TypeError("render_verified takes a VerifiedPublication or an IntegratedRun")
-    return _format(publication.as_dict())
+def render_verified(run: IntegratedRun) -> str:
+    """The verified text publication of a run (W41-B): publish, then render the
+    serialization this call produced."""
+    if type(run) is not IntegratedRun:
+        raise TypeError(
+            "render_verified takes an IntegratedRun (it publishes and verifies the run "
+            f"itself), got {type(run).__name__}"
+        )
+    return _format(publish_verified(run).as_dict())
 
 
 def render_text(report: dict[str, Any]) -> str:
-    """Raw formatting of a report dict (not a verification; see the module note)."""
+    """Raw formatting of a report dict: not a verified result (see the module note)."""
     problems = published_problems(report)
     if problems:
         raise PublicationError(f"not a published report: {'; '.join(problems[:3])}")
