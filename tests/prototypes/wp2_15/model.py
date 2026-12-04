@@ -86,6 +86,79 @@ ACCEPTANCE = {  # every production acceptance / authority field: unavailable or 
 }
 
 
+# ---------------------------------------------------------------- W43-B: initialized once
+# (W42-01, W42-02) An immutable object of this prototype is given its content once,
+# when it is made. A repeated ``__init__`` call on an object that already has its
+# content (the object itself, or a copy of it) is refused with ``TypeError`` before
+# anything is written, so the object, its aliases, its equality, its hash and its
+# dictionary-key membership stay as they were. There is no supported way to give a
+# made object new content: make a new object. The rule is keyed on the content
+# itself (a set slot), not on a verified flag, so a copy (``copy.copy``,
+# ``copy.deepcopy``, pickling) carries its content and is refused the same way.
+#
+# ``FrozenMapping`` and ``VerifiedPublication`` write their content in ``__new__``,
+# on a new object no other code holds yet; their ``__init__`` writes no content.
+# A frozen dataclass's generated ``__init__`` writes its fields itself: it runs only
+# on an object none of whose fields is set (``_initialized_once``); initializing one
+# object made by calling ``cls.__new__`` directly from two threads at once is
+# outside the ordinary API. Out of scope, as in W41: direct writes to private state
+# (``object.__setattr__``), replaced methods, the interpreter.
+
+
+def _is_set(obj: object, name: str) -> bool:
+    try:
+        object.__getattribute__(obj, name)
+    except AttributeError:
+        return False
+    return True
+
+
+def _reinitialization(what: str) -> TypeError:
+    return TypeError(
+        f"this {what} is initialized once: its content was fixed when it was made "
+        "and is not replaced; make a new object instead"
+    )
+
+
+def _refuse_reinitialization(obj: object, names: tuple[str, ...], what: str) -> None:
+    if any(_is_set(obj, n) for n in names):
+        raise _reinitialization(what)
+
+
+_INIT_ONCE: set[type] = set()  # the classes whose objects refuse a repeated __init__
+
+
+def _initialized_once[T](cls: type[T]) -> type[T]:
+    """For a frozen, slotted dataclass: its generated ``__init__`` runs only on an
+    object none of whose fields is set yet."""
+    params = getattr(cls, "__dataclass_params__", None)
+    if params is None or not params.frozen or "__slots__" not in cls.__dict__:
+        raise TypeError(f"{cls.__name__} must be a frozen, slotted dataclass")
+    names = tuple(f.name for f in dataclasses.fields(cls))  # type: ignore[arg-type]
+    generated = cls.__init__
+    what = cls.__name__
+
+    def init(self: Any, *args: Any, **kwargs: Any) -> None:
+        _refuse_reinitialization(self, names, what)
+        generated(self, *args, **kwargs)
+
+    init.__wrapped__ = generated  # type: ignore[attr-defined]
+    init.__name__ = "__init__"
+    init.__qualname__ = f"{cls.__qualname__}.__init__"
+    init.__doc__ = generated.__doc__
+    setattr(cls, "__init__", init)  # noqa: B010 (the generated method is wrapped)
+    _INIT_ONCE.add(cls)
+    return cls
+
+
+def _first_init(obj: object, what: str) -> None:
+    """The ``__init__`` of a class whose ``__new__`` wrote the content: accepted once,
+    right after ``__new__``; refused on an object already initialized."""
+    if not (_is_set(obj, "_fresh") and object.__getattribute__(obj, "_fresh") is True):
+        raise _reinitialization(what)
+    object.__setattr__(obj, "_fresh", False)
+
+
 def _non_negative(value: object, what: str) -> None:
     """W33-C: exactly an int (not bool, float, an int subclass or anything else), >= 0.
     Nothing is coerced."""
@@ -96,6 +169,7 @@ def _non_negative(value: object, what: str) -> None:
 # ---------------------------------------------------------------- structured inputs
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class StructuredTask:
     """A typed task: the W24 task input, the trusted criteria stand-in (W25) and
@@ -132,6 +206,7 @@ class StructuredTask:
         return canonical_digest({"task": self.as_dict()})
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class Attempt:
     """One synthetic execution attempt: a claim, then evidence with one outcome per
@@ -153,6 +228,7 @@ class Attempt:
         }
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class ExecutionCase:
     case_id: str
@@ -178,6 +254,7 @@ class ExecutionCase:
         }
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class ExecutionFixture:
     """The execution-side observations, as a separate synthetic source. It names
@@ -204,6 +281,7 @@ class ExecutionFixture:
         return canonical_digest({"execution_fixture": self.as_dict()})
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class GradingCase:
     """The independent grader stand-in's result for one case. It is written apart
@@ -231,6 +309,7 @@ class GradingCase:
         }
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class GradingFixture:
     source_id: str
@@ -252,6 +331,7 @@ class GradingFixture:
         return canonical_digest({"grading_fixture": self.as_dict()})
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class ComparisonSpec:
     """The W28 comparison stage: one feature change (or an explicit candidate) on a
@@ -272,16 +352,27 @@ class ComparisonSpec:
 class FrozenMapping(Mapping[Any, Any]):
     """W39-C: an immutable mapping owned by an admitted request. Its content is a
     tuple of (key, value) pairs and nothing mutable is reachable from it; lookups
-    are linear over a handful of entries. It is not a view of a caller's mapping."""
+    are linear over a handful of entries. It is not a view of a caller's mapping.
 
-    __slots__ = ("_items",)
+    W43-B (W42-01): its pairs are written once, by ``__new__``, on a new object;
+    ``__init__`` writes nothing and a repeated ``__init__`` call (on the mapping or
+    on a copy of it) is refused with ``TypeError``, its pairs unchanged."""
+
+    __slots__ = ("_fresh", "_items")
     _items: tuple[tuple[Any, Any], ...]
+    _fresh: bool
 
-    def __init__(self, items: Iterable[tuple[Any, Any]]) -> None:
+    def __new__(cls, items: Iterable[tuple[Any, Any]]) -> FrozenMapping:
         pairs = tuple((k, v) for k, v in items)
         if len({k for k, _ in pairs}) != len(pairs):
             raise ValueError("a FrozenMapping needs distinct keys")
-        object.__setattr__(self, "_items", pairs)
+        made = super().__new__(cls)
+        object.__setattr__(made, "_items", pairs)
+        object.__setattr__(made, "_fresh", True)
+        return made
+
+    def __init__(self, items: Iterable[tuple[Any, Any]]) -> None:
+        _first_init(self, "FrozenMapping")
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("a FrozenMapping is immutable")
@@ -363,22 +454,88 @@ def owned_availability(value: object) -> FrozenMapping:
     return FrozenMapping(copied.items())
 
 
+class OwnedScoringPolicy(ScoringPolicy):
+    """W43-B: the scoring policy a request owns. The W26 ``ScoringPolicy`` is a
+    frozen dataclass of W26 (not changed here) whose generated ``__init__`` can be
+    called again. The request's own copy is validated by the W26 constructor once,
+    in ``__new__``, and keeps the result in one slot written there; its fields are
+    read-only properties, so a repeated ``__init__`` (its own, refused with
+    ``TypeError``, or the W26 one called directly, which fails at its first write)
+    changes nothing. In every other respect (fields, ``as_dict``, digest, equality
+    with another owned policy) it is the W26 policy."""
+
+    __slots__ = ("_content", "_fresh")
+    _content: tuple[str, str, FrozenMapping, Fraction]
+    _fresh: bool
+
+    def __new__(
+        cls,
+        policy_id: str,
+        label: str,
+        outcome_points: Mapping[TaskOutcome, Fraction],
+        violation_points: Fraction,
+    ) -> OwnedScoringPolicy:
+        checked = ScoringPolicy(policy_id, label, outcome_points, violation_points)
+        made = super().__new__(cls)
+        content = (
+            checked.policy_id,
+            checked.label,
+            FrozenMapping(checked.outcome_points.items()),
+            checked.violation_points,
+        )
+        object.__setattr__(made, "_content", content)
+        object.__setattr__(made, "_fresh", True)
+        return made
+
+    def __init__(
+        self,
+        policy_id: str,
+        label: str,
+        outcome_points: Mapping[TaskOutcome, Fraction],
+        violation_points: Fraction,
+    ) -> None:
+        _first_init(self, "OwnedScoringPolicy")
+
+    @property
+    def policy_id(self) -> str:
+        return self._content[0]
+
+    @property
+    def label(self) -> str:
+        return self._content[1]
+
+    @property
+    def outcome_points(self) -> FrozenMapping:
+        return self._content[2]
+
+    @property
+    def violation_points(self) -> Fraction:
+        return self._content[3]
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (OwnedScoringPolicy, self._content)
+
+
+_INIT_ONCE.add(OwnedScoringPolicy)
+
+
 def owned_policy(policy: object) -> ScoringPolicy:
     """A new ScoringPolicy that only the request holds, its outcome points frozen
     (the caller keeps ``policy`` and its outcome points unchanged until this returns).
-    The W26 constructor validates it again; the points are then replaced by an
-    immutable copy (the frozen-dataclass normalization W26 itself uses)."""
-    if type(policy) is not ScoringPolicy:
+    The W26 constructor validates it again; the points are then kept as an
+    immutable copy (W43-B: an ``OwnedScoringPolicy``, which cannot be
+    re-initialized)."""
+    if type(policy) is not ScoringPolicy and type(policy) is not OwnedScoringPolicy:
         raise TypeError("scoring_policy must be a W26 ScoringPolicy")
     points = _owned_mapping(policy.outcome_points, "scoring_policy.outcome_points")
-    owned = ScoringPolicy(policy.policy_id, policy.label, points, policy.violation_points)
-    object.__setattr__(owned, "outcome_points", FrozenMapping(owned.outcome_points.items()))
+    owned = OwnedScoringPolicy(policy.policy_id, policy.label, points, policy.violation_points)
     problems = _mutable_parts((owned.policy_id, owned.label, owned.violation_points), "policy")
     if problems:
         raise TypeError(f"unsupported scoring policy value: {'; '.join(problems)}")
     return owned
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class IntegrationRequest:
     """One integrated run's inputs, owned from admission (W39-C).
@@ -506,6 +663,7 @@ RUN_CODES = frozenset(
 )
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class Finding:
     """A publicly displayed finding. Its identity is all four fields: two findings
@@ -596,6 +754,7 @@ class IntegrityCode(StrEnum):
     RECORD_SUBSTITUTED = "RECORD_SUBSTITUTED"
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class IntegrityReason:
     code: IntegrityCode
@@ -618,6 +777,7 @@ INTEGRITY_NOTE = (
 )
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class IntegrityResult:
     reasons: tuple[IntegrityReason, ...]
@@ -655,6 +815,7 @@ class IntegrityResult:
         }
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class CaseRun:
     """The lifecycle of one case: what was applied and what was not. Both counters
@@ -671,6 +832,7 @@ class CaseRun:
         _non_negative(self.attempts_not_applied, "attempts_not_applied")
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class ComparisonStage:
     """What the W28 comparison stage produced, including a refused build."""
@@ -731,6 +893,7 @@ def is_canonical_digest(value: object) -> bool:
     return len(hexdigits) == 64 and set(hexdigits) <= DIGEST_HEX
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class WithheldArtifact:
     """A diagnostic trace of an artifact a REJECTED run does not publish: one of the
@@ -994,6 +1157,7 @@ def _withheld_problems(run: IntegratedRun) -> list[str]:
     return problems
 
 
+@_initialized_once
 @dataclass(frozen=True, slots=True)
 class IntegratedRun:
     request: IntegrationRequest
@@ -1064,18 +1228,32 @@ class VerifiedPublication:
     which takes the run and renders the serialization it has just verified.
     Verified means consistent with the run's own content under this prototype's
     checks; it is not authentication, and it does not hold against code in the same
-    process that rewrites objects (``object.__setattr__``) or the interpreter."""
+    process that rewrites objects (``object.__setattr__``) or the interpreter.
 
-    __slots__ = ("_report_json",)
+    W43-B (W42-02): the text is written once, by ``__new__``, on a new object;
+    ``__init__`` writes nothing and a repeated ``__init__`` call is refused with
+    ``TypeError`` before the run is read, so the text, ``scenario_id``, ``status``,
+    hash, every alias (a copy is the same object) and its dictionary-key
+    membership stay as they were."""
+
+    __slots__ = ("_fresh", "_report_json")
     _report_json: str
+    _fresh: bool
 
-    def __init__(self, run: IntegratedRun) -> None:
+    def __new__(cls, run: IntegratedRun) -> VerifiedPublication:
         if type(run) is not IntegratedRun:
             raise TypeError(
                 "a VerifiedPublication is made only by publishing an IntegratedRun, "
                 f"got {type(run).__name__}"
             )
-        object.__setattr__(self, "_report_json", _verified_json(run))
+        text = _verified_json(run)
+        made = super().__new__(cls)
+        object.__setattr__(made, "_report_json", text)
+        object.__setattr__(made, "_fresh", True)
+        return made
+
+    def __init__(self, run: IntegratedRun) -> None:
+        _first_init(self, "VerifiedPublication")
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         raise TypeError("VerifiedPublication cannot be subclassed")
@@ -1144,14 +1322,67 @@ def _verified_json(run: IntegratedRun) -> str:
     return text
 
 
+def _snapshot(value: Any) -> Any:
+    """W43-B: a private copy of a run's object tree for one publication. What cannot
+    change through the ordinary API is shared: immutable leaves, and a
+    ``FrozenMapping``, tuple, frozenset or initialized-once object (``_INIT_ONCE``)
+    all of whose parts are shared. Everything else is rebuilt: lists and dicts, a
+    container holding a rebuilt part, and every other dataclass (W24-W28 objects
+    are rebuilt field by field on a new object, without running a constructor); a
+    frozen production model of ``agent_core.types`` is copied with its own
+    ``model_copy(deep=True)``. Any other type is refused."""
+    kind = type(value)
+    if kind in IMMUTABLE_LEAVES or isinstance(value, Enum):
+        return value
+    if kind is tuple or kind is frozenset:
+        items = [_snapshot(v) for v in value]
+        if all(a is b for a, b in zip(items, value, strict=True)):
+            return value
+        return kind(items)
+    if kind is list:
+        return [_snapshot(v) for v in value]
+    if kind is dict:
+        return {k: _snapshot(v) for k, v in value.items()}
+    if kind is FrozenMapping:
+        pairs = [(k, _snapshot(v)) for k, v in value.items()]
+        if all(new is old for (_, new), old in zip(pairs, value.values(), strict=True)):
+            return value
+        return FrozenMapping(pairs)
+    config = getattr(kind, "model_config", None)
+    if type(config) is dict and config.get("frozen") is True and hasattr(value, "model_copy"):
+        return value.model_copy(deep=True)  # a frozen production model (agent_core.types)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        held = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+        parts = {name: _snapshot(v) for name, v in held.items()}
+        if kind in _INIT_ONCE and all(parts[n] is held[n] for n in held):
+            return value
+        if kind is OwnedScoringPolicy:  # its fields are read-only properties
+            return OwnedScoringPolicy(**parts)
+        copied = object.__new__(kind)
+        for name, part in parts.items():
+            object.__setattr__(copied, name, part)
+        return copied
+    raise TypeError(f"a publication snapshot does not copy a {kind.__name__}")
+
+
 def _publishable_body(run: IntegratedRun) -> dict[str, Any]:
     """W37-B: the report body, only when the run's stored integrity verdict is the
     verdict of its current content. The check never renders (no recursion): the
     integrity module reads the run's fields, never its report. A REJECTED run's
     verdict is final (its rejected artifacts are withheld and cannot be re-derived);
-    what it still carries is held by the publication contract at construction."""
+    what it still carries is held by the publication contract at construction.
+
+    W43-B (W42-01): verification and serialization read one private snapshot of the
+    run, taken first (``_snapshot``); nothing outside this call holds it. The
+    run's own objects of W24-W28 (for example the request's W26 ``ScoringPolicy``)
+    are frozen dataclasses this prototype does not own, and their generated
+    ``__init__`` can still be called again from outside: such a change, made while
+    a publication runs, reaches neither its verification nor its serialization.
+    The snapshot is internally fixed, so the published body is always the content
+    that was verified."""
     from prototypes.wp2_15.integrity import verify_integration  # integrity imports model
 
+    run = _snapshot(run)  # W43-B: the one state both steps read
     body = _report_body(run)  # built, not yet published: its own structural refusals first
     current = verify_integration(run)
     if current != run.integrity:
@@ -1426,6 +1657,10 @@ REQUIRED_BOOLS = (
     ),
 )
 COMPLETED_BOOLS = (("evaluation", "coverage", "complete"),)
+# W43-C (W42-03): required whenever a registration record is published (the W27
+# RegistrationResult.as_dict always gives it as a boolean); the record itself is an
+# object or null (a null registration, no record, e.g. a REJECTED run, stays valid)
+REGISTRATION_BOOLS = (("configuration", "registration", "formal_use_allowed"),)
 
 
 def _fits(value: object, kind: str) -> bool:
@@ -1634,6 +1869,13 @@ def _shape_problems(data: object) -> list[str]:
     for i, case in enumerate(data["cases"]):
         problems += _case_problems(case, f"cases[{i}]")
     problems += _bool_problems(data, REQUIRED_BOOLS)
+    registration = _at(data, ("configuration", "registration"))
+    if registration is _MISSING:
+        problems.append("configuration.registration is missing")
+    elif type(registration) is dict:
+        problems += _bool_problems(data, REGISTRATION_BOOLS)
+    elif registration is not None:
+        problems.append("configuration.registration must be an object or null")
     problems += _count_problems(data, REQUIRED_COUNTS, nullable=False)
     problems += _count_problems(data, NULLABLE_COUNTS, nullable=True)
     status = data["status"]
@@ -2072,6 +2314,7 @@ __all__ = [
     "IntegrityCode",
     "IntegrityReason",
     "IntegrityResult",
+    "OwnedScoringPolicy",
     "PipelineStatus",
     "PublicationError",
     "StructuredTask",

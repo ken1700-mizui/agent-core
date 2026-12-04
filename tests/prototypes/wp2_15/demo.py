@@ -198,6 +198,12 @@ CLAIMS: dict[str, dict[str, dict[str, int]]] = {
 
 
 def _scenario(name: str, description: str, report: dict[str, Any]) -> dict[str, Any]:
+    """W43-C (W42-04): the name, description, claims and report of one scenario,
+    all taken from the same run; a report of another scenario is refused."""
+    if report.get("scenario_id") != name:
+        raise ValueError(
+            f"the scenario {name!r} cannot show the publication of {report.get('scenario_id')!r}"
+        )
     return {
         "name": name,
         "description": f"SYNTHETIC: {description}",
@@ -240,11 +246,16 @@ def publications() -> list[tuple[str, str, VerifiedPublication]]:
     return [(name, description, publish_verified(run)) for name, description, run in runs()]
 
 
-def build(published: list[tuple[str, str, VerifiedPublication]] | None = None) -> dict[str, Any]:
-    items = publications() if published is None else published
+def build() -> dict[str, Any]:
+    """W43-C (W42-04): the JSON demonstration, every scenario derived from its own
+    run (``runs``): no publication is supplied from outside, so the displayed name,
+    description and claims cannot belong to another scenario than the report."""
+    items = publications()
     scenarios = [_scenario(name, description, pub.as_dict()) for name, description, pub in items]
     # the rejected substitution also shows its integrity verdict at the top level
-    scenarios[-1]["integrity"] = items[-1][2].as_dict()["integrity"]
+    name, _, rejected = items[-1]
+    assert name == "substituted_record_rejected"
+    scenarios[-1]["integrity"] = rejected.as_dict()["integrity"]
     return {"notice": SYNTHETIC_NOTICE, "scenarios": scenarios}
 
 
