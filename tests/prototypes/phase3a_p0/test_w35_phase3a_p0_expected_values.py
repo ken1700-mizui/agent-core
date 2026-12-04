@@ -7,6 +7,13 @@ credential and calls no API. The only production names it imports are five enums
 compared by value, so that the table cannot drift from the existing vocabulary.
 
 Nothing in W24-W29 imports this directory; deleting it removes P0 completely.
+
+W37 (W36-04): the billing possibility is its own expected field, separate from the
+transport outcome, the Attempt state, the reservation state and the held amount. E 4.1
+makes FAILED_DEFINITE RELEASED (hold 0) only when the BillingScheme says such a failure
+is not billable, and UNKNOWN (upper-bound hold) when it may be billed; no BillingScheme
+is approved, so P0-09 leaves all three undecided and P0-31 / P0-32 show each condition
+under a synthetic, unapproved BillingScheme.
 """
 
 from __future__ import annotations
@@ -31,6 +38,7 @@ BASES = {"APPROVED", "EXISTING_TYPE", "PROPOSED", "SYNTHETIC", UNDECIDED, NOT_AP
 FIELDS = (
     "attempt_state",
     "port_outcome",
+    "billing_possibility",
     "reservation_state",
     "hold_xtu",
     "usage_status",
@@ -74,6 +82,8 @@ LEDGER_FOR = {
     "COMPLETED": {"USAGE_REPORTED", "RECONCILED"},
 }
 ZERO_HOLD = {"RELEASED", "ID_ALLOCATED", "VOID"}
+# W37: E 4.1 written here. No existing type names a billing possibility.
+BILLING = ("NOT_BILLABLE", "MAY_BE_BILLED")
 # The existing typed contract (model_errors): outcome -> (usage status, cost status).
 PORT_USAGE = {"NOT_SENT": ("FINAL", "FINAL"), "FAILED_DEFINITE": ("FINAL", "UNKNOWN")}
 
@@ -108,6 +118,7 @@ def test_the_vocabulary_matches_the_existing_types_by_value() -> None:
     assert vocabulary["usage_status"] == [s.value for s in UsageStatus]
     assert vocabulary["cost_status"] == [s.value for s in CostStatus]
     assert vocabulary["port_outcomes"] == [*(o.value for o in ModelCallOutcome), "RESPONSE"]
+    assert vocabulary["billing_possibilities"] == list(BILLING)
     assert set(DATA["bases"]) == BASES
     assert tuple(DATA["expected_fields"]) == FIELDS
 
@@ -120,7 +131,7 @@ def test_the_inventories_are_the_w22_lists() -> None:
 
 def test_the_scenario_ids_are_unique_and_ordered() -> None:
     assert [f"P0-{i:02d}" for i in range(1, len(IDS) + 1)] == IDS
-    assert len(IDS) == 30
+    assert len(IDS) == 32  # W35's 30, then the W37 conditional rows P0-31 and P0-32
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=IDS)
@@ -165,6 +176,7 @@ def test_each_expected_value_states_its_basis(scenario: dict[str, Any]) -> None:
     allowed = {
         "attempt_state": vocabulary["attempt_states"],
         "port_outcome": vocabulary["port_outcomes"],
+        "billing_possibility": vocabulary["billing_possibilities"],
         "reservation_state": vocabulary["reservation_states"],
         "usage_status": vocabulary["usage_status"],
         "cost_status": vocabulary["cost_status"],
@@ -245,6 +257,83 @@ def test_an_unknown_or_possibly_sent_outcome_is_never_retried_released_or_settle
         assert "AUTOMATIC_RETRY" in scenario["prohibited_automatic"] or (
             _value(scenario, "attempt_state") == "COMPLETED"
         )
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=IDS)
+def test_the_reservation_and_hold_follow_the_billing_possibility(scenario: dict[str, Any]) -> None:
+    """W37 (E 4.1): nothing billable holds nothing; a possible charge is held; an
+    undecided billing possibility never asserts a release or a zero hold."""
+    billing = _value(scenario, "billing_possibility")
+    reservation, hold = _value(scenario, "reservation_state"), _value(scenario, "hold_xtu")
+    if billing == "NOT_BILLABLE":
+        assert reservation in ZERO_HOLD | {NOT_APPLICABLE}
+        assert hold == 0
+    if billing == "MAY_BE_BILLED" and _value(scenario, "attempt_state") != "COMPLETED":
+        assert reservation not in ZERO_HOLD
+        assert hold == UNDECIDED or (type(hold) is int and hold > 0)
+    if billing == UNDECIDED:
+        assert reservation != "RELEASED"
+        assert hold != 0
+        assert "RELEASE_HOLD" in scenario["prohibited_automatic"]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=IDS)
+def test_a_definite_failure_is_released_only_under_a_stated_billing_scheme(
+    scenario: dict[str, Any],
+) -> None:
+    """W36-04: FAILED_DEFINITE -> RELEASED / 0 is conditional (E 4.1), and no
+    BillingScheme is approved, so it is never an APPROVED expectation."""
+    if _value(scenario, "attempt_state") != "FAILED_DEFINITE":
+        return
+    scheme = scenario["input_fixture"].get("billing_scheme")
+    if scheme is None:
+        for name in ("billing_possibility", "reservation_state", "hold_xtu"):
+            assert _value(scenario, name) == UNDECIDED, name
+        assert "GAP-FAILED-DEFINITE-BILLING" in scenario["owner_decisions"]
+        return
+    assert scheme["approval"] == "SYNTHETIC_NOT_APPROVED"
+    assert any("CONDITIONAL" in p for p in scenario["preconditions"])
+    for name in ("billing_possibility", "reservation_state", "hold_xtu"):
+        assert scenario["expected"][name]["basis"] == "SYNTHETIC", name
+    expected = (
+        ("MAY_BE_BILLED", "UNKNOWN", scenario["input_fixture"]["upper_estimate_xtu"])
+        if scheme["failed_definite_may_be_billed"]
+        else ("NOT_BILLABLE", "RELEASED", 0)
+    )
+    names = ("billing_possibility", "reservation_state", "hold_xtu")
+    assert tuple(_value(scenario, n) for n in names) == expected
+
+
+def test_the_w37_billing_rows_by_hand() -> None:
+    by_id = {s["id"]: s for s in SCENARIOS}
+    p09, p31, p32 = by_id["P0-09"], by_id["P0-31"], by_id["P0-32"]
+    assert _value(p09, "attempt_state") == "FAILED_DEFINITE"
+    assert p09["expected"]["attempt_state"]["basis"] == "APPROVED"  # E 35.2 still holds
+    assert _value(p09, "reservation_state") == UNDECIDED  # W35 had RELEASED, APPROVED
+    assert _value(p09, "hold_xtu") == UNDECIDED  # W35 had 0, APPROVED
+    assert {"P-2", "A-P4", "GAP-FAILED-DEFINITE-BILLING"} <= set(p09["owner_decisions"])
+    assert (_value(p31, "reservation_state"), _value(p31, "hold_xtu")) == ("RELEASED", 0)
+    assert (_value(p32, "reservation_state"), _value(p32, "hold_xtu")) == ("UNKNOWN", 100)
+    assert _value(p32, "cost_status") == "UNKNOWN"
+    assert p32["permitted_next"] == ["RECONCILE"]
+    assert {"AUTOMATIC_RETRY", "RELEASE_HOLD"} <= set(p32["prohibited_automatic"])
+    assert _value(p32, "run_effect") == UNDECIDED
+
+
+def test_the_w37_failed_activation_separates_its_four_questions() -> None:
+    p05 = {s["id"]: s for s in SCENARIOS}["P0-05"]
+    # (1) the failed activation aborts the Attempt (E 38.1)
+    assert _value(p05, "attempt_state") == "ABORTED_BEFORE_DISPATCH"
+    # (2) the reservation is ID_ALLOCATED at the failure; its later disposition is open
+    assert (_value(p05, "reservation_state"), _value(p05, "hold_xtu")) == ("ID_ALLOCATED", 0)
+    assert "GAP-FAILED-ACTIVATION-DISPOSITION" in p05["owner_decisions"]
+    # (3) the id never serves another Attempt; its expiry is open
+    assert "REUSE_RESERVATION_ID" in p05["prohibited_automatic"]
+    assert "GAP-ID-EXPIRY" in p05["owner_decisions"]
+    # (4) another Attempt needs a new id and a new approval; the Run's course is open
+    assert p05["permitted_next"] == ["NEW_ATTEMPT_NEW_RESERVATION_ID_NEW_APPROVAL"]
+    assert _value(p05, "run_effect") == UNDECIDED
+    assert _value(p05, "billing_possibility") == "NOT_BILLABLE"
 
 
 def _ledgers(fixture: dict[str, Any]) -> list[dict[str, int]]:

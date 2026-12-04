@@ -1,12 +1,13 @@
 {
-  "title": "W35 Phase 3A P0: synthetic scenarios and independently derived expected values",
+  "title": "W35 Phase 3A P0: synthetic scenarios and independently derived expected values (W37 billing correction)",
   "status": "DRAFT",
   "notice": [
     "Data only. Not an implementation, not formal Phase 3A, not an approval.",
     "No model execution, runtime, ledger, approval manager, transport or adapter; no network; $0.",
     "Amounts are synthetic XTU. No value here is an approved monetary threshold or provider behaviour.",
     "Anthropic Claude API stays the first planned real provider; the Model Router stays out of scope.",
-    "No owner decision is resolved here; undecided values are UNDECIDED."
+    "No owner decision is resolved here; undecided values are UNDECIDED.",
+    "A synthetic BillingScheme is a test condition, never an approved billing policy."
   ],
   "sources": {
     "W22": "docs/design/phase-3/PHASE_3A_PREPARATION_SPEC.md at 39d929f7906b9afecfac653718cd5003ff2886f4",
@@ -69,6 +70,10 @@
       "FINAL",
       "UNKNOWN"
     ],
+    "billing_possibilities": [
+      "NOT_BILLABLE",
+      "MAY_BE_BILLED"
+    ],
     "run_effects": [
       "CONTINUES",
       "RUN_NOT_STARTED",
@@ -84,6 +89,7 @@
       "REWRITE_SAME_IDEMPOTENCY_KEY": "rewrite with the same idempotency key (E 34.5)",
       "CONTINUE_EXISTING_ATTEMPT": "continue the Attempt already authorized",
       "ALLOCATE_NEW_RESERVATION_ID": "allocate a fresh reservation_id (E 38.3)",
+      "NEW_ATTEMPT_NEW_RESERVATION_ID_NEW_APPROVAL": "only a new Attempt with a new reservation_id and a new approval (E 38.3); never automatic; whether the Run continues to it is a separate question",
       "CONTINUE_IN_NEW_RUN_NEXT_MONTH": "new Run, new approval and next month's ALLOCATE (E 39.4)",
       "FIX_BINDING_BY_OWNER_PROCESS": "a correct binding through the approval process (E 30.2)",
       "LEDGER_READ": "a ledger read (E 41)",
@@ -115,6 +121,7 @@
   "expected_fields": [
     "attempt_state",
     "port_outcome",
+    "billing_possibility",
     "reservation_state",
     "hold_xtu",
     "usage_status",
@@ -264,6 +271,10 @@
       "kind": "GAP",
       "summary": "W35 P0: E 38.3 gives no expiry length for an unapproved ID_ALLOCATED"
     },
+    "GAP-FAILED-DEFINITE-BILLING": {
+      "kind": "GAP",
+      "summary": "W37 P0: no approved BillingScheme says whether a failure before REQUEST_SENT_POSSIBLY may be billed (E 4.1)"
+    },
     "GAP-NEW-ATTEMPT-AFTER-UNKNOWN": {
       "kind": "GAP",
       "summary": "W35 P0: whether and when a new Attempt may follow an unresolved OUTCOME_UNKNOWN is not stated"
@@ -377,6 +388,11 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
         },
+        "billing_possibility": {
+          "value": "NOT_BILLABLE",
+          "basis": "APPROVED",
+          "source": "E 4.1: a live PEP reported not sent -> RELEASED, hold 0"
+        },
         "reservation_state": {
           "value": "RELEASED",
           "basis": "APPROVED",
@@ -471,6 +487,11 @@
           "value": "NOT_SENT",
           "basis": "PROPOSED",
           "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
+        },
+        "billing_possibility": {
+          "value": "NOT_BILLABLE",
+          "basis": "APPROVED",
+          "source": "E 4.1: a live PEP reported not sent -> RELEASED, hold 0"
         },
         "reservation_state": {
           "value": "RELEASED",
@@ -569,6 +590,11 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
         },
+        "billing_possibility": {
+          "value": "NOT_BILLABLE",
+          "basis": "APPROVED",
+          "source": "E 4.1: a live PEP reported not sent -> RELEASED, hold 0"
+        },
         "reservation_state": {
           "value": "RELEASED",
           "basis": "APPROVED",
@@ -653,6 +679,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "nothing reaches the ModelPort"
         },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Attempt is started"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -696,6 +727,7 @@
       "requirement_refs": [
         "3A-14",
         "E 38.1",
+        "E 38.3",
         "E 38.4"
       ],
       "failure_refs": [],
@@ -703,10 +735,12 @@
         "T3A-02"
       ],
       "preconditions": [
-        "reservation_id is ID_ALLOCATED (hold 0) at CONTENT_FIXED",
+        "reservation_id res-5 is ID_ALLOCATED (hold 0) at CONTENT_FIXED, bound to attempt a-5",
         "the action is approved"
       ],
       "input_fixture": {
+        "reservation_id": "res-5",
+        "attempt_id": "a-5",
         "reservation_xtu": 130,
         "cost_cap_xtu": 120,
         "attempt_id_matches": true
@@ -731,10 +765,15 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
         },
+        "billing_possibility": {
+          "value": "NOT_BILLABLE",
+          "basis": "APPROVED",
+          "source": "E 38.1: never activated and never dispatched; ID_ALLOCATED holds 0"
+        },
         "reservation_state": {
           "value": "ID_ALLOCATED",
           "basis": "APPROVED",
-          "source": "E 38.1: the only activation did not happen"
+          "source": "E 38.1: the single ID_ALLOCATED -> RESERVED transition did not happen; this is the state at the failure, not a disposition"
         },
         "hold_xtu": {
           "value": 0,
@@ -758,16 +797,18 @@
         }
       },
       "permitted_next": [
-        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+        "NEW_ATTEMPT_NEW_RESERVATION_ID_NEW_APPROVAL"
       ],
       "prohibited_automatic": [
         "SECOND_RESERVE",
-        "AUTOMATIC_RETRY"
+        "AUTOMATIC_RETRY",
+        "REUSE_RESERVATION_ID"
       ],
       "owner_decisions": [
-        "GAP-FAILED-ACTIVATION-DISPOSITION"
+        "GAP-FAILED-ACTIVATION-DISPOSITION",
+        "GAP-ID-EXPIRY"
       ],
-      "notes": "Whether the ID_ALLOCATED id later becomes VOID (E 38.3 names only unapproved ids) is open."
+      "notes": "W37 clarification, four separate questions. (1) Failed activation: a-5 becomes ABORTED_BEFORE_DISPATCH and is not executed (E 38.1, decided). (2) Reservation disposition: res-5 stays ID_ALLOCATED with hold 0 at the failure; what it becomes afterwards (stays, VOID, or another state) is not stated (GAP-FAILED-ACTIVATION-DISPOSITION). (3) ID lifecycle: res-5 stays bound to a-5 by the UNIQUE constraint and is never used for another Attempt (E 38.3, decided); E 38.3 makes only an unapproved ID_ALLOCATED VOID after an expiry, and a-5 was approved, so its expiry is open (GAP-ID-EXPIRY). (4) Another Attempt: only a new Attempt with a new reservation_id and a new approval may follow (E 38.3), never automatically; whether the Run continues to one is the open run_effect."
     },
     {
       "id": "P0-06",
@@ -810,6 +851,11 @@
           "source": "the refused request changes no state"
         },
         "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "billing_possibility": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "no call"
@@ -881,6 +927,11 @@
           "source": "the reuse is refused before any Attempt uses the id"
         },
         "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "billing_possibility": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "no call"
@@ -971,6 +1022,11 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案): stopped before step 6 -> ModelNotSentError"
         },
+        "billing_possibility": {
+          "value": "NOT_BILLABLE",
+          "basis": "APPROVED",
+          "source": "E 4.1: a live PEP reported not sent -> RELEASED, hold 0"
+        },
         "reservation_state": {
           "value": "RELEASED",
           "basis": "APPROVED",
@@ -1028,7 +1084,8 @@
       ],
       "preconditions": [
         "DISPATCH_STARTED notified",
-        "REQUEST_SENT_POSSIBLY not reached"
+        "REQUEST_SENT_POSSIBLY not reached",
+        "no BillingScheme states whether this failure may be billed"
       ],
       "input_fixture": {
         "reservation_xtu": 100,
@@ -1063,15 +1120,20 @@
           "basis": "UNDECIDED",
           "source": "W22 4.3 (案) gives FAILED_DEFINITE; the existing ModelNotSentError and FakeFaultKind.FAILED_BEFORE_SEND give NOT_SENT for a refused connection"
         },
+        "billing_possibility": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "E 4.1: FAILED_DEFINITE is RELEASED unless the BillingScheme says such failures may be billed; no BillingScheme is approved (A-P4)"
+        },
         "reservation_state": {
-          "value": "RELEASED",
-          "basis": "APPROVED",
-          "source": "W22 7 (確定); E 4.1 (no byte left, nothing billable)"
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "E 4.1: RELEASED or UNKNOWN, by the undecided billing possibility"
         },
         "hold_xtu": {
-          "value": 0,
-          "basis": "APPROVED",
-          "source": "E 4.1"
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "E 4.1: 0 or the upper estimate, by the undecided billing possibility"
         },
         "usage_status": {
           "value": "FINAL",
@@ -1094,12 +1156,15 @@
       ],
       "prohibited_automatic": [
         "AUTOMATIC_RETRY",
-        "REUSE_PERMIT_OR_RECEIPT"
+        "REUSE_PERMIT_OR_RECEIPT",
+        "RELEASE_HOLD"
       ],
       "owner_decisions": [
-        "P-2"
+        "P-2",
+        "A-P4",
+        "GAP-FAILED-DEFINITE-BILLING"
       ],
-      "notes": "Discrepancy between the W22 4.3 proposal and the existing typed contract (see the doc)."
+      "notes": "W37 correction (W36-04): W35 asserted RELEASED and hold 0 as APPROVED; E 4.1 makes them conditional on the BillingScheme. P0-31 and P0-32 show each condition under a synthetic, unapproved BillingScheme. Also the W22 4.3 / typed-contract discrepancy (P-2)."
     },
     {
       "id": "P0-10",
@@ -1149,6 +1214,11 @@
           "value": "UNKNOWN",
           "basis": "PROPOSED",
           "source": "W22 4.3 (案)"
+        },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "APPROVED",
+          "source": "E 4.1: OUTCOME_UNKNOWN -> UNKNOWN, the upper estimate held"
         },
         "reservation_state": {
           "value": "UNKNOWN",
@@ -1243,6 +1313,11 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案): ModelOutcomeUnknownError"
         },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "APPROVED",
+          "source": "E 4.1: OUTCOME_UNKNOWN -> UNKNOWN, the upper estimate held"
+        },
         "reservation_state": {
           "value": "UNKNOWN",
           "basis": "APPROVED",
@@ -1336,6 +1411,11 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案)"
         },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "APPROVED",
+          "source": "E 4.1: OUTCOME_UNKNOWN -> UNKNOWN, the upper estimate held"
+        },
         "reservation_state": {
           "value": "UNKNOWN",
           "basis": "APPROVED",
@@ -1427,6 +1507,11 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案)"
         },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "APPROVED",
+          "source": "E 4.1: OUTCOME_UNKNOWN -> UNKNOWN, the upper estimate held"
+        },
         "reservation_state": {
           "value": "UNKNOWN",
           "basis": "APPROVED",
@@ -1517,6 +1602,11 @@
           "basis": "EXISTING_TYPE",
           "source": "ModelResponseInvalidError is a ModelOutcomeUnknownError"
         },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "EXISTING_TYPE",
+          "source": "model_errors: a received response may have been billed"
+        },
         "reservation_state": {
           "value": "UNKNOWN",
           "basis": "PROPOSED",
@@ -1604,6 +1694,11 @@
           "value": "FAILED_DEFINITE",
           "basis": "PROPOSED",
           "source": "W22 4.3 (案); same as ModelDefiniteFailureError"
+        },
+        "billing_possibility": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "P-3 / A-P4: whether an explicit provider refusal is billed is unconfirmed"
         },
         "reservation_state": {
           "value": "UNKNOWN",
@@ -1698,6 +1793,11 @@
           "basis": "PROPOSED",
           "source": "W22 4.3 (案): ModelResponse"
         },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "APPROVED",
+          "source": "E 4.1: COMPLETED -> USAGE_REPORTED; E 4.2"
+        },
         "reservation_state": {
           "value": "USAGE_REPORTED",
           "basis": "APPROVED",
@@ -1780,6 +1880,11 @@
           "source": "ledger records only"
         },
         "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "billing_possibility": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
@@ -1870,6 +1975,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
         },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -1944,6 +2054,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
         },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -2013,6 +2128,11 @@
           "source": "ledger records only"
         },
         "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "billing_possibility": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
@@ -2092,6 +2212,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
         },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -2163,6 +2288,11 @@
           "source": "ledger records only"
         },
         "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "ledger records only"
+        },
+        "billing_possibility": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
@@ -2249,6 +2379,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "no call"
         },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "APPROVED",
+          "source": "E 34.2: pending_unknown is not released"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -2325,6 +2460,11 @@
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "no call"
+        },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call is started"
         },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
@@ -2414,6 +2554,11 @@
           "basis": "UNDECIDED",
           "source": "depends on how the synthetic call ends"
         },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "APPROVED",
+          "source": "E 39.3: the upper estimate counts until reconciled"
+        },
         "reservation_state": {
           "value": "UNDECIDED",
           "basis": "UNDECIDED",
@@ -2482,6 +2627,11 @@
           "source": "no Attempt of run-1 continues"
         },
         "port_outcome": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
+        "billing_possibility": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "no call"
@@ -2558,6 +2708,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
         },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -2626,6 +2781,11 @@
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
+        },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
         },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
@@ -2696,6 +2856,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "ledger records only"
         },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -2764,6 +2929,11 @@
           "basis": "NOT_APPLICABLE",
           "source": "no call"
         },
+        "billing_possibility": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no call"
+        },
         "reservation_state": {
           "value": "NOT_APPLICABLE",
           "basis": "NOT_APPLICABLE",
@@ -2797,6 +2967,209 @@
       ],
       "owner_decisions": [],
       "notes": "T3A-06 runs only inside the evaluation-side VM; this row is data only."
+    },
+    {
+      "id": "P0-31",
+      "title": "P0-09 under a synthetic BillingScheme: the failure is not billable",
+      "category": "failure_before_send",
+      "requirement_refs": [
+        "3A-07",
+        "E 35.2",
+        "E 4.1"
+      ],
+      "failure_refs": [
+        "F-05"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "as P0-09",
+        "CONDITIONAL: a synthetic BillingScheme, not an approved policy"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "fault": "CONNECT_REFUSED",
+        "bytes_passed_to_os": 0,
+        "billing_scheme": {
+          "failed_definite_may_be_billed": false,
+          "approval": "SYNTHETIC_NOT_APPROVED"
+        }
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED",
+        "FAILED_DEFINITE"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "FAILED_DEFINITE",
+          "basis": "APPROVED",
+          "source": "E 35.2: failure before REQUEST_SENT_POSSIBLY"
+        },
+        "port_outcome": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "as P0-09 (P-2)"
+        },
+        "billing_possibility": {
+          "value": "NOT_BILLABLE",
+          "basis": "SYNTHETIC",
+          "source": "E 4.1 applied to a synthetic BillingScheme under which this failure is not billable; not an approved policy"
+        },
+        "reservation_state": {
+          "value": "RELEASED",
+          "basis": "SYNTHETIC",
+          "source": "E 4.1 applied to a synthetic BillingScheme under which this failure is not billable; not an approved policy"
+        },
+        "hold_xtu": {
+          "value": 0,
+          "basis": "SYNTHETIC",
+          "source": "E 4.1 applied to a synthetic BillingScheme under which this failure is not billable; not an approved policy"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "both candidate errors carry zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "as P0-09 (P-2)"
+        },
+        "run_effect": {
+          "value": "CONTINUES",
+          "basis": "APPROVED",
+          "source": "W22 7 (確定): a new Attempt may follow"
+        }
+      },
+      "permitted_next": [
+        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "REUSE_PERMIT_OR_RECEIPT"
+      ],
+      "owner_decisions": [
+        "P-2",
+        "A-P4",
+        "GAP-FAILED-DEFINITE-BILLING"
+      ],
+      "notes": "Conditional on its synthetic BillingScheme only; it does not resolve P0-09."
+    },
+    {
+      "id": "P0-32",
+      "title": "P0-09 under a synthetic BillingScheme: the failure may be billed",
+      "category": "failure_before_send",
+      "requirement_refs": [
+        "3A-07",
+        "E 35.2",
+        "E 4.1"
+      ],
+      "failure_refs": [
+        "F-05"
+      ],
+      "test_refs": [
+        "T3A-01"
+      ],
+      "preconditions": [
+        "as P0-09",
+        "CONDITIONAL: a synthetic BillingScheme, not an approved policy"
+      ],
+      "input_fixture": {
+        "reservation_xtu": 100,
+        "cost_cap_xtu": 120,
+        "upper_estimate_xtu": 100,
+        "fault": "CONNECT_REFUSED",
+        "bytes_passed_to_os": 0,
+        "billing_scheme": {
+          "failed_definite_may_be_billed": true,
+          "approval": "SYNTHETIC_NOT_APPROVED"
+        }
+      },
+      "attempt_path": [
+        "PROPOSED",
+        "VALIDATED",
+        "CONTENT_FIXED",
+        "POLICY_ALLOWED",
+        "APPROVAL_PENDING",
+        "APPROVED",
+        "BUDGET_RESERVED",
+        "INTENT_RECORDED",
+        "PERMIT_ISSUED",
+        "PERMIT_CONSUMED",
+        "DISPATCH_AUTHORIZED",
+        "DISPATCH_STARTED",
+        "FAILED_DEFINITE"
+      ],
+      "expected": {
+        "attempt_state": {
+          "value": "FAILED_DEFINITE",
+          "basis": "APPROVED",
+          "source": "E 35.2: failure before REQUEST_SENT_POSSIBLY"
+        },
+        "port_outcome": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "as P0-09 (P-2)"
+        },
+        "billing_possibility": {
+          "value": "MAY_BE_BILLED",
+          "basis": "SYNTHETIC",
+          "source": "E 4.1 applied to a synthetic BillingScheme under which this failure may be billed; not an approved policy"
+        },
+        "reservation_state": {
+          "value": "UNKNOWN",
+          "basis": "SYNTHETIC",
+          "source": "E 4.1 applied to a synthetic BillingScheme under which this failure may be billed; not an approved policy"
+        },
+        "hold_xtu": {
+          "value": 100,
+          "basis": "SYNTHETIC",
+          "source": "E 4.1 applied to a synthetic BillingScheme under which this failure may be billed; not an approved policy"
+        },
+        "usage_status": {
+          "value": "FINAL",
+          "basis": "EXISTING_TYPE",
+          "source": "both candidate errors carry zero tokens, status FINAL"
+        },
+        "cost_status": {
+          "value": "UNKNOWN",
+          "basis": "SYNTHETIC",
+          "source": "E 4.1 applied to a synthetic BillingScheme under which this failure may be billed; not an approved policy"
+        },
+        "run_effect": {
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "whether the Run continues while a FAILED_DEFINITE hold awaits reconciliation is not stated"
+        }
+      },
+      "permitted_next": [
+        "RECONCILE"
+      ],
+      "prohibited_automatic": [
+        "AUTOMATIC_RETRY",
+        "REUSE_PERMIT_OR_RECEIPT",
+        "RELEASE_HOLD"
+      ],
+      "owner_decisions": [
+        "P-2",
+        "A-P4",
+        "GAP-FAILED-DEFINITE-BILLING"
+      ],
+      "notes": "Conditional on its synthetic BillingScheme only; it does not resolve P0-09."
     }
   ]
 }
