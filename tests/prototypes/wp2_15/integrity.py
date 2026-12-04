@@ -40,6 +40,8 @@ functions (common mode); the W35 tests compare them with hand-derived values.
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Mapping
+from enum import Enum
 from typing import Any
 
 from prototypes.wp2_10.model import canonical_digest as plan_digest
@@ -88,8 +90,34 @@ INTAKE_CODE = {
 SELECTION_PARTS = ("task_id", "status", "decisions", "unmet", "screening", "decision_digest")
 
 
+def _form(value: object) -> object:
+    """W37-A (W36-01): a value with the exact type of every nested part, so that a
+    comparison cannot pass on Python's value equality alone (``2.0 == 2``,
+    ``False == 0``, a plain str equal to a StrEnum member)."""
+    kind = type(value).__qualname__
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return (
+            kind,
+            tuple((f.name, _form(getattr(value, f.name))) for f in dataclasses.fields(value)),
+        )
+    if isinstance(value, Enum):
+        return (kind, value.value)
+    if isinstance(value, (tuple, list)):
+        return (kind, tuple(_form(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return (kind, tuple(sorted((_form(v) for v in value), key=repr)))
+    if isinstance(value, Mapping):
+        return (kind, tuple(sorted(((_form(k), _form(v)) for k, v in value.items()), key=repr)))
+    return (kind, value)
+
+
+def _differs(got: object, want: object) -> bool:
+    """Different by value, or equal only by Python's value equality (W37-A)."""
+    return bool(got != want) or _form(got) != _form(want)
+
+
 def _differing(got: object, want: object, parts: tuple[str, ...]) -> list[str]:
-    return [p for p in parts if getattr(got, p) != getattr(want, p)]
+    return [p for p in parts if _differs(getattr(got, p), getattr(want, p))]
 
 
 def _proposals(run: IntegratedRun, fresh: Admission) -> list[IntegrityReason]:
@@ -113,20 +141,20 @@ def _proposals(run: IntegratedRun, fresh: Admission) -> list[IntegrityReason]:
             found.append(IntegrityReason(INC, "the W25 plan names another task or selection"))
     want_selection, want_planning = fresh.selection, fresh.planning
     if selection is None or want_selection is None or planning is None or want_planning is None:
-        if (selection, planning) != (want_selection, want_planning):
+        if _differs((selection, planning), (want_selection, want_planning)):
             found.append(
                 IntegrityReason(SUB, "the stage proposals are not the ones the request gives")
             )
         return found
-    if selection != want_selection:
+    if _differs(selection, want_selection):
         found.append(IntegrityReason(SUB, "the W24 selection is not the one the task gives"))
         found += [
             IntegrityReason(SUB, f"the W24 selection's {part} is not the one the request gives")
             for part in _differing(selection, want_selection, SELECTION_PARTS)
         ]
-    if planning != want_planning:
+    if _differs(planning, want_planning):
         found.append(IntegrityReason(SUB, "the W25 plan is not the one the task gives"))
-        if planning.blockers != want_planning.blockers:
+        if _differs(planning.blockers, want_planning.blockers):
             found.append(
                 IntegrityReason(SUB, "the W25 plan's blockers are not the ones the request gives")
             )
@@ -150,13 +178,13 @@ def _admission(run: IntegratedRun) -> list[IntegrityReason]:
         )
     if fresh.intake:
         return found  # the request's fixtures are not one-to-one: stop before keyed access
-    if run.registration != fresh.registration:
+    if _differs(run.registration, fresh.registration):
         found.append(
             IntegrityReason(
                 SUB, "the registration is not the one the request's configuration gives"
             )
         )
-    if run.config_digest != fresh.config_digest:
+    if _differs(run.config_digest, fresh.config_digest):
         found.append(
             IntegrityReason(
                 SUB, "the configuration identity is not the one the request's configuration gives"
@@ -164,7 +192,7 @@ def _admission(run: IntegratedRun) -> list[IntegrityReason]:
         )
     if run.status is not PipelineStatus.BLOCKED:
         return found
-    if run.findings != fresh.blocking:
+    if _differs(run.findings, fresh.blocking):
         found.append(
             IntegrityReason(SUB, "the blocking findings are not the ones the request gives")
         )
@@ -278,7 +306,7 @@ def _lifecycle(
         if cid not in single:
             continue
         for part in ("execution", "grading", "safety", "ledger", "env_fault"):
-            if getattr(obs, part) != getattr(expected[cid], part):
+            if _differs(getattr(obs, part), getattr(expected[cid], part)):
                 found.append(IntegrityReason(SUB, f"{cid}: the {part} record is not the fixture's"))
         outcomes = obs.execution.outcomes
         proposals = sum(1 for o in outcomes if o.correction is not None)
@@ -301,19 +329,19 @@ def _evaluation(
         return [IntegrityReason(M, "a completed run needs its configuration identity")], None
     fresh_suite = freeze(req.task, run.config_digest, req.case_ids)
     fresh_report = None if replayed is None else evaluate_suite(fresh_suite, replayed[1])
-    if suite != fresh_suite:
+    if _differs(suite, fresh_suite):
         found.append(IntegrityReason(SUB, "the suite is not the population's frozen suite"))
     if suite.criteria_digest != CRITERIA.digest():
         found.append(IntegrityReason(INC, "the suite was frozen with other criteria"))
     if report.recompute_digest() != report.report_digest:
         found.append(IntegrityReason(INC, "the W26 report does not match its digest"))
-    if evaluate_suite(suite, run.observations) != report or (
-        fresh_report is not None and fresh_report != report
+    if _differs(evaluate_suite(suite, run.observations), report) or (
+        fresh_report is not None and _differs(fresh_report, report)
     ):
         found.append(
             IntegrityReason(SUB, "the W26 report is not the evaluation of the observations")
         )
-    if scored != score(report, req.scoring_policy):
+    if _differs(scored, score(report, req.scoring_policy)):
         found.append(IntegrityReason(SUB, "the score is not the report's under the stated policy"))
     if binding.binding_digest != canonical_digest(binding.body()):
         found.append(IntegrityReason(INC, "the W27 binding does not match its digest"))
@@ -328,7 +356,7 @@ def _evaluation(
     if (
         fresh_report is not None
         and registry.register(req.config).config_digest == run.config_digest
-        and binding != bind(registry, req, run.config_digest, fresh_suite, fresh_report)
+        and _differs(binding, bind(registry, req, run.config_digest, fresh_suite, fresh_report))
     ):
         found.append(
             IntegrityReason(SUB, "the W27 binding is not the one the request's records give")
@@ -366,7 +394,7 @@ def _comparison(run: IntegratedRun) -> tuple[list[IntegrityReason], list[Finding
         recompute = IntegrityReason(INC, "the configuration identity does not recompute")
         return [*found, recompute], None
     fresh_stage, fresh, fresh_findings = compare_stage(registry, req, run.config_digest)
-    if result != fresh or stage != fresh_stage:
+    if _differs(result, fresh) or _differs(stage, fresh_stage):
         found.append(IntegrityReason(SUB, "the comparison is not the one the request gives"))
     return found, fresh_findings
 
@@ -379,7 +407,7 @@ def _findings(got: tuple[Finding, ...], want: list[Finding]) -> list[IntegrityRe
     """W35-B: a finding's identity is its code, stage, detail and case; the list must
     be the derived one exactly (order and multiplicity). Every difference is named:
     another case, another detail, a missing finding, an unsupported one, the order."""
-    if list(got) == want:
+    if not _differs(list(got), want):
         return []
     missing, extra = list(want), []
     for f in got:

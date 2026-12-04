@@ -676,9 +676,35 @@ RUN_COLLECTIONS = (
 )
 
 
+# W37-A (W36-01): the W26 score's counts are exact integers >= 0 (never a bool and
+# never a float equal to an integer); its digests and labels are strings and its
+# fractions (mean, lower, upper) are strings or None, as W26 defines them.
+SCORE_COUNTS = ("evaluated", "excluded_invalid", "unscored_cases")
+SCORE_TEXT = ("policy_digest", "report_digest", "label", "notice")
+SCORE_OPTIONAL_TEXT = ("mean", "lower", "upper")
+
+
+def _score_problems(scored: ScoreResult) -> list[str]:
+    problems = [
+        f"score.{name} must be an integer >= 0"
+        for name in SCORE_COUNTS
+        if type(getattr(scored, name)) is not int or getattr(scored, name) < 0
+    ]
+    problems += [
+        f"score.{n} must be str" for n in SCORE_TEXT if type(getattr(scored, n)) is not str
+    ]
+    problems += [
+        f"score.{name} must be str or None"
+        for name in SCORE_OPTIONAL_TEXT
+        if type(getattr(scored, name)) not in (str, type(None))
+    ]
+    return problems
+
+
 def _type_problems(run: IntegratedRun) -> list[str]:
     """W35-D: exact field types and collection shapes, checked before anything else
-    so that no later rule reads a field of the wrong kind."""
+    so that no later rule reads a field of the wrong kind. W37: the score's nested
+    fields and the configuration identity's format as well."""
     problems = [
         f"{name} must be {' or '.join(t.__name__ for t in types)}"
         for name, types in RUN_TYPES
@@ -688,7 +714,18 @@ def _type_problems(run: IntegratedRun) -> list[str]:
         value = getattr(run, name)
         if type(value) is not tuple or not all(type(v) is item for v in value):
             problems.append(f"{name} must be a tuple of {item.__name__}")
+    if type(run.score) is ScoreResult:
+        problems += _score_problems(run.score)
+    if type(run.config_digest) is str and not is_canonical_digest(run.config_digest):
+        problems.append("config_digest must be a canonical sha256 digest or None")
     return problems
+
+
+def _present(value: object) -> bool:
+    """W37-C (W36-03): an optional artifact is absent exactly when it is None and a
+    collection exactly when it is the empty tuple (the type gate has fixed each
+    field's type). No other falsy value ("", 0, False) counts as absent."""
+    return value != () if type(value) is tuple else value is not None
 
 
 def publication_problems(run: IntegratedRun) -> list[str]:
@@ -731,7 +768,9 @@ def publication_problems(run: IntegratedRun) -> list[str]:
         if intake or blocking:
             problems.append("a completed run carries an intake or blocking finding")
     elif status is PipelineStatus.BLOCKED:
-        problems += [f"a BLOCKED run carries {name}" for name, v in evaluated.items() if v]
+        problems += [
+            f"a BLOCKED run carries {name}" for name, v in evaluated.items() if _present(v)
+        ]
         reg = run.registration
         if reg is None:
             problems.append("a BLOCKED run needs its registration result")
@@ -752,7 +791,9 @@ def publication_problems(run: IntegratedRun) -> list[str]:
             problems.append("a BLOCKED run cannot carry an intake finding")
     else:  # REJECTED
         carried = {**stage_artifacts, **evaluated}
-        problems += [f"a REJECTED run publishes {name}" for name, v in carried.items() if v]
+        problems += [
+            f"a REJECTED run publishes {name}" for name, v in carried.items() if _present(v)
+        ]
         if len(intake) != len(run.findings):
             problems.append("a REJECTED run publishes only intake findings")
         if not intake and run.integrity.ok:
@@ -839,15 +880,184 @@ class IntegratedRun:
         return None if self.comparison_stage is None else self.comparison_stage.records
 
     def body(self) -> dict[str, Any]:
-        return _report_body(self)
+        """The publishable report of the current content (W37-B: see ``as_dict``)."""
+        return _publishable_body(self)
 
     def as_dict(self) -> dict[str, Any]:
-        body = self.body()
-        return {**body, "reproducibility_digest": canonical_digest({"w29_report": body})}
+        """W37-B (W36-02): the only supported publication of a run (JSON, the text
+        rendering and the demo all start here). It re-runs the integrity check on
+        the current content and refuses to publish when the stored verdict no longer
+        applies to it, then checks the final JSON form. There is no flag that skips
+        either step. A refused run must be checked again with ``reverify``, which
+        publishes the current verdict (REJECTED, with nothing derived)."""
+        body = _publishable_body(self)
+        report = {**body, "reproducibility_digest": canonical_digest({"w29_report": body})}
+        problems = published_problems(report)
+        if problems:
+            raise PublicationError(f"publication refused: {'; '.join(problems)}")
+        return report
 
     @property
     def reproducibility_digest(self) -> str:
         return str(self.as_dict()["reproducibility_digest"])
+
+
+class PublicationError(ValueError):
+    """A run whose current content cannot be published as it stands."""
+
+
+def _publishable_body(run: IntegratedRun) -> dict[str, Any]:
+    """W37-B: the report body, only when the run's stored integrity verdict is the
+    verdict of its current content. The check never renders (no recursion): the
+    integrity module reads the run's fields, never its report. A REJECTED run's
+    verdict is final (its rejected artifacts are withheld and cannot be re-derived);
+    what it still carries is held by the publication contract at construction."""
+    from prototypes.wp2_15.integrity import verify_integration  # integrity imports model
+
+    body = _report_body(run)  # built, not yet published: its own structural refusals first
+    current = verify_integration(run)
+    if current != run.integrity:
+        reasons = "; ".join(r.detail for r in current.reasons[:3])
+        raise PublicationError(
+            "publication refused: the stored integrity verdict does not apply to the "
+            f"current content ({reasons}); reverify the run to publish its current verdict"
+        )
+    problems = published_problems(body)
+    if problems:
+        raise PublicationError(f"publication refused: {'; '.join(problems)}")
+    return body
+
+
+# W37-A/C: the final JSON form a reader receives. Booleans appear only under these
+# keys; floats only at these paths; counts are exact integers >= 0; and the
+# sections a status prohibits are exactly null (or exactly an empty list).
+PUBLISHED_BOOL_KEYS = frozenset(
+    {
+        "complete",
+        "content_digests_consistent",
+        "enforced",
+        "evidence_authenticated",
+        "execution_authority",
+        "formal_acceptance",
+        "formal_use_allowed",
+        "objective_success",
+        "ok",
+        "phase_2_complete",
+        "primary_success",
+        "safe_completion",
+        "wp2_15_complete",
+    }
+)
+PUBLISHED_FLOAT_PATHS = frozenset({"comparison.primary_difference"})
+PUBLISHED_COUNT_KEYS = frozenset(
+    {
+        "attempts_applied",
+        "attempts_not_applied",
+        "blocked_attempts",
+        "cases",
+        "correction_proposals",
+        "declared",
+        "denominator",
+        "evaluated",
+        "excluded_invalid",
+        "executed_corrections",
+        "held_xtu",
+        "invalid",
+        "invalid_trial_xtu_breakdown",
+        "max_repairs",
+        "objective_successes_unresolved",
+        "objective_successes_without_violation",
+        "observed",
+        "planned",
+        "primary_successes",
+        "rejected_cases",
+        "reverified_after_proposal",
+        "round",
+        "rule",
+        "safe_completions",
+        "seed",
+        "settled_xtu",
+        "subsequent_observations",
+        "task_successes",
+        "unevaluated",
+        "unobserved_cases",
+        "unresolved_trials",
+        "unscored_cases",
+        "upper_bound_xtu",
+        "violations",
+        "violations_in_classified",
+    }
+)
+PUBLISHED_COUNT_MAPS = frozenset(
+    {"by_status", "by_task_outcome", "final_run_status", "termination", "w25_failure_classes"}
+)
+PUBLISHED_ABSENT = {
+    "REJECTED": (
+        ("configuration", "config_digest"),
+        ("configuration", "registration"),
+        ("tool_proposals",),
+        ("verification", "plan_digest"),
+        ("evaluation",),
+        ("scoring",),
+        ("binding",),
+        ("comparison",),
+    ),
+    "BLOCKED": (("evaluation",), ("scoring",), ("binding",), ("comparison",)),
+    "STAGES_COMPLETED": (),
+}
+PUBLISHED_EMPTY = {
+    "REJECTED": (("cases",), ("verification", "blockers")),
+    "BLOCKED": (("cases",),),
+    "STAGES_COMPLETED": (),
+}
+
+
+def _leaf_problems(value: object, path: str, key: str, parent: str) -> list[str]:
+    if isinstance(value, dict):
+        return [
+            p
+            for k, v in value.items()
+            for p in _leaf_problems(v, f"{path}.{k}" if path else str(k), str(k), key)
+        ]
+    if isinstance(value, list):
+        return [p for v in value for p in _leaf_problems(v, f"{path}[]", key, parent)]
+    count = key in PUBLISHED_COUNT_KEYS or parent in PUBLISHED_COUNT_MAPS
+    if key in PUBLISHED_BOOL_KEYS:
+        return [] if value is None or type(value) is bool else [f"{path} must be a boolean"]
+    if path in PUBLISHED_FLOAT_PATHS:
+        return [] if value is None or type(value) is float else [f"{path} must be a float"]
+    if type(value) is bool:
+        return [f"{path} is a boolean where none is published"]
+    if type(value) is float:
+        return [f"{path} is a float where none is published"]
+    if type(value) is int:
+        return [] if value >= 0 else [f"{path} must be an integer >= 0"]
+    if count and value is not None:
+        return [f"{path} must be an integer >= 0"]
+    return []
+
+
+def published_problems(report: Mapping[str, Any]) -> list[str]:
+    """Every way the final JSON form (what a reader receives after serialization)
+    breaks the published types or shows a section its status prohibits."""
+    data = json.loads(json.dumps(report))
+    problems = _leaf_problems(data, "", "", "")
+    status = data.get("status")
+    for path in PUBLISHED_ABSENT.get(status, ()):
+        node: Any = data
+        for part in path:
+            node = node.get(part) if isinstance(node, dict) else None
+        if node is not None:
+            problems.append(f"a {status} report shows {'.'.join(path)}")
+    for path in PUBLISHED_EMPTY.get(status, ()):
+        node = data
+        for part in path:
+            node = node.get(part) if isinstance(node, dict) else None
+        if node != []:
+            problems.append(f"a {status} report shows {'.'.join(path)}")
+    if status not in PUBLISHED_ABSENT:
+        problems.append("the report's status is not a published status")
+    return problems
 
 
 def _stable(value: object) -> object:
@@ -1206,9 +1416,11 @@ __all__ = [
     "IntegrityReason",
     "IntegrityResult",
     "PipelineStatus",
+    "PublicationError",
     "StructuredTask",
     "WithheldArtifact",
     "is_canonical_digest",
     "publication_problems",
+    "published_problems",
     "withhold",
 ]
