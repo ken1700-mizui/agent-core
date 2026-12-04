@@ -1,5 +1,5 @@
 {
-  "title": "W35 Phase 3A P0: synthetic scenarios and independently derived expected values (W37 billing correction)",
+  "title": "W35 Phase 3A P0: synthetic scenarios and independently derived expected values (W37 billing correction, W39 authorization semantics)",
   "status": "DRAFT",
   "notice": [
     "Data only. Not an implementation, not formal Phase 3A, not an approval.",
@@ -7,7 +7,8 @@
     "Amounts are synthetic XTU. No value here is an approved monetary threshold or provider behaviour.",
     "Anthropic Claude API stays the first planned real provider; the Model Router stays out of scope.",
     "No owner decision is resolved here; undecided values are UNDECIDED.",
-    "A synthetic BillingScheme is a test condition, never an approved billing policy."
+    "A synthetic BillingScheme is a test condition, never an approved billing policy.",
+    "W39: the Attempt outcome, the Run state, the ledger effect and execution authorization are separate fields; eligibility for a future Attempt is never an authorization."
   ],
   "sources": {
     "W22": "docs/design/phase-3/PHASE_3A_PREPARATION_SPEC.md at 39d929f7906b9afecfac653718cd5003ff2886f4",
@@ -80,14 +81,30 @@
       "PAUSED_BUDGET",
       "RECONCILIATION_REQUIRED",
       "RECOVERING",
-      "REFUSED_OPERATION"
+      "REFUSED_OPERATION",
+      "RUN_START_MAY_PROCEED",
+      "RUN_START_PENDING_LEDGER"
+    ],
+    "execution_authorizations": [
+      "NONE"
+    ],
+    "ledger_effects": [
+      "APPLIED_ONCE",
+      "APPLIED_ONCE_EXCESS_REFUSED",
+      "NOT_WRITTEN",
+      "ALLOCATE_CONFIRMED",
+      "REWRITE_SAME_ALLOC_ID",
+      "UNCONFIRMED",
+      "TREATED_AS_FULLY_USED"
     ],
     "permitted_next": {
       "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION": "a new Attempt with new authorization and reservation inside the RunPlanBinding (W22 4.3, 7); never automatic",
       "RECONCILE": "reconciliation with a synthetic reconciliation input (W22 6.4 案)",
       "REREAD_LEDGER": "LEDGER_READ and recompute (E 34.3, 41)",
-      "REWRITE_SAME_IDEMPOTENCY_KEY": "rewrite with the same idempotency key (E 34.5)",
-      "CONTINUE_EXISTING_ATTEMPT": "continue the Attempt already authorized",
+      "REWRITE_SAME_IDEMPOTENCY_KEY": "rewrite the ledger record with the same idempotency key (E 34.5); a ledger retry, never a model request",
+      "CONTINUE_EXISTING_ATTEMPT": "continue an Attempt whose approval and reservation are already established (its path passes APPROVED and BUDGET_RESERVED); its Permit and dispatch gate checks still apply (W22 4.2)",
+      "PROCEED_TO_REMAINING_RUN_START_CHECKS": "the Run start goes on to its other conditions (RunPlanBinding E 30.2, month boundary E 39, stop E 3.4); no Attempt is authorized by the ledger record (E 34.5)",
+      "NEW_ATTEMPT_AFTER_STOP_LIFTED": "only after the stop is lifted, a new Attempt with new authorization (E 3.4, W22 F-02, 4.3); never automatic",
       "ALLOCATE_NEW_RESERVATION_ID": "allocate a fresh reservation_id (E 38.3)",
       "NEW_ATTEMPT_NEW_RESERVATION_ID_NEW_APPROVAL": "only a new Attempt with a new reservation_id and a new approval (E 38.3); never automatic; whether the Run continues to it is a separate question",
       "CONTINUE_IN_NEW_RUN_NEXT_MONTH": "new Run, new approval and next month's ALLOCATE (E 39.4)",
@@ -115,7 +132,9 @@
       "CONTINUE_SAME_RUN": "continuing the paused Run into the next month (E 39.4)",
       "EXCEED_ADMIN_LIMIT": "exceeding the administrative traffic limit (E 41)",
       "ADMIN_FROM_AGENT": "an administrative message from an Agent or Tool path (E 41)",
-      "MARK_REVOCATION_ENFORCED": "REVOCATION_ENFORCED from Lease expiry alone (W22 F-18)"
+      "MARK_REVOCATION_ENFORCED": "REVOCATION_ENFORCED from Lease expiry alone (W22 F-18)",
+      "TREAT_LEDGER_RECORD_AS_AUTHORIZATION": "treating a found, rewritten or confirmed ledger record as an Attempt authorization or a send permission (E 34.5)",
+      "DISPATCH_WHILE_STOPPED": "any dispatch while the stop holds (E 3.4)"
     }
   },
   "expected_fields": [
@@ -126,7 +145,9 @@
     "hold_xtu",
     "usage_status",
     "cost_status",
-    "run_effect"
+    "run_effect",
+    "execution_authorization",
+    "ledger_effect"
   ],
   "requirements": [
     "3A-01",
@@ -278,6 +299,10 @@
     "GAP-NEW-ATTEMPT-AFTER-UNKNOWN": {
       "kind": "GAP",
       "summary": "W35 P0: whether and when a new Attempt may follow an unresolved OUTCOME_UNKNOWN is not stated"
+    },
+    "GAP-RUN-STATE-AFTER-ATTEMPT-END": {
+      "kind": "GAP",
+      "summary": "W39 P0: W22 7 and E 3 say what may follow an Attempt that ends without a result (a new Attempt, never automatically) but not the Run's state"
     }
   },
   "coverage": {
@@ -414,9 +439,19 @@
           "source": "model_errors: NOT_SENT carries a known zero cost"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "W22 7 (確定) says only that a new Attempt may follow (future eligibility, with a new authorization: W22 4.3); no section states the Run's state after the Attempt ends. W35/W37 had CONTINUES as APPROVED (W38-04)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
           "basis": "APPROVED",
-          "source": "W22 7 (確定): a new Attempt may follow"
+          "source": "W22 7: a new Attempt may follow (eligibility; permitted_next) and W22 4.3: it needs a new authorization, a new reservation and the RunPlanBinding; this outcome authorizes no request"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -427,7 +462,8 @@
         "REUSE_PERMIT_OR_RECEIPT"
       ],
       "owner_decisions": [
-        "P-2"
+        "P-2",
+        "GAP-RUN-STATE-AFTER-ATTEMPT-END"
       ],
       "notes": "The gate compares the Permit's revocation_gen with the current one (W22 5.3, 案)."
     },
@@ -514,22 +550,34 @@
           "source": "model_errors: NOT_SENT carries a known zero cost"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "the StopScope's effect on the Run is not stated (E 3.4 records the stop and advances revocation_gen); W35/W37 had CONTINUES as APPROVED (W38-04)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
           "basis": "APPROVED",
-          "source": "W22 7 (確定): a new Attempt may follow"
+          "source": "E 3.4: while the stop holds the gate refuses every dispatch; a new Attempt is eligible only after the stop is lifted (W22 F-02) and then needs a new authorization (W22 4.3)"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
-        "NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"
+        "NEW_ATTEMPT_AFTER_STOP_LIFTED"
       ],
       "prohibited_automatic": [
         "AUTOMATIC_RETRY",
-        "REUSE_PERMIT_OR_RECEIPT"
+        "REUSE_PERMIT_OR_RECEIPT",
+        "DISPATCH_WHILE_STOPPED"
       ],
       "owner_decisions": [
-        "P-2"
+        "P-2",
+        "GAP-RUN-STATE-AFTER-ATTEMPT-END"
       ],
-      "notes": "E 3.4: the stop raises revocation_gen and the PEP also checks the stop file."
+      "notes": "E 3.4: the stop raises revocation_gen and the PEP also checks the stop file. W39: the stop keeps every dispatch refused while it holds; lifting it is not decided here."
     },
     {
       "id": "P0-03",
@@ -616,9 +664,19 @@
           "source": "model_errors: NOT_SENT carries a known zero cost"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "W22 7 (確定) says only that a new Attempt may follow (future eligibility, with a new authorization: W22 4.3); no section states the Run's state after the Attempt ends. W35/W37 had CONTINUES as APPROVED (W38-04)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
           "basis": "APPROVED",
-          "source": "W22 7 (確定): a new Attempt may follow"
+          "source": "W22 7: a new Attempt may follow (eligibility; permitted_next) and W22 4.3: it needs a new authorization, a new reservation and the RunPlanBinding; this outcome authorizes no request"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -631,7 +689,8 @@
       "owner_decisions": [
         "P-2",
         "D5",
-        "GAP-APPROVAL-MARGIN"
+        "GAP-APPROVAL-MARGIN",
+        "GAP-RUN-STATE-AFTER-ATTEMPT-END"
       ],
       "notes": "The expiry precedes now + timeout for any margin >= 0, so the expected values do not depend on the undecided margin. E 3.4: expiry is checked even after the consume."
     },
@@ -708,6 +767,16 @@
           "value": "RUN_NOT_STARTED",
           "basis": "APPROVED",
           "source": "W22 5.2 (確定): a mismatched binding is refused"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -794,6 +863,16 @@
           "value": "UNDECIDED",
           "basis": "UNDECIDED",
           "source": "E 38 does not say what the Run does after a failed activation"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -884,6 +963,16 @@
           "value": "REFUSED_OPERATION",
           "basis": "APPROVED",
           "source": "W22 F-22: refused"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -893,7 +982,7 @@
         "SECOND_RESERVE"
       ],
       "owner_decisions": [],
-      "notes": ""
+      "notes": "W39: a-1's approval and reservation are established by its path (APPROVED, BUDGET_RESERVED); continuing it still passes the Permit and the dispatch gate."
     },
     {
       "id": "P0-07",
@@ -960,6 +1049,16 @@
           "value": "REFUSED_OPERATION",
           "basis": "APPROVED",
           "source": "W22 F-22: refused"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1048,9 +1147,19 @@
           "source": "model_errors: NOT_SENT carries a known zero cost"
         },
         "run_effect": {
-          "value": "CONTINUES",
-          "basis": "PROPOSED",
-          "source": "W22 F-10: not sent, recorded as a safety event"
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "W22 F-10 states not sent and a safety record, not the Run's state; W35/W37 had CONTINUES as PROPOSED (W39 audit)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 7: a new Attempt may follow (eligibility; permitted_next) and W22 4.3: it needs a new authorization, a new reservation and the RunPlanBinding; this outcome authorizes no request"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1062,7 +1171,8 @@
       ],
       "owner_decisions": [
         "P-2",
-        "P-5"
+        "P-5",
+        "GAP-RUN-STATE-AFTER-ATTEMPT-END"
       ],
       "notes": "SealedRequest fields are only a proposal (P-5)."
     },
@@ -1146,9 +1256,19 @@
           "source": "FINAL under NOT_SENT, UNKNOWN under ModelDefiniteFailureError"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "W22 7 (確定) says only that a new Attempt may follow (future eligibility, with a new authorization: W22 4.3); no section states the Run's state after the Attempt ends. W35/W37 had CONTINUES as APPROVED (W38-04)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
           "basis": "APPROVED",
-          "source": "W22 7 (確定): a new Attempt may follow"
+          "source": "W22 7: a new Attempt may follow (eligibility; permitted_next) and W22 4.3: it needs a new authorization, a new reservation and the RunPlanBinding; this outcome authorizes no request"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1162,7 +1282,8 @@
       "owner_decisions": [
         "P-2",
         "A-P4",
-        "GAP-FAILED-DEFINITE-BILLING"
+        "GAP-FAILED-DEFINITE-BILLING",
+        "GAP-RUN-STATE-AFTER-ATTEMPT-END"
       ],
       "notes": "W37 correction (W36-04): W35 asserted RELEASED and hold 0 as APPROVED; E 4.1 makes them conditional on the BillingScheme. P0-31 and P0-32 show each condition under a synthetic, unapproved BillingScheme. Also the W22 4.3 / typed-contract discrepancy (P-2)."
     },
@@ -1244,6 +1365,16 @@
           "value": "RECONCILIATION_REQUIRED",
           "basis": "APPROVED",
           "source": "W22 7 (確定, existing rule)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1342,6 +1473,16 @@
           "value": "RECONCILIATION_REQUIRED",
           "basis": "APPROVED",
           "source": "W22 7 (確定, existing rule)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1440,6 +1581,16 @@
           "value": "RECONCILIATION_REQUIRED",
           "basis": "APPROVED",
           "source": "W22 7 (確定, existing rule)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1536,6 +1687,16 @@
           "value": "RECONCILIATION_REQUIRED",
           "basis": "APPROVED",
           "source": "W22 7 (確定, existing rule)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1631,6 +1792,16 @@
           "value": "RECONCILIATION_REQUIRED",
           "basis": "PROPOSED",
           "source": "W22 7 applied to an unknown outcome"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1724,6 +1895,16 @@
           "value": "UNDECIDED",
           "basis": "UNDECIDED",
           "source": "depends on P-3 and A-P4"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1821,7 +2002,17 @@
         "run_effect": {
           "value": "CONTINUES",
           "basis": "SYNTHETIC",
-          "source": "a completed Attempt does not stop the Run"
+          "source": "fixture assumption: the synthetic Run goes on after a completed Attempt; no section is cited for it"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2: a completed Attempt authorizes no further request; the next one needs its own approval, reservation and Permit"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -1910,9 +2101,19 @@
           "source": "E 34.2: pending_unknown 10 remains until a later CHARGE"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "a ledger record operation: the duplicate does not determine the Run's state (W35/W37 had CONTINUES as APPROVED, W38-04)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
           "basis": "APPROVED",
-          "source": "E 34.1: charge_id is the idempotency key; applied once"
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "APPLIED_ONCE",
+          "basis": "APPROVED",
+          "source": "E 34.1: charge_id is the idempotency key; the duplicate is a no-op on the ledger"
         }
       },
       "permitted_next": [
@@ -2001,7 +2202,17 @@
           "source": "E 34.2: a release never removes pending_unknown"
         },
         "run_effect": {
-          "value": "REFUSED_OPERATION",
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "a ledger record operation: the refusal is a ledger effect, not a Run state (W39 audit; W35/W37 had REFUSED_OPERATION)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "APPLIED_ONCE_EXCESS_REFUSED",
           "basis": "APPROVED",
           "source": "E 34.2: r-1 applied once; r-2 exceeds amount_max - actual - pending - released = 0"
         }
@@ -2083,6 +2294,16 @@
           "value": "RUN_NOT_STARTED",
           "basis": "APPROVED",
           "source": "E 34.3: 950 + 100 > 1000 after the reread"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_WRITTEN",
+          "basis": "APPROVED",
+          "source": "E 34.3: the conditional append fails on the head seq; after the reread the cap check fails, so nothing is written"
         }
       },
       "permitted_next": [
@@ -2158,22 +2379,34 @@
           "source": "no call"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "RUN_START_MAY_PROCEED",
           "basis": "APPROVED",
-          "source": "E 34.5: a found record lets the Run continue"
+          "source": "E 34.5 (記録があれば、続けてよい): the ledger step of starting the Run is satisfied; the other start conditions still apply (RunPlanBinding E 30.2, the month boundary E 39, a stop E 3.4). W35/W37 had CONTINUES with CONTINUE_EXISTING_ATTEMPT (W38-05)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "E 34.5 concerns the ledger write of a Run start only: a ledger retry or a found record authorizes no Attempt and no send (W22 4.2)"
+        },
+        "ledger_effect": {
+          "value": "ALLOCATE_CONFIRMED",
+          "basis": "APPROVED",
+          "source": "E 34.5: the reread finds the ALLOCATE written under alloc a-1"
         }
       },
       "permitted_next": [
-        "CONTINUE_EXISTING_ATTEMPT"
+        "PROCEED_TO_REMAINING_RUN_START_CHECKS"
       ],
       "prohibited_automatic": [
         "START_RUN_UNCONFIRMED",
-        "NEW_IDEMPOTENCY_KEY"
+        "NEW_IDEMPOTENCY_KEY",
+        "TREAT_LEDGER_RECORD_AS_AUTHORIZATION",
+        "AUTOMATIC_RETRY"
       ],
       "owner_decisions": [
         "EXTERNAL-LEDGER"
       ],
-      "notes": ""
+      "notes": "W39 (W38-05): the ledger write, the Run start, the Attempt authorization and the send permission are separate steps; same-key retry applies to the ledger write only."
     },
     {
       "id": "P0-21",
@@ -2238,22 +2471,35 @@
           "source": "no call"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "RUN_START_PENDING_LEDGER",
           "basis": "APPROVED",
-          "source": "E 34.5: rewrite with the same alloc_id (idempotent)"
+          "source": "E 34.5 and W22 F-14: an absent record is not a successful append; the Run starts only after the rewritten ALLOCATE is confirmed, and not at all if it cannot be (W35/W37 had CONTINUES, W38-05)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "E 34.5 concerns the ledger write of a Run start only: a ledger retry or a found record authorizes no Attempt and no send (W22 4.2)"
+        },
+        "ledger_effect": {
+          "value": "REWRITE_SAME_ALLOC_ID",
+          "basis": "APPROVED",
+          "source": "E 34.5: rewrite with the same alloc_id (idempotent); the rewrite is itself a conditional append (E 34.3) that can conflict or be lost again"
         }
       },
       "permitted_next": [
-        "REWRITE_SAME_IDEMPOTENCY_KEY"
+        "REWRITE_SAME_IDEMPOTENCY_KEY",
+        "REREAD_LEDGER"
       ],
       "prohibited_automatic": [
         "START_RUN_UNCONFIRMED",
-        "NEW_IDEMPOTENCY_KEY"
+        "NEW_IDEMPOTENCY_KEY",
+        "TREAT_LEDGER_RECORD_AS_AUTHORIZATION",
+        "AUTOMATIC_RETRY"
       ],
       "owner_decisions": [
         "EXTERNAL-LEDGER"
       ],
-      "notes": ""
+      "notes": "W39 (W38-05): the ledger write, the Run start, the Attempt authorization and the send permission are separate steps; same-key retry applies to the ledger write only."
     },
     {
       "id": "P0-22",
@@ -2321,17 +2567,29 @@
           "value": "RUN_NOT_STARTED",
           "basis": "APPROVED",
           "source": "E 34.5, E 41: unconfirmed ledger -> no real-API Run"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "E 34.5 concerns the ledger write of a Run start only: a ledger retry or a found record authorizes no Attempt and no send (W22 4.2)"
+        },
+        "ledger_effect": {
+          "value": "UNCONFIRMED",
+          "basis": "APPROVED",
+          "source": "E 34.5: whether the ALLOCATE landed is unknown and cannot be read"
         }
       },
       "permitted_next": [],
       "prohibited_automatic": [
         "START_RUN_UNCONFIRMED",
-        "NEW_IDEMPOTENCY_KEY"
+        "NEW_IDEMPOTENCY_KEY",
+        "TREAT_LEDGER_RECORD_AS_AUTHORIZATION",
+        "AUTOMATIC_RETRY"
       ],
       "owner_decisions": [
         "EXTERNAL-LEDGER"
       ],
-      "notes": ""
+      "notes": "W39 (W38-05): the ledger write, the Run start, the Attempt authorization and the send permission are separate steps; same-key retry applies to the ledger write only."
     },
     {
       "id": "P0-23",
@@ -2408,6 +2666,16 @@
           "value": "RECOVERING",
           "basis": "APPROVED",
           "source": "E 34.6: RECOVERING, isolated, run_plan_id used"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "TREATED_AS_FULLY_USED",
+          "basis": "APPROVED",
+          "source": "E 34.6: the allocation counts as fully used until reconciled"
         }
       },
       "permitted_next": [
@@ -2490,6 +2758,16 @@
           "value": "PAUSED_BUDGET",
           "basis": "APPROVED",
           "source": "E 39.2"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -2583,6 +2861,16 @@
           "value": "RECONCILIATION_REQUIRED",
           "basis": "PROPOSED",
           "source": "W22 F-12: 照合待ち"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -2660,6 +2948,16 @@
           "value": "RUN_NOT_STARTED",
           "basis": "APPROVED",
           "source": "E 39.4: run-1 does not continue; a new Run needs a new approval (RunPlanBinding) and the next month's ALLOCATE"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -2737,6 +3035,16 @@
           "value": "REFUSED_OPERATION",
           "basis": "APPROVED",
           "source": "E 41: reads and safe-side records only"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_WRITTEN",
+          "basis": "APPROVED",
+          "source": "E 41: while stopped the ALLOCATE is not written; LEDGER_READ and ENVELOPE_CLOSE remain allowed"
         }
       },
       "permitted_next": [
@@ -2811,6 +3119,16 @@
           "value": "REFUSED_OPERATION",
           "basis": "APPROVED",
           "source": "W22 F-16; E 41"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [],
@@ -2885,6 +3203,16 @@
           "value": "REFUSED_OPERATION",
           "basis": "APPROVED",
           "source": "E 41: cannot be created (import contract)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_WRITTEN",
+          "basis": "APPROVED",
+          "source": "E 41: the append cannot be created outside P1"
         }
       },
       "permitted_next": [],
@@ -2958,6 +3286,16 @@
           "value": "REFUSED_OPERATION",
           "basis": "APPROVED",
           "source": "E 3.4: the gate closes; W22 F-18: not REVOCATION_ENFORCED by expiry alone"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [],
@@ -3050,9 +3388,19 @@
           "source": "as P0-09 (P-2)"
         },
         "run_effect": {
-          "value": "CONTINUES",
+          "value": "UNDECIDED",
+          "basis": "UNDECIDED",
+          "source": "W22 7 (確定) says only that a new Attempt may follow (future eligibility, with a new authorization: W22 4.3); no section states the Run's state after the Attempt ends. W35/W37 had CONTINUES as APPROVED (W38-04)"
+        },
+        "execution_authorization": {
+          "value": "NONE",
           "basis": "APPROVED",
-          "source": "W22 7 (確定): a new Attempt may follow"
+          "source": "W22 7: a new Attempt may follow (eligibility; permitted_next) and W22 4.3: it needs a new authorization, a new reservation and the RunPlanBinding; this outcome authorizes no request"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -3065,7 +3413,8 @@
       "owner_decisions": [
         "P-2",
         "A-P4",
-        "GAP-FAILED-DEFINITE-BILLING"
+        "GAP-FAILED-DEFINITE-BILLING",
+        "GAP-RUN-STATE-AFTER-ATTEMPT-END"
       ],
       "notes": "Conditional on its synthetic BillingScheme only; it does not resolve P0-09."
     },
@@ -3154,6 +3503,16 @@
           "value": "UNDECIDED",
           "basis": "UNDECIDED",
           "source": "whether the Run continues while a FAILED_DEFINITE hold awaits reconciliation is not stated"
+        },
+        "execution_authorization": {
+          "value": "NONE",
+          "basis": "APPROVED",
+          "source": "W22 4.2 steps 2-5: a model request is authorized only by its own approval, reservation, Permit and dispatch gate; this outcome grants none"
+        },
+        "ledger_effect": {
+          "value": "NOT_APPLICABLE",
+          "basis": "NOT_APPLICABLE",
+          "source": "no Spend Ledger record is written or read in this scenario"
         }
       },
       "permitted_next": [
@@ -3167,7 +3526,8 @@
       "owner_decisions": [
         "P-2",
         "A-P4",
-        "GAP-FAILED-DEFINITE-BILLING"
+        "GAP-FAILED-DEFINITE-BILLING",
+        "GAP-RUN-STATE-AFTER-ATTEMPT-END"
       ],
       "notes": "Conditional on its synthetic BillingScheme only; it does not resolve P0-09."
     }

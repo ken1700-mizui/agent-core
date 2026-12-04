@@ -14,6 +14,13 @@ makes FAILED_DEFINITE RELEASED (hold 0) only when the BillingScheme says such a 
 is not billable, and UNKNOWN (upper-bound hold) when it may be billed; no BillingScheme
 is approved, so P0-09 leaves all three undecided and P0-31 / P0-32 show each condition
 under a synthetic, unapproved BillingScheme.
+
+W39 (W38-04, W38-05): the Attempt outcome, the Run's state, the ledger effect and
+execution authorization are separate fields. A future Attempt's eligibility (W22 7)
+is not an authorization and does not decide the Run's state; a duplicate ledger
+operation's no-op is a ledger effect, not a Run state; a found or rewritten ledger
+record (E 34.5) is only the ledger step of starting a Run, never an Attempt
+authorization or a send permission.
 """
 
 from __future__ import annotations
@@ -44,6 +51,8 @@ FIELDS = (
     "usage_status",
     "cost_status",
     "run_effect",
+    "execution_authorization",
+    "ledger_effect",
 )
 
 # E 3.1 design order of the main line (written here, not read from the data).
@@ -181,6 +190,8 @@ def test_each_expected_value_states_its_basis(scenario: dict[str, Any]) -> None:
         "usage_status": vocabulary["usage_status"],
         "cost_status": vocabulary["cost_status"],
         "run_effect": vocabulary["run_effects"],
+        "execution_authorization": vocabulary["execution_authorizations"],
+        "ledger_effect": vocabulary["ledger_effects"],
     }
     for name in FIELDS:
         entry = scenario["expected"][name]
@@ -334,6 +345,137 @@ def test_the_w37_failed_activation_separates_its_four_questions() -> None:
     assert p05["permitted_next"] == ["NEW_ATTEMPT_NEW_RESERVATION_ID_NEW_APPROVAL"]
     assert _value(p05, "run_effect") == UNDECIDED
     assert _value(p05, "billing_possibility") == "NOT_BILLABLE"
+
+
+# ---------------------------------------------------------------- W39 authorization
+
+RUN_GAP = "GAP-RUN-STATE-AFTER-ATTEMPT-END"
+# W39 by hand: the rows whose Run state W35/W37 called CONTINUES on a future Attempt's
+# eligibility (W22 7) or on a ledger no-op (E 34.1), and what each is now.
+W39_RUN_ROWS = {
+    "P0-01": UNDECIDED,
+    "P0-02": UNDECIDED,
+    "P0-03": UNDECIDED,
+    "P0-08": UNDECIDED,
+    "P0-09": UNDECIDED,
+    "P0-17": NOT_APPLICABLE,
+    "P0-18": NOT_APPLICABLE,
+    "P0-31": UNDECIDED,
+}
+# E 34.1-34.6 and E 41 by hand: the ledger effect of each ledger row
+W39_LEDGER_ROWS = {
+    "P0-17": "APPLIED_ONCE",
+    "P0-18": "APPLIED_ONCE_EXCESS_REFUSED",
+    "P0-19": "NOT_WRITTEN",
+    "P0-20": "ALLOCATE_CONFIRMED",
+    "P0-21": "REWRITE_SAME_ALLOC_ID",
+    "P0-22": "UNCONFIRMED",
+    "P0-23": "TREATED_AS_FULLY_USED",
+    "P0-27": "NOT_WRITTEN",
+    "P0-29": "NOT_WRITTEN",
+}
+BY_ID = {s["id"]: s for s in SCENARIOS}
+
+
+def test_w38_04_no_run_continuation_rests_on_future_eligibility() -> None:
+    for sid, value in W39_RUN_ROWS.items():
+        assert _value(BY_ID[sid], "run_effect") == value, sid
+        if value == UNDECIDED:
+            assert RUN_GAP in BY_ID[sid]["owner_decisions"], sid
+    # the only CONTINUES left is a fixture assumption, never an approved expectation
+    continues = {
+        s["id"]: s["expected"]["run_effect"]["basis"]
+        for s in SCENARIOS
+        if _value(s, "run_effect") == "CONTINUES"
+    }
+    assert continues == {"P0-16": "SYNTHETIC"}
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=IDS)
+def test_no_outcome_authorizes_execution(scenario: dict[str, Any]) -> None:
+    entry = scenario["expected"]["execution_authorization"]
+    assert (entry["value"], entry["basis"]) == ("NONE", "APPROVED")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=IDS)
+def test_future_eligibility_is_never_automatic_or_an_authorization(
+    scenario: dict[str, Any],
+) -> None:
+    eligible = [n for n in scenario["permitted_next"] if n.startswith("NEW_ATTEMPT")]
+    if eligible:
+        assert _value(scenario, "execution_authorization") == "NONE"
+        assert "AUTOMATIC_RETRY" in scenario["prohibited_automatic"]
+        assert _value(scenario, "run_effect") in (UNDECIDED, "RECONCILIATION_REQUIRED"), scenario[
+            "id"
+        ]
+
+
+def test_continuing_an_attempt_needs_its_established_authorization() -> None:
+    users = [s for s in SCENARIOS if "CONTINUE_EXISTING_ATTEMPT" in s["permitted_next"]]
+    assert [s["id"] for s in users] == ["P0-06"]
+    for scenario in users:
+        assert {"APPROVED", "BUDGET_RESERVED"} <= set(scenario["attempt_path"])
+        assert _value(scenario, "attempt_state") not in TERMINAL_FROM
+
+
+def test_w38_05_ledger_recovery_is_not_execution_authorization() -> None:
+    p20, p21, p22 = BY_ID["P0-20"], BY_ID["P0-21"], BY_ID["P0-22"]
+    # E 34.5: a found record satisfies the ledger step of starting the Run, nothing more
+    assert _value(p20, "run_effect") == "RUN_START_MAY_PROCEED"
+    assert _value(p20, "ledger_effect") == "ALLOCATE_CONFIRMED"
+    assert p20["permitted_next"] == ["PROCEED_TO_REMAINING_RUN_START_CHECKS"]
+    # an absent record is not a successful append: rewrite under the same key, then confirm
+    assert _value(p21, "run_effect") == "RUN_START_PENDING_LEDGER"
+    assert _value(p21, "ledger_effect") == "REWRITE_SAME_ALLOC_ID"
+    assert p21["permitted_next"] == ["REWRITE_SAME_IDEMPOTENCY_KEY", "REREAD_LEDGER"]
+    # unreadable: the Run does not start
+    assert (_value(p22, "run_effect"), _value(p22, "ledger_effect")) == (
+        "RUN_NOT_STARTED",
+        "UNCONFIRMED",
+    )
+    assert p22["permitted_next"] == []
+    for scenario in (p20, p21, p22):
+        assert _value(scenario, "execution_authorization") == "NONE"
+        assert {
+            "START_RUN_UNCONFIRMED",
+            "NEW_IDEMPOTENCY_KEY",
+            "TREAT_LEDGER_RECORD_AS_AUTHORIZATION",
+            "AUTOMATIC_RETRY",
+        } <= set(scenario["prohibited_automatic"])
+        assert "CONTINUE_EXISTING_ATTEMPT" not in scenario["permitted_next"]
+        assert scenario["expected"]["run_effect"]["basis"] == "APPROVED"
+        assert "E 34.5" in scenario["expected"]["run_effect"]["source"]
+
+
+def test_ledger_effects_are_separate_from_run_state() -> None:
+    effects = {
+        s["id"]: _value(s, "ledger_effect")
+        for s in SCENARIOS
+        if _value(s, "ledger_effect") != NOT_APPLICABLE
+    }
+    assert effects == W39_LEDGER_ROWS
+    for sid in ("P0-17", "P0-18"):  # a no-op or a refused excess changes no Run state
+        assert _value(BY_ID[sid], "run_effect") == NOT_APPLICABLE
+
+
+def test_the_stop_scope_keeps_every_dispatch_refused() -> None:
+    p02 = BY_ID["P0-02"]
+    assert p02["permitted_next"] == ["NEW_ATTEMPT_AFTER_STOP_LIFTED"]
+    assert {"DISPATCH_WHILE_STOPPED", "AUTOMATIC_RETRY"} <= set(p02["prohibited_automatic"])
+    assert "E 3.4" in p02["expected"]["execution_authorization"]["source"]
+    assert "ALLOCATE" in BY_ID["P0-27"]["prohibited_automatic"]  # stopped: no ALLOCATE (E 41)
+
+
+def test_the_w37_billing_distinctions_survive_w39() -> None:
+    p09, p31, p32 = BY_ID["P0-09"], BY_ID["P0-31"], BY_ID["P0-32"]
+    assert [_value(s, "billing_possibility") for s in (p09, p31, p32)] == [
+        UNDECIDED,
+        "NOT_BILLABLE",
+        "MAY_BE_BILLED",
+    ]
+    assert [_value(s, "run_effect") for s in (p09, p31, p32)] == [UNDECIDED] * 3
+    assert p31["permitted_next"] == ["NEW_ATTEMPT_WITH_NEW_AUTHORIZATION"]
+    assert p32["permitted_next"] == ["RECONCILE"]
 
 
 def _ledgers(fixture: dict[str, Any]) -> list[dict[str, int]]:
