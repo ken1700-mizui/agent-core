@@ -1,86 +1,114 @@
-"""D95-F / D97: isolated SYNTHETIC C6-A foundation -- acquisition budget and ownership.
+"""D95-F / D97 / D99: isolated SYNTHETIC C6-A foundation -- budget and ownership.
 
-This is a test-side prototype (OD-87-6 for D95/D97 only). It is not a
+This is a test-side prototype (OD-87-6 for D95/D97/D99 only). It is not a
 production module, nothing under ``src/`` imports it, and it enforces
 nothing real: no memory, disk, process or time limit. "Bytes", "scans",
 "ticks" are counters that the synthetic fixtures report; a real component
-would have to measure them. It issues no ``VerifiedEvidence`` and no
-authority, and holds no real descriptor, lock, memfd or key. Process-local
-object identity (the handles and tokens below) is NOT cryptographic
-authentication and NOT OS isolation: it only makes the supported API
-unable to confuse two budgets, two reservations or two owners.
+would have to measure them. Cumulative byte accounting is NOT peak memory
+or disk occupancy, and nothing here is allocator or OS enforcement. It
+issues no ``VerifiedEvidence`` and no authority, and holds no real
+descriptor, lock, memfd or key. Process-local object identity (the handles,
+tokens and owners below) is NOT cryptographic authentication and NOT OS
+isolation: it only makes the supported API unable to confuse two budgets,
+two reservations or two owners. Code that bypasses the API (for example
+``object.__new__`` plus ``object.__setattr__`` on private slots) is out of
+scope, as is anything after process termination.
 
-Policy (D97-C, D96-04). ``AcquisitionPolicy`` validates and copies a
-COMPLETE declaration: every ``Resource`` has an explicit limit and an
-explicit cleanup reserve (``0 <= reserve <= limit``; a ceiling has reserve
-0), plus an absolute deadline in synthetic ticks. Keys must be ``Resource``
-members (strings and unknown keys are refused; a mapping that yields a key
-twice is refused); values must be exact ints (``bool`` and floats are
-refused). Nothing omitted becomes zero. The stored policy is immutable and
-what it publishes is read-only. The numbers are injected by the caller;
-none is an approved production threshold.
+Policy (D97-C). ``AcquisitionPolicy`` validates and copies a COMPLETE
+declaration: every ``Resource`` has an explicit limit and cleanup reserve
+(``0 <= reserve <= limit``; a ceiling has reserve 0) and an absolute
+deadline in synthetic ticks. The numbers are injected by the caller; none
+is an approved production threshold.
 
-Accounting (D97-B/G, D96-03/08). The ``Budget`` holds the only balances:
-per resource, ``consumed`` (cumulative, never decreases), ``held``
-(capacity reserved and not yet settled, i.e. held concurrently) and
-``unresolved`` (conservative holds whose actual use is unknown). A
-reservation's lifecycle lives in the Budget, keyed by a handle the Budget
-issued: RESERVED -> (``release``) RELEASED, or RESERVED -> (``begin``)
-IN_PROGRESS -> (``settle``) SETTLED or (``hold_unresolved``) UNRESOLVED.
+Accounting (D99-B, D98-01). The ``Budget`` holds ONE authoritative value:
+an immutable ``_Ledger`` of frozen reservation records. The balances
+(``consumed`` = sum of ``actual`` over SETTLED, ``held`` = sum of ``amount``
+over RESERVED/IN_PROGRESS, ``unresolved`` = sum of ``amount`` over
+UNRESOLVED, per resource) are DERIVED from the records when a ledger is
+built, so records and aggregates cannot disagree and no balance is ever
+negative. Every mutating operation, under the budget's lock, (1) validates
+its inputs and the current ledger, (2) prepares the next ledger without
+touching the current one, and (3) commits it with ONE assignment in
+``_commit`` (the ``# commit point``). Consequences:
 
-- ``reserve`` authorizes new work: refused at or after the deadline for
-  ``Purpose.WORK``; ``WORK`` may use ``limit - reserve``, ``CLEANUP`` up to
-  ``limit``; ``consumed + held + unresolved`` never exceeds the bound.
-- ``begin`` marks that irreversible work starts (deadline-checked for WORK).
-  After it, the reservation can no longer be released as unused.
-- ``settle`` records the actual use (``0 <= actual <= reserved``) ONCE. It is
-  allowed after the deadline: it accounts for work already authorized. The
-  unused part returns to the pool.
-- ``hold_unresolved`` keeps the whole reservation as an unresolved hold when
-  the actual use cannot be established. It is never released.
-- ``release`` returns a reservation that never began. A begun one is refused.
-- Every operation validates the handle (issued by THIS Budget, the very
-  object issued, in the required state) and the amount BEFORE changing
-  anything; a refusal leaves the state unchanged. All changes happen under
-  one lock. Handles cannot be constructed, copied or pickled.
-- Reservation exhaustion refuses new work; deadline exhaustion refuses new
-  work; accounting uncertainty is kept as an unresolved hold. None of them
-  erases consumption, and any of them prevents a successful outcome.
+- An interruption before the commit point leaves the previous ledger
+  intact (nothing happened); one after it leaves the new ledger (the whole
+  operation happened). There is no intermediate state, so interruption
+  cannot create capacity and incurred consumption cannot disappear.
+- A refusal raises before the commit: the committed state is unchanged.
+- An interruption after the commit but before the caller receives the
+  result is recoverable for every handle-based operation: the caller reads
+  ``state_of(handle)`` and learns whether it committed; terminal
+  transitions are refused when repeated, so nothing is applied twice.
+- ``prepare`` issues a handle and records a PREPARED request that holds no
+  capacity; ``commit_reservation`` (RESERVED) or ``consume`` (SETTLED in one
+  step) commits it. A caller that must survive an interruption between the
+  commit and the delivery of a handle obtains the handle first with
+  ``prepare``. ``reserve`` and ``spend`` are one-call conveniences: if their
+  return is interrupted, the committed record stays held (``reserve``) or
+  consumed (``spend``) -- conservative, never released, and it keeps
+  ``outstanding()``/``unresolved_total()`` visible.
+- Lifecycle: PREPARED -> RESERVED -> IN_PROGRESS -> SETTLED | UNRESOLVED;
+  PREPARED | RESERVED -> RELEASED; PREPARED -> SETTLED (``consume``).
+  ``abandon(handle, known_actual=None)`` is the conservative recovery:
+  PREPARED/RESERVED are released (no work began), IN_PROGRESS is settled
+  with the known actual or held UNRESOLVED when it is unknown, and a closed
+  record is left alone. It returns the resulting state. There is no
+  reconciliation: an UNRESOLVED hold is never released here.
+- WORK may use ``limit - reserve``, CLEANUP up to ``limit``; WORK is refused
+  at or after the deadline (``commit_reservation``, ``reserve``, ``begin``,
+  ``spend``, ``consume``); settlement is allowed after it. Cumulative
+  consumption and concurrent capacity are distinct: ``consumed`` never
+  decreases; ``held`` returns to the pool when settled or released.
+- A Budget cannot be copied, deep-copied or pickled, and has no instance
+  dictionary (``__slots__``); aliases are the same object, and one Budget
+  may be shared explicitly by several owners.
 
-Ownership (D97-D, D96-05). ``OwnershipRegistry.claim(resource_id, owner)``
-validates the identifier, refuses a conflicting claim immediately (no
-waiting: the isolated policy proposed under OD-87-9, not a production
-decision) and issues a token bound to the registry, the identifier and the
-owner. ``release(token, owner)`` releases exactly that identifier and only
-for the current token of the same owner; foreign, stale, duplicate or
-fabricated tokens are refused before anything changes. The owner captures
-the source's identity once, before claiming, and never reads the mutable
-source attributes again.
+Recovery is process-local. Nothing is durable: after process termination
+or an uncatchable failure, the in-memory ledger and claims are gone, and
+their reconstruction needs the external supervision of OD-87-11.
 
-Lifecycle (D97-E/F, D96-06/07). States UNACQUIRED, ACQUIRING, RETAINED,
-VERIFICATION_PENDING, FAILED, DISPOSING, DISPOSED, CLEANUP_INCOMPLETE.
-Source metadata (identifier, size >= 1, entries of depth >= 1) is validated
-before it is used; invalid metadata fails, it is never normalized. From
-the successful claim on, the owner is responsible for cleanup: any
-``Exception`` or ``BaseException`` during acquisition moves it to FAILED
-(still holding the token, so ``dispose`` can release it) and propagates.
-Every read is accounted before it happens and its return value is checked
-(exact ``bytes`` of the requested length). A failure of a MANDATORY
-verification operation (``rescan``, the verification allowance,
-``fail_verification``) is recorded as a verification failure and is never
-erased by a later disposal; ``can_rescan`` is the optional inquiry and
-changes nothing. ``dispose`` makes one attempt: the cleanup scan comes from
-the cleanup reserve, the source must CONFIRM reclamation (``dispose()``
-returns ``True``), and only then is the ownership token released. Anything
-else leaves CLEANUP_INCOMPLETE with the token still registered (explicit,
-unresolved responsibility); it is terminal here (no blind retry).
-In-process handlers cannot recover anything after process termination or
-an uncatchable failure; that needs the external supervision of OD-87-11.
+Ownership (D99-C/D, D98-02/03). ``OwnershipRegistry`` also commits one
+immutable state per operation. A claim has an owner-bound token issued by
+``prepare_claim`` BEFORE the registration commit: UNCOMMITTED -> HELD
+(``commit_claim``; a conflict is refused at once with DuplicateOwnership)
+-> DISPOSING (``begin_disposal``: the exclusive disposal authority) ->
+RELEASED (``release``, from HELD or DISPOSING). ``status(token, owner)``
+answers which of these the exact claim is in, so an owner interrupted after
+the registration commit but before receiving the result still knows that
+it holds the claim. An identifier with a HELD or DISPOSING claim cannot be
+claimed by anyone else. Every registry operation checks the exact token
+(issued by this registry, the very object issued, fields matching the
+registered claim) and the exact owner object BEFORE changing anything.
 
-``completion()`` reports separately: operation success, verification status,
-disposal status, unresolved ownership, unresolved accounting, deadline
-expiry, and ``eligible_for_success`` (all of them good). Eligibility is NOT
-verification, evidence or acceptance.
+Lifecycle (D99-D/F/G). States UNACQUIRED, ACQUIRING, RETAINED,
+VERIFICATION_PENDING, FAILED, DISPOSING, DISPOSED, CLEANUP_INCOMPLETE. The
+owner stores its claim token before committing it; a failure of the commit
+is recovered by querying ``status``: a committed claim makes the owner
+FAILED with cleanup responsibility, an uncommitted one owns nothing, and a
+refused one (DuplicateOwnership) leaves it UNACQUIRED. Every accounted step
+is authorized before its operation: the whole copy (WRITE_COPY_BYTES) is
+reserved before the first read and begun immediately before assembly; each
+read is reserved and begun before the source is called; the known actual
+is settled after; an uncertain outcome stays an unresolved hold. Failures
+of the conservative recovery itself are recorded separately and never
+replace the primary exception. ``dispose`` is exclusive (one call per
+owner; a concurrent or repeated call is refused at once) and, before any
+side effect, takes the registry's disposal authority for the exact claim:
+a stale or foreign owner is refused there, and while DISPOSING nobody can
+acquire the identifier. Only a CONFIRMED reclamation (``dispose()`` returns
+``True``) releases the claim. An attempted but unconfirmed reclamation, or
+an interruption at any point, leaves CLEANUP_INCOMPLETE with the claim
+still HELD or DISPOSING (explicit, unresolved responsibility, no blind
+retry) -- except an interruption after the release committed, which is
+DISPOSED with the interruption recorded. Owners cannot be copied or pickled.
+
+``completion()`` reports separately: operation success, verification,
+disposal, the claim status, the source disposal (NOT_ATTEMPTED, UNCONFIRMED,
+CONFIRMED), unresolved ownership, unresolved accounting, deadline expiry
+(``None`` when the clock fails with an ``Exception``; a ``BaseException``
+propagates), and ``eligible_for_success`` (all good and no recorded
+failure). Eligibility is NOT verification, evidence or acceptance.
 """
 
 from __future__ import annotations
@@ -89,8 +117,8 @@ import enum
 import itertools
 import threading
 import types
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Final, NoReturn, Protocol
 
 
@@ -247,6 +275,7 @@ class Clock(Protocol):
 
 
 class ReservationState(enum.Enum):
+    PREPARED = "prepared"  # issued; holds nothing until committed
     RESERVED = "reserved"
     IN_PROGRESS = "in_progress"
     SETTLED = "settled"
@@ -254,9 +283,12 @@ class ReservationState(enum.Enum):
     UNRESOLVED = "unresolved"
 
 
+_OPEN: Final = frozenset({ReservationState.RESERVED, ReservationState.IN_PROGRESS})
+
+
 class ReservationHandle(_Immutable):
     """An opaque handle issued by one Budget for one reservation. It carries
-    no balance: the Budget is the only source of truth."""
+    no balance: the Budget's ledger is the only source of truth."""
 
     __slots__ = ("_issuer", "_purpose", "_resource", "_serial")
     _issuer: object
@@ -299,9 +331,9 @@ class ReservationHandle(_Immutable):
         return f"ReservationHandle(#{self._serial} {self._resource.value} {self._purpose.value})"
 
 
-@dataclass
-class _Record:  # internal; never handed out. Accounting reads only these
-    handle: ReservationHandle  # fields, never the caller-held handle's.
+@dataclass(frozen=True)
+class _Record:  # internal and immutable. Accounting reads only these fields,
+    handle: ReservationHandle  # never the caller-held handle's.
     resource: Resource
     purpose: Purpose
     amount: int
@@ -324,7 +356,55 @@ class BudgetState:
     reservations: tuple[tuple[int, Resource, Purpose, int, ReservationState, int], ...]
 
 
+class _Ledger(_Immutable):
+    """The single authoritative accounting value. The balances are derived
+    from the records here and nowhere else."""
+
+    __slots__ = ("balances", "records")
+    records: Mapping[int, _Record]
+    balances: Mapping[Resource, ResourceBalance]
+
+    def __init__(self, records: dict[int, _Record]) -> None:
+        consumed = dict.fromkeys(Resource, 0)
+        held = dict.fromkeys(Resource, 0)
+        unresolved = dict.fromkeys(Resource, 0)
+        for record in records.values():
+            if not 0 <= record.actual <= record.amount:
+                raise AssertionError(f"record #{record.handle.serial} is inconsistent")
+            if record.state is ReservationState.SETTLED:
+                consumed[record.resource] += record.actual
+            elif record.state in _OPEN:
+                held[record.resource] += record.amount
+            elif record.state is ReservationState.UNRESOLVED:
+                unresolved[record.resource] += record.amount
+        object.__setattr__(self, "records", types.MappingProxyType(records))
+        object.__setattr__(
+            self,
+            "balances",
+            types.MappingProxyType(
+                {r: ResourceBalance(consumed[r], held[r], unresolved[r]) for r in Resource}
+            ),
+        )
+
+    def used(self, resource: Resource) -> int:
+        balance = self.balances[resource]
+        return balance.consumed + balance.held + balance.unresolved
+
+    def with_record(self, record: _Record) -> _Ledger:
+        records = dict(self.records)
+        records[record.handle.serial] = record
+        return _Ledger(records)
+
+
 class Budget:
+    __slots__ = ("_clock", "_identity", "_ledger", "_lock", "_policy", "_serials")
+    _clock: Clock
+    _identity: object
+    _ledger: _Ledger
+    _lock: threading.Lock
+    _policy: AcquisitionPolicy
+    _serials: Iterator[int]
+
     def __init__(self, policy: AcquisitionPolicy, clock: Clock) -> None:
         if type(policy) is not AcquisitionPolicy:
             raise InvalidPolicy("policy must be an AcquisitionPolicy")
@@ -335,14 +415,28 @@ class Budget:
         self._lock = threading.Lock()
         self._identity = object()  # what this Budget's handles are bound to
         self._serials = itertools.count(1)
-        self._consumed = dict.fromkeys(Resource, 0)
-        self._held = dict.fromkeys(Resource, 0)
-        self._unresolved = dict.fromkeys(Resource, 0)
-        self._records: dict[int, _Record] = {}
+        self._ledger = _Ledger({})
+
+    def __copy__(self) -> NoReturn:
+        raise TypeError("a Budget cannot be copied: share the object instead")
+
+    def __deepcopy__(self, _memo: object) -> NoReturn:
+        raise TypeError("a Budget cannot be copied: share the object instead")
+
+    def __reduce_ex__(self, _protocol: object) -> NoReturn:
+        raise TypeError("a Budget cannot be pickled")
 
     @property
     def policy(self) -> AcquisitionPolicy:
         return self._policy
+
+    # ---------------------------------------------------------------- commit
+
+    def _commit(self, nxt: _Ledger) -> None:
+        """The only place the accounting changes. Called with the lock held,
+        after every validation, with a fully prepared next ledger."""
+        self._ledger = nxt  # commit point
+        return  # after commit
 
     # ---------------------------------------------------------------- checks
 
@@ -358,15 +452,23 @@ class Budget:
             return limit
         return limit - self._policy.cleanup_reserve[resource]
 
-    def _used(self, resource: Resource) -> int:
-        return self._consumed[resource] + self._held[resource] + self._unresolved[resource]
+    def _admit(self, resource: Resource, purpose: Purpose, amount: int) -> None:
+        """Refuse new work after the deadline and anything over the bound."""
+        if purpose is Purpose.WORK and self._expired_now():
+            raise DeadlineExpired("the deadline has passed: no new work")
+        bound = self._bound(resource, purpose)
+        used = self._ledger.used(resource)
+        if used + amount > bound:
+            raise BudgetExceeded(
+                f"{resource.value}: {amount} requested, {max(bound - used, 0)} available"
+            )
 
     def _record(self, handle: object, *allowed: ReservationState) -> _Record:
         if type(handle) is not ReservationHandle:
             raise ForeignReservation("not a reservation handle")
         if handle._issuer is not self._identity:
             raise ForeignReservation("the reservation was issued by another budget")
-        record = self._records.get(handle._serial)
+        record = self._ledger.records.get(handle._serial)
         if record is None or record.handle is not handle:
             raise ForeignReservation("the reservation was not issued by this budget")
         if record.state not in allowed:
@@ -383,88 +485,130 @@ class Budget:
             raise InvalidAmount("resource and purpose must be the foundation's enums")
         return resource, purpose
 
+    def _request(
+        self, resource: object, amount: object, purpose: object
+    ) -> tuple[Resource, int, Purpose]:
+        kind, why = self._kinds(resource, purpose)
+        if kind in CEILING:
+            raise InvalidAmount(f"{kind.value} is a ceiling: use check_ceiling")
+        return kind, _count(amount, "amount", minimum=1), why
+
+    def _new(
+        self, resource: Resource, purpose: Purpose, amount: int, state: ReservationState
+    ) -> _Record:
+        handle = ReservationHandle(_ISSUER, self._identity, next(self._serials), resource, purpose)
+        actual = amount if state is ReservationState.SETTLED else 0
+        return _Record(handle, resource, purpose, amount, state, actual)
+
     # ------------------------------------------------------------ operations
+
+    def prepare(
+        self, resource: Resource, amount: object, purpose: Purpose = Purpose.WORK
+    ) -> ReservationHandle:
+        """Issue a handle for a request that holds nothing yet. Commit it with
+        ``commit_reservation`` or ``consume``; close it with ``abandon``."""
+        kind, value, why = self._request(resource, amount, purpose)
+        with self._lock:
+            record = self._new(kind, why, value, ReservationState.PREPARED)
+            self._commit(self._ledger.with_record(record))
+            return record.handle
+
+    def commit_reservation(self, handle: ReservationHandle) -> None:
+        with self._lock:
+            record = self._record(handle, ReservationState.PREPARED)
+            self._admit(record.resource, record.purpose, record.amount)
+            nxt = self._ledger.with_record(replace(record, state=ReservationState.RESERVED))
+            self._commit(nxt)
 
     def reserve(
         self, resource: Resource, amount: object, purpose: Purpose = Purpose.WORK
     ) -> ReservationHandle:
-        resource, purpose = self._kinds(resource, purpose)
-        if resource in CEILING:
-            raise InvalidAmount(f"{resource.value} is a ceiling: use check_ceiling")
-        value = _count(amount, "amount", minimum=1)
+        """``prepare`` + ``commit_reservation`` as ONE commit. A refusal leaves
+        no record; an interrupted return leaves the reservation held."""
+        kind, value, why = self._request(resource, amount, purpose)
         with self._lock:
-            if purpose is Purpose.WORK and self._expired_now():
-                raise DeadlineExpired("the deadline has passed: no new work")
-            bound = self._bound(resource, purpose)
-            used = self._used(resource)
-            if used + value > bound:
-                raise BudgetExceeded(
-                    f"{resource.value}: {value} requested, {max(bound - used, 0)} available"
-                )
-            serial = next(self._serials)
-            handle = ReservationHandle(_ISSUER, self._identity, serial, resource, purpose)
-            self._records[serial] = _Record(
-                handle, resource, purpose, value, ReservationState.RESERVED
-            )
-            self._held[resource] += value
-            return handle
+            self._admit(kind, why, value)
+            record = self._new(kind, why, value, ReservationState.RESERVED)
+            self._commit(self._ledger.with_record(record))
+            return record.handle
 
     def begin(self, handle: ReservationHandle) -> None:
         with self._lock:
             record = self._record(handle, ReservationState.RESERVED)
             if record.purpose is Purpose.WORK and self._expired_now():
                 raise DeadlineExpired("the deadline has passed: no new work")
-            record.state = ReservationState.IN_PROGRESS
+            nxt = self._ledger.with_record(replace(record, state=ReservationState.IN_PROGRESS))
+            self._commit(nxt)
+
+    def _settled(self, record: _Record, actual: object) -> _Record:
+        value = _count(actual, "actual", minimum=0)
+        if value > record.amount:
+            raise BudgetExceeded(
+                f"{record.resource.value}: {value} settled, {record.amount} reserved"
+            )
+        return replace(record, state=ReservationState.SETTLED, actual=value)
 
     def settle(self, handle: ReservationHandle, actual: object) -> None:
         value = _count(actual, "actual", minimum=0)
         with self._lock:
             record = self._record(handle, ReservationState.IN_PROGRESS)
-            if value > record.amount:
-                raise BudgetExceeded(
-                    f"{record.resource.value}: {value} settled, {record.amount} reserved"
-                )
-            self._held[record.resource] -= record.amount
-            self._consumed[record.resource] += value
-            record.actual = value
-            record.state = ReservationState.SETTLED
+            nxt = self._ledger.with_record(self._settled(record, value))
+            self._commit(nxt)
 
     def hold_unresolved(self, handle: ReservationHandle) -> None:
         with self._lock:
             record = self._record(handle, ReservationState.IN_PROGRESS)
-            self._held[record.resource] -= record.amount
-            self._unresolved[record.resource] += record.amount
-            record.state = ReservationState.UNRESOLVED
+            nxt = self._ledger.with_record(replace(record, state=ReservationState.UNRESOLVED))
+            self._commit(nxt)
 
     def release(self, handle: ReservationHandle) -> None:
         with self._lock:
-            record = self._record(handle, ReservationState.RESERVED)
-            self._held[record.resource] -= record.amount
-            record.state = ReservationState.RELEASED
+            record = self._record(handle, ReservationState.PREPARED, ReservationState.RESERVED)
+            nxt = self._ledger.with_record(replace(record, state=ReservationState.RELEASED))
+            self._commit(nxt)
 
-    def abandon(self, handle: ReservationHandle) -> None:
-        """For failure paths: release a reservation that never began, keep a
-        begun one as an unresolved hold, leave a closed one alone."""
+    def abandon(
+        self, handle: ReservationHandle, known_actual: int | None = None
+    ) -> ReservationState:
+        """Conservative recovery: release what never began, settle a begun
+        one with its known actual or hold it unresolved, leave a closed one
+        alone. Returns the resulting state; idempotent."""
         with self._lock:
             record = self._record(handle, *ReservationState)
-            if record.state is ReservationState.RESERVED:
-                self._held[record.resource] -= record.amount
-                record.state = ReservationState.RELEASED
+            if record.state in (ReservationState.PREPARED, ReservationState.RESERVED):
+                closed = replace(record, state=ReservationState.RELEASED)
             elif record.state is ReservationState.IN_PROGRESS:
-                self._held[record.resource] -= record.amount
-                self._unresolved[record.resource] += record.amount
-                record.state = ReservationState.UNRESOLVED
+                if known_actual is None:
+                    closed = replace(record, state=ReservationState.UNRESOLVED)
+                else:
+                    closed = self._settled(record, known_actual)
+            else:
+                return record.state
+            self._commit(self._ledger.with_record(closed))
+            return closed.state
 
-    def spend(self, resource: Resource, amount: int, purpose: Purpose = Purpose.WORK) -> None:
-        """Reserve, begin and settle the full amount: one accounted operation
-        whose work happens synchronously with the accounting."""
-        handle = self.reserve(resource, amount, purpose)
-        try:
-            self.begin(handle)
-        except BaseException:
-            self.abandon(handle)
-            raise
-        self.settle(handle, amount)
+    def consume(self, handle: ReservationHandle) -> None:
+        """PREPARED -> SETTLED for the full amount in ONE commit: the
+        recoverable form of ``spend``."""
+        with self._lock:
+            record = self._record(handle, ReservationState.PREPARED)
+            self._admit(record.resource, record.purpose, record.amount)
+            nxt = self._ledger.with_record(
+                replace(record, state=ReservationState.SETTLED, actual=record.amount)
+            )
+            self._commit(nxt)
+
+    def spend(
+        self, resource: Resource, amount: object, purpose: Purpose = Purpose.WORK
+    ) -> ReservationHandle:
+        """Account the full amount as consumed in ONE commit. A refusal leaves
+        no record; an interrupted return leaves the consumption recorded."""
+        kind, value, why = self._request(resource, amount, purpose)
+        with self._lock:
+            self._admit(kind, why, value)
+            record = self._new(kind, why, value, ReservationState.SETTLED)
+            self._commit(self._ledger.with_record(record))
+            return record.handle
 
     def check_ceiling(
         self, resource: Resource, value: object, purpose: Purpose = Purpose.WORK
@@ -488,29 +632,23 @@ class Budget:
             bound = self._bound(resource, purpose)
             if resource in CEILING:
                 return bound
-            return max(bound - self._used(resource), 0)
+            return max(bound - self._ledger.used(resource), 0)
 
     def consumed(self, resource: Resource) -> int:
-        with self._lock:
-            return self._consumed[resource]
+        return self._ledger.balances[resource].consumed
 
     def held(self, resource: Resource) -> int:
-        with self._lock:
-            return self._held[resource]
+        return self._ledger.balances[resource].held
 
     def unresolved(self, resource: Resource) -> int:
-        with self._lock:
-            return self._unresolved[resource]
+        return self._ledger.balances[resource].unresolved
 
     def outstanding(self) -> int:
-        """Reservations not yet closed (RESERVED or IN_PROGRESS)."""
-        open_states = (ReservationState.RESERVED, ReservationState.IN_PROGRESS)
-        with self._lock:
-            return sum(1 for r in self._records.values() if r.state in open_states)
+        """Committed reservations not yet closed (RESERVED or IN_PROGRESS)."""
+        return sum(1 for r in self._ledger.records.values() if r.state in _OPEN)
 
     def unresolved_total(self) -> int:
-        with self._lock:
-            return sum(self._unresolved.values())
+        return sum(b.unresolved for b in self._ledger.balances.values())
 
     def state_of(self, handle: ReservationHandle) -> ReservationState:
         with self._lock:
@@ -521,16 +659,13 @@ class Budget:
             return self._expired_now()
 
     def snapshot(self) -> BudgetState:
-        with self._lock:
-            balances = tuple(
-                (r, ResourceBalance(self._consumed[r], self._held[r], self._unresolved[r]))
-                for r in Resource
-            )
-            reservations = tuple(
-                (s, rec.resource, rec.purpose, rec.amount, rec.state, rec.actual)
-                for s, rec in sorted(self._records.items())
-            )
-            return BudgetState(balances, reservations)
+        ledger = self._ledger  # one consistent committed value
+        balances = tuple((r, ledger.balances[r]) for r in Resource)
+        reservations = tuple(
+            (s, rec.resource, rec.purpose, rec.amount, rec.state, rec.actual)
+            for s, rec in sorted(ledger.records.items())
+        )
+        return BudgetState(balances, reservations)
 
 
 # ---------------------------------------------------------------- ownership
@@ -576,50 +711,151 @@ def _resource_id(value: object) -> str:
     return value
 
 
+class ClaimStatus(enum.Enum):
+    UNCOMMITTED = "uncommitted"  # prepared; registers nothing
+    HELD = "held"
+    DISPOSING = "disposing"  # the owner holds the exclusive disposal authority
+    RELEASED = "released"
+
+
+_ACTIVE: Final = frozenset({ClaimStatus.HELD, ClaimStatus.DISPOSING})
+
+
+@dataclass(frozen=True)
+class _Claim:
+    token: OwnershipToken
+    resource_id: str
+    owner: object
+    status: ClaimStatus
+
+
+class _Claims(_Immutable):
+    """The registry's single authoritative value; ``active`` is derived."""
+
+    __slots__ = ("active", "claims")
+    claims: Mapping[int, _Claim]
+    active: Mapping[str, int]
+
+    def __init__(self, claims: dict[int, _Claim]) -> None:
+        active: dict[str, int] = {}
+        for serial, claim in claims.items():
+            if claim.status in _ACTIVE:
+                if claim.resource_id in active:
+                    raise AssertionError(f"{claim.resource_id} would have two owners")
+                active[claim.resource_id] = serial
+        object.__setattr__(self, "claims", types.MappingProxyType(claims))
+        object.__setattr__(self, "active", types.MappingProxyType(active))
+
+    def with_claim(self, claim: _Claim) -> _Claims:
+        claims = dict(self.claims)
+        claims[claim.token._serial] = claim
+        return _Claims(claims)
+
+
 class OwnershipRegistry:
     """One owner per resource identifier; a conflicting claim is refused at
     once (no waiting)."""
+
+    __slots__ = ("_identity", "_lock", "_serials", "_state")
+    _identity: object
+    _lock: threading.Lock
+    _serials: Iterator[int]
+    _state: _Claims
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._identity = object()
         self._serials = itertools.count(1)
-        self._held: dict[str, OwnershipToken] = {}
+        self._state = _Claims({})
 
-    def claim(self, resource_id: object, owner: object) -> OwnershipToken:
+    def __copy__(self) -> NoReturn:
+        raise TypeError("a registry cannot be copied")
+
+    def __deepcopy__(self, _memo: object) -> NoReturn:
+        raise TypeError("a registry cannot be copied")
+
+    def __reduce_ex__(self, _protocol: object) -> NoReturn:
+        raise TypeError("a registry cannot be pickled")
+
+    def _commit(self, nxt: _Claims) -> None:
+        self._state = nxt  # commit point
+        return  # after commit
+
+    def _claim(self, token: object, owner: object) -> _Claim:
+        """The exact registered claim of ``token`` for ``owner``, or a refusal."""
+        if type(token) is not OwnershipToken:
+            raise ForeignOwnership("not an ownership token")
+        if token._registry is not self._identity:
+            raise ForeignOwnership("the token belongs to another registry")
+        claim = self._state.claims.get(token._serial)
+        if (
+            claim is None
+            or claim.token is not token
+            or claim.resource_id != token._resource_id
+            or claim.owner is not token._owner
+        ):
+            raise ForeignOwnership("the token is stale or already released")
+        if claim.owner is not owner:
+            raise ForeignOwnership("the token belongs to another owner")
+        return claim
+
+    def prepare_claim(self, resource_id: object, owner: object) -> OwnershipToken:
+        """Issue the owner-bound token of a claim that registers nothing yet."""
         rid = _resource_id(resource_id)
         if owner is None:
             raise InvalidSource("an owner is required")
         with self._lock:
-            if rid in self._held:
-                raise DuplicateOwnership(f"{rid} already has an owner")
             token = OwnershipToken(_ISSUER, self._identity, rid, owner, next(self._serials))
-            self._held[rid] = token
+            self._commit(self._state.with_claim(_Claim(token, rid, owner, ClaimStatus.UNCOMMITTED)))
             return token
 
-    def release(self, token: object, owner: object) -> None:
-        if type(token) is not OwnershipToken:
-            raise ForeignOwnership("not an ownership token")
+    def commit_claim(self, token: OwnershipToken, owner: object) -> None:
         with self._lock:
-            if token._registry is not self._identity:
-                raise ForeignOwnership("the token belongs to another registry")
-            if token._owner is not owner:
-                raise ForeignOwnership("the token belongs to another owner")
-            if self._held.get(token._resource_id) is not token:
+            claim = self._claim(token, owner)
+            if claim.status is not ClaimStatus.UNCOMMITTED:
+                raise InvalidTransition(f"the claim is already {claim.status.value}")
+            if claim.resource_id in self._state.active:
+                raise DuplicateOwnership(f"{claim.resource_id} already has an owner")
+            self._commit(self._state.with_claim(replace(claim, status=ClaimStatus.HELD)))
+
+    def claim(self, resource_id: object, owner: object) -> OwnershipToken:
+        """``prepare_claim`` + ``commit_claim`` (a refused claim stays inert)."""
+        token = self.prepare_claim(resource_id, owner)
+        self.commit_claim(token, owner)
+        return token
+
+    def begin_disposal(self, token: OwnershipToken, owner: object) -> None:
+        """HELD -> DISPOSING: the exclusive authority to run the side effect."""
+        with self._lock:
+            claim = self._claim(token, owner)
+            if claim.status is ClaimStatus.RELEASED:
                 raise ForeignOwnership("the token is stale or already released")
-            del self._held[token._resource_id]
+            if claim.status is not ClaimStatus.HELD:
+                raise InvalidTransition(f"disposal from {claim.status.value}")
+            self._commit(self._state.with_claim(replace(claim, status=ClaimStatus.DISPOSING)))
+
+    def release(self, token: object, owner: object) -> None:
+        with self._lock:
+            claim = self._claim(token, owner)
+            if claim.status is ClaimStatus.RELEASED:
+                raise ForeignOwnership("the token is stale or already released")
+            if claim.status is ClaimStatus.UNCOMMITTED:
+                raise InvalidTransition("the claim was never committed")
+            self._commit(self._state.with_claim(replace(claim, status=ClaimStatus.RELEASED)))
+
+    def status(self, token: OwnershipToken, owner: object) -> ClaimStatus:
+        with self._lock:
+            return self._claim(token, owner).status
 
     def holds(self, resource_id: str) -> bool:
-        with self._lock:
-            return resource_id in self._held
+        return resource_id in self._state.active
 
     def current(self, token: OwnershipToken) -> bool:
-        with self._lock:
-            return self._held.get(token._resource_id) is token
+        claim = self._state.claims.get(token._serial)
+        return claim is not None and claim.token is token and claim.status in _ACTIVE
 
     def held(self) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(sorted(self._held))
+        return tuple(sorted(self._state.active))
 
 
 # ---------------------------------------------------------------- the owner
@@ -646,6 +882,12 @@ class Disposal(enum.Enum):
     NOT_DISPOSED = "not_disposed"
     DISPOSED = "disposed"
     CLEANUP_INCOMPLETE = "cleanup_incomplete"
+
+
+class SourceDisposal(enum.Enum):
+    NOT_ATTEMPTED = "not_attempted"
+    UNCONFIRMED = "unconfirmed"  # attempted; reclamation not confirmed
+    CONFIRMED = "confirmed"
 
 
 class SyntheticSource(Protocol):
@@ -689,9 +931,11 @@ class Outcome:
     operation_succeeded: bool
     verification: Verification
     disposal: Disposal
+    claim: ClaimStatus | None  # None: no claim token was ever obtained
+    source_disposal: SourceDisposal
     ownership_unresolved: bool
     accounting_unresolved: bool
-    deadline_expired: bool
+    deadline_expired: bool | None  # None: the clock could not be read
     eligible_for_success: bool
     reasons: tuple[str, ...]
 
@@ -714,6 +958,10 @@ def _no_tick() -> None:
     return None
 
 
+def _join(parts: Sequence[bytes]) -> object:
+    return b"".join(parts)
+
+
 class SyntheticOwner:
     def __init__(
         self,
@@ -722,6 +970,7 @@ class SyntheticOwner:
         registry: OwnershipRegistry,
         chunk: object,
         on_tick: Callable[[], None] = _no_tick,
+        assembler: Callable[[Sequence[bytes]], object] = _join,
     ) -> None:
         if type(budget) is not Budget or type(registry) is not OwnershipRegistry:
             raise TypeError("a Budget and an OwnershipRegistry are required")
@@ -730,15 +979,28 @@ class SyntheticOwner:
         self._budget = budget
         self._registry = registry
         self._on_tick = on_tick
+        self._assembler = assembler
         self._state = OwnerState.UNACQUIRED
         self._identity: SourceIdentity | None = None
-        self._token: OwnershipToken | None = None
+        self._claim: OwnershipToken | None = None
         self._retained: bytes | None = None
         self._acquired = False
         self._verification = Verification.NOT_RUN
+        self._source_disposal = SourceDisposal.NOT_ATTEMPTED
+        self._disposal_gate = threading.Lock()  # taken once: disposal started
         self._work_failures: list[str] = []
         self._verification_failures: list[str] = []
         self._cleanup_failures: list[str] = []
+        self._recovery_failures: list[str] = []
+
+    def __copy__(self) -> NoReturn:
+        raise TypeError("an owner cannot be copied: its cleanup authority is exclusive")
+
+    def __deepcopy__(self, _memo: object) -> NoReturn:
+        raise TypeError("an owner cannot be copied: its cleanup authority is exclusive")
+
+    def __reduce_ex__(self, _protocol: object) -> NoReturn:
+        raise TypeError("an owner cannot be pickled")
 
     # ---------------------------------------------------------------- reads
 
@@ -768,7 +1030,12 @@ class SyntheticOwner:
 
     @property
     def failures(self) -> tuple[str, ...]:
-        return (*self._work_failures, *self._verification_failures, *self._cleanup_failures)
+        return (
+            *self._work_failures,
+            *self._verification_failures,
+            *self._cleanup_failures,
+            *self._recovery_failures,
+        )
 
     # ---------------------------------------------------------- transitions
 
@@ -786,11 +1053,31 @@ class SyntheticOwner:
         self._verification_failures.append(reason)
         self._move(OwnerState.FAILED)
 
+    def _recover(self, what: str, step: Callable[[], object]) -> None:
+        """Run a recovery step inside a failure handler. Its own failure is
+        recorded separately and never replaces the primary exception."""
+        try:
+            step()
+        except BaseException as secondary:  # noqa: BLE001 -- recorded; primary kept
+            self._recovery_failures.append(f"{what}: {secondary!r}")
+
+    def _claim_status(self, what: str) -> ClaimStatus | None:
+        """The exact claim's status; None if unknown (recorded)."""
+        if self._claim is None:
+            return None
+        try:
+            return self._registry.status(self._claim, self)
+        except BaseException as secondary:  # noqa: BLE001 -- recorded; primary kept
+            self._recovery_failures.append(f"{what}: {secondary!r}")
+            return None
+
+    # ----------------------------------------------------------- acquisition
+
     def acquire(self) -> None:
-        """UNACQUIRED -> ACQUIRING -> RETAINED, or FAILED. A conflicting claim
-        is refused immediately and leaves this owner UNACQUIRED (it owns
-        nothing). From the claim on, every failure leaves FAILED with the
-        token kept for ``dispose``."""
+        """UNACQUIRED -> ACQUIRING -> RETAINED, or FAILED. A refused claim
+        leaves this owner UNACQUIRED (it owns nothing). The claim token is
+        kept BEFORE the registration commit, so an interrupted commit is
+        recovered by its exact status."""
         if self._state is not OwnerState.UNACQUIRED:
             raise InvalidTransition(f"acquire from {self._state.value}")
         try:
@@ -798,7 +1085,23 @@ class SyntheticOwner:
         except BaseException as exc:
             self._fail_work(f"invalid source: {exc!r}")
             raise
-        self._token = self._registry.claim(identity.resource_id, self)
+        try:
+            claim = self._registry.prepare_claim(identity.resource_id, self)
+        except BaseException as exc:
+            self._fail_work(f"claim preparation: {exc!r}")
+            raise
+        self._claim = claim  # owner-bound identity, recorded before the commit
+        try:
+            self._registry.commit_claim(claim, self)
+        except DuplicateOwnership:
+            self._claim = None  # refused: the prepared claim registers nothing
+            raise
+        except BaseException as exc:
+            self._work_failures.append(f"during claim: {exc!r}")
+            if self._claim_status("claim recovery") is not ClaimStatus.UNCOMMITTED:
+                self._identity = identity  # committed (or unknown): it is ours
+            self._move(OwnerState.FAILED)
+            raise
         self._identity = identity
         self._state = OwnerState.ACQUIRING  # cleanup responsibility starts here
         try:
@@ -809,38 +1112,73 @@ class SyntheticOwner:
         self._acquired = True
         self._move(OwnerState.RETAINED)
 
+    def _spend(self, resource: Resource, amount: int, purpose: Purpose = Purpose.WORK) -> None:
+        """A pure counter, consumed in one commit with a handle kept first."""
+        budget = self._budget
+        handle = budget.prepare(resource, amount, purpose)
+        try:
+            budget.consume(handle)
+        except BaseException:
+            self._recover("accounting recovery", lambda: budget.abandon(handle))
+            raise
+
+    def _accounted(
+        self, resource: Resource, op: Callable[[int, int], bytes], offset: int, amount: int
+    ) -> bytes:
+        """Reserve and begin BEFORE the operation, settle its known actual
+        after it; an operation whose outcome is unknown stays unresolved."""
+        budget = self._budget
+        handle = budget.prepare(resource, amount)
+        known: int | None = None
+        try:
+            budget.commit_reservation(handle)
+            budget.begin(handle)
+            result = op(offset, amount)
+            known = amount
+            budget.settle(handle, amount)
+        except BaseException:
+            self._recover("accounting recovery", lambda: budget.abandon(handle, known))
+            raise
+        return result
+
+    def _read(self, offset: int, length: int) -> bytes:
+        self._on_tick()
+        part = self._source.read_chunk(offset, length)
+        if type(part) is not bytes or len(part) != length:
+            raise InvalidSource(
+                f"read_chunk returned {type(part).__name__}, expected {length} bytes"
+            )
+        return part
+
     def _acquire_claimed(self, identity: SourceIdentity) -> bytes:
         budget = self._budget
-        budget.spend(Resource.INPUT_BYTES, identity.size)
-        budget.spend(Resource.INVENTORY_ENTRIES, len(identity.entries))
+        self._spend(Resource.INPUT_BYTES, identity.size)
+        self._spend(Resource.INVENTORY_ENTRIES, len(identity.entries))
         for depth in identity.entries:
             budget.check_ceiling(Resource.TRAVERSAL_DEPTH, depth)
-        budget.spend(Resource.SCANS, 1)
-        parts: list[bytes] = []
-        offset = 0
-        while offset < identity.size:
-            length = min(self._chunk, identity.size - offset)
-            handle = budget.reserve(Resource.READ_BYTES, length)
-            try:
-                budget.begin(handle)
-                self._on_tick()
-                part = self._source.read_chunk(offset, length)
-            except BaseException:
-                budget.abandon(handle)  # began: whether it read is unknown
-                raise
-            if type(part) is not bytes or len(part) != length:
-                budget.abandon(handle)
-                raise InvalidSource(
-                    f"read_chunk returned {type(part).__name__}, expected {length} bytes"
-                )
-            budget.settle(handle, length)
-            parts.append(part)
-            offset += length
-        data = b"".join(parts)
-        if len(data) != identity.size:
-            raise InvalidSource("the assembled copy has the wrong size")
-        budget.spend(Resource.WRITE_COPY_BYTES, identity.size)
+        self._spend(Resource.SCANS, 1)
+        copy = budget.prepare(Resource.WRITE_COPY_BYTES, identity.size)
+        copied: int | None = None
+        try:
+            budget.commit_reservation(copy)  # the whole copy, before any read
+            parts: list[bytes] = []
+            offset = 0
+            while offset < identity.size:
+                length = min(self._chunk, identity.size - offset)
+                parts.append(self._accounted(Resource.READ_BYTES, self._read, offset, length))
+                offset += length
+            budget.begin(copy)  # immediately before the assembly allocates
+            data = self._assembler(tuple(parts))
+            if type(data) is not bytes or len(data) != identity.size:
+                raise InvalidSource("the assembled copy has the wrong size")
+            copied = len(data)
+            budget.settle(copy, copied)
+        except BaseException:
+            self._recover("accounting recovery", lambda: budget.abandon(copy, copied))
+            raise
         return data
+
+    # ---------------------------------------------------------- verification
 
     def can_rescan(self) -> bool:
         """Optional preflight inquiry: would a rescan fit? Changes nothing."""
@@ -858,8 +1196,8 @@ class SyntheticOwner:
             raise InvalidTransition(f"rescan from {self._state.value}")
         assert self._retained is not None
         try:
-            self._budget.spend(Resource.SCANS, 1)
-            self._budget.spend(Resource.READ_BYTES, len(self._retained))
+            self._spend(Resource.SCANS, 1)
+            self._spend(Resource.READ_BYTES, len(self._retained))
         except BaseException as exc:
             self._fail_verification(f"mandatory rescan: {exc!r}")
             raise
@@ -872,8 +1210,8 @@ class SyntheticOwner:
         try:
             units = _count(sqlite_units, "sqlite_units", minimum=1)
             temp = _count(temp_bytes, "temp_bytes", minimum=1)
-            self._budget.spend(Resource.SQLITE_UNITS, units)
-            self._budget.spend(Resource.TEMP_STORAGE_BYTES, temp)
+            self._spend(Resource.SQLITE_UNITS, units)
+            self._spend(Resource.TEMP_STORAGE_BYTES, temp)
         except BaseException as exc:
             self._fail_verification(f"verification allowance: {exc!r}")
             raise
@@ -892,38 +1230,68 @@ class SyntheticOwner:
             raise InvalidTransition(f"fail_verification from {self._state.value}")
         self._fail_verification(f"verification: {reason}")
 
+    # -------------------------------------------------------------- disposal
+
     def dispose(self) -> None:
-        """-> DISPOSING -> DISPOSED or CLEANUP_INCOMPLETE. One attempt. The
-        token is released only after the source confirms reclamation; any
-        other result keeps it registered (unresolved responsibility). An
-        interruption is recorded first, then propagates."""
-        if self._state is OwnerState.UNACQUIRED:
-            self._fail_work("disposed before acquisition")
-        self._move(OwnerState.DISPOSING)
-        handle: ReservationHandle | None = None
+        """-> DISPOSING -> DISPOSED or CLEANUP_INCOMPLETE. Exclusive and run
+        at most once. The registry's disposal authority is taken for the
+        exact claim BEFORE the side effect; the claim is released only after
+        the source confirms reclamation. An interruption is recorded first,
+        then propagates."""
+        if not self._disposal_gate.acquire(blocking=False):
+            raise InvalidTransition("disposal already started")
         try:
-            if self._token is not None:
-                handle = self._budget.reserve(Resource.SCANS, 1, Purpose.CLEANUP)
-                self._budget.begin(handle)
+            if self._state is OwnerState.UNACQUIRED:
+                self._fail_work("disposed before acquisition")
+            self._move(OwnerState.DISPOSING)
+        except BaseException:
+            self._disposal_gate.release()  # nothing started
+            raise
+        budget = self._budget
+        claim = self._claim
+        handle: ReservationHandle | None = None
+        returned = False
+        try:
+            status = None if claim is None else self._registry.status(claim, self)
+            if status is ClaimStatus.HELD:
+                assert claim is not None
+                handle = budget.prepare(Resource.SCANS, 1, Purpose.CLEANUP)
+                budget.commit_reservation(handle)
+                self._registry.begin_disposal(claim, self)  # exclusive authority
+                budget.begin(handle)
+                self._source_disposal = SourceDisposal.UNCONFIRMED  # attempted
                 confirmed = self._source.dispose()
-                self._budget.settle(handle, 1)
-                handle = None
+                returned = True
+                budget.settle(handle, 1)
                 if confirmed is not True:
                     raise UnconfirmedReclamation(
                         f"the source did not confirm reclamation (returned {confirmed!r})"
                     )
-                self._registry.release(self._token, self)
-                self._token = None
+                self._source_disposal = SourceDisposal.CONFIRMED
+                self._registry.release(claim, self)
+            elif status is not None and status is not ClaimStatus.UNCOMMITTED:
+                raise ForeignOwnership(f"the claim is {status.value}: no disposal authority")
         except BaseException as exc:
-            if handle is not None:
-                self._budget.abandon(handle)
             self._cleanup_failures.append(f"cleanup: {exc!r}")
-            self._move(OwnerState.CLEANUP_INCOMPLETE)
+            if handle is not None:
+                cleanup = handle
+                self._recover(
+                    "accounting recovery",
+                    lambda: budget.abandon(cleanup, 1 if returned else None),
+                )
+            after = self._claim_status("cleanup recovery")
+            if after is ClaimStatus.RELEASED and self._source_disposal is SourceDisposal.CONFIRMED:
+                self._retained = None
+                self._move(OwnerState.DISPOSED)  # the release committed
+            else:
+                self._move(OwnerState.CLEANUP_INCOMPLETE)
             if not isinstance(exc, Exception):
                 raise
             return
         self._retained = None
         self._move(OwnerState.DISPOSED)
+
+    # ------------------------------------------------------------ completion
 
     def completion(self) -> Outcome:
         reasons = list(self.failures)
@@ -939,28 +1307,46 @@ class SyntheticOwner:
             reasons.append("the acquisition did not complete")
         if self._verification is Verification.NOT_RUN:
             reasons.append("verification did not run")
-        ownership = self._token is not None and self._registry.current(self._token)
+        claim: ClaimStatus | None = None
+        ownership = False
+        if self._claim is not None:
+            try:
+                claim = self._registry.status(self._claim, self)
+            except Exception as exc:  # noqa: BLE001 -- reported as unknown, fail closed
+                reasons.append(f"ownership status unknown: {exc!r}")
+                ownership = True
+            else:
+                ownership = claim in _ACTIVE
         if ownership:
             reasons.append("ownership is unresolved")
         accounting = self._budget.outstanding() > 0 or self._budget.unresolved_total() > 0
         if accounting:
             reasons.append("accounting is unresolved")
-        expired = self._budget.expired()
+        expired: bool | None
+        try:
+            expired = self._budget.expired()
+        except Exception as exc:  # noqa: BLE001 -- reported as unknown, fail closed
+            expired = None
+            reasons.append(f"deadline status unknown: {exc!r}")
         if expired:
             reasons.append("the deadline passed")
         eligible = (
             operation_ok
             and self._verification is Verification.PASSED
             and disposal is Disposal.DISPOSED
+            and self._source_disposal is SourceDisposal.CONFIRMED
             and not ownership
             and not accounting
-            and not expired
+            and expired is False
+            and not self.failures
         )
         return Outcome(
             state=self._state,
             operation_succeeded=operation_ok,
             verification=self._verification,
             disposal=disposal,
+            claim=claim,
+            source_disposal=self._source_disposal,
             ownership_unresolved=ownership,
             accounting_unresolved=accounting,
             deadline_expired=expired,
