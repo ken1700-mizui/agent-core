@@ -428,15 +428,15 @@ class StopSource(Source):
 
 
 def test_a_stop_iteration_from_the_work_is_not_a_normal_finish() -> None:
-    """D103 challenge F4 (a documented behaviour change): the invocation is
-    a generator, so a StopIteration raised by the work reaches the caller as
-    RuntimeError (PEP 479) instead of being taken for a normal end of the
-    invocation. The failure is recorded and recovery is unaffected."""
+    """D103 challenge F4, corrected by D105 (D104-01): a StopIteration
+    raised by the work is not taken for a normal end of the invocation and
+    reaches the caller unchanged (not as the PEP 479 RuntimeError). The
+    failure is recorded and recovery is unaffected."""
     source = StopSource("x")
     owner = _owner(source)
     outcome = _run(owner.acquire)
-    assert isinstance(outcome, RuntimeError)
-    assert isinstance(outcome.__cause__, StopIteration)
+    assert type(outcome) is StopIteration
+    assert outcome.args == ("source exhausted",)
     assert owner.completion().state is OwnerState.FAILED
     assert not owner._gate_active()
     assert _run(owner.dispose) is None
