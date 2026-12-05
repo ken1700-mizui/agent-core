@@ -61,22 +61,26 @@
 |---|---|---|---|---|---|
 | `acquire`（UNACQUIRED） | 2200 | 0 → 0 | 1152 | 0 → 0 | 該当なし。`attempted` を最初に記録するので、やり直しは常に拒否される |
 | `submit_for_verification(5, 10)`（RETAINED） | 422 | **14 → 0** | 230 | **37 → 0** | **C4-N1。直した** |
-| `rescan`（RETAINED） | 400 | 2 → 2 | 152 | 14 → 14 | 判断に迷う。直さない（4.3） |
+| `rescan`（RETAINED） | 400 | 2 → 2 | 152 | 14 → 14 | 判断に迷う。直さない（4.3）。D108 で訂正 |
 | `rescan`（VERIFICATION_PENDING） | 432 | 2 → 2 | 152 | 14 → 14 | 同上 |
 | `pass_verification` | 39 | 0 → 0 | 96 | 0 → 0 | 該当なし（会計なし） |
 | `fail_verification` | 43 | 0 → 0 | 135 | 0 → 0 | 該当なし（会計なし） |
-| `dispose`（検証済み） | 525 | 12 → 12 | 356 | 19 → 19 | 別の種類。直さない（4.4） |
+| `dispose`（検証済み） | 525 | 12 → 12 | 356 | 19 → 19 | 別の種類。直さない（4.4）。D108 で訂正 |
 
 - `submit` の超過の点は、すべて `_submit` の遷移の行、`_transition`・`_commit` の中（`replace` で作る `_Life` の `__init__` を含む）で、`_Life` の代入の前。中断の後は RETAINED・失敗なしで、やり直しが二回目の消費をした。
 - 訂正の後の `submit` の結果の内訳（行）：FAILED・記録あり・やり直し拒否 380 → 395、RETAINED・やり直し成功 39 → 25（訂正の後は全部が消費 0）、VERIFICATION_PENDING・やり直し拒否 3 → 2。命令：110 → 151、101 → 64、19 → 15。
 
-### 4.3 `rescan`：仕事が終わった後の中断（直さない。13 章：約束どおりの消費と扱う）
+### 4.3 `rescan`：仕事が終わった後の中断（直さない。13 章：約束どおりの消費と扱う）【D108 で訂正】
+
+> **D108 による訂正**：この節は予算に余裕がある場合（`probe_other.py`）だけを読んでいた。予算に余裕が無いと（SCANS 3・予備 1）、同じ点でのやり直しは BudgetExceeded になり、検証の失敗（FAILED「mandatory rescan」）が記録される。つまり、会計の済んだ再走査が、二回目の消費か、誤った拒否のどちらかになる（P107-02）。「約束どおりの消費」という判断は、D108 で呼び出し元の鍵（案 R1）を入れて置き換えた：同じ鍵のやり直しは記録から答え、新しい鍵は新しい再走査。詳細と数は `docs/reviews/D108_P107_CLEANUP_RESCAN_LOCKEXIT.md` の 3.2・4.2・7.2。以下は D107 の時点の記述として残す。
 
 - 約束（コードの docstring、`foundation.py` の `rescan`）：「A MANDATORY verification rescan of the retained copy. Its failure is a verification failure (FAILED), never forgotten.」 呼ぶたびに SCANS 1 と READ_BYTES（写しの大きさ）を消費する。D97 の試験 `test_a_failed_mandatory_rescan_persists_after_a_good_disposal` は二回の `rescan` を正当な使い方として扱い、二回目の予算の超過を FAILED として記録させる。D99 の文書 10 章の表：「必須の再走査、照合の割当：`prepare`＋`consume` を二つ（それぞれ一回の確定…）」。
 - 超過の点：`_rescan` の `try` の終わりの命令（1337 行）、`rescan` の戻り（1328 行）、`_invocation` の `yield from ()`（1163・1166 行）、`_exclusive` の戻り（1152 行）。いずれも**二つの消費が終わった後**で、仕事は完了している。呼び出し元は例外を受け取るが、状態は変わらず失敗も記録されない（D103 の「仕事の後で応答を失う」と同じ型）。やり直しは二回目の再走査として消費する（SCANS 2→3、READ_BYTES 60→90、`probe_other.py`）。
 - 二重の消費か：再走査の約束が「呼ぶたびに一回の再走査」なので、やり直しは約束どおりの二回目の再走査とも読める。一方、呼び出し元は「失った応答の前に再走査が会計されたか」を状態から区別できない（予算を読めば分かる）。仕事の前の中断（状態の検査の行）では何も消費しない。どちらと判断するかは仕様の決定で、**直さずに一覧に残す**。候補【提案】：再走査の回数を `_Life` に記録して報告する、または「応答を失った再走査は予算から分かる」と文書で約束する。
 
-### 4.4 `dispose`：begin の後、UNCONFIRMED の記録の前の中断（別の種類なので直さない）
+### 4.4 `dispose`：begin の後、UNCONFIRMED の記録の前の中断（別の種類なので直さない）【D108 で訂正】
+
+> **D108 による訂正**：下の「やり直しは源を一回だけ処分し…DISPOSED」は、予算に余裕がある場合だけ正しい。SCANS の上限 2・掃除の予備 1 のように余裕が無いと、UNRESOLVED の最初の掃除の走査が予備を占め、以後の `dispose` はすべて BudgetExceeded で、源は永久に処分されない（取り残し、P107-01）。「安全側の振る舞い」という判断は誤りだった。D108 で案 A（`_dispose` の失敗の処理で、源が戻ったら 1、記録が NOT_ATTEMPTED なら 0、それ以外は None を `abandon` に渡す）を入れた。詳細と数は `docs/reviews/D108_P107_CLEANUP_RESCAN_LOCKEXIT.md` の 3.1・4.1・7.1。以下は D107 の時点の記述として残す。
 
 - 点：`_dispose` の `budget.begin(handle)`（1431 行）の後、`self._commit(source_disposal=SourceDisposal.UNCONFIRMED)`（1432 行）の代入の前（`_commit`・`_Life.__init__` の中、`Budget._commit` の代入の後を含む）。
 - 振る舞い（`probe_other.py`）：中断で `abandon(handle, None)` が掃除の走査を **UNRESOLVED** にし、`source_disposal` は NOT_ATTEMPTED、状態は CLEANUP_INCOMPLETE、失敗は記録される（`cleanup: …`）。やり直し（D101 の回復の経路）は源を一回だけ処分し、新しい掃除の走査を 1 精算する。結果は DISPOSED、源の処分 1、SCANS の掃除は UNRESOLVED 1＋SETTLED 1、`accounting_unresolved=True`（不適格のまま）。
@@ -486,9 +490,9 @@ tests/prototypes/c6_foundation/test_d107_c6_verification_allowance.py
 ## 13. 残る限界と、合同の審査で見てほしい点
 
 1. 一回の中断の型だけを主張する。二回目の中断、C の水準の非同期の中断、interpreter の侵害、プロセスの終了、free-threaded の CPython は主張しない。
-2. **`Budget`・`OwnershipRegistry` の lock の出口の中断**：`with self._lock:` の正常な出口で `__exit__` を呼ぶ前に中断すると lock が残り、`consume` の点では `abandon` が同じ lock を待って停止する（8 章の 18 点）。内部の点検 P106-03（16 点）と同じ種類で、別々に二度見つかった。**直していない**。Codex の判断を待つ。C6-A の「一回の中断で取り残さない」の主張は、この点を除いた範囲でだけ成り立つ。
-3. **`rescan` の尾（4.3）**：仕事が終わった後の中断のやり直しは、実際にもう一度写しを走査する（SCANS と READ_BYTES の消費は二回目の走査の実際の仕事に対応する）。約束は「呼ぶたびに一回の必須の再走査を消費する」なので、追加の消費は**約束どおり**と扱う（D107 の続きの指示）。理由：やり直しは黙った二重の会計ではなく二回目の走査そのもので、予算は実際の仕事を表す。呼び出し元は予算を読めば何回走査したかが分かる。この扱いが会計の条件と矛盾しないことは、Codex の会計表（D104 の 40 の条件）で確認されることを前提とする（この session には表が無く、未確認の項目）。
-4. **`dispose` の掃除の走査の未精算（4.4）**：begin の後、UNCONFIRMED の記録の前の中断では、最初の掃除の走査が UNRESOLVED のまま残り、完了の報告に `accounting_unresolved=True` が立つ（不適格のまま）。失敗は記録され、やり直しの処分は一回。実際の量が分からないものを精算しない**安全側の振る舞い**として残す（`abandon(handle, 0)` の候補は採らない）。
+2. **`Budget`・`OwnershipRegistry` の lock の出口の中断【D108 で扱った：案 L1。CPython 3.12.3 の通常の実行では signal も非同期の例外も窓に届かないことを静的に試験。計測でだけ届く】**：`with self._lock:` の正常な出口で `__exit__` を呼ぶ前に中断すると lock が残り、`consume` の点では `abandon` が同じ lock を待って停止する（8 章の 18 点）。内部の点検 P106-03（16 点）と同じ種類で、別々に二度見つかった。**直していない**。Codex の判断を待つ。C6-A の「一回の中断で取り残さない」の主張は、この点を除いた範囲でだけ成り立つ。
+3. **`rescan` の尾（4.3）【D108 で訂正：案 R1】**：仕事が終わった後の中断のやり直しは、実際にもう一度写しを走査する（SCANS と READ_BYTES の消費は二回目の走査の実際の仕事に対応する）。約束は「呼ぶたびに一回の必須の再走査を消費する」なので、追加の消費は**約束どおり**と扱う（D107 の続きの指示）。理由：やり直しは黙った二重の会計ではなく二回目の走査そのもので、予算は実際の仕事を表す。呼び出し元は予算を読めば何回走査したかが分かる。この扱いが会計の条件と矛盾しないことは、Codex の会計表（D104 の 40 の条件）で確認されることを前提とする（この session には表が無く、未確認の項目）。
+4. **`dispose` の掃除の走査の未精算（4.4）【D108 で訂正：予算に余裕が無いと取り残しになる。案 A】**：begin の後、UNCONFIRMED の記録の前の中断では、最初の掃除の走査が UNRESOLVED のまま残り、完了の報告に `accounting_unresolved=True` が立つ（不適格のまま）。失敗は記録され、やり直しの処分は一回。実際の量が分からないものを精算しない**安全側の振る舞い**として残す（`abandon(handle, 0)` の候補は採らない）。
 5. 門の尾の中断（VERIFICATION_PENDING・失敗なし）と、`_commit` の代入の直後の中断（FAILED）の扱いが違う（9 章 C2）。
 6. F5（終わった generator の枠が持ち主の寿命の間増え続ける）は開示のまま。製品の資源の保証はしない。
 7. D104 の 40 の会計の条件の表はこの session に無く、未確認の項目。6 章の表は開発者の側の一覧で、その代わりではない。
