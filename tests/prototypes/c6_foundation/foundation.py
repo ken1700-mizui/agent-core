@@ -1139,18 +1139,30 @@ class SyntheticOwner:
         inside one invocation generator that claims the gate itself, while
         it is running; nothing releases it. An interruption before the
         generator starts leaves nothing claimed; any interruption after it
-        started finishes the generator, which frees the gate."""
+        started finishes the generator, which frees the gate. A
+        StopIteration raised by the operation is carried out of the
+        finished generator and re-raised unchanged (D105): inside the
+        generator PEP 479 would replace it with a RuntimeError."""
         cell: list[Generator[None, None, None]] = []
-        invocation = self._invocation(cell, operation)
+        stopped: list[StopIteration] = []
+        invocation = self._invocation(cell, operation, stopped)
         cell.append(invocation)
         for _ in invocation:  # runs to completion: the invocation never yields
             raise AssertionError("an owner invocation yielded")
+        if stopped:
+            raise stopped.pop()  # the operation's own instance; no frame keeps it (no cycle)
 
     def _invocation(
-        self, cell: list[Generator[None, None, None]], operation: Callable[[], None]
+        self,
+        cell: list[Generator[None, None, None]],
+        operation: Callable[[], None],
+        stopped: list[StopIteration],
     ) -> Generator[None, None, None]:
         self._gate.enter(cell[0])  # cell[0] is this running generator
-        operation()
+        try:
+            operation()
+        except StopIteration as stop:  # only the operation's own; nothing else is caught
+            stopped.append(stop)
         yield from ()  # a generator: the interpreter ends the invocation
 
     def _gate_active(self) -> bool:
