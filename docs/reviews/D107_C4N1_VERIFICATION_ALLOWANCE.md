@@ -2,7 +2,7 @@
 
 > 状態：**DRAFT**（D106 の合同の審査の前。何も承認しない。開発者が書いた試験と、実装した agent 自身の挑戦は、独立の審査ではない）
 >
-> 範囲：C4-N1 の訂正。実装は `tests/prototypes/c6_foundation/` の中だけ（`foundation.py` の `SyntheticOwner._submit` と新しい試験のファイル）。製品のコード（`src/`）、C1〜C5、`Budget`・`_Ledger`、`OwnershipRegistry`・`_Claims`、門（`_Gate`・`_running`）、`_exclusive`・`_invocation`、依存関係、CI、gate、他の branch、P0・P1 の資料は変えていない。C6-B は始めていない。
+> 範囲：C4-N1 の訂正。実装は `tests/prototypes/c6_foundation/` の中だけ（`foundation.py` の `SyntheticOwner._submit` と新しい試験のファイル）。製品のコード（`src/`）、C1〜C5、`Budget`・`_Ledger`、`OwnershipRegistry`・`_Claims`、門（`_Gate`・`_running`）、`_invocation`、依存関係、CI、gate、他の branch、P0・P1 の資料は変えていない。C6-B は始めていない。D107 の続き（16 章）で、P106-01 の訂正に限りオーナーの指示で `_exclusive`・`_invocation` の変更が許可され、`_exclusive` の一か所だけを変えた（C4-N1 の訂正の実装のコミットでは `_exclusive` は D105 と同一）。
 >
 > 証拠の区別：【実験】＝この session で実行して確かめた。【静的】＝コードと文書を読んで確かめた。【提案】＝候補で、未承認。
 >
@@ -20,7 +20,8 @@
 - **D105 の振る舞い【実験】**：D105 の 30 の組（境界×例外）の表は、両 UID で凍結した D101 の出力とバイト単位で同一。
 - **変異【実験】**：D107 の N1〜N6（N4b を含む 7）をすべて振る舞いで検出。D105 の M1〜M6 と既存の集合を再実行し、生き残り 0（10 章）。
 - **回帰【実験】**：A 1893 passed、B 2016 passed、D80 2 passed・34 deselected を UID 1000 と 0 の両方で。集合の定義と命令の全文を 10.2 に載せた（D105 の `runall.sh` はリポジトリに無く、文書だけでは集合を再現できないため）。静的検査は両 branch で通過（10.7）。
-- C6-A は D106 の合同の審査まで**未受入**。Phase 2 は 9/15 のまま。push・CI の起動はしていない。
+- **D107 の続き：P106-01・P106-02（16 章）**：P106-01（運んだ `StopIteration` の `__context__` が、呼び出し元が処理中の例外に上書きされる）を凍結 D107 で再現し（108 行の連鎖の表で凍結 D101 と 20 行違う、両 UID）、運んだ例外を終わった invocation に `throw` する形に直した（連鎖の表は凍結 D101 とバイト単位で同一）。P106-02 の試験 192（凍結 D107 で 44 failed、訂正の後 192 passed、C6-A の全試験 841 passed）。変異 P1・P1b・M5x・D105 の M1〜M6 の移植・D107 の N1〜N6 をすべて検出。ただし M5x は訂正の後は連鎖について等価で、伝播の経路（traceback）の試験だけが検出する（16.4）。
+- C6-A は D106 の合同の審査まで**未受入**。Phase 2 は 9/15 のまま。CI の起動はしていない。push は 16 章の確認がすべて通った場合だけ、指示の許可で行う（結果は報告に記す）。
 
 ## 2. 起点と最終の SHA
 
@@ -28,7 +29,9 @@
 |---|---|---|
 | 起点（凍結 D105、D105 の文書のコミット、2026-12-05 14:49Z に push 済み） | `f01a86ff70627ede07cae2d920b60d6680152b79` | `0f492af3cfdfc940f5e4a46b20ae7c2262ddf7c0` |
 | D107 の実装 | `2aea07928e4d0595cfddcf636644abbd793a75dd` | `7eeacbe880022368c073049ec88a9fbd04f69ebf`（A の `cherry-pick -x`） |
-| D107 の文書 | この文書を含むコミット（SHA は D107 の報告に記す） | 同じ |
+| D107 の文書 | `f406161184d95b84e8faced43fcae6e51a9c6e5d` | `661cd028b4c1ba4406a7e782c88b012ee84654a8` |
+| P106 の実装（16 章） | `061e7f3` | `9826cf7`（A の `cherry-pick -x`） |
+| P106 の文書（この版） | この文書を含むコミット（SHA は報告に記す） | 同じ |
 
 - 実装の patch-id は両方 `87df666a12338b127a604b43db42a9a88f09187d`。
 - 作業の開始時に、リモートとローカルの先頭が上の起点と一致し、両方の作業ツリーが空であることを確かめた。
@@ -67,7 +70,7 @@
 - `submit` の超過の点は、すべて `_submit` の遷移の行、`_transition`・`_commit` の中（`replace` で作る `_Life` の `__init__` を含む）で、`_Life` の代入の前。中断の後は RETAINED・失敗なしで、やり直しが二回目の消費をした。
 - 訂正の後の `submit` の結果の内訳（行）：FAILED・記録あり・やり直し拒否 380 → 395、RETAINED・やり直し成功 39 → 25（訂正の後は全部が消費 0）、VERIFICATION_PENDING・やり直し拒否 3 → 2。命令：110 → 151、101 → 64、19 → 15。
 
-### 4.3 `rescan`：仕事が終わった後の中断（判断に迷うので直さない）
+### 4.3 `rescan`：仕事が終わった後の中断（直さない。13 章：約束どおりの消費と扱う）
 
 - 約束（コードの docstring、`foundation.py` の `rescan`）：「A MANDATORY verification rescan of the retained copy. Its failure is a verification failure (FAILED), never forgotten.」 呼ぶたびに SCANS 1 と READ_BYTES（写しの大きさ）を消費する。D97 の試験 `test_a_failed_mandatory_rescan_persists_after_a_good_disposal` は二回の `rescan` を正当な使い方として扱い、二回目の予算の超過を FAILED として記録させる。D99 の文書 10 章の表：「必須の再走査、照合の割当：`prepare`＋`consume` を二つ（それぞれ一回の確定…）」。
 - 超過の点：`_rescan` の `try` の終わりの命令（1337 行）、`rescan` の戻り（1328 行）、`_invocation` の `yield from ()`（1163・1166 行）、`_exclusive` の戻り（1152 行）。いずれも**二つの消費が終わった後**で、仕事は完了している。呼び出し元は例外を受け取るが、状態は変わらず失敗も記録されない（D103 の「仕事の後で応答を失う」と同じ型）。やり直しは二回目の再走査として消費する（SCANS 2→3、READ_BYTES 60→90、`probe_other.py`）。
@@ -473,6 +476,8 @@ tests/prototypes/c6_foundation/test_d107_c6_verification_allowance.py
 | `tests/prototypes/c6_foundation/test_d107_c6_verification_allowance.py`（新規） | 実装 | D107 の試験 |
 | `docs/reviews/D107_C4N1_VERIFICATION_ALLOWANCE.md`（新規） | 文書 | この文書 |
 | `docs/STATUS.md` | 文書 | branch ごとの状態 |
+| `tests/prototypes/c6_foundation/foundation.py` | P106 の実装 | `SyntheticOwner._exclusive` だけ（16.2） |
+| `tests/prototypes/c6_foundation/test_d107_c6_exception_chain.py`（新規） | P106 の実装 | P106-02 の試験 |
 
 - 起点から実装のコミットまでの差分は上の二つのファイルだけ（`git diff --stat`、両 branch）。`src/`、`pyproject.toml`、`uv.lock`、`.github/` の差分は 0 バイト。
 - `foundation.py` を AST で比べ（`ast_diff.py`）、変わった定義は `SyntheticOwner` の中の `_submit` だけ。`Budget`・`_Ledger`・`OwnershipRegistry`・`_Claims`・`_Gate`・`_running`・`_exclusive`・`_invocation` は同一。
@@ -481,12 +486,13 @@ tests/prototypes/c6_foundation/test_d107_c6_verification_allowance.py
 ## 13. 残る限界と、合同の審査で見てほしい点
 
 1. 一回の中断の型だけを主張する。二回目の中断、C の水準の非同期の中断、interpreter の侵害、プロセスの終了、free-threaded の CPython は主張しない。
-2. 8 章の `Budget`（と、おそらく `OwnershipRegistry`）の lock の出口の点は未対処。C6-A の「一回の中断で取り残さない」の主張は、この点を除いた範囲でだけ成り立つ。
-3. 4.3（`rescan` の尾）と 4.4（`dispose` の未精算の掃除の走査）は直していない。
-4. 門の尾の中断（VERIFICATION_PENDING・失敗なし）と、`_commit` の代入の直後の中断（FAILED）の扱いが違う（9 章 C2）。
-5. F5（終わった generator の枠が持ち主の寿命の間増え続ける）は開示のまま。製品の資源の保証はしない。
-6. D104 の 40 の会計の条件の表はこの session に無く、未確認の項目。6 章の表は開発者の側の一覧で、その代わりではない。
-7. 開発者の試験と自分の挑戦は独立の受け入れではない。
+2. **`Budget`・`OwnershipRegistry` の lock の出口の中断**：`with self._lock:` の正常な出口で `__exit__` を呼ぶ前に中断すると lock が残り、`consume` の点では `abandon` が同じ lock を待って停止する（8 章の 18 点）。内部の点検 P106-03（16 点）と同じ種類で、別々に二度見つかった。**直していない**。Codex の判断を待つ。C6-A の「一回の中断で取り残さない」の主張は、この点を除いた範囲でだけ成り立つ。
+3. **`rescan` の尾（4.3）**：仕事が終わった後の中断のやり直しは、実際にもう一度写しを走査する（SCANS と READ_BYTES の消費は二回目の走査の実際の仕事に対応する）。約束は「呼ぶたびに一回の必須の再走査を消費する」なので、追加の消費は**約束どおり**と扱う（D107 の続きの指示）。理由：やり直しは黙った二重の会計ではなく二回目の走査そのもので、予算は実際の仕事を表す。呼び出し元は予算を読めば何回走査したかが分かる。この扱いが会計の条件と矛盾しないことは、Codex の会計表（D104 の 40 の条件）で確認されることを前提とする（この session には表が無く、未確認の項目）。
+4. **`dispose` の掃除の走査の未精算（4.4）**：begin の後、UNCONFIRMED の記録の前の中断では、最初の掃除の走査が UNRESOLVED のまま残り、完了の報告に `accounting_unresolved=True` が立つ（不適格のまま）。失敗は記録され、やり直しの処分は一回。実際の量が分からないものを精算しない**安全側の振る舞い**として残す（`abandon(handle, 0)` の候補は採らない）。
+5. 門の尾の中断（VERIFICATION_PENDING・失敗なし）と、`_commit` の代入の直後の中断（FAILED）の扱いが違う（9 章 C2）。
+6. F5（終わった generator の枠が持ち主の寿命の間増え続ける）は開示のまま。製品の資源の保証はしない。
+7. D104 の 40 の会計の条件の表はこの session に無く、未確認の項目。6 章の表は開発者の側の一覧で、その代わりではない。
+8. 開発者の試験と自分の挑戦は独立の受け入れではない。
 
 ## 14. D106 の合同の審査（D105＋D107）の要件の提案【提案】
 
@@ -499,13 +505,113 @@ tests/prototypes/c6_foundation/test_d107_c6_verification_allowance.py
 7. 10.2 の集合と命令で、両 branch の回帰を両 UID で繰り返す（この文書の命令だけで再現できるかも確かめる）。
 8. 変異（10 章）を独立に選び、振る舞いの assertion で検出されることを確かめる。特に遷移を `try` の外に戻す変異、記録を読まない変異、やり直しで再び消費する変異、失敗を記録しない変異。
 9. 回帰の集合がリポジトリの全試験ではないこと（10.2）を受け入れるか、全試験の実行（CI）を求めるかを判断する。
+10. 16 章の P106-01 の訂正（終わった invocation への `throw`）が CPython の保証として十分か、連鎖の表（108 行）と試験を独立に繰り返して確かめ、M5x を訂正の後の等価な変異として扱うか、経路（traceback）の試験での検出を受け入れるかを判断する。
 
 ## 15. 支出の確認
 
-実の API の費用は **$0**。有料の API、有料の操作、外部の課金の仕組みは使っていない。CI も起動していない。D107 の push もしていない。
+実の API の費用は **$0**。有料の API、有料の操作、外部の課金の仕組みは使っていない。CI も起動していない。push は、この文書のコミットの後に、16 章の確認がすべて通った場合だけ、D107 の続きの指示の許可で A・B へ通常 push する（結果は報告に記す）。
 
 状態（変わらない）：C6-A は審査待ちの合成の試作で**未受入**（D105・D107 の訂正は D106 の合同の審査待ち）。C6-B〜G は未実装。Phase 2 は 9/15。Phase 3A の正式な実装は未許可。許可された支出は $0。
 
-### 付録：実行したスクリプトと出力
+## 16. P106-01・P106-02 の訂正（D107 の続き）【実験・静的】
 
-`/tmp/d107r/` の内容を一つの tar.gz にまとめた（名前と SHA-256 は D107 の報告に記す）。主なもの：`scripts/repro.py`、`scripts/inventory.py`、`scripts/probe_other.py`、`scripts/submit_sweep.py`、`scripts/budget_sweep.py`、`scripts/matrix_d105.py`、`scripts/ast_diff.py`、`scripts/mut_d107.py`・`mut_d105.py`・`mutfull.py`・`mutall107.sh`・`prior/`、`scripts/runall107.sh`・`nonroot.sh`・`root.sh`・`euidplug.py`・`a_set107.txt`・`b_set107.txt`、出力（`repro_*`、`inventory_*`、`probe_other_*`、`red_d105.txt`、`sweep_*`、`budget_sweep_*`、`matrix_final_*`、`m_*.txt`、`runs/`）。
+D105 の内部の事前点検（P106）の 2 件を、D107 の文書のコミット（A `f406161`・B `661cd02`）の上に追加のコミットとして訂正した。C4-N1 の訂正（方式 (b)）とは別のコミット・別の試験のファイルで、C4-N1 の訂正は変えていない。オーナーの指示により、この訂正に限って `_exclusive`・`_invocation` の変更が許可された（変えたのは `_exclusive` だけ）。`Budget`・`_Ledger`・`OwnershipRegistry`・`_Claims`・`_Gate`・`_running` は変えていない。
+
+### 16.1 P106-01 の再現（凍結 D107 と凍結 D101 の比較）
+
+- 道具：`chain.py`。境界 6（`read_chunk`・`assembler`・`on_tick`・`clock@submit`・`clock@rescan`・`source.dispose`）×例外の種類 9×呼び出し元の状態 2（何も処理していない／別の例外 `sentinel` を処理中）＝108 行。呼び出し元が受け取る例外の同一性・型・args・`__cause__`・`__context__`・`__suppress_context__` を、試験が作った物の名前（`err`・`inner`・`cause`・`sentinel`）で三段まで書き出し、`inner.__context__` も書く。
+- 例外の種類：自分の `except` の中で投げた `StopIteration`（`__context__ = inner`）、その部分型、`raise … from inner`、`raise … from None`、原因が `StopIteration` の本物の `RuntimeError`（`__context__ = inner`）、普通の `RuntimeError`（`__context__ = inner`）、文脈の無い `StopIteration`・`RuntimeError`・`KeyboardInterrupt`。
+- 結果（`chain_{d101,d107}_uid{0,1000}.txt`）：凍結 D107 は凍結 D101 と **20 行**違う。違うのは、`__context__` を既に持つ `StopIteration` の 4 種類（`stop-ctx`・`substop-ctx`・`stop-from`・`stop-from-none`）×境界 5（`source.dispose` は D101 から普通の例外を記録して投げないので対象外）で、呼び出し元が `sentinel` を処理中の行だけ。凍結 D107 では受け取る例外の `__context__` が `inner` ではなく `sentinel` になり、`inner` は連鎖から失われる（`inner.__context__ = sentinel` は D101 と同じ）。`stop-from` では `__cause__ = inner` は残るが `__context__` が `sentinel` に変わる。`RuntimeError` と `KeyboardInterrupt` の行は同一（`stopped` を通らないため）。両 UID で同じ。
+- 原因【静的】：`_exclusive` の `raise stopped.pop()`。明示の `raise` は、処理中の例外（呼び出し元の `sentinel`。`sys.exc_info()` は呼び出しを越えて見える）が在れば暗黙の連鎖で `__context__` をそれに置き換える（`__context__` が既に在っても上書きする）。点検者の分析と一致する。同じ処理は、処理中の例外の連鎖の中に投げる例外が在るとき、循環を避けるためにその連鎖を切る。D101 では操作の例外は呼び出し元の stack をそのまま上がり、誰も投げ直さないので、どちらも起きなかった。
+
+### 16.2 P106-01 の訂正
+
+```python
+        if stopped:
+            # the operation's own instance, chain untouched; no frame keeps it (no cycle)
+            invocation.throw(stopped.pop())
+            raise AssertionError("a finished owner invocation resumed")
+```
+
+- 方法：運んだ `StopIteration` を、**終わった invocation の generator に `throw` する**。終わった generator には走る frame が無いので、interpreter は渡された例外をそのまま復元して返し（CPython 3.12：`gen.throw` は `PyErr_Restore` で例外を戻し、完了した generator はそれを誤りとしてそのまま返す。暗黙の連鎖をする `_PyErr_SetObject` を通らない。PEP 479 の変換は generator の frame の中の処理なので、走らない frame では起きない）、例外は `_exclusive` から上がる。同一性・型・args・`__cause__`・`__context__`・`__suppress_context__` は操作が投げたときのまま。処理中の例外の連鎖も切られない。
+- D105 の性質の保存：(1) 門は例外が上がる前に空いている（generator は `throw` の前に終わっている、`_running` は frame で判定）。(2) 参照の循環が無い：例外は `pop()` の戻り値として評価の stack にだけ在り、`throw` の呼び出しが失敗すると stack は片付けられる。`_exclusive` の frame の局所変数（`cell`・`stopped`（空）・`invocation`（frame の無い generator））は例外を持たない。(3) 本物の `RuntimeError` を解かない：`StopIteration` 以外は従来どおり invocation から直接上がる（経路は変えていない）。
+- `throw` が万一戻った場合（終わった generator が値を返すことは無い）は `AssertionError` で失敗する（fail closed）。
+- 選ばなかった方法：`raise` の後に `__context__` を `finally` で書き戻す方法は、局所変数が例外を持ち（循環）、`finally` の分だけ中断の点が増え、処理中の例外の連鎖が切られる場合を戻せない。変異 P1b（16.4）がこの部分的な修理の形で、検出される。
+- 中断の点：`throw` の行の命令は、D105 の `raise stopped.pop()` と同じく「`pop` の後、例外が上がる前」に一回の中断が入ると、中断の例外が `StopIteration` の代わりに上がる（門は空いている）。D105 と同じ型で、増えていない。
+
+### 16.3 P106-02 の試験（`test_d107_c6_exception_chain.py`、192）
+
+- (1)(2) `test_the_propagated_chain_is_the_frozen_d101_chain`（90）：境界 5×種類 9×呼び出し元の状態 2。受け取る例外が同じ物であること、型・args（同じ tuple）・`__cause__`・`__context__`・`__suppress_context__` が期待どおり（D101 と同じ）であること、`inner` の連鎖、`cause` の連鎖、呼び出し元の `sentinel` の連鎖が変わらないこと、門が空いていることを確かめる。指示の (1)（`__context__` を既に持つ `StopIteration` を、呼び出し元が別の例外を処理中に投げる）と (2)（本物の `RuntimeError`、原因が `StopIteration` のものと普通のもの、を同じ状態で投げる）を含む。
+- `test_the_owner_is_transparent_to_the_chain`（90）：透明性の神託。同じ例外を同じ呼び出し元の状態で**直接**投げたときの連鎖（名前の付いた構造）と、owner を通したときの連鎖が等しいこと。D101 の性質（間で誰も触らない）をそのまま比べる。
+- `test_only_a_stopiteration_is_carried_out_of_the_invocation`（8）と `test_a_stopiteration_is_rethrown_by_the_owner_after_the_invocation`（4）：伝播の経路。`StopIteration` 以外は走っている invocation から直接上がり（呼び出し元が受け取る traceback で、`_exclusive` の項は invocation を走らせる行、次の項は `_invocation`）、`StopIteration` だけが終わった invocation に `throw` される。
+- 赤【実験】：凍結 D107 の上で 44 failed／148 passed（連鎖 20＋透明性 20＋`throw` の経路 4）。凍結 D101 の上では、連鎖と透明性の 180 がすべて通る（門の観察の一行だけ、門の無い D101 に合わせて変えた写しで実行）。経路の 12 は D103 以後の門の構造（`_exclusive`・`_invocation`）を前提にするので D101 では成り立たない（`red_d107.txt`・`ref_d101.txt`）。
+- 訂正の後：192 passed、C6-A の全試験 841 passed（D107 の 649＋192）。既存の試験は変えていない。
+
+### 16.4 変異（最終の木の写しで各一か所、C6-A の全試験、試験の後にバイト単位で復元を確認、`m_p106.txt`）
+
+| 変異 | 結果（C6-A 全部 841） | 検出 |
+|---|---|---|
+| P1 明示の `raise` に戻す（D105・D107 の形、P106-01 そのもの） | 44 failed | 連鎖 20・透明性 20・経路 4 |
+| P1b `raise` の後で文脈が空だったときだけ書き戻す（部分的な修理） | 141 failed | 連鎖・透明性・既存の D105 の試験 |
+| **M5x** `except StopIteration` → `except BaseException`（すべての例外を運ぶ） | 8 failed | 経路の試験 `test_only_a_stopiteration_is_carried_out_of_the_invocation` の 8 だけ（下の注） |
+| M1 PEP 479 を戻す | 130 failed | 振る舞い |
+| M2' 同一でない等価な新しい `StopIteration` を `throw` | 129 failed | 振る舞い |
+| M3' `StopIteration` が原因のすべての `RuntimeError` をほどく | 184 failed | 振る舞い |
+| M3b' M3' で元の連鎖の欄を保つ | 162 failed | 振る舞い |
+| M4' 例外の伝播の間、呼び出しを中断したまま残す | 98 failed | 振る舞い |
+| M5' 運んだ `StopIteration` を捨てる（普通の戻り） | 130 failed | 振る舞い |
+| M6' 運んだ例外を `stopped` に残したまま `throw`（参照の循環） | 1 failed | 寿命の試験 |
+
+- D105 の元の M2〜M6 は `raise stopped.pop()` の行が無くなったので適用されない（`m_d105_orig.txt`、M1 は 130 failed で検出）。同じ意味を新しい形に移植した M2'〜M6' が上の表で検出される。
+- D107 の N1〜N6（N4b を含む 7）：8・8・8・11・14・5・2 failed、すべて振る舞いで検出（`m_d107.txt`、D107 の 10.4 と同じ数）。
+- 既存の変異の集合の再実行（`m_*.txt`）：D103 の移植 G2' 13・H1' 35 failed、G1〜G8 は 7 検出・G2 は適用されない、G1 の振る舞い 1 検出（`m_g1.txt`）、H2・H3 検出・H1 は適用されない、D101 10 検出・4 適用されない、D101b 2、D101 の移植 4、D99 10 検出・2 適用されない、D97 由来 11。**生き残り 0**。適用されない 8 は D105・D107 の記録と同じで、同じ移植が検出する。全部の後に `foundation.py` は元とバイト単位で同一（`m_done.txt`）。
+
+- **M5x について**：凍結 D107 の形（明示の `raise`）の上では、M5x は新しい連鎖の試験で検出される（`RuntimeError` に `__context__` があり、呼び出し元が別の例外を処理中の 20 件、`m5x_d107_*.txt`）。既存の 649 の試験では検出されない（P106-02 の指摘のとおり）。**訂正の後の形では、運んで `throw` し直すことが連鎖について透明になったので、M5x は六つの性質（同一性・型・args・`__cause__`・`__context__`・`__suppress_context__`）について等価な変異になる**。残る違いは伝播の経路（`StopIteration` 以外の例外が invocation から直接上がらず、owner が投げ直す）だけで、それを `test_only_a_stopiteration_is_carried_out_of_the_invocation`（呼び出し元が受け取る traceback の `_exclusive` の項の行）が検出する。この検出は traceback の経路の観察で、六つの性質の振る舞いの検出ではなく、実装の行の文字列に結び付いている。合同の審査で、この検出の強さ（と、M5x を等価な変異として扱うか）を判断してほしい。
+
+### 16.5 C6-A・D105 の 30 の組・D107 の掃引【実験】
+
+- C6-A の全試験：両 branch・両 UID で 841 passed（10.2 の命令の形、`runs/{a,b}_c6_{0,1000}.txt`）。
+- D105 の 30 の組（`matrix_d105.py`）：訂正の後の出力は凍結 D101 の出力とバイト単位で同一（UID 0・1000、`matrix_{d101,final}_{0,1000}.txt`）。
+- 連鎖の表（`chain.py`、108 行）：訂正の後の出力は凍結 D101 とバイト単位で同一（UID 0・1000、`chain_fixed_uid{0,1000}.txt`）。
+- D107 の掃引（`submit_sweep.py`）：submission の行 422 点・owner の命令 3290 点×`RuntimeError`・`KeyboardInterrupt`×UID 0・1000 で違反 0（`sweep_final_uid{0,1000}.txt`）。
+
+### 16.6 回帰と静的検査【実験】
+
+開始 2026-12-05T17:46:30Z、終了 2026-12-05T17:59:08Z（`runall_p106.sh`、出力は `runs/`）。
+
+| 実行 | ファイル | 結果 | 有効 UID の確認 |
+|---|---|---|---|
+| A・UID 1000 | 51 | 1893 passed in 130.45s (0:02:10) | `SESSION euid=1000 uid=1000 egid=1000`・各試験の行 1893 件すべて EUID 1000 |
+| A・UID 0 | 51 | 1893 passed in 125.69s (0:02:05) | `SESSION euid=0 uid=0 egid=0`・各試験の行 1893 件すべて EUID 0 |
+| B・UID 1000 | 61 | 2016 passed in 150.36s (0:02:30) | `SESSION euid=1000 uid=1000 egid=1000`・各試験の行 2016 件すべて EUID 1000 |
+| B・UID 0 | 61 | 2016 passed in 145.10s (0:02:25) | `SESSION euid=0 uid=0 egid=0`・各試験の行 2016 件すべて EUID 0 |
+| B D80・UID 1000 | 2 | 2 passed, 34 deselected in 1.45s | `SESSION euid=1000 uid=1000 egid=1000`・各試験の行 2 件すべて EUID 1000 |
+| B D80・UID 0 | 2 | 2 passed, 34 deselected in 1.38s | `SESSION euid=0 uid=0 egid=0`・各試験の行 2 件すべて EUID 0 |
+| A C6-A 全部・UID 1000 | 1 | 841 passed in 38.35s | `SESSION euid=1000 uid=1000 egid=1000`・各試験の行 841 件すべて EUID 1000 |
+| A C6-A 全部・UID 0 | 1 | 841 passed in 39.09s | `SESSION euid=0 uid=0 egid=0`・各試験の行 841 件すべて EUID 0 |
+| B C6-A 全部・UID 1000 | 1 | 841 passed in 40.29s | `SESSION euid=1000 uid=1000 egid=1000`・各試験の行 841 件すべて EUID 1000 |
+| B C6-A 全部・UID 0 | 1 | 841 passed in 38.86s | `SESSION euid=0 uid=0 egid=0`・各試験の行 841 件すべて EUID 0 |
+
+静的検査（両 branch、P106 の実装のコミットの上で、`static_{a,b}.txt`・`scan_*.txt`）：
+
+| 検査 | A | B |
+|---|---|---|
+| `ruff format --check .` | 380 files already formatted | 427 files already formatted |
+| `ruff check .` | All checks passed | All checks passed |
+| `mypy` | no issues in 380 source files | no issues in 427 source files |
+| `PYTHONPATH=src lint-imports` | 10 kept, 0 broken | 10 kept, 0 broken |
+| `python tools/secret_scan.py --mode index`・`--mode worktree` | rc 0 | rc 0 |
+| `python tools/secret_scan.py --mode commit --rev <P106 の実装>` | rc 0 | rc 0 |
+
+- 回帰の命令は 10.2 と同じ形に、`ulimit -n 1024` と、UID 0 の `--basetemp`（`/root/d107p-basetemp/<実行>`、親は root 所有の 0700 で、実行の前に所有者と権限を確かめる）を加えた（`scripts/nonroot.sh`・`root.sh`、出力の最初の行に `ULIMIT_N 1024` と basetemp を記録）。集合は D107 と同じ（A 51・B 61 ファイル、10.2）。新しい試験のファイルはこの集合に入れず、C6-A の全部（ディレクトリ）を別の実行で両 branch・両 UID で走らせた。
+- 数は D107 と同じ（A 1893・B 2016）。C6-A の全部は 649＋192＝841。
+
+### 16.7 限界
+
+- 訂正は CPython の `generator.throw` の、終わった generator についての振る舞い（走る frame が無いので、渡した例外をそのまま上げる）に依る。言語の文書は「generator が渡された例外を捕まえなければ、その例外は呼び出し元へ伝わる」と書くが、連鎖を変えないことは明記していない。CPython 3.12.3 で確かめた（16.5 の表と試験）。別の版・実装では試験が検出する。
+- traceback の経路の試験は、`_exclusive` の行の文字列（`for _ in invocation`・`invocation.throw(`）に依る。
+- 一回の中断の型だけを主張することは変わらない。
+
+## 付録：実行したスクリプトと出力
+
+`/tmp/d107r/` の内容を一つの tar.gz にまとめた（名前と SHA-256 は D107 の報告に記す）。D107 の続き（P106）の分は別の tar.gz（`/tmp/d107p/` の内容、名前と SHA-256 は報告に記す）：`scripts/chain.py`、`scripts/mut_p106.py`、`scripts/mutall_p106.sh`、`scripts/runall_p106.sh`・`nonroot.sh`・`root.sh`・`runs_table.py`、`scripts/status_p106.py`・`doc_p106.py`、出力（`chain_*`、`red_d107.txt`、`ref_d101.txt`、`m5x_d107_*`、`matrix_*`、`sweep_final_*`、`m_*.txt`、`runs/`、`static_*`、`scan_*`、`ast_diff.txt`）。D107 の分の主なもの：`scripts/repro.py`、`scripts/inventory.py`、`scripts/probe_other.py`、`scripts/submit_sweep.py`、`scripts/budget_sweep.py`、`scripts/matrix_d105.py`、`scripts/ast_diff.py`、`scripts/mut_d107.py`・`mut_d105.py`・`mutfull.py`・`mutall107.sh`・`prior/`、`scripts/runall107.sh`・`nonroot.sh`・`root.sh`・`euidplug.py`・`a_set107.txt`・`b_set107.txt`、出力（`repro_*`、`inventory_*`、`probe_other_*`、`red_d105.txt`、`sweep_*`、`budget_sweep_*`、`matrix_final_*`、`m_*.txt`、`runs/`）。
