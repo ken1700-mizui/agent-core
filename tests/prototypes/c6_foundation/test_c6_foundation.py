@@ -552,12 +552,12 @@ def test_repeated_scans_are_each_accounted() -> None:
     # SCANS: work bound 3. Acquisition takes 1, two rescans take 2.
     owner = _owner()
     owner.acquire()
-    owner.rescan()
-    owner.rescan()
+    owner.rescan("rescan-1")
+    owner.rescan("rescan-2")
     assert owner.budget.consumed(R.SCANS) == 3
     assert owner.budget.consumed(R.READ_BYTES) == 90
     with pytest.raises(BudgetExceeded):
-        owner.rescan()
+        owner.rescan("rescan-3")
     assert owner.budget.consumed(R.SCANS) == 3
     # D97 (D96-07): a refused mandatory rescan is a verification failure.
     assert _state(owner) is OwnerState.FAILED
@@ -651,7 +651,7 @@ def test_invalid_transitions_are_refused(setup: list[str], action: str) -> None:
         "acquire": owner.acquire,
         "dispose": owner.dispose,
         "submit": lambda: owner.submit_for_verification(1, 1),
-        "rescan": owner.rescan,
+        "rescan": lambda: owner.rescan("rescan"),
         "fail": lambda: owner.fail_verification("x"),
         "pass": owner.pass_verification,
     }

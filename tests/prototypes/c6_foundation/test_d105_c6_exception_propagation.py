@@ -118,7 +118,7 @@ def _case(boundary: str, error: BaseException) -> Case:
     calls: dict[str, Callable[[], None]] = {
         "acquire": owner.acquire,
         "submit": lambda: owner.submit_for_verification(1, 1),
-        "rescan": owner.rescan,
+        "rescan": lambda: owner.rescan("rescan"),
         "dispose": owner.dispose,
     }
     if operation != "acquire":

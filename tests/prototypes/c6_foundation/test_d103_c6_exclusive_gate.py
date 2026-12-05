@@ -325,7 +325,7 @@ class Reentrant(Counting):
             self.owner.acquire,
             lambda: self.owner.submit_for_verification(1, 1),
             self.owner.pass_verification,
-            self.owner.rescan,
+            lambda: self.owner.rescan("rescan"),
         ):
             self.refused.append(_run(call))
         return super().__call__(parts)
