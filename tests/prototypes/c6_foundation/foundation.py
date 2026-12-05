@@ -1345,6 +1345,13 @@ class SyntheticOwner:
         self._exclusive(lambda: self._submit(sqlite_units, temp_bytes))
 
     def _submit(self, sqlite_units: object, temp_bytes: object) -> None:
+        """The allowances are consumed at most once (D107, C4-N1): the
+        pending transition is inside the failure handler, so an interruption
+        after a consumption can never leave RETAINED without a record (a
+        retry would consume again). Whatever was consumed, an interrupted
+        submission is a recorded verification failure (FAILED, even when the
+        pending record was already committed: the caller never learnt it
+        succeeded); the retry is refused and ``dispose`` recovers."""
         if self._life.state is not OwnerState.RETAINED:
             raise InvalidTransition(f"submit from {self._life.state.value}")
         try:
@@ -1352,10 +1359,10 @@ class SyntheticOwner:
             temp = _count(temp_bytes, "temp_bytes", minimum=1)
             self._spend(Resource.SQLITE_UNITS, units)
             self._spend(Resource.TEMP_STORAGE_BYTES, temp)
+            self._transition(OwnerState.VERIFICATION_PENDING)
         except BaseException as exc:
             self._fail_verification(f"verification allowance: {exc!r}")
             raise
-        self._transition(OwnerState.VERIFICATION_PENDING)
 
     def pass_verification(self) -> None:
         """Synthetic stand-in for a verifier's positive result (tests only)."""
