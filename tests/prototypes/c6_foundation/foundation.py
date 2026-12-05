@@ -1142,7 +1142,15 @@ class SyntheticOwner:
         started finishes the generator, which frees the gate. A
         StopIteration raised by the operation is carried out of the
         finished generator and re-raised unchanged (D105): inside the
-        generator PEP 479 would replace it with a RuntimeError."""
+        generator PEP 479 would replace it with a RuntimeError.
+
+        The carried instance is thrown into the finished invocation, which
+        has no frame left to run, so the interpreter restores it as it is
+        and it propagates from here (D107, P106-01). An explicit ``raise``
+        would chain it implicitly: it would replace its ``__context__``
+        with the exception the caller is handling (and could cut that
+        exception's own chain), so the caller would not receive the chain
+        the operation raised (frozen D101 delivered it untouched)."""
         cell: list[Generator[None, None, None]] = []
         stopped: list[StopIteration] = []
         invocation = self._invocation(cell, operation, stopped)
@@ -1150,7 +1158,9 @@ class SyntheticOwner:
         for _ in invocation:  # runs to completion: the invocation never yields
             raise AssertionError("an owner invocation yielded")
         if stopped:
-            raise stopped.pop()  # the operation's own instance; no frame keeps it (no cycle)
+            # the operation's own instance, chain untouched; no frame keeps it (no cycle)
+            invocation.throw(stopped.pop())
+            raise AssertionError("a finished owner invocation resumed")
 
     def _invocation(
         self,
