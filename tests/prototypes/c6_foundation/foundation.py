@@ -117,7 +117,7 @@ import enum
 import itertools
 import threading
 import types
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Final, NoReturn, Protocol
 
@@ -976,6 +976,7 @@ class _Life:
     retained: bytes | None = None
     verification: Verification = Verification.NOT_RUN
     source_disposal: SourceDisposal = SourceDisposal.NOT_ATTEMPTED
+    rescans: frozenset[Hashable] = frozenset()  # completed rescan requests (D108, P107-02)
 
 
 def _running(invocation: Generator[None, None, None]) -> bool:
@@ -1332,19 +1333,31 @@ class SyntheticOwner:
             Resource.READ_BYTES
         ) >= len(life.retained)
 
-    def rescan(self) -> None:
+    def rescan(self, request: Hashable) -> None:
         """A MANDATORY verification rescan of the retained copy. Its failure
-        is a verification failure (FAILED), never forgotten."""
-        self._exclusive(self._rescan)
+        is a verification failure (FAILED), never forgotten.
 
-    def _rescan(self) -> None:
+        ``request`` is the caller's key for this rescan (D108, P107-02). The
+        completed key is committed with ONE assignment after both
+        consumptions, inside the same try, so a recorded key means both
+        consumptions settled. A retry with the same key (after an
+        interruption the caller could not attribute) is answered from the
+        record and consumes nothing; a different key is a new rescan."""
+        self._exclusive(lambda: self._rescan(request))
+
+    def _rescan(self, request: Hashable) -> None:
+        if request is None:
+            raise TypeError("a rescan needs the caller's request key")
         life = self._life
         if life.state not in (OwnerState.RETAINED, OwnerState.VERIFICATION_PENDING):
             raise InvalidTransition(f"rescan from {life.state.value}")
         assert life.retained is not None
+        if request in life.rescans:  # unhashable: TypeError here, before any change
+            return  # this request's rescan is accounted: answered from the record
         try:
             self._spend(Resource.SCANS, 1)
             self._spend(Resource.READ_BYTES, len(life.retained))
+            self._commit(rescans=life.rescans | {request})  # completed: one commit
         except BaseException as exc:
             self._fail_verification(f"mandatory rescan: {exc!r}")
             raise
@@ -1473,10 +1486,15 @@ class SyntheticOwner:
             self._cleanup_failures.append(f"cleanup: {exc!r}")
             if handle is not None:
                 cleanup = handle
-                self._recover(
-                    "accounting recovery",
-                    lambda: budget.abandon(cleanup, 1 if returned else None),
-                )
+                # the actual from the record (D108, P107-01): the attempt is recorded
+                # BEFORE the source is called, so NOT_ATTEMPTED proves it never ran
+                if returned:
+                    actual: int | None = 1
+                elif self._life.source_disposal is SourceDisposal.NOT_ATTEMPTED:
+                    actual = 0
+                else:
+                    actual = None  # attempted, outcome unknown: held unresolved
+                self._recover("accounting recovery", lambda: budget.abandon(cleanup, actual))
             self._settle_failed_disposal()
             if not isinstance(exc, Exception):
                 raise

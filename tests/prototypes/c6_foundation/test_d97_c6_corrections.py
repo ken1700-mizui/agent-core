@@ -869,13 +869,13 @@ def test_a_failed_mandatory_rescan_persists_after_a_good_disposal() -> None:
     # D96 R6b: SCANS limit 3, reserve 1 -> work bound 2.
     owner = _owner(budget=_budget(SCANS=3))
     owner.acquire()
-    owner.rescan()
+    owner.rescan("rescan-1")
     assert not owner.can_rescan()
     before = owner.budget.snapshot()
     assert not owner.can_rescan()  # the inquiry changes nothing
     assert owner.budget.snapshot() == before
     with pytest.raises(BudgetExceeded):
-        owner.rescan()
+        owner.rescan("rescan-2")
     assert _state(owner) is OwnerState.FAILED
     owner.dispose()
     assert _state(owner) is OwnerState.DISPOSED

@@ -142,7 +142,7 @@ def _armed_owner(
         "assembler": owner.acquire,
         "on_tick": owner.acquire,
         "clock@submit": lambda: owner.submit_for_verification(1, 1),
-        "clock@rescan": owner.rescan,
+        "clock@rescan": lambda: owner.rescan("rescan"),
     }[boundary]
     return owner, call
 
