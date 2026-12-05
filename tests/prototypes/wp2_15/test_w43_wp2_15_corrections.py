@@ -244,7 +244,12 @@ def test_w42_01_adjacent_w26_objects_cannot_switch_between_serialization_and_ver
     run's W26 ScoreResult (a frozen dataclass of W26) re-initialized to score "0"
     (state A, refused alone), then restored when verification begins. W41
     serialized state A and verified the restored state (ok=True, score "0"); the
-    publication now verifies and serializes one snapshot taken first."""
+    publication now verifies and serializes one snapshot taken first.
+
+    W45 adaptation (W45-C requirement 2; recorded in the W45 review document): the
+    object ``run.score`` returns is a copy, so re-initializing it no longer changes
+    the run. State A is built as a run whose own score is rewritten; the caller's
+    rewritten object is then restored when verification begins (the same switch)."""
     run = run_integrated(base_request())
     score = run.score
     assert score is not None
@@ -252,19 +257,23 @@ def test_w42_01_adjacent_w26_objects_cannot_switch_between_serialization_and_ver
     rewritten = {**original, "mean": "0", "lower": "0", "upper": "0"}
 
     score.__init__(**rewritten)  # type: ignore[misc]
-    with pytest.raises(PublicationError, match="the score is not the report's"):
-        publish_verified(run)
-    score.__init__(**original)  # type: ignore[misc]
+    assert run.score is not None
+    assert run.score.mean == "1"  # W45: a copy was rewritten
     assert _summary(publish_verified(run)) == ("STAGES_COMPLETED", True, "1")
+    mine = dataclasses.replace(score)  # the caller's own ScoreResult, in state A
+    state_a = dataclasses.replace(run, score=mine)
+    with pytest.raises(PublicationError, match="the score is not the report's"):
+        publish_verified(state_a)
 
     result = _switched(
-        run,
-        lambda: score.__init__(**rewritten),  # type: ignore[misc]
-        lambda: score.__init__(**original),  # type: ignore[misc]
+        state_a,
+        lambda: mine.__init__(**rewritten),  # type: ignore[misc]
+        lambda: mine.__init__(**original),  # type: ignore[misc]
         integrity.verify_integration.__code__,
     )
     assert isinstance(result, PublicationError), result
     assert "the score is not the report's" in str(result)
+    assert mine.mean == "1"  # the switch happened; the run kept its own state A
     assert _summary(publish_verified(run)) == ("STAGES_COMPLETED", True, "1")
 
 

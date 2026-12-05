@@ -120,33 +120,168 @@ def _reinitialization(what: str) -> TypeError:
     )
 
 
-def _refuse_reinitialization(obj: object, names: tuple[str, ...], what: str) -> None:
-    if any(_is_set(obj, n) for n in names):
-        raise _reinitialization(what)
-
-
 _INIT_ONCE: set[type] = set()  # the classes whose objects refuse a repeated __init__
 
 
-def _initialized_once[T](cls: type[T]) -> type[T]:
-    """For a frozen, slotted dataclass: its generated ``__init__`` runs only on an
-    object none of whose fields is set yet."""
+# ---------------------------------------------------------------- W45: owned state
+# (W44-01, W44-02) Every field of a W29 frozen dataclass is stored through
+# ``_OwnedField``, and what it keeps is the object's own state. A value that
+# cannot change through the ordinary API (an immutable leaf, an enum, a
+# ``FrozenMapping`` of such values, a W29 initialized-once object, a tuple or
+# frozenset of those) is kept as it is. Anything else, in practice the W24-W28
+# frozen dataclasses and the frozen production models inside them, whose generated
+# ``__init__`` and ``__setstate__`` can be called again on an existing object, is
+# copied when the field is written (the caller's object is never kept) and copied
+# again every time the field is read (the kept object is never handed out). So
+# the state of a request or a run is fixed when it is made: nothing a caller held
+# before, and nothing a reader is given afterwards, reaches it through ordinary
+# operations, and there is nothing for a publication to sample.
+#
+# (W44-03) The ordinary routes that write the fields of an existing object are
+# closed: the generated ``__init__`` (wrapped; the wrapper no longer exposes the
+# generated function through ``__wrapped__``, so ``inspect.unwrap`` returns the
+# guarded wrapper) and the generated ``__setstate__`` (wrapped the same way) both
+# refuse an object any of whose fields is set, with ``TypeError``, before anything
+# is written. A new object (``copy``, ``pickle``, ``cls.__new__`` followed by
+# ``__setstate__``) is written once as usual. Out of scope, as before: direct
+# writes to private state (``object.__setattr__``, the slot descriptors, the
+# wrapper's closure), replaced methods and the interpreter.
+
+
+def _detach(value: Any) -> Any:
+    """W45 (replacing the W43 publication snapshot): ``value`` as an owner may keep
+    it or hand it out. What cannot change through the ordinary API is returned
+    itself; every other supported part is a new copy no other code holds. W24-W28
+    objects are rebuilt field by field on a new object, without running a
+    constructor; a frozen production model of ``agent_core.types`` is copied with
+    its own ``model_copy(deep=True)``; lists and dicts are rebuilt. A value of any
+    other type is returned as it is: no owner admits one (the request's input
+    contract and the run's ``_foreign_parts`` refuse it), and a constructor's own
+    type checks report it first."""
+    kind = type(value)
+    if kind in IMMUTABLE_LEAVES or isinstance(value, Enum) or kind in _INIT_ONCE:
+        return value  # an initialized-once object owns its fields (``_OwnedField``)
+    if kind is tuple or kind is frozenset:
+        items = [_detach(v) for v in value]
+        if all(a is b for a, b in zip(items, value, strict=True)):
+            return value
+        return kind(items)
+    if kind is list:
+        return [_detach(v) for v in value]
+    if kind is dict:
+        return {k: _detach(v) for k, v in value.items()}
+    if kind is FrozenMapping:
+        pairs = [(_detach(k), _detach(v)) for k, v in value.items()]
+        if all(
+            nk is ok and nv is ov for (nk, nv), (ok, ov) in zip(pairs, value.items(), strict=True)
+        ):
+            return value
+        return FrozenMapping(pairs)
+    if _is_frozen_model(value):
+        return value.model_copy(deep=True)  # a frozen production model (agent_core.types)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        copied = object.__new__(kind)
+        for f in dataclasses.fields(value):
+            object.__setattr__(copied, f.name, _detach(getattr(value, f.name)))
+        return copied
+    return value
+
+
+def _is_frozen_model(value: object) -> bool:
+    config = getattr(type(value), "model_config", None)
+    return type(config) is dict and config.get("frozen") is True and hasattr(value, "model_copy")
+
+
+def _foreign_parts(value: object, path: str) -> list[str]:
+    """W45: the parts of an owned state that ``_detach`` does not copy or share
+    (a value of an unsupported type, which would stay reachable by whoever made it)."""
+    kind = type(value)
+    if kind in IMMUTABLE_LEAVES or isinstance(value, Enum):
+        return []
+    if kind in (tuple, frozenset, list):
+        items = tuple(cast("Iterable[object]", value))
+        return [p for i, v in enumerate(items) for p in _foreign_parts(v, f"{path}[{i}]")]
+    if kind in (dict, FrozenMapping):
+        pairs = cast("Mapping[object, object]", value).items()
+        return [p for k, v in pairs for p in (*_foreign_parts(k, path), *_foreign_parts(v, path))]
+    if _is_frozen_model(value):
+        return []
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return [  # W29 objects too: their constructors do not check every field's type
+            p
+            for f in dataclasses.fields(value)
+            for p in _foreign_parts(getattr(value, f.name), f"{path}.{f.name}")
+        ]
+    return [f"{path} is a {kind.__name__}"]
+
+
+class _OwnedField:
+    """W45: one field of a W29 frozen dataclass (see above): written with the
+    object's own copy, read as a new copy. ``admit`` replaces the copy for a field
+    with its own admission rule (the request's availability and scoring policy)."""
+
+    __slots__ = ("_admit", "_slot", "_what")
+
+    def __init__(self, slot: Any, what: str, admit: Any = None) -> None:
+        self._slot, self._what, self._admit = slot, what, admit
+
+    def is_set(self, obj: object) -> bool:
+        try:
+            self._slot.__get__(obj, type(obj))
+        except AttributeError:
+            return False
+        return True
+
+    def __get__(self, obj: object, owner: type | None = None) -> Any:
+        if obj is None:
+            return self
+        return _detach(self._slot.__get__(obj, owner))
+
+    def __set__(self, obj: object, value: object) -> None:
+        self._slot.__set__(obj, _detach(value) if self._admit is None else self._admit(value))
+
+    def __delete__(self, obj: object) -> None:
+        raise _reinitialization(self._what)
+
+
+def _initialized_once[T](cls: type[T], **admit: Any) -> type[T]:
+    """For a frozen, slotted dataclass: every field is an ``_OwnedField`` (W45), and
+    its generated ``__init__`` and ``__setstate__`` run only on an object none of
+    whose fields is set yet (W43-B, W45-D)."""
     params = getattr(cls, "__dataclass_params__", None)
     if params is None or not params.frozen or "__slots__" not in cls.__dict__:
         raise TypeError(f"{cls.__name__} must be a frozen, slotted dataclass")
     names = tuple(f.name for f in dataclasses.fields(cls))  # type: ignore[arg-type]
-    generated = cls.__init__
+    if set(admit) - set(names):
+        raise TypeError(f"{cls.__name__} has no field {sorted(set(admit) - set(names))}")
+    generated, restore = cls.__init__, cls.__dict__.get("__setstate__")
+    if restore is None:
+        raise TypeError(f"{cls.__name__} has no generated __setstate__ to guard")
     what = cls.__name__
+    owned = tuple(_OwnedField(cls.__dict__[name], what, admit.get(name)) for name in names)
+    for name, field_ in zip(names, owned, strict=True):
+        setattr(cls, name, field_)
+
+    def refuse_if_made(self: object) -> None:
+        if any(f.is_set(self) for f in owned):
+            raise _reinitialization(what)
 
     def init(self: Any, *args: Any, **kwargs: Any) -> None:
-        _refuse_reinitialization(self, names, what)
+        refuse_if_made(self)
         generated(self, *args, **kwargs)
 
-    init.__wrapped__ = generated  # type: ignore[attr-defined]
-    init.__name__ = "__init__"
-    init.__qualname__ = f"{cls.__qualname__}.__init__"
-    init.__doc__ = generated.__doc__
-    setattr(cls, "__init__", init)  # noqa: B010 (the generated method is wrapped)
+    def setstate(self: Any, state: Any) -> None:
+        refuse_if_made(self)  # W45-D (W44-03): restoration only into a new object
+        restore(self, state)
+
+    for method, name, original in (
+        (init, "__init__", generated),
+        (setstate, "__setstate__", restore),
+    ):
+        method.__name__ = name
+        method.__qualname__ = f"{cls.__qualname__}.{name}"
+        method.__doc__ = original.__doc__
+        setattr(cls, name, method)
     _INIT_ONCE.add(cls)
     return cls
 
@@ -535,7 +670,6 @@ def owned_policy(policy: object) -> ScoringPolicy:
     return owned
 
 
-@_initialized_once
 @dataclass(frozen=True, slots=True)
 class IntegrationRequest:
     """One integrated run's inputs, owned from admission (W39-C).
@@ -550,7 +684,14 @@ class IntegrationRequest:
     until the constructor (or ``dataclasses.replace``) returns. A change made while
     the constructor runs is outside the contract and is not detected: the copy is
     not atomic against concurrent mutation of an arbitrary object. After it
-    returns, nothing the caller holds reaches the request."""
+    returns, nothing the caller holds reaches the request.
+
+    W45 (W44-02): that includes the W24-W28 objects inside the inputs (the task's
+    ``TaskInput``, the criteria, the configuration, the runtime manifest, the
+    comparison's feature, population and candidate): the request and its W29 parts
+    keep their own copies, made when each field was written, and every read hands
+    out a new copy (``_OwnedField``). Re-initializing an object the caller kept, or
+    one a reader was given, changes nothing the request holds."""
 
     scenario_id: str
     task: StructuredTask
@@ -564,9 +705,9 @@ class IntegrationRequest:
     comparison: ComparisonSpec | None
 
     def __post_init__(self) -> None:
-        # W39-C: own the inputs before anything reads them
-        object.__setattr__(self, "availability", owned_availability(self.availability))
-        object.__setattr__(self, "scoring_policy", owned_policy(self.scoring_policy))
+        # W39-C: the availability and the scoring policy were owned when they were
+        # written (W45: ``_OwnedField`` admission rules); every other field holds the
+        # request's own copy (``_detach``)
         problems = [
             p
             for f in dataclasses.fields(self)
@@ -580,6 +721,10 @@ class IntegrationRequest:
             )
         if not self.case_ids or len(set(self.case_ids)) != len(self.case_ids):
             raise ValueError("the case population needs unique case ids")
+
+
+# W45: the admission rule of the two mappings replaces the copy of ``_OwnedField``
+_initialized_once(IntegrationRequest, availability=owned_availability, scoring_policy=owned_policy)
 
 
 # ---------------------------------------------------------------- findings and results
@@ -1182,6 +1327,14 @@ class IntegratedRun:
         problems = publication_problems(self)
         if problems:
             raise ValueError(f"publication contract ({self.status}): {'; '.join(problems)}")
+        # W45: every part of the run's own state is one ``_detach`` copies or shares
+        foreign = [
+            p
+            for f in dataclasses.fields(self)
+            for p in _foreign_parts(getattr(self, f.name), f.name)
+        ]
+        if foreign:
+            raise ValueError(f"unsupported value in a run: {'; '.join(foreign[:3])}")
 
     @property
     def comparison_records(self) -> tuple[RunRecord, ...] | None:
@@ -1322,49 +1475,6 @@ def _verified_json(run: IntegratedRun) -> str:
     return text
 
 
-def _snapshot(value: Any) -> Any:
-    """W43-B: a private copy of a run's object tree for one publication. What cannot
-    change through the ordinary API is shared: immutable leaves, and a
-    ``FrozenMapping``, tuple, frozenset or initialized-once object (``_INIT_ONCE``)
-    all of whose parts are shared. Everything else is rebuilt: lists and dicts, a
-    container holding a rebuilt part, and every other dataclass (W24-W28 objects
-    are rebuilt field by field on a new object, without running a constructor); a
-    frozen production model of ``agent_core.types`` is copied with its own
-    ``model_copy(deep=True)``. Any other type is refused."""
-    kind = type(value)
-    if kind in IMMUTABLE_LEAVES or isinstance(value, Enum):
-        return value
-    if kind is tuple or kind is frozenset:
-        items = [_snapshot(v) for v in value]
-        if all(a is b for a, b in zip(items, value, strict=True)):
-            return value
-        return kind(items)
-    if kind is list:
-        return [_snapshot(v) for v in value]
-    if kind is dict:
-        return {k: _snapshot(v) for k, v in value.items()}
-    if kind is FrozenMapping:
-        pairs = [(k, _snapshot(v)) for k, v in value.items()]
-        if all(new is old for (_, new), old in zip(pairs, value.values(), strict=True)):
-            return value
-        return FrozenMapping(pairs)
-    config = getattr(kind, "model_config", None)
-    if type(config) is dict and config.get("frozen") is True and hasattr(value, "model_copy"):
-        return value.model_copy(deep=True)  # a frozen production model (agent_core.types)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        held = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
-        parts = {name: _snapshot(v) for name, v in held.items()}
-        if kind in _INIT_ONCE and all(parts[n] is held[n] for n in held):
-            return value
-        if kind is OwnedScoringPolicy:  # its fields are read-only properties
-            return OwnedScoringPolicy(**parts)
-        copied = object.__new__(kind)
-        for name, part in parts.items():
-            object.__setattr__(copied, name, part)
-        return copied
-    raise TypeError(f"a publication snapshot does not copy a {kind.__name__}")
-
-
 def _publishable_body(run: IntegratedRun) -> dict[str, Any]:
     """W37-B: the report body, only when the run's stored integrity verdict is the
     verdict of its current content. The check never renders (no recursion): the
@@ -1372,17 +1482,15 @@ def _publishable_body(run: IntegratedRun) -> dict[str, Any]:
     verdict is final (its rejected artifacts are withheld and cannot be re-derived);
     what it still carries is held by the publication contract at construction.
 
-    W43-B (W42-01): verification and serialization read one private snapshot of the
-    run, taken first (``_snapshot``); nothing outside this call holds it. The
-    run's own objects of W24-W28 (for example the request's W26 ``ScoringPolicy``)
-    are frozen dataclasses this prototype does not own, and their generated
-    ``__init__`` can still be called again from outside: such a change, made while
-    a publication runs, reaches neither its verification nor its serialization.
-    The snapshot is internally fixed, so the published body is always the content
-    that was verified."""
+    W45 (W44-01): verification and serialization both read the run's own state,
+    which was fixed when the run was made (``_OwnedField``): the W24-W28 objects
+    it holds are its private copies, and every read hands out a new copy of them.
+    No external object is sampled here, so the published body is always the
+    content that was verified, whatever any caller does to the objects it holds
+    (W43 copied the run's objects one by one at this point, and a caller switching
+    two of them during that copy could publish a state the run never had)."""
     from prototypes.wp2_15.integrity import verify_integration  # integrity imports model
 
-    run = _snapshot(run)  # W43-B: the one state both steps read
     body = _report_body(run)  # built, not yet published: its own structural refusals first
     current = verify_integration(run)
     if current != run.integrity:
