@@ -934,6 +934,7 @@ class Outcome:
     claim: ClaimStatus | None  # None: no claim token was ever obtained
     source_disposal: SourceDisposal
     ownership_unresolved: bool
+    acquisition_unresolved: bool  # an acquisition attempt needs recovery (D108, D106A-02)
     accounting_unresolved: bool
     deadline_expired: bool | None  # None: the clock could not be read
     eligible_for_success: bool
@@ -962,6 +963,10 @@ def _join(parts: Sequence[bytes]) -> object:
     return b"".join(parts)
 
 
+# the disposal has taken over an unfinished acquisition (D108, D106A-02)
+_RECOVERING = frozenset({OwnerState.DISPOSING, OwnerState.DISPOSED, OwnerState.CLEANUP_INCOMPLETE})
+
+
 @dataclass(frozen=True)
 class _Life:
     """The owner's lifecycle record (D101). It is replaced as a whole at ONE
@@ -977,6 +982,15 @@ class _Life:
     verification: Verification = Verification.NOT_RUN
     source_disposal: SourceDisposal = SourceDisposal.NOT_ATTEMPTED
     rescans: frozenset[Hashable] = frozenset()  # completed rescan requests (D108, P107-02)
+
+    @property
+    def acquisition_unresolved(self) -> bool:
+        """An acquisition attempt whose effects may be partial needs recovery
+        (D108, D106A-02). Derived from this one record, so the assignment that
+        records the attempt sets it, and the assignment that records the
+        completion (RETAINED), a refused claim (attempt withdrawn) or the
+        disposal that recovers the attempt clears it: never a separate step."""
+        return self.attempted and not self.acquired and self.state not in _RECOVERING
 
 
 def _running(invocation: Generator[None, None, None]) -> bool:
@@ -1552,6 +1566,8 @@ class SyntheticOwner:
                 ownership = claim in _ACTIVE
         if ownership:
             reasons.append("ownership is unresolved")
+        if life.acquisition_unresolved:
+            reasons.append("the acquisition is unresolved: dispose to recover")
         accounting = self._budget.outstanding() > 0 or self._budget.unresolved_total() > 0
         if accounting:
             reasons.append("accounting is unresolved")
@@ -1569,6 +1585,7 @@ class SyntheticOwner:
             and disposal is Disposal.DISPOSED
             and life.source_disposal is SourceDisposal.CONFIRMED
             and not ownership
+            and not life.acquisition_unresolved
             and not accounting
             and expired is False
             and not self.failures
@@ -1581,6 +1598,7 @@ class SyntheticOwner:
             claim=claim,
             source_disposal=life.source_disposal,
             ownership_unresolved=ownership,
+            acquisition_unresolved=life.acquisition_unresolved,
             accounting_unresolved=accounting,
             deadline_expired=expired,
             eligible_for_success=eligible,
