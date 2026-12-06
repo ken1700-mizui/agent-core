@@ -61,6 +61,25 @@ agent_core.ports → agent_core.types
 - **モデルの主張を信じない：** 権限を主張する入力そのものがない。Tool Registry の提案の `requires_approval` は参考で、PDP は承認が要るかどうかを自分で決める（試験で、提案の値を書き換えても結果が変わらないことを確かめた）。
 - **合成のデータの信頼：** `synthetic` のラベルだけでは信頼しない。資源を扱う操作は、オーナーが固定した合成の作業ツリーの digest が要る（`UNTRUSTED_WORKSPACE`）。最小限の保存の関門（`safety.sag.admit_synthetic`）も同じ規則である。署名した作業ツリーと、実際の実行物の照合は、後の WP がこの固定の一覧で強制できる構造にした。
 
+### 2.3 拒否リストの pattern の意味（D112・D113）
+
+> 節の状態：**DRAFT**（D113 で、今のコードの意味を書いた。意味は変えていない）
+
+拒否リスト（`Policy.deny_resources` とオーナーの `DenyResource`）の pattern は、次の二つの形だけである。ほかの wildcard（`**`、`dir/*`、`*.key`、`a/**/b` など）は、何にも当たらず拒否が開いた側に倒れるので、検証で拒否する（D112 の T01-F1、`require_supported_deny_patterns`）。
+
+| 形 | 当たるもの | 当たらないもの |
+|---|---|---|
+| 正確な path（例 `workspace/secret`） | その path の文字列だけ | その下のファイル（`workspace/secret/a.txt`）。下も拒否するには `workspace/secret/**` を別に書く |
+| `dir/**`（例 `workspace/secret/**`） | `dir/` の下のすべて（`workspace/secret/a.txt`、`workspace/secret/sub/a.txt`） | `dir` そのもの（`workspace/secret`）。`dir` そのものも拒否するには正確な path を別に書く |
+
+`.` の区間の扱い：
+
+- 照合（`agent_core.safety.paths.matches`）は `.` の区間を正規化しない。文字列で照合する。`workspace/**` は `workspace/./a.txt` に当たるが、`workspace/a.txt` は `workspace/./a.txt` に当たらず、`workspace/**` は `./workspace/a.txt` に当たらない。
+- 資源の path に `""`・`.`・`..` の区間があれば、照合の前に file broker が拒否する（`adapters/file_broker.py` の `split_target`、PATH_INVALID、効果なし）。作業ツリーの根（`types/files.py`）と Sandbox の入出力の path（`types/sandbox_io.py`）も同じ。このため、`.` の区間のある資源の path が拒否リストを素通りすることはない。
+- pattern の側の `.` の区間は `RelPath` の形として受け付けるが、その文字列にだけ当たる（上の規則のとおり、正規化はしない）。`..` の区間は pattern でも拒否する。
+
+この節の三点（`dir/**` は `dir` そのものに当たらない、正確な path は下のファイルを拒否しない、`.` の区間の扱い）は `tests/unit/test_d113_deny_pattern_meaning.py` で固定した。D112 より前に受け付けて記録された、対応しない pattern の `DenyResource`（と知らない scope の id の停止・再開）は、読み戻しで型の検証に落ちる（閉じた側）。この扱いは変えない。本番の記録はまだないので、移行はしない（D112 の判断 4、D113 で記録）。
+
 ## 3. ActionDescriptor と ExactApproval
 
 ### 3.1 ActionDescriptor（C1 の7.1、E の38章）
