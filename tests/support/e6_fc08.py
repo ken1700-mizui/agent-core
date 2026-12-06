@@ -76,7 +76,13 @@ def _first(*args: Any, **kwargs: Any) -> str | None:
 
 def fc08_world(where: Path) -> FC08World:
     (where / "p1").mkdir(parents=True)
-    st, _ = sw.setup(where / "p1")
+    st, unused = sw.setup(where / "p1")
+    # D116 (F9): the set-up's own broker and its supervisor are not FC-08's;
+    # closed here, or their record and locks stay open until collected
+    try:
+        unused.close()
+    finally:
+        unused.ds.close()  # type: ignore[attr-defined]
     fake = FakeSandbox()
     cg = dsw.ParentCgroups(fake)
     boot = Boot()

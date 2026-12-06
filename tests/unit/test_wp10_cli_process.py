@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -75,18 +75,20 @@ def _until(process: subprocess.Popen[str], kind: str) -> list[dict[str, Any]]:
     assert process.stdout is not None
     seen: list[dict[str, Any]] = []
     deadline = time.monotonic() + TIMEOUT
-    while time.monotonic() < deadline:
-        ready, _, _ = select.select([process.stdout], [], [], 0.5)
-        if not ready:
-            continue
-        line = process.stdout.readline()
-        if not line:
-            err = process.stderr.read() if process.stderr else ""
-            pytest.fail(f"the CLI ended early: {err[-2000:]}")
-        event = json.loads(line)
-        seen.append(event)
-        if event["kind"] == kind:
-            return seen
+    # D116 (F9): poll, not select.select (bounded to descriptors below 1024)
+    with selectors.PollSelector() as waiting:
+        waiting.register(process.stdout, selectors.EVENT_READ)
+        while time.monotonic() < deadline:
+            if not waiting.select(0.5):
+                continue
+            line = process.stdout.readline()
+            if not line:
+                err = process.stderr.read() if process.stderr else ""
+                pytest.fail(f"the CLI ended early: {err[-2000:]}")
+            event = json.loads(line)
+            seen.append(event)
+            if event["kind"] == kind:
+                return seen
     pytest.fail(f"no {kind} event in time")
 
 
@@ -99,6 +101,39 @@ def _init(tmp_path: Path) -> Path:
 
 def _target(home: Path) -> Path:
     return home / "area" / "tree" / "workspace" / "out" / "report-1.txt"
+
+
+def test_the_event_reader_works_on_a_descriptor_above_1024() -> None:
+    """D116 (F9): ``select.select`` refuses a descriptor of 1024 or more
+    (``ValueError: filedescriptor out of range``); the reader waits through
+    ``selectors`` (poll), which has no such bound."""
+    keep: list[int] = []
+    null = os.open(os.devnull, os.O_RDONLY)
+    try:
+        while (fd := os.dup(null)) <= 1030:  # the next pipes land above 1024
+            keep.append(fd)
+        os.close(fd)
+        script = "import json; print(json.dumps({'kind': 'bye'}), flush=True)"
+        process = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert process.stdout is not None
+            assert process.stdout.fileno() > 1024
+            assert [e["kind"] for e in _until(process, "bye")] == ["bye"]
+        finally:
+            process.wait(timeout=TIMEOUT)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+    finally:
+        for fd in keep:
+            os.close(fd)
+        os.close(null)
 
 
 def test_a_whole_session_in_a_child_process(tmp_path: Path) -> None:
