@@ -1,20 +1,18 @@
 """W47: test strength for the W46 pre-review findings PW46-01 and PW46-02 (PROTOTYPE).
 
 PW46-01: the list, dict and FrozenMapping branches of the W45 ownership copy had
-no test of their own. A caller that builds a run with
-``dataclasses.replace(run, selection=replace(selection, decisions=...))`` and then
-pops its list, clears its dict or re-initializes a W24 value inside its
-FrozenMapping must not change the run: its state, its representation, its hash
-and the outcome of its publication stay what they were.
+no test of their own. A caller that gives a W29 part a list or a dict it keeps,
+or a FrozenMapping holding a W28 object it keeps, and then pops, clears or
+re-initializes it, must not change the part: its state, its representation and
+its hash stay what they were.
 
-The W45 promise for containers (W45 review, section 3 inventory and section 4):
-"list and dict are copied; tuple and frozenset holding unshareable parts are
-rebuilt; an unknown type is refused by the request (``_mutable_parts``) and the
-run (``_foreign_parts``)". It does not promise a type check of nested W24-W28
-fields at construction. The tests below fix that promise as it is: a run given a
-list (or a FrozenMapping) where W24 declares a tuple is made, holds its own copy,
-and is never published. The kind of refusal differs (see the last PW46-01 test);
-which one is wanted is recorded as an open decision, not changed here.
+W48 adaptation (W48 review, section 5): W47 first observed this through a run
+built with such a container, and fixed the publication refusals of that run. The
+W48 decision refuses such a container when the run or the request is made, so
+that run can no longer exist. The same caller operations are now applied to a
+standalone W29 part (``ComparisonStage``, whose constructor admits them), which
+still keeps its own copy (W45); each test also asserts that a run refuses the
+part, before any publication function runs.
 
 PW46-02: thirteen mutations were each detected by exactly one test. Each test
 here detects one of them by another route (another input, another observation
@@ -23,13 +21,19 @@ so that each meaning is detected by at least two independent tests.
 
 Ordinary API only: constructors, ``__init__``, ``dataclasses.replace``, the public
 validator and renderer, and the demo's scenario builder. No private attribute
-writes. Expected values are written by hand. Nothing sleeps.
+writes. The publication stage is observed with ``sys.setprofile`` (a call
+boundary observation that changes nothing that runs). Expected values are written
+by hand. Nothing sleeps.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import re
+import sys
+from collections.abc import Callable
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -41,7 +45,6 @@ from prototypes.wp2_15.model import (
     ComparisonStage,
     FrozenMapping,
     IntegratedRun,
-    PipelineStatus,
     PublicationError,
     VerifiedPublication,
     publish_verified,
@@ -57,7 +60,11 @@ INVALID_COMPARISON = "invalid_feature_comparison"
 # the complete successful run's published digest (unchanged since W41; written by hand)
 DONE_DIGEST = "sha256:2f0f34f69b4fb0be5ef729e4ad39fef89e7050a0775f660b808ba447f67480e2"
 STALE = "the stored integrity verdict does not apply to the current content"
-REWRITTEN_NOTE = "SYNTHETIC: a note written by the caller after the run was made"
+RUN_REFUSAL = "unsupported value in a run: "
+REWRITTEN_DIGEST = "sha256:" + "0" * 64
+PUBLICATION_STAGE = frozenset(
+    {"publish_verified", "_verified_json", "_publishable_body", "_report_body", "reverify"}
+)
 
 
 def _runs() -> dict[str, IntegratedRun]:
@@ -74,7 +81,7 @@ def _publication_outcome(run: IntegratedRun) -> str:
     """The digest of the publication, or the kind and text of its refusal."""
     try:
         return str(publish_verified(run).as_dict()["reproducibility_digest"])
-    except (PublicationError, AttributeError) as exc:  # AttributeError: see PW46-01 below
+    except PublicationError as exc:
         return f"{type(exc).__name__}: {exc}"
 
 
@@ -89,114 +96,147 @@ def _observed(run: IntegratedRun) -> tuple[str, int | str, int, str]:
     return (repr(run), _hash_or_refusal(run), hash(run.request), _publication_outcome(run))
 
 
-def _with_selection(run: IntegratedRun, **parts: Any) -> IntegratedRun:
-    """A new run whose W24 selection has ``parts`` replaced; the parts may have
-    another type than W24 declares (PW46-01)."""
-    selection = run.selection
-    assert selection is not None
-    return dataclasses.replace(run, selection=dataclasses.replace(selection, **parts))
+def _stage(run: IntegratedRun) -> ComparisonStage:
+    stage = run.comparison_stage
+    assert stage is not None
+    return stage
 
 
-def _held(run: IntegratedRun) -> Any:
-    """The run's selection as a reader sees it, typed loosely for the PW46-01 checks."""
-    selection = run.selection
-    assert selection is not None
-    return selection
+def _part(stage: ComparisonStage, declared: Any) -> ComparisonStage:
+    """A standalone W29 part given ``declared``, which may be of another type than
+    declared (PW46-01)."""
+    return dataclasses.replace(stage, declared=declared)
+
+
+def _declared(part: ComparisonStage) -> Any:
+    """The part's ``declared`` as a reader sees it, typed loosely for these checks."""
+    return part.declared
+
+
+def _refused_before_publication(make: Callable[[], object], message: str) -> None:
+    called: set[str] = set()
+
+    def profile(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and "prototypes" in frame.f_code.co_filename:
+            called.add(frame.f_code.co_name)
+
+    previous = sys.getprofile()
+    sys.setprofile(profile)
+    try:
+        with pytest.raises(ValueError, match=re.escape(message)) as caught:
+            make()
+    finally:
+        sys.setprofile(previous)
+    assert type(caught.value) is ValueError
+    assert message in str(caught.value), str(caught.value)
+    assert not called & PUBLICATION_STAGE, sorted(called & PUBLICATION_STAGE)
+
+
+def _part_observed(part: ComparisonStage) -> tuple[str, int | str, str]:
+    return (repr(part), _hash_or_refusal(part), repr(_declared(part)))
 
 
 # ---------------------------------------------------------------- PW46-01
 
 
-def test_pw46_01_a_list_the_caller_pops_does_not_change_the_run() -> None:
+def test_pw46_01_a_list_the_caller_pops_does_not_change_the_part() -> None:
     """Detects MI (a list shared instead of copied). The caller keeps the list it
-    gave as the W24 decisions and empties it after the run is made."""
+    gave a W29 part and empties it after the part is made; a run refuses the part."""
     run = _runs()[DONE]
-    selection = run.selection
-    assert selection is not None
-    given = list(selection.decisions)
+    stage = _stage(run)
+    given = list(stage.declared)
     assert len(given) == 2
-    made = _with_selection(run, decisions=given)
-    before = _observed(made)
-    assert _held(made).decisions is not given
+    part = _part(stage, given)
+    before = _part_observed(part)
+    assert _declared(part) is not given
     given.pop()
     given.clear()
-    assert len(_held(made).decisions) == 2
-    assert _observed(made) == before
-    assert before[3].startswith(f"PublicationError: publication refused: {STALE}")
+    assert len(_declared(part)) == 2
+    assert _part_observed(part) == before
+    _refused_before_publication(
+        lambda: dataclasses.replace(run, comparison_stage=part),
+        RUN_REFUSAL + "comparison_stage.declared is a list where tuple is declared",
+    )
 
 
-def test_pw46_01_a_dict_the_caller_clears_does_not_change_the_run() -> None:
+def test_pw46_01_a_dict_the_caller_clears_does_not_change_the_part() -> None:
     """Detects MI (a dict shared instead of copied). The caller keeps the dict it gave
-    as the W24 screening and clears it after the run is made."""
+    a W29 part and clears it after the part is made; a run refuses the part."""
     run = _runs()[DONE]
-    selection = run.selection
-    assert selection is not None
-    given = {screen.tool: screen for screen in selection.screening}
-    count = len(given)
-    assert count > 0
-    made = _with_selection(run, screening=given)
-    before = _observed(made)
+    stage = _stage(run)
+    given = dict(enumerate(stage.declared))
+    part = _part(stage, given)
+    before = _part_observed(part)
     given.clear()
-    assert len(_held(made).screening) == count
-    assert _observed(made) == before
+    assert len(_declared(part)) == 2
+    assert _part_observed(part) == before
+    _refused_before_publication(
+        lambda: dataclasses.replace(run, comparison_stage=part),
+        RUN_REFUSAL + "comparison_stage.declared is a dict where tuple is declared",
+    )
 
 
-def test_pw46_01_a_frozen_mapping_value_the_caller_reinitializes_does_not_change_the_run() -> None:
+def test_pw46_01_a_frozen_mapping_value_the_caller_reinitializes_does_not_change_the_part() -> None:
     """Detects MK (a FrozenMapping holding an unshareable value shared instead of
-    rebuilt). The caller keeps the W24 decision inside the FrozenMapping it gave and
-    re-initializes it (W24 objects are not initialized-once) after the run is made."""
+    rebuilt). The caller keeps the W28 declared run inside the FrozenMapping it gave
+    a W29 part and re-initializes it (W28 objects are not initialized-once) after
+    the part is made; a run refuses the part."""
     run = _runs()[DONE]
-    selection = run.selection
-    assert selection is not None
-    decision = selection.decisions[0]
-    note = decision.note
-    given = FrozenMapping([("first", decision)])
-    made = _with_selection(run, decisions=given)
-    before = _observed(made)
-    assert type(before[1]) is int  # hashable: FrozenMapping and the W24 objects hash
-    decision.__init__(decision.step_id, decision.capability, None, (), REWRITTEN_NOTE)  # type: ignore[misc]
-    assert decision.note == REWRITTEN_NOTE
-    held = _held(made)
-    assert held.decisions["first"].note == note
-    assert held.decisions["first"].selected is not None
-    assert _observed(made) == before
+    stage = _stage(run)
+    given = FrozenMapping(enumerate(stage.declared))
+    declared_run = given[0]
+    digest = declared_run.config_digest
+    part = _part(stage, given)
+    before = _part_observed(part)
+    assert type(before[1]) is int  # hashable: FrozenMapping and the W28 objects hash
+    declared_run.__init__(REWRITTEN_DIGEST, declared_run.conditions, declared_run.tool_availability)
+    assert declared_run.config_digest == REWRITTEN_DIGEST
+    assert _declared(part)[0].config_digest == digest
+    assert _part_observed(part) == before
+    _refused_before_publication(
+        lambda: dataclasses.replace(run, comparison_stage=part),
+        RUN_REFUSAL + "comparison_stage.declared is a FrozenMapping where tuple is declared",
+    )
 
 
 def test_pw46_01_a_frozen_mapping_of_shareable_values_is_kept_as_it_is() -> None:
     """The other side of the FrozenMapping branch: a mapping whose parts cannot
-    change through the ordinary API is shared, not copied (W45 section 3)."""
-    given = FrozenMapping([("unmet", "SYNTHETIC: nothing")])
-    made = _with_selection(_runs()[DONE], unmet=given)
-    assert _held(made).unmet is given
+    change through the ordinary API is shared, not copied (W45 section 3); a run
+    refuses the part."""
+    run = _runs()[DONE]
+    given = FrozenMapping([("declared", "SYNTHETIC: nothing")])
+    part = _part(_stage(run), given)
+    assert _declared(part) is given
+    _refused_before_publication(
+        lambda: dataclasses.replace(run, comparison_stage=part),
+        RUN_REFUSAL + "comparison_stage.declared is a FrozenMapping where tuple is declared",
+    )
 
 
-def test_pw46_01_type_violating_containers_are_copied_and_never_published() -> None:
-    """The W45 promise for a container where W24 declares a tuple: the run is made,
-    holds its own copy (a new object on every read, never the caller's), and is
-    never published.
-
-    Recorded, not decided (W47 review, PW46-01): a list is refused at publication
-    with ``PublicationError`` (the integrity check sees a selection that is not the
-    one the request gives); a FrozenMapping in the same field reaches the report
-    builder, which fails with ``AttributeError`` before verification. Both fail
-    closed; whether such a run should be refused at construction, or its
-    publication refused with ``PublicationError``, is an open decision."""
+def test_pw46_01_type_violating_containers_are_refused_when_the_run_is_made() -> None:
+    """W48 (replacing the W47 record of the refusals at publication): a run given a
+    list or a FrozenMapping where W24 declares a tuple is refused when it is made,
+    with the same ``ValueError`` as an unknown type, and no publication function
+    runs. W47 recorded ``PublicationError`` for the list and ``AttributeError`` for
+    the FrozenMapping, both at publication."""
     run = _runs()[DONE]
     selection = run.selection
     assert selection is not None
-    as_list = _with_selection(run, decisions=list(selection.decisions))
-    first, second = _held(as_list), _held(as_list)
-    assert type(first.decisions) is list
-    assert first.decisions is not second.decisions
-    assert first.decisions == second.decisions
-    assert reverify(as_list).status is PipelineStatus.REJECTED
-    with pytest.raises(PublicationError, match=STALE):
-        publish_verified(as_list)
+    for given, kind in (
+        (list(selection.decisions), "list"),
+        (FrozenMapping(enumerate(selection.decisions)), "FrozenMapping"),
+    ):
+        changed: Any = given
 
-    as_mapping = _with_selection(run, decisions=FrozenMapping(enumerate(selection.decisions)))
-    assert type(_held(as_mapping).decisions) is FrozenMapping
-    with pytest.raises(AttributeError, match="has no attribute 'step_id'"):
-        publish_verified(as_mapping)
+        def make(changed: Any = changed) -> IntegratedRun:
+            return dataclasses.replace(
+                run, selection=dataclasses.replace(selection, decisions=changed)
+            )
+
+        _refused_before_publication(
+            make,
+            RUN_REFUSAL + f"selection.decisions is a {kind} where tuple is declared",
+        )
 
 
 # ---------------------------------------------------------------- PW46-02

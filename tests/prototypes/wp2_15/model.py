@@ -15,7 +15,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from fractions import Fraction
-from typing import Any, cast
+from typing import Any, Union, cast, get_args, get_origin, get_type_hints
 
 from agent_core.types.evaluation import GradingStatus, TaskOutcome
 from agent_core.types.records import RunStatus
@@ -42,6 +42,7 @@ from prototypes.wp2_13.model import (
 )
 from prototypes.wp2_14.model import (
     ComparisonOutcome,
+    DeclaredRun,
     FeatureChange,
     FeatureComparisonResult,
     Reason,
@@ -213,6 +214,93 @@ def _foreign_parts(value: object, path: str) -> list[str]:
             for p in _foreign_parts(getattr(value, f.name), f"{path}.{f.name}")
         ]
     return [f"{path} is a {kind.__name__}"]
+
+
+# W48 (W47 review, section 3.3): a container is admitted by an owner (the run, the
+# request) only where its field declares that kind of container. ``_detach`` still
+# copies what a part is given (W45); the owner refuses a part whose container does
+# not conform, when it is made, with the same exception as an unknown type.
+_CONTAINERS = (tuple, frozenset, list, dict, set)
+_ANY_UNION = type(int | None)  # the ``X | Y`` form; ``Union[X, Y]`` is ``typing.Union``
+
+
+def _accepted_containers(declared: object) -> frozenset[type] | None:
+    """The container types a field declared as ``declared`` admits; ``None`` for
+    ``Any`` (anything). ``Mapping`` admits the owned ``FrozenMapping`` and a dict."""
+    if declared is Any:
+        return None
+    origin = get_origin(declared)
+    if origin is Union or origin is _ANY_UNION:
+        kinds = [_accepted_containers(arm) for arm in get_args(declared)]
+        if any(k is None for k in kinds):
+            return None
+        return frozenset().union(*cast("list[frozenset[type]]", kinds))
+    base = declared if origin is None else origin
+    if base is Mapping:
+        return frozenset({FrozenMapping, dict})
+    if base in _CONTAINERS:
+        return frozenset({cast("type", base)})
+    return frozenset()
+
+
+def _declared_name(declared: object) -> str:
+    base = get_origin(declared) or declared
+    return getattr(base, "__name__", str(declared))
+
+
+def _arm(declared: object, kind: type) -> object:
+    """The arm of a union that admits ``kind`` (the declaration itself otherwise)."""
+    if get_origin(declared) in (Union, _ANY_UNION):
+        for arm in get_args(declared):
+            accepted = _accepted_containers(arm)
+            if accepted is None or kind in accepted:
+                return arm
+    return declared
+
+
+def _nonconforming_parts(value: object, declared: object, path: str) -> list[str]:
+    """W48: every container below ``value`` whose type is not the one its field
+    declares. Only containers are checked; the types of other values are checked
+    by the constructors and the run's type gate."""
+    kind = type(value)
+    if kind in _CONTAINERS or kind is FrozenMapping:
+        accepted = _accepted_containers(declared)
+        if accepted is not None and kind not in accepted:
+            return [f"{path} is a {kind.__name__} where {_declared_name(declared)} is declared"]
+        args = get_args(_arm(declared, kind))
+        if kind in (dict, FrozenMapping):
+            key, item = args if len(args) == 2 else (Any, Any)
+            pairs = cast("Mapping[object, object]", value).items()
+            return [
+                p
+                for k, v in pairs
+                for p in (
+                    *_nonconforming_parts(k, key, path),
+                    *_nonconforming_parts(v, item, path),
+                )
+            ]
+        items = tuple(cast("Iterable[object]", value))
+        if kind is tuple and not (len(args) == 2 and args[1] is Ellipsis):
+            hints: tuple[object, ...] = args + (Any,) * max(0, len(items) - len(args))
+        else:
+            hints = (args[0] if args else Any,) * len(items)
+        return [
+            p
+            for i, (v, hint) in enumerate(zip(items, hints, strict=False))
+            for p in _nonconforming_parts(v, hint, f"{path}[{i}]")
+        ]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        if _is_frozen_model(value):
+            return []
+        fields = get_type_hints(kind)
+        return [
+            p
+            for f in dataclasses.fields(value)
+            for p in _nonconforming_parts(
+                getattr(value, f.name), fields[f.name], f"{path}.{f.name}"
+            )
+        ]
+    return []
 
 
 class _OwnedField:
@@ -719,6 +807,15 @@ class IntegrationRequest:
                 "unsupported input (W39 input contract: only immutable values are "
                 f"admitted): {'; '.join(problems[:3])}"
             )
+        # W48: every container is the kind its field declares
+        fields = get_type_hints(IntegrationRequest)
+        nonconforming = [
+            p
+            for f in dataclasses.fields(self)
+            for p in _nonconforming_parts(getattr(self, f.name), fields[f.name], f.name)
+        ]
+        if nonconforming:
+            raise ValueError(f"unsupported value in a request: {'; '.join(nonconforming[:3])}")
         if not self.case_ids or len(set(self.case_ids)) != len(self.case_ids):
             raise ValueError("the case population needs unique case ids")
 
@@ -984,7 +1081,7 @@ class ComparisonStage:
 
     candidate_digest: str | None
     build_reasons: tuple[Reason, ...]
-    declared: tuple[Any, ...]  # (base, candidate) W28 DeclaredRun
+    declared: tuple[DeclaredRun, ...]  # (base, candidate); W48: was tuple[Any, ...]
     records: tuple[RunRecord, ...]  # (base, candidate) W28 RunRecord
 
 
@@ -1335,6 +1432,17 @@ class IntegratedRun:
         ]
         if foreign:
             raise ValueError(f"unsupported value in a run: {'; '.join(foreign[:3])}")
+        # W48: every container is the kind its field declares (the request was
+        # checked when it was made and cannot be changed since)
+        fields = get_type_hints(IntegratedRun)
+        nonconforming = [
+            p
+            for f in dataclasses.fields(self)
+            if f.name != "request"
+            for p in _nonconforming_parts(getattr(self, f.name), fields[f.name], f.name)
+        ]
+        if nonconforming:
+            raise ValueError(f"unsupported value in a run: {'; '.join(nonconforming[:3])}")
 
     @property
     def comparison_records(self) -> tuple[RunRecord, ...] | None:

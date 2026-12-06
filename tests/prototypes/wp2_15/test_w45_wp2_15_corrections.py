@@ -671,7 +671,10 @@ def test_a_run_refuses_a_value_no_owner_copies() -> None:
     stage = run.comparison_stage
     assert stage is not None
     odd = ComparisonStage(
-        stage.candidate_digest, stage.build_reasons, (bytearray(b"x"),), stage.records
+        stage.candidate_digest,
+        stage.build_reasons,
+        (bytearray(b"x"),),  # type: ignore[arg-type]  # W48: declared names DeclaredRun
+        stage.records,
     )
     with pytest.raises(ValueError, match=r"unsupported value in a run: comparison_stage\.declared"):
         dataclasses.replace(run, comparison_stage=odd)
