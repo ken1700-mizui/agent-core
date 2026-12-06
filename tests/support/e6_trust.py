@@ -23,9 +23,11 @@ synthetic inputs:
   and the ledger by the authority.
 
 No real anchor delivery exists: an ``OwnerAnchor`` can only be SYNTHETIC
-(constructing a real one fails with ``E6_NO_TRUSTED_LAUNCHER``), so
-``formal_acceptance`` cannot qualify anything today. That is the intended,
-fail-closed state until the owner approves and builds a launcher.
+(constructing a real one fails with ``E6_NO_TRUSTED_LAUNCHER``). D114 (W-C5):
+the only non-synthetic anchor is the ``LauncherAnchor`` the trusted launcher
+(``support.e6_launcher``) issues; ``formal_acceptance`` checks the anchor by
+its exact type (T17-F4) and qualifies a launcher's run only in the
+launcher's deployed separation (stage 3), which does not exist here.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ import hmac
 import importlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -46,7 +49,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from agent_core_supervisor.record import lock_path as record_lock_path
 from support.e6_cases import DiagnosticSource, RunEvidence, _accept
@@ -54,10 +57,18 @@ from support.e6_evidence import FAIL, PASS, UNCONFIRMED, RunSpec, Verdict
 from support.e6_identity import TrustAnchor
 from support.e6_observations import CollectorTrust, ObservationError, digest, encode
 
+if TYPE_CHECKING:
+    from support.e6_launcher import LauncherAnchor
+
 E6_NO_TRUSTED_LAUNCHER = (
     "E6_NO_TRUSTED_LAUNCHER: no trusted launcher delivers an owner anchor; "
     "formal E-6 acceptance is unavailable"
 )
+# D114 (T17-F4): the prefix of every refusal of an anchor by its TYPE -- an
+# imitation, a subclass, a changed synthetic flag, an anchor the trusted
+# launcher (``support.e6_launcher``) did not issue or no longer stands behind
+E6_ANCHOR_REFUSED = "E6_ANCHOR_REFUSED"
+_MAC_FORM = re.compile(r"[0-9a-f]{64}")  # D114: as D112/D113, before compare_digest
 _GRANT_DOMAIN = b"agent-core/e6-launch-grant/v2\n"
 _BUNDLE_DOMAIN = b"agent-core/e6-verified-run/v1\n"
 
@@ -515,12 +526,13 @@ class SyntheticLauncher:
 
     def __init__(
         self,
-        anchor: OwnerAnchor,
+        anchor: OwnerAnchor | LauncherAnchor,
         *,
         record_key: bytes | None = None,
         evidence_root: Path | None = None,
         max_retained: int = 4,
     ) -> None:
+        anchor_kind(anchor)  # D114 (T17-F4): no authority over an imitation anchor
         self._anchor = anchor
         self._record_key = record_key
         self._root = evidence_root
@@ -903,13 +915,47 @@ class VerifiedRun:
         )
 
 
-def verify_grant(grant: Any, anchor: OwnerAnchor) -> None:
-    """The grant is the anchor's, unchanged; raises ``TrustError``."""
+def anchor_kind(anchor: object) -> str:
+    """D114 (T17-F4, W49 L7): what the anchor IS, by its exact type -- never
+    by an attribute a caller can set. ``"synthetic"`` for an ``OwnerAnchor``
+    (which exists only synthetic: one whose flag was changed is refused),
+    ``"launcher"`` for a ``LauncherAnchor`` the trusted launcher issued and
+    still stands behind; anything else raises ``TrustError``
+    (``E6_ANCHOR_REFUSED``). In one process this is a contract against
+    imitation and mistakes, not isolation (the separate UID is stage 3)."""
+    if type(anchor) is OwnerAnchor:
+        if anchor.synthetic is not True:
+            raise TrustError(
+                f"{E6_ANCHOR_REFUSED}: the owner anchor's synthetic flag was changed; "
+                "only synthetic owner anchors exist"
+            )
+        return "synthetic"
+    from support import e6_launcher  # the launcher builds on this module
+
+    if type(anchor) is e6_launcher.LauncherAnchor:
+        problem = e6_launcher.anchor_problem(anchor)
+        if problem:
+            raise TrustError(f"{E6_ANCHOR_REFUSED}: {problem}")
+        return "launcher"
+    raise TrustError(
+        f"{E6_ANCHOR_REFUSED}: the anchor is neither an owner anchor nor one the "
+        "trusted launcher issued"
+    )
+
+
+def verify_grant(grant: Any, anchor: OwnerAnchor | LauncherAnchor) -> None:
+    """The grant is the anchor's, unchanged; raises ``TrustError``. D114: the
+    anchor is checked by its type first (``anchor_kind``)."""
+    anchor_kind(anchor)
     if not isinstance(grant, LaunchGrant) or grant.anchor_id != anchor.anchor_id:
         raise TrustError("not a grant of this anchor")
     expected = hmac.new(anchor.key, _GRANT_DOMAIN + grant.body(), "sha256").hexdigest()
     mac: object = grant.mac
-    if not (isinstance(mac, str) and hmac.compare_digest(mac, expected)):
+    if not (
+        isinstance(mac, str)
+        and _MAC_FORM.fullmatch(mac) is not None
+        and hmac.compare_digest(mac, expected)
+    ):
         raise TrustError("the grant is not authenticated by the anchor")
 
 
@@ -1100,7 +1146,7 @@ def formal_acceptance(
     spec: RunSpec,
     bundle: VerifiedRun,
     *,
-    anchor: OwnerAnchor,
+    anchor: OwnerAnchor | LauncherAnchor,
     collector: CollectorTrust,
     ledger: ExportLedger,
 ) -> Verdict:
@@ -1114,6 +1160,10 @@ def formal_acceptance(
     exist (``E6_NO_TRUSTED_LAUNCHER``). A RunEvidence handed in beside an
     approved digest string is not accepted: there is no such parameter."""
     values: dict[str, Any] = {"mode": "formal", "qualifying": False}
+    try:  # D114 (T17-F4): the anchor by its exact type, before anything else
+        kind = anchor_kind(anchor)
+    except TrustError as exc:
+        return Verdict(FAIL, (str(exc),), values)
     given: object = bundle  # a caller may hand anything; only a bundle is evaluated
     if not isinstance(given, VerifiedRun):
         return Verdict(FAIL, ("not a verified run bundle",), values)
@@ -1124,7 +1174,11 @@ def formal_acceptance(
         return Verdict(FAIL, (str(exc),), values)
     expected = hmac.new(anchor.key, _BUNDLE_DOMAIN + bundle.body(), "sha256").hexdigest()
     mac: object = bundle.mac
-    if not (isinstance(mac, str) and hmac.compare_digest(mac, expected)):
+    if not (
+        isinstance(mac, str)
+        and _MAC_FORM.fullmatch(mac) is not None
+        and hmac.compare_digest(mac, expected)
+    ):
         return Verdict(FAIL, ("the bundle is not authenticated by the anchor",), values)
     try:
         if digest(bundle.evidence) != bundle.evidence_digest:
@@ -1171,9 +1225,16 @@ def formal_acceptance(
         return Verdict(verdict.result, verdict.reasons, values)
     if collector.provenance != "real":
         return Verdict(UNCONFIRMED, ("synthetic provenance never qualifies",), values)
-    if anchor.synthetic:  # always, today
+    if kind == "synthetic":  # an owner anchor is always synthetic
         return Verdict(UNCONFIRMED, (E6_NO_TRUSTED_LAUNCHER,), values)
-    return Verdict(PASS, (), {**values, "qualifying": True})  # pragma: no cover
+    # D114 (W49 L5, L7): the launcher's anchor -- only the collector it issued
+    # for THIS launch, and only in its deployed separation (stage 3)
+    from support import e6_launcher
+
+    gate = e6_launcher.qualification(cast("LauncherAnchor", anchor), collector, grant)
+    if gate is not None:
+        return Verdict(gate[0], (gate[1],), values)
+    return Verdict(PASS, (), {**values, "qualifying": True})
 
 
 def _retained_problem(bundle: VerifiedRun, ledger: ExportLedger) -> str:
