@@ -56,6 +56,13 @@
 >
 > **W55 での変更**：NR-4 の `supervisor.py` の行番号を、今の A（`impl/phase-2-evaluation` の `5252936`）に合わせた（`open` の docstring は 290 行）。NR-3 の `record.py` 8〜10 行・83〜88 行と、NR-5 の `__main__.py` 180 行の `serving` の行は、`5252936` でも同じ行にあることを確かめた。ほかは変えていない。
 
+> **W56 での変更（設計担当が W55 の確認で見つけた誤りの訂正）**：
+>
+> - `docker` group に入るのは **p2 だけ**。ds を含むほかの役は入らない。1.1 に「`docker` group の所属」の行を加え、根拠の文書と行を書いた。
+> - 構築の段を確かめた。W56 の前は、どの段にも p2 を `docker` group に加える手順が無かった（ds を加える手順も無かった）。BC-5 に、Docker を入れた後に p2 だけを `docker` group に加え、`getent group docker` と socket の `stat` を記録する手順を加えた。BC-3 には、`docker` group に何も加えないこと（group は BC-5 でできる）を書いた。
+> - BC-3：確かめの中で、p2 を `agentcore-ds` の group に加える手順も無いことに気づいた。DS の socket（`/run/agentcore-ds/ds.sock`）のディレクトリは `Group=agentcore-ds`・`RuntimeDirectoryMode=0750` なので、p2 が入らないと DS に接続できない（E-5 の配置）。この手順と、各役の所属の group の記録を加えた。
+> - 1.3 の 7 行と 4 章の 7 行に、`docker` group と BC-5 を加えた。
+
 ## 0. 前提
 
 ### 0.1 ラベル
@@ -133,6 +140,7 @@
 | `users.collector`（雛形に無い。追加） | 【オーナー記入】（案：`agentcore-e6-collector`） | 同左 | OD-87-2 の決定（W49 4.2.3）。名前は【提案】 |
 | `users.authority`（雛形に無い。追加） | 【オーナー記入】（案：`agentcore-e6-authority`） | 同左 | OD-87-2 の決定（W49 4.2.3）。起動器と権威が動く UID（OD-87-13 の決定）。名前は【提案】 |
 | `users.harness`（雛形に無い。W52 で追加） | 【オーナー記入】（案：`agentcore-e6-harness`） | 同左 | OD-87-2 の決定（W49 4.2.3。P108 の H-05）。試験の harness（調整役）が動く UID。anchor・鍵・権威の置き場を読めず、書けない。名前は【提案】 |
+| `docker` group の所属（雛形に無い欄。W56 で追加） | p2 だけ（`users.p2`）。p1・ds・collector・authority・harness は入れない | 同左 | Docker の socket を使うのは P2 だけで、DS は Docker に触れない（A の `src/agent_core_supervisor/__init__.py:3`「no Docker access」）。根拠：A（`impl/phase-2-evaluation` の `d738f1b`）の `src/agent_core_broker/__main__.py:61`（`--docker-socket`）・`src/agent_core_broker/docker_api.py:30`（`DEFAULT_SOCKET`）、`docs/design/phase-2/E5_E6_EXECUTION_PLAN.md` 230 行（`agentcore-p2` だけ `docker` の群）・80 行（DS は docker の群になく、Docker のソケットに接続できない）、`docs/design/phase-2/DEADLINE_SUPERVISOR_DESIGN.md` 26 行（Docker API での停止は不採用。P2 だけが持つ）・172 行（DS は Docker API を持たない）【確認済み】。事前点検の承認の値は `docker_socket_roles: ["p2"]`（W51 の項目 6）。構築は BC-3・BC-5 |
 | 管理の root | 試験の担当の別のアカウント。使用を記録。guest の root は TCB（W49 4.2.2）で、anchor の鍵を含む VM の中のすべてを読める | 同左 | D53 8.2、PF-07【確認済み】。TCB の前提は OD-87-1 の B（オーナー承認済み（2026-12-06）。W52 追記2。P109 の K-4） |
 | `cgroup.delegated` | `system.slice/agentcore-deadline-supervisor.service`（`/sys/fs/cgroup` からの相対のパス） | 同左 | A の unit の `--cgroup-root`（`/sys/fs/cgroup/system.slice/agentcore-deadline-supervisor.service`）【確認済み】。R の検証の規則は相対のパスを要する（P109 の V1。W52 追記2 で訂正） |
 | `cgroup.v1_mounts_allowed` | `false` | `false` | R の雛形 |
@@ -219,7 +227,7 @@
 | 4 | AppArmor が enforcing、決めた profile | BC-4 | BC-4 | 点検の順 4（PF-04） |
 | 5 | Docker の固定の版と固定の設定 | BC-5 | BC-5 | 点検の順 5（PF-05） |
 | 6 | userns-remap と A1 の両立 | BC-5・BC-6 | BC-5・BC-6 | 点検の順 14（PF-06） |
-| 7 | 別々の利用者（p1・p2・ds・collector・authority・harness）、DS の capability なし | BC-3・BC-6・BC-10 | BC-3・BC-6・BC-10 | 点検の順 6（PF-07） |
+| 7 | 別々の利用者（p1・p2・ds・collector・authority・harness）、DS の capability なし、`docker` group は p2 だけ（W56） | BC-3・BC-5・BC-6・BC-10 | BC-3・BC-5・BC-6・BC-10 | 点検の順 6（PF-07） |
 | 8 | 外への通信をホストの側で遮断 | E1-2（事業者の firewall）、BC-11 | E2-2（host の隔離したネットワークと遮断の規則）、BC-11 | 点検の順 10（PF-08） |
 | 9 | 資源と時間の上限、寿命と遊休の停止 | E1-1（型・disk）、BC-7、E1-5（寿命の上限の登録） | E2-1（guest の vCPU・記憶・disk の上限）、BC-7 | 点検の順 11（PF-09） |
 | 10 | 証拠の取り出しと保管 | BC-9、D-1（破棄の前の取り出し） | BC-9、R-1 | 点検の順 12（PF-10） |
@@ -290,9 +298,9 @@
 |---|---|---|---|
 | BC-1 | OS の点の版、カーネルの版、systemd の版、起動の引数を記録する。自動の更新を止める。cgroup v1 を有効にする指定が無いことを記録する。**host の識別として、`/etc/machine-id` と `/sys/class/dmi/id/product_uuid` の SHA-256 を記録し、VM の外の作業の記録に写す**（W52 で追加。W51-D8。E1-1／E2-1 の識別子と並べて、W51 3.2 の `expected_host` にする）。NV-1（PF-12）は VM の中では記録しない。非 VM の開発の環境で確かめる（OD-W49-20 の決定。W54。P111 F3。1.3 の 12 行） | 版の一覧、host の識別の SHA-256 | PF-01・02・03、W51 3.2 |
 | BC-2 | 要る package を取得し、版とハッシュを記録する。W51 の項目 14 で使う承認した最小の container の image も、ここで取得して digest を記録する（W52 で追加。段階 3 では取得しない）。取得が済んだら、送信の許可を閉じる（E1-2／E2-2） | package の一覧と SHA-256、image の digest | PF-05・06・08 |
-| BC-3 | 利用者を作る：p1・p2・ds・collector・authority・harness（名前は 1.1。harness は W52 で追加）。ds は shell なし（R の `prepare_vm.sh` の計画の 3） | UID・GID の一覧 | PF-07 |
+| BC-3 | 利用者を作る：p1・p2・ds・collector・authority・harness（名前は 1.1。harness は W52 で追加）。ds は shell なし（R の `prepare_vm.sh` の計画の 3）。**`docker` group には、ここでは誰も加えない**（group は BC-5 で Docker を入れた時にできる。加えるのは BC-5 で p2 だけ。W56）。**p2 を `agentcore-ds` の group に加える**（DS の socket `/run/agentcore-ds/ds.sock` のディレクトリは `Group=agentcore-ds`・`RuntimeDirectoryMode=0750`。A の `deploy/deadline-supervisor/agentcore-deadline-supervisor.service` 13・54・55 行、`E5_E6_EXECUTION_PLAN.md` 230 行（DS-05 の 5 の決定）【確認済み】。W56 で追加） | UID・GID の一覧、各役の主の group と所属の group の一覧（例：`id -g`・`id -G`。例。未確認。W56） | PF-07 |
 | BC-4 | AppArmor を有効にし、決めた profile（1.1）を enforce で読み込む | profile の一覧 | PF-04 |
-| BC-5 | Docker を固定の版で入れ、`/etc/docker/daemon.json` を A の `daemon.json.example`（5.4 に写した）の値にする | `docker info` の写し、`daemon.json` の SHA-256 | PF-05・06 |
+| BC-5 | Docker を固定の版で入れ、`/etc/docker/daemon.json` を A の `daemon.json.example`（5.4 に写した）の値にする。**入れた後、p2 だけを `docker` group に加える**（例：`usermod -aG docker <p2 の名前>`。例。未確認）。p1・ds・collector・authority・harness と、管理の root の作業に使う利用者は加えない。Docker の socket を使うのは P2 だけ（1.1 の「`docker` group の所属」。W56） | `docker info` の写し、`daemon.json` の SHA-256、`getent group docker` の写し（所属は p2 だけ）、Docker の socket の `stat`（所有者・group・4 桁の mode）（W56） | PF-05・06・07 |
 | BC-6 | DS の unit を A の雛形（`agentcore-deadline-supervisor.service`）から入れる。`AGENTCORE_P2_UID` を BC-3 の p2 の UID に置き換える。鍵のファイル（`--key-file`）は ds だけが読める。DS の記録は `agent_core_supervisor init` で作る（記録を作る唯一の道。DS-01。A の `__main__.py` 89 行【確認済み】）。**この記録は点検用の記録**で、事前点検の項目 14 の登録が残る。本番の記録は点検の後に 2.2.1 で新しく作る（W52 追記2。P109-08） | unit の SHA-256、委任の cgroup の所有者、点検用の記録の作成の時刻 | PF-03・06・07 |
 | BC-7 | CPU・記憶・PID・disk の上限をかける | 上限の値 | PF-09 |
 | BC-8 | tracefs の instance を用意する（`record-tgid`、cgroup・sched・signal の tracepoint）。各 tracepoint の `format` のファイルを写して保存する（W49 5.4 の 8：T18-F1 の対処に要る） | instance の名前、`format` のファイルの SHA-256 | PF-01・14 |
@@ -455,7 +463,7 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 | 4 | AppArmor の enforcing | BC-4 | — | — | 点検 4、PF-04 |
 | 5 | Docker の固定の設定 | BC-2、BC-5 | — | — | 点検 5、PF-05 |
 | 6 | userns-remap と A1 の両立 | BC-5、BC-6 | — | — | 点検 14、PF-06 |
-| 7 | 別々の利用者（harness を含む）・DS の capability なし | BC-3、BC-6、BC-10 | — | — | 点検 6、PF-07 |
+| 7 | 別々の利用者（harness を含む）・DS の capability なし・`docker` group は p2 だけ（W56） | BC-3、BC-5、BC-6、BC-10 | — | — | 点検 6、PF-07 |
 | 8 | 外への通信の遮断 | E1-2／E2-2、BC-2、BC-11 | — | R-4（E2 の規則の除去） | 点検 10、PF-08 |
 | 9 | 資源と時間の上限・寿命 | E1-1／E2-1、E1-5、BC-7 | — | — | 点検 11、PF-09 |
 | 10 | 証拠の取り出しと保管 | BC-9 | S-9 | D-1／R-1 | 点検 12、PF-10 |
