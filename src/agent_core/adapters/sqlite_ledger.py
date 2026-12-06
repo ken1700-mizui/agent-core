@@ -81,6 +81,7 @@ from agent_core.types.errors import (
     ReservationReuseError,
     ReservationStateError,
     StoredFormatUnsupportedError,
+    StoredRuleUnsupportedError,
 )
 from agent_core.types.events import Event, EventDraft
 from agent_core.types.ledger import (
@@ -119,6 +120,7 @@ from agent_core.types.ledger import (
     Unexplained,
     VoidAllocation,
 )
+from agent_core.types.ledger import _scope_id_fits as scope_id_fits
 from agent_core.types.model import Usage, UsageStatus
 from agent_core.types.records import AttemptState
 from agent_core.types.safety import (
@@ -147,6 +149,7 @@ from agent_core.types.safety import (
     StopScopeType,
     StopStatus,
     ToolCostBasis,
+    require_supported_deny_patterns,
 )
 from agent_core.types.serialization import dump_json
 from agent_core.types.tools import ResourceAccess, ToolEffectClass, ToolRegistration
@@ -3524,6 +3527,57 @@ def _check_stop_and_revocation(cur: sqlite3.Cursor, rows: list[tuple[Any, ...]])
         raise _inconsistent("REVOCATION_MISMATCH")
 
 
+def check_stored_rules(cur: sqlite3.Cursor) -> None:
+    """D116 (P113-F4): the stored rules hold nothing this version refuses when
+    it is written (D112): every deny pattern of every stored Policy and of the
+    deny list is one the matcher supports (anything else matches nothing: a
+    deny that fails open), and every stop scope's id is of its kind (any other
+    can never be resumed). Otherwise ``StoredRuleUnsupportedError`` names each
+    kind found (fixed codes) and each record (``found``); the journal is not
+    opened and nothing is rewritten (no migration: a synthetic home is
+    initialised again). Only these fields are read: a Policy in a format before
+    P-6 is still refused at its read, as before."""
+    found: list[tuple[str, str, str]] = []
+    for tenant, body in cur.execute(
+        "SELECT tenant_id, body FROM policies ORDER BY tenant_id"
+    ).fetchall():
+        try:
+            patterns = json.loads(body).get("deny_resources", [])
+        except (ValueError, AttributeError) as exc:
+            raise StoredFormatUnsupportedError("POLICY") from exc
+        if not isinstance(patterns, list):
+            raise StoredFormatUnsupportedError("POLICY")
+        for pattern in patterns:
+            if not _supported_deny(pattern):
+                found.append(("POLICY_DENY_PATTERN", str(tenant), str(pattern)))
+    for tenant, path in cur.execute(
+        "SELECT tenant_id, path FROM deny_list ORDER BY tenant_id, path"
+    ).fetchall():
+        if not _supported_deny(path):
+            found.append(("DENY_LIST_PATTERN", str(tenant), str(path)))
+    for scope_type, scope_id in cur.execute(
+        "SELECT scope_type, scope_id FROM stop_state ORDER BY scope_type, scope_id"
+    ).fetchall():
+        try:
+            scope_id_fits(StopScopeType(scope_type), str(scope_id))
+        except ValueError:
+            found.append(("STOP_SCOPE_ID", str(scope_type), str(scope_id)))
+    if found:
+        order = ("POLICY_DENY_PATTERN", "DENY_LIST_PATTERN", "STOP_SCOPE_ID")
+        kinds = tuple(kind for kind in order if any(f[0] == kind for f in found))
+        raise StoredRuleUnsupportedError(*kinds, found=tuple(found))
+
+
+def _supported_deny(pattern: object) -> bool:
+    if not isinstance(pattern, str):
+        return False
+    try:
+        require_supported_deny_patterns((pattern,))
+    except ValueError:
+        return False
+    return True
+
+
 def verify_consistency(cur: sqlite3.Cursor) -> None:
     """Open-time checks of the journal against the ledger (WP09-R07). Any mismatch
     raises ``LedgerInconsistencyError``: the journal is not opened, nothing runs.
@@ -3540,6 +3594,7 @@ def verify_consistency(cur: sqlite3.Cursor) -> None:
     rows = _audit_rows(cur)
     _check_audit(cur, rows)
     _check_stop_and_revocation(cur, rows)
+    check_stored_rules(cur)  # D116 (P113-F4): after the integrity checks
 
 
 def revoke_stale(cur: sqlite3.Cursor, new_owner_epoch: int, wall_ms: int) -> None:

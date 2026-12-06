@@ -155,6 +155,12 @@ NEW_WORK_OWNER_OPS = (InstallRunGrant, SetBudgetCap, SetCounterCap, SetRunWindow
 
 # P-6 compatibility: the fixed guidance for a stored format this version does not
 # support (no automatic migration; status, stop and recovery stay available).
+RULE_GUIDANCE = (
+    "the home holds stored rules this version refuses (D112: a deny pattern that "
+    "matches nothing, a stop scope under an id not of its kind): it is not opened "
+    "and nothing is changed; there is no automatic migration: synthetic data only, "
+    "initialise a new home (init)"
+)
 FORMAT_GUIDANCE = (
     "a stored Policy or RunGrant predates this version: new Runs are refused; "
     "status, stop, recover and reconcile still work; there is no automatic "
