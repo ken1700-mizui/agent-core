@@ -982,6 +982,12 @@ def _hex64(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+def _name(value: Any) -> bool:
+    """W55 (P112 I6): a non-empty name with no surrounding whitespace
+    (``" "`` and ``" 27.3.1"`` are not names)."""
+    return isinstance(value, str) and value != "" and value.strip() == value
+
+
 def preflight_expected(doc: Any) -> PreflightExpected:
     """The approved preflight expectation, or ``BoundsError``."""
     if not isinstance(doc, Mapping) or set(doc) != _EXPECTED_KEYS:
@@ -990,9 +996,9 @@ def preflight_expected(doc: Any) -> PreflightExpected:
     if not isinstance(users, Mapping) or set(users) != APPROVED_ROLES:
         raise BoundsError("the approved users are not the approved roles")
     names = list(users.values())
-    if not all(_str(n) for n in names) or len(set(names)) != len(names):
+    if not all(_name(n) for n in names) or len(set(names)) != len(names):
         raise BoundsError("every approved role needs its own named account")
-    if not (_str(doc["docker_version"]) and _str(doc["storage_approval_ref"])):
+    if not (_name(doc["docker_version"]) and _name(doc["storage_approval_ref"])):
         raise BoundsError("the Docker version and the storage approval must be named")
     if not (_hex64(doc["environment_doc_sha256"]) and _hex64(doc["preparation_doc_sha256"])):
         raise BoundsError("the approved documents need their SHA-256")
@@ -1055,6 +1061,47 @@ def _security_options(value: Any) -> list[dict[str, str]] | None:
     return parsed if len(set(names)) == len(names) else None
 
 
+# W55 (designer decision, P112 I1): seccomp profiles Docker reports when it
+# filters with its default profile; "unconfined" is seccomp switched off
+SECCOMP_DEFAULT_PROFILES = frozenset({"builtin", "default"})
+# AppArmor profile modes that are not enforcing (/sys/kernel/security/apparmor/profiles)
+APPARMOR_NOT_ENFORCING = frozenset({"complain", "kill", "unconfined", "prompt"})
+
+
+def _mac_options(options: list[dict[str, str]], docker_default: Any) -> list[_Problem]:
+    """W55 (designer decision): Docker's AppArmor with ``docker-default``
+    enforcing, and seccomp with Docker's default profile. A missing or
+    switched-off protection is a FAIL; an option or a profile line whose
+    form is not known is UNCONFIRMED (P112 I1: kept apart from the
+    structural FAIL of ``_security_options``)."""
+    by_name = {o["name"]: o for o in options}
+    found: list[_Problem] = []
+    apparmor, seccomp = by_name.get("apparmor"), by_name.get("seccomp")
+    if apparmor is None:
+        found.append("AppArmor is not among the security options")
+    elif set(apparmor) != {"name"}:
+        found.append(Unconfirmed("the AppArmor security option's form is not known"))
+    if seccomp is None:
+        found.append("seccomp is not among the security options")
+    elif set(seccomp) != {"name", "profile"}:
+        found.append(Unconfirmed("the seccomp security option's form is not known"))
+    elif seccomp["profile"] == "unconfined":
+        found.append("seccomp is unconfined")
+    elif seccomp["profile"] not in SECCOMP_DEFAULT_PROFILES:
+        found.append(Unconfirmed("the seccomp profile is not a known default profile"))
+    if not isinstance(docker_default, str) or not docker_default:
+        found.append("the docker-default AppArmor profile is not shown")
+    else:
+        line = re.fullmatch(r"docker-default \(([a-z]+)\)", docker_default)
+        if line is None:
+            found.append(Unconfirmed("the docker-default profile line's form is not known"))
+        elif line[1] in APPARMOR_NOT_ENFORCING:
+            found.append("the docker-default AppArmor profile is not enforcing")
+        elif line[1] != "enforce":
+            found.append(Unconfirmed("the docker-default profile mode is not known"))
+    return found
+
+
 def _pf05(f: dict[str, Any], ctx: _Context) -> _Problem:
     if ctx.expected is None:
         return Unconfirmed("no approved Docker version")
@@ -1064,14 +1111,26 @@ def _pf05(f: dict[str, Any], ctx: _Context) -> _Problem:
     options = _security_options(f.get("security_options"))
     if options is None:
         return "the security options are not a list of name=... options"
+    found: list[_Problem] = []
     if "userns" not in {o["name"] for o in options}:
-        return "userns-remap is not among the security options"
+        found.append("userns-remap is not among the security options")
+    found += _mac_options(options, f.get("docker_default_profile"))
     if f.get("cgroup_driver") != "cgroupfs":
-        return "the cgroup driver is not cgroupfs"
+        found.append("the cgroup driver is not cgroupfs")
     daemon = f.get("daemon_json")
     if not isinstance(daemon, Mapping) or not _strict_equal(daemon, REQUIRED_DAEMON_JSON):
-        return "daemon.json is not the approved one (no-new-privileges, icc, logs, userns-remap)"
-    return None
+        found.append(
+            "daemon.json is not the approved one (no-new-privileges, icc, logs, userns-remap)"
+        )
+    return _worst(found)
+
+
+def _worst(found: list[_Problem]) -> _Problem:
+    """The first FAIL; else the first UNCONFIRMED; else None."""
+    fails = [p for p in found if isinstance(p, str)]
+    if fails:
+        return fails[0]
+    return next((p for p in found if isinstance(p, Unconfirmed)), None)
 
 
 def _layout(ctx: _Context) -> dict[str, int] | str:
@@ -1099,16 +1158,91 @@ def _mode(value: Any) -> int | None:
     return int(value, 8)
 
 
-def _reaches(uid: int, gids: list[int], sock: Mapping[str, Any]) -> bool | None:
-    """Whether ``uid`` with ``gids`` may connect (write) to the socket."""
-    owner, group, mode = _int(sock.get("uid")), _int(sock.get("gid")), _mode(sock.get("mode"))
+def _mode4(value: Any) -> int | None:
+    """W55 (P112 F1): exactly four octal digits ("0755", "1777"), so that the
+    sticky bit is always stated by the mode itself."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-7]{4}", value) is None:
+        return None
+    return int(value, 8)
+
+
+def _access(uid: int, gids: list[int], entry: Mapping[str, Any], bits: int) -> bool | None:
+    """Whether ``uid`` with ``gids`` has one of ``bits`` (given as the owner's
+    bits: 0o4 read, 0o2 write, 0o1 search) on ``entry`` (owner, group, mode
+    bits only; no ACL). POSIX: the owner class alone applies to the owner."""
+    owner, group, mode = _int(entry.get("uid")), _int(entry.get("gid")), _mode(entry.get("mode"))
     if owner is None or group is None or mode is None:
         return None
     if uid == owner:
-        return bool(mode & 0o200)
+        return bool(mode & (bits << 6))
     if group in gids:
-        return bool(mode & 0o020)
-    return bool(mode & 0o002)
+        return bool(mode & (bits << 3))
+    return bool(mode & bits)
+
+
+def _reaches(uid: int, gids: list[int], sock: Mapping[str, Any]) -> bool | None:
+    """Whether ``uid`` with ``gids`` may connect (write) to the socket."""
+    return _access(uid, gids, sock, 0o2)
+
+
+# W55 (designer decision; W51 item 6): the roles that must not be in the
+# docker group nor reach the Docker socket (the DS is not among them)
+NOT_IN_DOCKER = ("p1", "p2", "collector", "authority", "harness")
+_ROLE_LABEL = {"p1": "P1", "p2": "P2"}
+# W55 (designer decision; W50 BC-10): what the harness must not read
+PROTECTED_STORES = frozenset({"authority_store", "anchor_key"})
+_GROUP_KEYS = frozenset({"primary", "gids"})
+_STORE_KEYS = frozenset({"path", "is_dir", "uid", "gid", "mode"})
+
+
+def _groups(f: dict[str, Any]) -> dict[str, list[int]] | str:
+    """Each approved role's groups, its primary group among them (P112 F3:
+    an empty or primary-less list is "not shown", never "no group")."""
+    groups = f.get("groups")
+    if "p1_gids" in f:
+        return "the facts use the old p1_gids form; the groups of every role are needed"
+    if not isinstance(groups, Mapping) or set(groups) != APPROVED_ROLES:
+        return "the groups of every approved role are not shown"
+    out: dict[str, list[int]] = {}
+    for role, entry in groups.items():
+        if not isinstance(entry, Mapping) or set(entry) != _GROUP_KEYS:
+            return f"the groups of {role} are not shown"
+        primary, gids = _count(entry["primary"], minimum=0), entry["gids"]
+        if (
+            primary is None
+            or not isinstance(gids, list)
+            or not gids
+            or not all(_count(g, minimum=0) is not None for g in gids)
+            or primary not in gids
+        ):
+            return f"the groups of {role} are not shown with its primary group"
+        out[role] = list(gids)
+    return out
+
+
+def _harness_reads(f: dict[str, Any], uid: int, gids: list[int]) -> _Problem:
+    """W55 (designer decision): the harness UID cannot read the authority's
+    store nor the anchor key (W51 item 6: by owner and mode; a directory is
+    read by listing or searching it)."""
+    stores = f.get("protected_stores")
+    if not isinstance(stores, Mapping) or set(stores) != PROTECTED_STORES:
+        return "the authority's store and the anchor key are not shown"
+    for what in sorted(PROTECTED_STORES):
+        entry = stores[what]
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry) != _STORE_KEYS
+            or _area_path(entry["path"]) is None
+            or not isinstance(entry["is_dir"], bool)
+            or _mode4(entry["mode"]) is None
+        ):
+            return f"the {what} is malformed"
+        reads = _access(uid, gids, entry, 0o5 if entry["is_dir"] else 0o4)
+        if reads is None:
+            return f"the {what} is malformed"
+        if reads:
+            return f"the harness can read the {what}"
+    return None
 
 
 def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
@@ -1119,19 +1253,24 @@ def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
         return uids
     if f.get("ds_cap_eff") != "0000000000000000":
         return "the DS keeps a capability"
-    sock, gids = f.get("docker_socket"), f.get("p1_gids")
-    if (
-        not isinstance(sock, Mapping)
-        or not isinstance(gids, list)
-        or not all(_int(g) is not None for g in gids)
-    ):
-        return "the Docker socket and P1's groups are not shown"
-    reach = _reaches(uids["p1"], gids, sock)
-    if reach is None:
-        return "the Docker socket's owner, group or mode is malformed"
-    if reach or f.get("p1_reaches_docker_socket", False) is not False:
+    groups = _groups(f)
+    if isinstance(groups, str):
+        return groups
+    sock, docker_gid = f.get("docker_socket"), _count(f.get("docker_group_gid"), minimum=0)
+    if not isinstance(sock, Mapping) or docker_gid is None:
+        return "the Docker socket and the docker group are not shown"
+    for role in NOT_IN_DOCKER:
+        label = _ROLE_LABEL.get(role, role)
+        if docker_gid in groups[role]:
+            return f"{label} is in the docker group"
+        reach = _reaches(uids[role], groups[role], sock)
+        if reach is None:
+            return "the Docker socket's owner, group or mode is malformed"
+        if reach:
+            return f"{label} can reach the Docker socket"
+    if f.get("p1_reaches_docker_socket", False) is not False:
         return "P1 can reach the Docker socket"
-    return None
+    return _harness_reads(f, uids["harness"], groups["harness"])
 
 
 def _pf06(f: dict[str, Any], ctx: _Context) -> _Problem:
@@ -1142,6 +1281,8 @@ def _pf06(f: dict[str, Any], ctx: _Context) -> _Problem:
         return "A1 placement with userns-remap not shown"
     if ctx.expected is None:
         return Unconfirmed("no approved user layout")
+    if not isinstance(ctx.facts.get("PF-07"), dict):
+        return Unconfirmed("the DS UID is not shown (PF-07 is not shown)")
     uids = _layout(ctx)
     if isinstance(uids, str):
         return Unconfirmed(f"the DS UID is not shown (PF-07: {uids})")
@@ -1201,6 +1342,16 @@ def _pf11(f: dict[str, Any], ctx: _Context) -> _Problem:
         return "a procedure is not the approved one"
     if f.get("source") != ctx.expected.preparation_doc_sha256:
         return "the procedures are not from the approved preparation document"
+    # W55 (designer decision, P112 I3): also the out-of-VM operator's record
+    recorded = _dict(ctx.ledger.get("PF-11")).get("procedure_sha256")
+    if (
+        not isinstance(recorded, Mapping)
+        or set(recorded) != PROCEDURES
+        or not all(_hex64(v) for v in recorded.values())
+    ):
+        return Unconfirmed("no out-of-VM record of the procedure digests")
+    if any(shown[k] != recorded[k] for k in PROCEDURES):
+        return "a procedure differs from the out-of-VM record"
     return None
 
 
@@ -1216,7 +1367,7 @@ def _area_path(value: Any) -> str | None:
 def _entry(value: Any, keys: frozenset[str]) -> tuple[Mapping[str, Any], int, int] | None:
     if not isinstance(value, Mapping) or set(value) != keys:
         return None
-    uid, mode = _count(value["uid"], minimum=0), _mode(value["mode"])
+    uid, mode = _count(value["uid"], minimum=0), _mode4(value["mode"])
     if uid is None or mode is None or not isinstance(value["is_dir"], bool):
         return None
     return value, uid, mode
@@ -1244,10 +1395,13 @@ def _pf12_safe(f: dict[str, Any]) -> bool | str:
         if found is None or found[0]["path"] != path or not isinstance(found[0]["sticky"], bool):
             return "an ancestor is malformed or out of order"
         entry, uid, mode = found
-        if bool(mode & 0o1000) and not entry["sticky"]:
+        # W55 (P112 F1): sticky is the mode's bit (file_broker: S_ISVTX); the
+        # flag is only checked against it, a disagreement either way is a FAIL
+        sticky = bool(mode & 0o1000)
+        if entry["sticky"] is not sticky:
             return "an ancestor's mode and sticky flag disagree"
         ok_owner = entry["is_dir"] and uid in (0, euid)
-        safe = safe and ok_owner and (not (mode & 0o022) or bool(entry["sticky"]))
+        safe = safe and ok_owner and (not (mode & 0o022) or sticky)
     own = _entry(f.get("area_entry"), _AREA_KEYS)
     if own is None or own[0]["path"] != area or _count(own[0]["dev"], minimum=0) is None:
         return "the area itself is not shown"
@@ -1350,7 +1504,11 @@ def judge_preflight(
     item is UNCONFIRMED; a generic ``{"ok": true}`` is never enough.
     ``expected`` is the APPROVED expectation (W53); an item that needs it
     is UNCONFIRMED without it. ``ledger`` is the out-of-VM operator's record
-    (``{"PF-10": {"manifest_sha256": ...}}``), never part of the facts."""
+    (``{"PF-10": {"manifest_sha256": ...}, "PF-11": {"procedure_sha256":
+    {...}}}``), never part of the facts. An ``expected`` that is not a
+    ``PreflightExpected`` is no approval."""
+    if not isinstance(expected, PreflightExpected):
+        expected = None  # W55 (P112 I5): only an approved expectation counts
     ctx = _Context(facts, expected, ledger if isinstance(ledger, Mapping) else {})
     verdicts: dict[str, Verdict] = {}
     for item, check in PREFLIGHT.items():

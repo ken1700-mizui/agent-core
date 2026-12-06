@@ -103,6 +103,7 @@ def good_items() -> dict[str, Any]:
         "PF-05": {
             "docker_version": expected["docker_version"],
             "security_options": ["name=apparmor", "name=seccomp,profile=builtin", "name=userns"],
+            "docker_default_profile": "docker-default (enforce)",
             "cgroup_driver": "cgroupfs",
             "daemon_json": json.loads(json.dumps(dict(REQUIRED_DAEMON_JSON))),
         },
@@ -111,7 +112,25 @@ def good_items() -> dict[str, Any]:
             "users": {role: {"name": USERS[role], "uid": UIDS[role]} for role in USERS},
             "ds_cap_eff": "0000000000000000",
             "docker_socket": {"uid": 0, "gid": 999, "mode": "0660"},
-            "p1_gids": [UIDS["p1"]],
+            "docker_group_gid": 999,
+            # W55: every role's groups (primary among them); the DS is not judged
+            "groups": {role: {"primary": UIDS[role], "gids": [UIDS[role]]} for role in USERS},
+            "protected_stores": {
+                "authority_store": {
+                    "path": "/var/lib/agentcore-e6-authority",
+                    "is_dir": True,
+                    "uid": UIDS["authority"],
+                    "gid": UIDS["authority"],
+                    "mode": "0700",
+                },
+                "anchor_key": {
+                    "path": "/var/lib/agentcore-e6-authority/anchor.key",
+                    "is_dir": False,
+                    "uid": UIDS["authority"],
+                    "gid": UIDS["authority"],
+                    "mode": "0400",
+                },
+            },
         },
         "PF-08": {"egress_probe_results": ["blocked"]},
         "PF-09": {"vm_cpus": 2, "vm_memory_bytes": 1 << 30, "max_run_s": 600},
@@ -160,8 +179,13 @@ def good_items() -> dict[str, Any]:
 
 
 def good_ledger() -> dict[str, Any]:
-    """W53: the out-of-VM operator's record matching ``good_items``."""
-    return {"PF-10": {"manifest_sha256": good_items()["PF-10"]["manifest_sha256"]}}
+    """W53: the out-of-VM operator's record matching ``good_items`` (W55:
+    with the procedure digests for PF-11)."""
+    items = good_items()
+    return {
+        "PF-10": {"manifest_sha256": items["PF-10"]["manifest_sha256"]},
+        "PF-11": {"procedure_sha256": dict(items["PF-11"]["approved_procedure_sha256"])},
+    }
 
 
 def good_facts(doc: dict[str, Any]) -> dict[str, Any]:

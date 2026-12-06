@@ -92,7 +92,11 @@ def _canonical(value: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-LEDGER = {"PF-10": {"manifest_sha256": _canonical(MANIFEST)}}
+LEDGER = {
+    "PF-10": {"manifest_sha256": _canonical(MANIFEST)},
+    # W55: the out-of-VM record of the procedure digests (PF-11)
+    "PF-11": {"procedure_sha256": dict(EXPECTED_DOC["procedure_sha256"])},
+}
 
 
 def _expected() -> Any:
@@ -118,16 +122,42 @@ def _pf07(**change: Any) -> dict[str, Any]:
         "users": {r: {"name": USERS[r], "uid": UIDS[r]} for r in USERS},
         "ds_cap_eff": CAP0,
         "docker_socket": {"uid": 0, "gid": 999, "mode": "0660"},
-        "p1_gids": [UIDS["p1"]],
+        # W55: the groups of every role, the docker group and the stores
+        "docker_group_gid": 999,
+        "groups": {r: {"primary": UIDS[r], "gids": [UIDS[r]]} for r in USERS},
+        "protected_stores": {
+            "authority_store": {
+                "path": "/var/lib/agentcore-e6-authority",
+                "is_dir": True,
+                "uid": UIDS["authority"],
+                "gid": UIDS["authority"],
+                "mode": "0700",
+            },
+            "anchor_key": {
+                "path": "/var/lib/agentcore-e6-authority/anchor.key",
+                "is_dir": False,
+                "uid": UIDS["authority"],
+                "gid": UIDS["authority"],
+                "mode": "0400",
+            },
+        },
     }
     facts.update(change)
     return facts
+
+
+def _p1_in(*gids: int) -> dict[str, Any]:
+    """W55: the PF-07 groups with P1 also in ``gids``."""
+    groups: dict[str, Any] = _pf07()["groups"]
+    groups["p1"]["gids"] = [UIDS["p1"], *gids]
+    return groups
 
 
 def _pf05(**change: Any) -> dict[str, Any]:
     facts: dict[str, Any] = {
         "docker_version": "27.3.1",
         "security_options": ["name=apparmor", "name=seccomp,profile=builtin", "name=userns"],
+        "docker_default_profile": "docker-default (enforce)",
         "cgroup_driver": "cgroupfs",
         "daemon_json": copy.deepcopy(DAEMON),
     }
@@ -324,26 +354,53 @@ def test_pf07_rejects_a_layout_other_than_the_approved_one(
 
 
 @pytest.mark.parametrize(
-    ("label", "change"),
+    ("label", "change", "reason"),
     [
-        ("D2-f: P1 in the socket's group, group-writable", {"p1_gids": [UIDS["p1"], 999]}),
-        ("P1 owns the socket", {"docker_socket": {"uid": UIDS["p1"], "gid": 999, "mode": "0600"}}),
-        ("the socket is world-writable", {"docker_socket": {"uid": 0, "gid": 999, "mode": "0666"}}),
-        ("the facts say P1 reaches it", {"p1_reaches_docker_socket": True}),
-        ("a non-bool reach claim", {"p1_reaches_docker_socket": "no"}),
+        (
+            "D2-f: P1 in the socket's group, group-writable",
+            {"groups": _p1_in(999)},
+            "P1 is in the docker group",  # W55: the group itself is judged first
+        ),
+        (
+            "D2-f: P1 in a non-docker group that owns the socket",
+            {"groups": _p1_in(998), "docker_socket": {"uid": 0, "gid": 998, "mode": "0660"}},
+            "P1 can reach the Docker socket",
+        ),
+        (
+            "P1 owns the socket",
+            {"docker_socket": {"uid": UIDS["p1"], "gid": 999, "mode": "0600"}},
+            "P1 can reach the Docker socket",
+        ),
+        (
+            "the socket is world-writable",
+            {"docker_socket": {"uid": 0, "gid": 999, "mode": "0666"}},
+            "P1 can reach the Docker socket",
+        ),
+        (
+            "the facts say P1 reaches it",
+            {"p1_reaches_docker_socket": True},
+            "P1 can reach the Docker socket",
+        ),
+        (
+            "a non-bool reach claim",
+            {"p1_reaches_docker_socket": "no"},
+            "P1 can reach the Docker socket",
+        ),
     ],
 )
-def test_pf07_p1_must_not_reach_the_docker_socket(label: str, change: dict[str, Any]) -> None:
+def test_pf07_p1_must_not_reach_the_docker_socket(
+    label: str, change: dict[str, Any], reason: str
+) -> None:
     verdict = _one("PF-07", _pf07(**change))
     assert verdict.result == e6.FAIL, label
-    assert verdict.reasons == ("P1 can reach the Docker socket",), label
+    assert verdict.reasons == (reason,), label
 
 
 @pytest.mark.parametrize(
     "change",
     [
         {"docker_socket": None},
-        {"p1_gids": "999"},
+        {"groups": None},
         {"docker_socket": {"uid": 0, "gid": 999, "mode": "rw-rw----"}},
         {"docker_socket": {"uid": 0, "gid": True, "mode": "0660"}},
     ],
@@ -352,13 +409,16 @@ def test_pf07_an_unshown_socket_is_never_safe(change: dict[str, Any]) -> None:
     verdict = _one("PF-07", _pf07(**change))
     assert verdict.result == e6.FAIL
     assert verdict.reasons[0] in (
-        "the Docker socket and P1's groups are not shown",
+        "the Docker socket and the docker group are not shown",
+        "the groups of every approved role are not shown",
         "the Docker socket's owner, group or mode is malformed",
     )
 
 
 def test_pf07_a_group_readable_but_not_writable_socket_is_safe() -> None:
-    facts = _pf07(p1_gids=[UIDS["p1"], 999], docker_socket={"uid": 0, "gid": 999, "mode": "0640"})
+    # W55: P1 in the docker group is a FAIL of its own, so the socket's group
+    # here is another group (the write bit is what is judged)
+    facts = _pf07(groups=_p1_in(998), docker_socket={"uid": 0, "gid": 998, "mode": "0640"})
     assert _one("PF-07", facts).result == e6.PASS
 
 
