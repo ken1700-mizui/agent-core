@@ -1,6 +1,6 @@
 # W53：W-C6 判定器の弱点の訂正（E-6 判定器。DRAFT）
 
-状態：**DRAFT。** 別の枝 `dev/w-c6-judge` での先行開発。（W55 の追加分は 12 章。）A 枝（`impl/phase-2-evaluation`）にも B 枝（`dev/weekend-e6-development`）にも取り込んでいない。正式な受入の状態、関門、E-6 の判断は何も変えない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。
+状態：**DRAFT。** 別の枝 `dev/w-c6-judge` での先行開発。（W55 の追加分は 12 章、W56 の追加分は 13 章。）A 枝（`impl/phase-2-evaluation`）にも B 枝（`dev/weekend-e6-development`）にも取り込んでいない。正式な受入の状態、関門、E-6 の判断は何も変えない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。
 
 ## 0. 要約
 
@@ -454,5 +454,114 @@ Python 3.12.3、Linux（cloud の container）。commit `3cb01ff` の git の cl
 
 - 有料の API、実のモデル、外部の VM、E-5／E-6 の実行、特権の試験、課金はしていない。試験は `-m "not privileged and not sandbox and not simulation and not e5 and not e6"` で走らせた。
 - A 枝・B 枝には push していない。`e6_trust.py` と起動器のモジュールには触っていない。
+- subagent は使っていない。
+- 実装した agent 自身の確かめであり、独立の審査ではない。
+
+## 13. W56：PF-07 の docker group の役の逆転の訂正と、W55 の判断の反映（DRAFT）
+
+状態：**DRAFT。** `dev/w-c6-judge` の `e58ba24` の上に積んだ。A 枝・B 枝には取り込んでいない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。`src/`、`e6_trust.py`、`e6_launcher.py` には触っていない（`git diff --name-only e58ba24..ae4ee71` は下の 5 ファイルだけ）。
+
+### 13.1 起点と範囲
+
+| 項目 | 値 |
+|---|---|
+| 起点 | `dev/w-c6-judge` の `e58ba24`（W55） |
+| 誤りの指摘 | 設計担当が W55 の確認で見つけた。W55 の PF-07 は p2 を「docker group にいたら FAIL」とし、ds を判定しなかった。正しい配置が FAIL になり、ds が docker group にいても PASS になる（開いた側の穴） |
+| 根拠（A `impl/phase-2-evaluation` の `d738f1b` で確かめた） | Docker の socket を使うのは P2 だけ：`src/agent_core_broker/__main__.py:61`（`--docker-socket`）、`src/agent_core_broker/docker_api.py:30`（`DEFAULT_SOCKET`）。DS は Docker に触れない：`src/agent_core_supervisor/__init__.py:3`。E-5 の配置：`docs/design/phase-2/E5_E6_EXECUTION_PLAN.md` 230 行（`agentcore-p2` だけ `docker` の群）・80 行（DS は docker の群になく、Docker のソケットに接続できない）。`DEADLINE_SUPERVISOR_DESIGN.md` 26 行（Docker API は P2 だけが持つ）・172 行（DS は Docker API を持たない） |
+| 変えたもの | `tests/support/e6_evidence.py`（判定器）、`tests/support/e6_spec_fixture.py`（承認の値とよい事実）、`tests/unit/test_w53_wc6_judge.py` と `tests/unit/test_w55_wc6_judge2.py`（W55 の逆の決定を書いた試験を直した）、新しい試験 `tests/unit/test_w56_wc6_judge3.py`、この文書 |
+| 判定器の blob | 凍結 `88fe7622f78c3ec3603417b0cb03723aca253603`（`e58ba24`）→ 訂正後 `878564ab1aa43ad9953f3e6a40cf0a802e426d9f` |
+| 新しい試験の blob | `77d65a833aab4d1e31ddf2d416c2f2317db3757f`（37 件。凍結の判定器でもそのまま走るよう、自己完結にした） |
+
+### 13.2 訂正の中身
+
+1. **PF-07 の docker group（W56 の直し 1）**
+   - `preflight_expected` に任意の欄 `docker_socket_roles` を加えた（`PreflightExpected.docker_socket_roles`）。承認した役の名前の一覧で、今の承認は `["p2"]`。一覧でない、空、知らない役、文字列でない、重複 → `BoundsError`（承認を読む時に拒む）。
+   - 一覧の外の役（ds・p1・collector・authority・harness）が docker group にいる → FAIL（`DS is in the docker group` など）。所有者・group・mode から socket に届く → FAIL（`... can reach the Docker socket`）。
+   - 一覧の役（p2）が docker group にいない → FAIL（`P2 is not in the docker group`）。socket に届かない → FAIL（`P2 cannot reach the Docker socket`）。正しい配置で E-6 が動かないため。
+   - 承認の値が無い → UNCONFIRMED（`no approved roles for the Docker socket`）。ほかに FAIL があれば FAIL を優先する（`_worst`）。
+   - `p1_reaches_docker_socket` は真偽値か欠けているかに限る。それ以外は FAIL。真で p1 が一覧の外なら FAIL。
+   - 役を順に見る（`ROLE_ORDER`：p1・p2・ds・collector・authority・harness）。W55 の `NOT_IN_DOCKER` は消した。
+2. **harness の「読める」（W55 の判断 3）**
+   - r か x のどちらかで「読める」とする決め方は、そのまま。
+   - `protected_stores` の各項目に任意の欄 `extended_acl`（真偽値）を加えた。真偽値でない → FAIL（形の不正）。
+   - mode が読みを許す → ACL によらず FAIL。mode は許さないが、ACL の事実が無い → UNCONFIRMED（`the ACL of the anchor_key is not shown` など）、拡張の ACL がある → UNCONFIRMED（`the anchor_key has an extended ACL` など）。
+3. **Docker の socket の mode（W56 の直し 3）**：4 桁の 8 進数に限った（`_mode4`。PF-12 と置き場に合わせた）。3 桁などは「socket の所有者・group・mode の形の不正」で FAIL。3 桁を受けていた `_mode` は消した。
+
+### 13.3 再現（凍結 `e58ba24`）と訂正後
+
+`/opt/w56/scripts/w56_repro.py` で、各木の受ける形の事実を作って PF-07 を判定した（凍結の木では `docker_socket_roles` と `extended_acl` を渡せないので、その形で作る）。UID 0 と UID 1000 の出力は、`euid` の欄を除いて同じ。
+
+| # | ケース | 凍結 `e58ba24` | 訂正後 `ae4ee71` |
+|---|---|---|---|
+| R1 | E-5 の配置（p2 だけが docker group） | **FAIL**（`P2 is in the docker group`） | PASS |
+| R2 | W55 の「正しい」配置（ds が docker group、p2 はいない） | **PASS** | FAIL（`P2 is not in the docker group`） |
+| R3 | ds と p2 が docker group | FAIL（P2 の理由） | FAIL（`DS is in the docker group`） |
+| R4 | 誰も docker group にいない | **PASS** | FAIL（`P2 is not in the docker group`） |
+| R5 | socket の mode が `"660"` | FAIL（P2 の理由に隠れる） | FAIL（形の不正） |
+| R6 | ACL の事実が無い | FAIL（P2 の理由に隠れる） | UNCONFIRMED（`the ACL of the anchor_key is not shown`） |
+| R7 | 承認の値が無い | FAIL（P2 の理由） | UNCONFIRMED（`no approved roles for the Docker socket`） |
+| R5b | 凍結が受ける配置で socket が `"660"` | **PASS** | FAIL（形の不正） |
+| R6b | 凍結が受ける配置で ACL の事実が無い | **PASS** | FAIL（`P2 is not in the docker group`） |
+
+### 13.4 試験
+
+| 試験 | 凍結 `e58ba24` | 訂正後 `ae4ee71` |
+|---|---|---|
+| `test_w56_wc6_judge3.py`（37 件） | 28 failed、9 passed（両 UID で同じ） | 37 passed（両 UID） |
+| `test_w53_wc6_judge.py`（135 件）＋`test_w55_wc6_judge2.py`（92 件） | — | 227 passed |
+
+- 凍結で通る 9 件：p1 が docker group にいれば FAIL（W55 でも正しかった）、形の違う承認の値 5 件（凍結は未知の鍵として拒むので、理由は違うが `BoundsError` になる）、socket の mode の `"06600"`・`"0o660"`・`""`（凍結の `_mode` も拒む）。
+- 主な試験：正しい配置で PASS、一覧の外の役が docker group で FAIL（ds・p1・collector・authority・harness）、一覧の外の役が socket に届けば FAIL（所有者として、別の group として）、p2 が docker group にいないで FAIL、p2 が届かないで FAIL、役は承認の値から取る（`["p2", "ds"]` なら ds が入って PASS、ds がいないと FAIL）、承認の値の欠けで UNCONFIRMED、FAIL が UNCONFIRMED に勝つ、形の違う承認の値、P1 の主張の形、ACL の欠け・拡張・形、r か x の規則、socket の mode の 4 桁。
+- W53・W55 の試験の直し：W55 の逆の決定を書いた試験（`test_pf07_no_role_but_the_ds_is_in_the_docker_group` など 3 つ）を、正しい決定の試験（`test_pf07_no_role_but_p2_is_in_the_docker_group` など）に置き換えた。補助（承認の値、p2 の docker group、`extended_acl: False`）を新しい形にした。「group が読めて書けない socket は安全」の試験は、socket の所有者を p2 にした。期待を緩めた試験は、決定の訂正のほかには無い。
+
+### 13.5 変異
+
+| 集合 | 当て方 | 結果 |
+|---|---|---|
+| W56 の V01〜V20 | 訂正後の木の写しに一つずつ当て、W53・W55・W56 の試験を走らせる。生き残れば E-6 の全試験（32 ファイル）を走らせる | 最初の実行で 19 件を殺した。V18（P1 の主張が真偽値でない時の確かめを消す）が生き残った。`test_a_malformed_p1_reach_claim_fails`（`0`・`""`・`None`・`"no"`・`1`）を加え、殺した |
+| W55 の K01〜K32・N01〜N33（65 件） | 同上 | 58 件を殺した。7 件（K06・N06〜N09・N11・N12）は、消したコード（`NOT_IN_DOCKER`、W55 の `_pf07` の終わり）を狙うので当たらなかった。W56 のコードに合わせた K06a・N06a〜N09a・N11a・N12a を作り、すべて殺した |
+| W53 の M01〜M37 | 同上 | 36 件を殺した。M02 は消したコードを狙うので当たらなかった。合わせた M02a を殺した |
+
+V01〜V20 の中身：承認の値を無視して p2 を決め打ち、承認の値の欠けを PASS、W55 の逆の決定に戻す、役の 4 つの枝をそれぞれ消す、ds を役の順から落とす、3 桁の mode を許す、ACL の欠け・拡張・形の確かめを消す、最初の問題を採る、知らない・空・重複の役を許す、P1 の主張、主張の形、socket の形の不正、承認の値を読まない。
+
+### 13.6 計画書の直し（`dev/plan-c-sg1` の `541067b` の上の `0a37c0a`）
+
+- W49：W-C6 の受入の基準と中身（6.1）を「`docker` group に入るのは p2 だけ。ds を含むほかの役は入らない」に直した。5.4 の項目 6 も合わせた。
+- W50：1.1 に「`docker` group の所属」の行を加え、根拠の文書と行を書いた。**構築の段には、p2 を `docker` group に加える手順がどこにも無かった**（ds を加える手順も無かった）。BC-5 に、Docker を入れた後に p2 だけを加え、`getent group docker` と socket の `stat` を記録する手順を加えた。BC-3 には、ここでは誰も加えないことを書いた（group は BC-5 でできる）。確かめの中で、**p2 を `agentcore-ds` の group に加える手順も無い**ことに気づき、BC-3 に加えた（DS の socket のディレクトリは `Group=agentcore-ds`・`RuntimeDirectoryMode=0750`。A の unit 13・54・55 行、E5_E6 計画 230 行）。1.3 と 4 章の 7 行も合わせた。
+- W51：項目 6（読むもの・期待・止め方・事実の形・判定器との食い違い）、5 章の PF-07 の行、7 章に W51-D14（7.1 も）を直した・加えた。W55 の判断 4（seccomp・AppArmor の正確な文字列は段階 3 で確かめる）を項目 5 と 8 章に、判断 5（PF-11 の運用者の記録は E-6 の独立の担当が VM の外で書き、別の入力として渡す）を項目 12 と 3.4 に書いた。
+
+### 13.7 止めて判断を仰ぐ点
+
+1. **p2 と `agentcore-ds` の group（W50 BC-3）。** E-5 の配置（E5_E6 計画 230 行）に合わせて加えたが、W56 の指示の範囲（docker group）の外である。採るか。判定器はこの group を判定しない。
+2. **承認の値の欠けは UNCONFIRMED。** 欄を任意にしたので、古い承認の文書でも読める。その時の PF-07 は UNCONFIRMED になる（PASS にはならない）。必須の欄にするか。
+3. **ACL の事実の取り方。** 点検が `extended_acl` をどう出すか（`getfacl` など）は確かめていない【推測】。事実が無ければ UNCONFIRMED に倒れる。
+
+### 13.8 確かめた結果
+
+Python 3.12.3、Linux（cloud の container）。commit `ae4ee71` の git の clone で走らせた（UID 0 は root 所有の clone、UID 1000 は UID 1000 所有の clone。どちらも誰でも辿れる `/opt/w56` の下）。UID 1000 は `setpriv --reuid=1000 --regid=1000 --clear-groups env -i PATH=... HOME=...`。両方で `-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`。UID 0 の basetemp は root 所有 0700 の `/root/w56-bt0` の下。
+
+| 確認 | UID 0 | UID 1000 |
+|---|---|---|
+| 既定の試験の集合 | 5882 passed、141 deselected（rc 0） | 5882 passed、141 deselected（rc 0） |
+| E-6 の判定器の試験（`e6_` を読む 32 ファイル） | 1053 passed、3 deselected | 1053 passed、3 deselected |
+| `test_w56_wc6_judge3.py`（訂正後） | 37 passed | 37 passed |
+| `test_w56_wc6_judge3.py`（凍結 `e58ba24`） | 28 failed、9 passed | 28 failed、9 passed（失敗の一覧も同じ） |
+| 再現（13.3 の 9 ケース） | 13.3 の表 | UID 0 と同じ |
+| 変異（20 ＋ 65 ＋ 37 と、合わせた 9） | 13.5 の表 | — |
+
+静的な検査（commit `ae4ee71` の clone で。`tools/secret_scan.py` は文書の commit の後にも走らせた。W55 の実行の記録では `rc` が `tail` の終了の状態を写していたので、W56 では secret_scan そのものの終了の状態を取るように直した）：
+
+| 検査 | 結果 |
+|---|---|
+| `ruff format --check .` | 387 files already formatted |
+| `ruff check .` | All checks passed |
+| `mypy` | no issues found in 387 source files |
+| `PYTHONPATH=src lint-imports` | Contracts: 10 kept, 0 broken |
+| `tools/secret_scan.py --mode worktree／index／commit` | すべて rc 0 |
+
+### 13.9 守ったこと、していないこと
+
+- 有料の API、実のモデル、外部の VM、E-5／E-6 の実行、特権の試験、課金はしていない。試験は `-m "not privileged and not sandbox and not simulation and not e5 and not e6"` で走らせた。
+- A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py` には触っていない。
 - subagent は使っていない。
 - 実装した agent 自身の確かめであり、独立の審査ではない。
