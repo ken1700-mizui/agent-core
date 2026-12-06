@@ -565,3 +565,12 @@ VM の用意、購入、OS の権限の追加、故障の注入、実環境の�
 - merge・rebase・force-push
 - 承認のない安全の意味の変更
 - 期限の緩和
+
+## 14. 追記（D113）：E-6 で使う名前は ASCII だけ
+
+> 節の状態：**DRAFT**（D113 の指示の決定 1 による追記。D57 のほかの記述は変えていない）
+
+- E-6 の case のプログラムが作る出力の file と directory の名前、入力の束の名前は、**ASCII の名前だけ**を使う。
+- 理由：非 ASCII の名前は JSON で `\uXXXX` に膨らむので、P2 の出力の上限（`DEFAULT_LIMITS`）の内の出力でも、COLLECT の返答が 64 KiB の枠を超えることがある（C02 の T11-F5）。D112 で、P2 は送る前にこれを検出して拒否する（SANDBOX_FAILURE。P2 は落ちない）が、その出力は集められない。
+- 非 ASCII の名前の出力を集められるようにする直し（上限・枠・符号化のどれを変えるか）は後回しにし、`docs/STATUS.md` の追跡の行で追う。E-6 の case の作りで非 ASCII の名前を使えば、その case は SANDBOX_FAILURE になり、結果を集められない。
+- 記録：`docs/reviews/D112_RESIDUAL_DEFECTS_BEFORE_E6.md` 4.4・11 章、`docs/reviews/D113_RETRY_BUDGET_AND_RECORDS.md` 1 章。
