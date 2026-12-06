@@ -341,7 +341,7 @@ Python 3.12.3、Linux（cloud の container）。commit `501cf44` の git の cl
 | I5 | ADV `raw-dict-expected` が `AttributeError` | `judge_preflight` は `PreflightExpected` でない `expected` を承認なしとして扱う（承認の要る項目は UNCONFIRMED） | `test_i5_only_an_approved_expectation_is_an_approval`（生の dict と、同じ欄を持つ別の object） | N31 を殺した |
 | I6 | `expected/space-version`（`" "`）を受け入れる | `_name`：空でなく、前後に空白の無い文字列。利用者の名前、Docker の版、保管の承認の参照に使う | `test_i6_a_blank_or_padded_name_is_refused`（7 件） | N32・N33 を殺した |
 | PF-11（決定） | VM の外の記録と照らさない | 承認した仕様の値と照らした後、`ledger["PF-11"]["procedure_sha256"]`（三つの鍵ちょうど、どれも 64 桁の 16 進数）と照らす。記録が無い・形が違う → UNCONFIRMED（`no out-of-VM record of the procedure digests`）。食い違う → FAIL（`a procedure differs from the out-of-VM record`）。仕様との食い違いは記録が無くても FAIL | `test_i3_*` | N16〜N18 |
-| PF-07（決定） | p1 だけを判定 | p1・p2・collector・authority・harness のどれも `docker_group_gid` の group に入っていない（`P1 is in the docker group` など）、所有者・group・other の bit から socket に書けない（`... can reach the Docker socket`）。ds は判定しない（W51 項目 6 の一覧のとおり）。harness の UID と group から、`protected_stores` の `authority_store`（ディレクトリ：r か x で読めるとする）と `anchor_key`（ファイル：r）を読めない（`the harness can read the ...`）。置き場は `path`（絶対パス）・`is_dir`・`uid`・`gid`・4 桁の `mode` ちょうど。欠ければ FAIL | `test_pf07_*`（7 つの関数、24 件） | N06〜N15 |
+| PF-07（決定） | p1 だけを判定 | p1・p2・collector・authority・harness のどれも `docker_group_gid` の group に入っていない（`P1 is in the docker group` など）、所有者・group・other の bit から socket に書けない（`... can reach the Docker socket`）。ds は判定しない（W51 項目 6 の一覧のとおり）（**W56 で訂正**：役が逆だった。docker group に入るのは承認した役（p2）だけで、ds を含むほかの役は入らない。13 章）。harness の UID と group から、`protected_stores` の `authority_store`（ディレクトリ：r か x で読めるとする）と `anchor_key`（ファイル：r）を読めない（`the harness can read the ...`）。置き場は `path`（絶対パス）・`is_dir`・`uid`・`gid`・4 桁の `mode` ちょうど。欠ければ FAIL | `test_pf07_*`（7 つの関数、24 件） | N06〜N15 |
 | PF-05（決定） | AppArmor・seccomp を要求しない | `name=apparmor`（鍵は `name` だけ）と `name=seccomp,profile=<既定>`（`builtin` か `default`）を必須。新しい事実 `docker_default_profile`（`/sys/kernel/security/apparmor/profiles` の行）が `docker-default (enforce)`。無い・`unconfined`・`complain` などは FAIL、形が不明は UNCONFIRMED | I1 の試験 | N19〜N29 |
 
 陽性のケース：`test_the_decided_layout_passes_every_judged_item` が、決まった配置の事実（PF-01・03・05・06・07・10・11・12）ですべて PASS になることを確かめる。
@@ -412,7 +412,7 @@ Python 3.12.3、Linux（cloud の container）。commit `501cf44` の git の cl
 ### 12.7 止めて判断を仰ぐ点
 
 1. **PF-07 の事実の形。** `groups`（6 つの役の主の group と一覧）、`docker_group_gid`、`protected_stores` を必須にし、古い `p1_gids` の形は FAIL にした。点検（W51 項目 6）はこの形で出す必要がある。B の能力の検出にはまだ無い。
-2. **ds と docker group。** W51 項目 6 の一覧（p1・p2・collector・authority・harness）に従い、ds は判定していない（docker group にいても PASS）。ds も外すべきか。
+2. **ds と docker group。** W51 項目 6 の一覧（p1・p2・collector・authority・harness）に従い、ds は判定していない（docker group にいても PASS）。ds も外すべきか。（**W56 で訂正**：この判断の前提が逆だった。p2 だけが docker group に入り、ds を含むほかの役は入らない。13 章）
 3. **harness の「読める」の定義。** ディレクトリは r か x（検索）があれば読めるとした（`0701` も FAIL）。名前を知っていれば中のファイルを開けるので、閉じた側に倒した。ACL は見ない。
 4. **PF-05 の既定の seccomp の profile と AppArmor の行。** 既定と数える profile を `builtin` と `default`、強制でない mode を `complain`・`kill`・`unconfined`・`prompt` とした。Docker と kernel が出す文字列の正確な形は実の環境で確かめていない【推測】。違えば UNCONFIRMED に倒れる（PASS にはならない）。
 5. **PF-11 の VM の外の記録の形。** `{"PF-11": {"procedure_sha256": {"destruction", "stop_test", "vm_lifetime"}}}`。誰が書き、どう渡すか。B の coordinator と replay は記録を運ばない（9 章の問題が PF-11 にも及ぶ）。

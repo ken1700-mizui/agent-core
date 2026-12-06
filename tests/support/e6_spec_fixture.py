@@ -20,6 +20,16 @@ USERS = {
     "harness": "agentcore-e6-harness",
 }
 UIDS = {"p1": 2001, "p2": 2002, "ds": 2003, "collector": 2004, "authority": 2005, "harness": 2006}
+# W57: each role's supplementary groups in the E-5 layout (docker 999,
+# agentcore-ipc 990, agentcore-ds = the DS's primary group)
+GROUPS: dict[str, list[int]] = {
+    "p1": [990],
+    "p2": [999, UIDS["ds"], 990],
+    "ds": [],
+    "collector": [],
+    "authority": [],
+    "harness": [],
+}
 
 
 def expected_doc() -> dict[str, Any]:
@@ -34,8 +44,12 @@ def expected_doc() -> dict[str, Any]:
             "stop_test": "b" * 64,
             "vm_lifetime": "c" * 64,
         },
-        # W56: only P2 is approved for the Docker socket (E5_E6_EXECUTION_PLAN 230)
+        # W56: only P2 is approved for the Docker socket (E5_E6_EXECUTION_PLAN 230);
+        # W57: required and exactly ["p2"]
         "docker_socket_roles": ["p2"],
+        # W57 (P114 J3; W50 BC-10): where the authority's store and the key are
+        "authority_store_path": "/var/lib/agentcore-e6-authority",
+        "anchor_key_path": "/var/lib/agentcore-e6-authority/anchor.key",
     }
 
 
@@ -113,16 +127,17 @@ def good_items() -> dict[str, Any]:
         "PF-07": {
             "users": {role: {"name": USERS[role], "uid": UIDS[role]} for role in USERS},
             "ds_cap_eff": "0000000000000000",
-            "docker_socket": {"uid": 0, "gid": 999, "mode": "0660"},
+            # W57 (P114 J1): the socket's ACL fact
+            "docker_socket": {"uid": 0, "gid": 999, "mode": "0660", "extended_acl": False},
             "docker_group_gid": 999,
+            # W57 (PL4): agentcore-ipc (990) and agentcore-ds (the DS's primary)
+            "ipc_group_gid": 990,
+            "ds_group_gid": UIDS["ds"],
             # W55: every role's groups (primary among them); W56: P2 alone in
-            # the docker group (999)
+            # the docker group (999); W57: P1 and P2 in agentcore-ipc, P2 in
+            # agentcore-ds (A tools/e5/setup_host.sh 79-86)
             "groups": {
-                role: {
-                    "primary": UIDS[role],
-                    "gids": [UIDS[role], *([999] if role == "p2" else [])],
-                }
-                for role in USERS
+                role: {"primary": UIDS[role], "gids": [UIDS[role], *GROUPS[role]]} for role in USERS
             },
             "protected_stores": {
                 "authority_store": {

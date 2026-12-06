@@ -958,9 +958,11 @@ class PreflightExpected:
     run (``qualification.preflight_expected``), never taken from the facts.
     ``users`` maps each approved role to its approved account name.
     ``docker_socket_roles`` (W56) are the roles approved to be in the docker
-    group and to reach the Docker socket (today only P2: E5_E6_EXECUTION_PLAN
-    230, DEADLINE_SUPERVISOR_DESIGN 26, 172); ``None`` when the approval does
-    not state them (PF-07 is then UNCONFIRMED)."""
+    group and to reach the Docker socket; W57 (P114 J2, W56 decision 2):
+    required, and exactly P2 (E5_E6_EXECUTION_PLAN 230,
+    DEADLINE_SUPERVISOR_DESIGN 26, 172). ``authority_store_path`` and
+    ``anchor_key_path`` (W57, P114 J3; W50 BC-10) are where the authority's
+    store and the anchor key are, the key below the store."""
 
     users: Mapping[str, str]
     docker_version: str
@@ -968,7 +970,9 @@ class PreflightExpected:
     environment_doc_sha256: str
     preparation_doc_sha256: str
     procedure_sha256: Mapping[str, str]
-    docker_socket_roles: frozenset[str] | None = None
+    docker_socket_roles: frozenset[str]
+    authority_store_path: str
+    anchor_key_path: str
 
 
 _EXPECTED_KEYS = frozenset(
@@ -979,10 +983,16 @@ _EXPECTED_KEYS = frozenset(
         "environment_doc_sha256",
         "preparation_doc_sha256",
         "procedure_sha256",
+        # W57 (P114 J2): required (W56 made it optional); (P114 J3) the paths
+        "docker_socket_roles",
+        "authority_store_path",
+        "anchor_key_path",
     }
 )
-# W56: optional in the approval; without it PF-07 is UNCONFIRMED
-_OPTIONAL_EXPECTED_KEYS = frozenset({"docker_socket_roles"})
+# W57 (P114 J2, W56 decision 2): the only approvable Docker socket roles. P1
+# never reaches the socket and the DS has no Docker API (DEADLINE_SUPERVISOR_
+# DESIGN 26, 172); a mistyped approval must not lift that
+APPROVED_SOCKET_ROLES = ("p2",)
 
 
 def _hex64(value: Any) -> bool:
@@ -997,9 +1007,7 @@ def _name(value: Any) -> bool:
 
 def preflight_expected(doc: Any) -> PreflightExpected:
     """The approved preflight expectation, or ``BoundsError``."""
-    if not isinstance(doc, Mapping) or not (
-        _EXPECTED_KEYS <= set(doc) <= _EXPECTED_KEYS | _OPTIONAL_EXPECTED_KEYS
-    ):
+    if not isinstance(doc, Mapping) or set(doc) != _EXPECTED_KEYS:
         raise BoundsError("the preflight expectation is malformed")
     users, procedures = doc["users"], doc["procedure_sha256"]
     if not isinstance(users, Mapping) or set(users) != APPROVED_ROLES:
@@ -1015,17 +1023,12 @@ def preflight_expected(doc: Any) -> PreflightExpected:
         raise BoundsError("the approved procedures are not the three procedures")
     if not all(_hex64(v) for v in procedures.values()):
         raise BoundsError("an approved procedure without its SHA-256")
-    socket_roles: frozenset[str] | None = None
-    if "docker_socket_roles" in doc:
-        listed = doc["docker_socket_roles"]
-        if (
-            not isinstance(listed, list)
-            or not listed
-            or not all(isinstance(r, str) and r in APPROVED_ROLES for r in listed)
-            or len(set(listed)) != len(listed)
-        ):
-            raise BoundsError("the Docker socket roles are not distinct approved roles")
-        socket_roles = frozenset(listed)
+    listed = doc["docker_socket_roles"]
+    if type(listed) is not list or not _strict_equal(listed, list(APPROVED_SOCKET_ROLES)):
+        raise BoundsError('the Docker socket roles are not exactly ["p2"]')
+    store, key = _area_path(doc["authority_store_path"]), _area_path(doc["anchor_key_path"])
+    if store is None or key is None or not key.startswith(store + "/"):
+        raise BoundsError("the authority's store and the anchor key below it need their paths")
     return PreflightExpected(
         MappingProxyType(dict(users)),
         doc["docker_version"],
@@ -1033,7 +1036,9 @@ def preflight_expected(doc: Any) -> PreflightExpected:
         doc["environment_doc_sha256"],
         doc["preparation_doc_sha256"],
         MappingProxyType(dict(procedures)),
-        socket_roles,
+        frozenset(listed),
+        store,
+        key,
     )
 
 
@@ -1184,7 +1189,8 @@ def _mode4(value: Any) -> int | None:
 def _access(uid: int, gids: list[int], entry: Mapping[str, Any], bits: int) -> bool | None:
     """Whether ``uid`` with ``gids`` has one of ``bits`` (given as the owner's
     bits: 0o4 read, 0o2 write, 0o1 search) on ``entry`` (owner, group, mode
-    bits only; no ACL). POSIX: the owner class alone applies to the owner."""
+    bits only; the callers add the ACL rule: ``_acl_unknown``). POSIX: the
+    owner class alone applies to the owner."""
     # W56: four octal digits for every mode the judge reads (the socket too)
     owner, group, mode = _int(entry.get("uid")), _int(entry.get("gid")), _mode4(entry.get("mode"))
     if owner is None or group is None or mode is None:
@@ -1213,6 +1219,25 @@ _STORE_KEYS = frozenset({"path", "is_dir", "uid", "gid", "mode"})
 # W56 (W55 decision 3): whether the entry has an extended ACL (getfacl);
 # missing or true leaves the owner/mode reading unconfirmed
 _ACL_KEY = "extended_acl"
+# W57 (P114 J1): the Docker socket's keys, fixed; the ACL fact as for the stores
+_SOCKET_KEYS = frozenset({"uid", "gid", "mode"})
+# W57 (PL4; A tools/e5/setup_host.sh 79-86): agentcore-ipc holds P1 and P2
+# only (the broker socket between them); agentcore-ds holds the DS (its
+# primary group, useradd --user-group) and P2 only (the supervisor socket)
+IPC_GROUP_ROLES = frozenset({"p1", "p2"})
+DS_GROUP_ROLES = frozenset({"ds", "p2"})
+
+
+def _acl_unknown(entry: Mapping[str, Any], what: str) -> Unconfirmed | None:
+    """W56/W57: the mode leaves ``what`` closed; without the ACL fact, or
+    with an extended ACL, that is not shown (a named entry may open it)."""
+    if _ACL_KEY not in entry:
+        return Unconfirmed(f"the ACL of {what} is not shown")
+    return Unconfirmed(f"{what} has an extended ACL") if entry[_ACL_KEY] else None
+
+
+def _well_formed_acl(entry: Mapping[str, Any], keys: frozenset[str]) -> bool:
+    return keys <= set(entry) <= keys | {_ACL_KEY} and isinstance(entry.get(_ACL_KEY, False), bool)
 
 
 def _groups(f: dict[str, Any]) -> dict[str, list[int]] | str:
@@ -1240,37 +1265,69 @@ def _groups(f: dict[str, Any]) -> dict[str, list[int]] | str:
     return out
 
 
-def _harness_reads(f: dict[str, Any], uid: int, gids: list[int]) -> _Problem:
+def _harness_reads(
+    f: dict[str, Any], uids: Mapping[str, int], gids: list[int], expected: PreflightExpected
+) -> _Problem:
     """W55 (designer decision): the harness UID cannot read the authority's
     store nor the anchor key (W51 item 6: by owner and mode; a directory is
-    read by listing or searching it)."""
+    read by listing or searching it). W57 (P114 J3; W50 BC-10): the entries
+    are the approved paths, the store a directory and the key a file, both
+    owned by the authority."""
     stores = f.get("protected_stores")
     if not isinstance(stores, Mapping) or set(stores) != PROTECTED_STORES:
         return "the authority's store and the anchor key are not shown"
+    approved = {
+        "authority_store": expected.authority_store_path,
+        "anchor_key": expected.anchor_key_path,
+    }
     unknown: _Problem = None
     for what in sorted(PROTECTED_STORES):
         entry = stores[what]
         if (
             not isinstance(entry, Mapping)
-            or not _STORE_KEYS <= set(entry) <= _STORE_KEYS | {_ACL_KEY}
+            or not _well_formed_acl(entry, _STORE_KEYS)
             or _area_path(entry["path"]) is None
             or not isinstance(entry["is_dir"], bool)
             or _mode4(entry["mode"]) is None
-            or not isinstance(entry.get(_ACL_KEY, False), bool)
+            or _count(entry["uid"], minimum=0) is None
+            or _count(entry["gid"], minimum=0) is None
         ):
             return f"the {what} is malformed"
-        reads = _access(uid, gids, entry, 0o5 if entry["is_dir"] else 0o4)
-        if reads is None:
-            return f"the {what} is malformed"
-        if reads:
+        if entry["path"] != approved[what]:
+            return f"the {what} is not at its approved path"
+        if entry["is_dir"] is not (what == "authority_store"):
+            return f"the {what} is not a {'directory' if what == 'authority_store' else 'file'}"
+        if _access(uids["harness"], gids, entry, 0o5 if entry["is_dir"] else 0o4):
             return f"the harness can read the {what}"
-        # W56: the mode says no; without the ACL fact, or with an extended
-        # ACL, that is not shown (a named entry may grant the harness)
-        if unknown is None and _ACL_KEY not in entry:
-            unknown = Unconfirmed(f"the ACL of the {what} is not shown")
-        elif unknown is None and entry[_ACL_KEY]:
-            unknown = Unconfirmed(f"the {what} has an extended ACL")
+        if entry["uid"] != uids["authority"]:
+            return f"the {what} is not owned by the authority"
+        if unknown is None:
+            unknown = _acl_unknown(entry, f"the {what}")
     return unknown
+
+
+def _group_members(
+    f: dict[str, Any], groups: Mapping[str, list[int]], docker_gid: int
+) -> list[_Problem]:
+    """W57 (PL4): the agentcore-ipc and agentcore-ds groups hold exactly
+    their roles (``IPC_GROUP_ROLES``, ``DS_GROUP_ROLES``)."""
+    ipc, ds = _count(f.get("ipc_group_gid"), minimum=0), _count(f.get("ds_group_gid"), minimum=0)
+    if ipc is None or ds is None:
+        return ["the agentcore-ipc and agentcore-ds groups are not shown"]
+    if len({docker_gid, ipc, ds}) != 3:
+        return ["two of the docker, agentcore-ipc and agentcore-ds groups share a GID"]
+    found: list[_Problem] = []
+    for name, gid, roles in (
+        ("agentcore-ipc", ipc, IPC_GROUP_ROLES),
+        ("agentcore-ds", ds, DS_GROUP_ROLES),
+    ):
+        for role in ROLE_ORDER:
+            label, member = _ROLE_LABEL.get(role, role), gid in groups[role]
+            if role in roles and not member:
+                found.append(f"{label} is not in the {name} group")
+            elif role not in roles and member:
+                found.append(f"{label} is in the {name} group")
+    return found
 
 
 def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
@@ -1288,29 +1345,30 @@ def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
     if not isinstance(sock, Mapping) or docker_gid is None:
         return "the Docker socket and the docker group are not shown"
     reach = {role: _reaches(uids[role], groups[role], sock) for role in ROLE_ORDER}
-    if any(r is None for r in reach.values()):
+    # W57 (P114 J1): the socket's keys fixed, its ACL fact a bool when shown
+    if any(r is None for r in reach.values()) or not _well_formed_acl(sock, _SOCKET_KEYS):
         return "the Docker socket's owner, group or mode is malformed"
     claim = f.get("p1_reaches_docker_socket", False)
     if not isinstance(claim, bool):
         return "P1 can reach the Docker socket"
     found: list[_Problem] = []
     allowed = ctx.expected.docker_socket_roles
-    if allowed is None:
-        found.append(Unconfirmed("no approved roles for the Docker socket"))
-    else:
-        for role in ROLE_ORDER:
-            label, member = _ROLE_LABEL.get(role, role), docker_gid in groups[role]
-            if role in allowed and not member:
-                found.append(f"{label} is not in the docker group")
-            elif role in allowed and not reach[role]:
-                found.append(f"{label} cannot reach the Docker socket")
-            elif role not in allowed and member:
-                found.append(f"{label} is in the docker group")
-            elif role not in allowed and reach[role]:
-                found.append(f"{label} can reach the Docker socket")
-        if claim and "p1" not in allowed:
-            found.append("P1 can reach the Docker socket")
-    found.append(_harness_reads(f, uids["harness"], groups["harness"]))
+    for role in ROLE_ORDER:
+        label, member = _ROLE_LABEL.get(role, role), docker_gid in groups[role]
+        if role in allowed and not member:
+            found.append(f"{label} is not in the docker group")
+        elif role in allowed and not reach[role]:
+            found.append(f"{label} cannot reach the Docker socket")
+        elif role not in allowed and member:
+            found.append(f"{label} is in the docker group")
+        elif role not in allowed and reach[role]:
+            found.append(f"{label} can reach the Docker socket")
+    if claim and "p1" not in allowed:
+        found.append("P1 can reach the Docker socket")
+    found += _group_members(f, groups, docker_gid)
+    # W57 (P114 J1): the mode decided every role above; the ACL may still open it
+    found.append(_acl_unknown(sock, "the Docker socket"))
+    found.append(_harness_reads(f, uids, groups["harness"], ctx.expected))
     return _worst(found)
 
 

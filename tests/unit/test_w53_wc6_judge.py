@@ -56,6 +56,19 @@ EXPECTED_DOC: dict[str, Any] = {
     "procedure_sha256": {"destruction": "3" * 64, "stop_test": "4" * 64, "vm_lifetime": "5" * 64},
     # W56: only P2 is approved for the Docker socket
     "docker_socket_roles": ["p2"],
+    # W57 (P114 J3): the approved paths of the authority's store and key
+    "authority_store_path": "/var/lib/agentcore-e6-authority",
+    "anchor_key_path": "/var/lib/agentcore-e6-authority/anchor.key",
+}
+# W57 (PL4): each role's supplementary groups (docker 999, agentcore-ipc 990,
+# agentcore-ds = the DS's primary group)
+MEMBERS: dict[str, list[int]] = {
+    "p1": [990],
+    "p2": [999, UIDS["ds"], 990],
+    "ds": [],
+    "collector": [],
+    "authority": [],
+    "harness": [],
 }
 UNIT = {
     "KillMode": "control-group",
@@ -123,13 +136,14 @@ def _pf07(**change: Any) -> dict[str, Any]:
     facts: dict[str, Any] = {
         "users": {r: {"name": USERS[r], "uid": UIDS[r]} for r in USERS},
         "ds_cap_eff": CAP0,
-        "docker_socket": {"uid": 0, "gid": 999, "mode": "0660"},
+        "docker_socket": {"uid": 0, "gid": 999, "mode": "0660", "extended_acl": False},
         # W55: the groups of every role, the docker group and the stores
         "docker_group_gid": 999,
+        # W57 (PL4): the agentcore-ipc and agentcore-ds groups
+        "ipc_group_gid": 990,
+        "ds_group_gid": UIDS["ds"],
         # W56: P2 alone in the docker group (the approved socket role)
-        "groups": {
-            r: {"primary": UIDS[r], "gids": [UIDS[r], *([999] if r == "p2" else [])]} for r in USERS
-        },
+        "groups": {r: {"primary": UIDS[r], "gids": [UIDS[r], *MEMBERS[r]]} for r in USERS},
         "protected_stores": {
             "authority_store": {
                 "path": "/var/lib/agentcore-e6-authority",
@@ -150,13 +164,18 @@ def _pf07(**change: Any) -> dict[str, Any]:
         },
     }
     facts.update(change)
+    sock = facts.get("docker_socket")
+    if isinstance(sock, dict) and "uid" in sock and "extended_acl" not in sock:
+        # W57 (P114 J1): a socket written before the ACL fact shows "no ACL"
+        facts["docker_socket"] = {**sock, "extended_acl": False}
     return facts
 
 
 def _p1_in(*gids: int) -> dict[str, Any]:
-    """W55: the PF-07 groups with P1 also in ``gids``."""
+    """W55: the PF-07 groups with P1 also in ``gids`` (W57: and in its
+    agentcore-ipc group)."""
     groups: dict[str, Any] = _pf07()["groups"]
-    groups["p1"]["gids"] = [UIDS["p1"], *gids]
+    groups["p1"]["gids"] = [UIDS["p1"], *MEMBERS["p1"], *gids]
     return groups
 
 
