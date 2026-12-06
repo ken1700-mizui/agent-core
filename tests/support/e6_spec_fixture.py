@@ -5,9 +5,36 @@ here exists. ``e6_approved_runs`` stays empty."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from support.e6_evidence import PREFLIGHT
+from support.e6_evidence import PREFLIGHT, canonical_sha256
+
+# W53: the synthetic approved preflight expectation (placeholders)
+USERS = {
+    "p1": "agentcore-p1",
+    "p2": "agentcore-p2",
+    "ds": "agentcore-ds",
+    "collector": "agentcore-e6-collector",
+    "authority": "agentcore-e6-authority",
+    "harness": "agentcore-e6-harness",
+}
+UIDS = {"p1": 2001, "p2": 2002, "ds": 2003, "collector": 2004, "authority": 2005, "harness": 2006}
+
+
+def expected_doc() -> dict[str, Any]:
+    return {
+        "users": dict(USERS),
+        "docker_version": "synthetic-27.3.1",
+        "storage_approval_ref": "storage-approval-synthetic",
+        "environment_doc_sha256": "e" * 64,
+        "preparation_doc_sha256": "f" * 64,
+        "procedure_sha256": {
+            "destruction": "a" * 64,
+            "stop_test": "b" * 64,
+            "vm_lifetime": "c" * 64,
+        },
+    }
 
 
 def spec_doc(**kw: Any) -> dict[str, Any]:
@@ -45,6 +72,7 @@ def spec_doc(**kw: Any) -> dict[str, Any]:
             "load_range": {"min": 0.0, "max": 0.5},
             "uncertainty_max_ns": 2_000_000,
             "preflight_required": sorted(PREFLIGHT),
+            "preflight_expected": expected_doc(),
         },
         "evidence": {"collection_id": "col-1", "scope": "e6-synthetic"},
         **kw,
@@ -53,9 +81,11 @@ def spec_doc(**kw: Any) -> dict[str, Any]:
 
 def good_items() -> dict[str, Any]:
     """Synthetic preflight facts that satisfy every item (placeholders)."""
-    from support.e6_evidence import REQUIRED_UNIT_SETTINGS
+    from support.e6_evidence import REQUIRED_DAEMON_JSON, REQUIRED_UNIT_SETTINGS
 
     ms = 1_000_000
+    expected = expected_doc()
+    manifest = [{"path": "preflight.json", "bytes": 10, "sha256": "d" * 64}]
     return {
         "PF-01": {
             "release": "6.8.0-synthetic",
@@ -63,6 +93,7 @@ def good_items() -> dict[str, Any]:
                 "cgroup:cgroup_rmdir",
                 "cgroup:cgroup_attach_task",
                 "sched:sched_process_exit",
+                "sched:sched_process_fork",
                 "signal:signal_generate",
             ],
         },
@@ -70,17 +101,52 @@ def good_items() -> dict[str, Any]:
         "PF-03": {"unit_settings": dict(REQUIRED_UNIT_SETTINGS), "invocation_id": "inv"},
         "PF-04": {"apparmor_mode": "enforce", "profile": "agentcore-synthetic"},
         "PF-05": {
-            "docker_version": "synthetic",
-            "security_options": ["name=userns"],
+            "docker_version": expected["docker_version"],
+            "security_options": ["name=apparmor", "name=seccomp,profile=builtin", "name=userns"],
             "cgroup_driver": "cgroupfs",
+            "daemon_json": json.loads(json.dumps(dict(REQUIRED_DAEMON_JSON))),
         },
-        "PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": 2001},
-        "PF-07": {"uids": [2001, 2002, 2003], "ds_cap_eff": "0000000000000000"},
+        "PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS["ds"]},
+        "PF-07": {
+            "users": {role: {"name": USERS[role], "uid": UIDS[role]} for role in USERS},
+            "ds_cap_eff": "0000000000000000",
+            "docker_socket": {"uid": 0, "gid": 999, "mode": "0660"},
+            "p1_gids": [UIDS["p1"]],
+        },
         "PF-08": {"egress_probe_results": ["blocked"]},
         "PF-09": {"vm_cpus": 2, "vm_memory_bytes": 1 << 30, "max_run_s": 600},
-        "PF-10": {"export_manifest_sha256": "0" * 64, "storage_approval_ref": "ref"},
-        "PF-11": {"cleanup_procedure_sha256": "1" * 64},
-        "PF-12": {"ancestors_safe": True},
+        "PF-10": {
+            "manifest": manifest,
+            "manifest_sha256": canonical_sha256(manifest),
+            "storage_approval_ref": expected["storage_approval_ref"],
+            "storage_approval_ref_source_sha256": expected["environment_doc_sha256"],
+        },
+        "PF-11": {
+            "approved_procedure_sha256": dict(expected["procedure_sha256"]),
+            "source": expected["preparation_doc_sha256"],
+        },
+        "PF-12": {
+            "area": "/srv/agentcore/area",
+            "euid": 2001,
+            "ancestors": [
+                {"path": "/", "is_dir": True, "uid": 0, "mode": "0755", "sticky": False},
+                {"path": "/srv", "is_dir": True, "uid": 0, "mode": "0755", "sticky": False},
+                {
+                    "path": "/srv/agentcore",
+                    "is_dir": True,
+                    "uid": 2001,
+                    "mode": "0755",
+                    "sticky": False,
+                },
+            ],
+            "area_entry": {
+                "path": "/srv/agentcore/area",
+                "is_dir": True,
+                "uid": 2001,
+                "mode": "0700",
+                "dev": 64769,
+            },
+        },
         "PF-13": {
             "timing_trials": 30,
             "max_q_ns": 300 * ms,
@@ -91,6 +157,11 @@ def good_items() -> dict[str, Any]:
         "PF-14": {"clock_conversion_bound_ns": 0},
         "PF-15": {"fsync_p100_ns": 5 * ms, "fsync_samples": 100},
     }
+
+
+def good_ledger() -> dict[str, Any]:
+    """W53: the out-of-VM operator's record matching ``good_items``."""
+    return {"PF-10": {"manifest_sha256": good_items()["PF-10"]["manifest_sha256"]}}
 
 
 def good_facts(doc: dict[str, Any]) -> dict[str, Any]:

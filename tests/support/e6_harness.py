@@ -33,7 +33,7 @@ from support.e6_observations import (
     TrustedCollector,
     digest,
 )
-from support.e6_spec_fixture import good_facts, spec_doc
+from support.e6_spec_fixture import good_facts, good_ledger, spec_doc
 from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS, CpuStats, TraceCollector, TraceEvent
 
 MS = 1_000_000
@@ -289,6 +289,7 @@ def synthetic_run(
         good_facts(doc),
         executions,
         (complete_window(doc["run_id"], stop, int(cg_ino)),),
+        preflight_ledger=good_ledger(),
     )
     return spec, evidence, run
 
@@ -888,6 +889,7 @@ def _population_run(
         independents=(iso, *extra),
         observations=tuple(col.stream),
         p1_snapshots=snapshots,
+        preflight_ledger=good_ledger(),
     )
     return spec, evidence, run
 
@@ -962,5 +964,6 @@ def _dynamic_only_run(
         tuple(x for _, x in fc08),
         observations=tuple(col.stream),
         p1_snapshots=snapshots,
+        preflight_ledger=good_ledger(),
     )
     return spec, evidence, run

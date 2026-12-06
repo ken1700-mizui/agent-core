@@ -33,7 +33,7 @@ from support import e6_harness as harness
 from support import e6_identity
 from support import sandbox_world as sw
 from support import supervisor_world as dsw
-from support.e6_spec_fixture import good_facts, spec_doc
+from support.e6_spec_fixture import good_facts, good_ledger, spec_doc
 from support.e6_trace import CpuStats, TraceCollector, TraceEvent
 
 MS = 1_000_000
@@ -515,7 +515,8 @@ def _qualified(change: Any) -> dict[str, e6.Verdict]:
     doc, spec = _loaded()
     facts = good_facts(doc)
     change(facts)
-    return e6.judge_qualification(facts, spec)
+    # W53: the out-of-VM record the PF-10 manifest digest is checked against
+    return e6.judge_qualification(facts, spec, ledger=good_ledger())
 
 
 def test_d64_03_facts_of_the_approved_run_qualify() -> None:

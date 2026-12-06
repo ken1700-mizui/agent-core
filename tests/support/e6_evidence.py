@@ -16,6 +16,12 @@ PASS. D61 (D60-R06, R09, R10):
 - a run is allowed only under an approval bound to its case, category and
   exact configuration, and ``BoundedRun`` enforces the bounds itself;
 - preflight items need their specific measured facts, never a generic flag.
+
+W53 (W-C6, T17-F1..F3, W51-D2/D3/D7/D9..D13): the preflight items that need
+an approved value (PF-05, PF-06, PF-07, PF-10, PF-11) are judged against the
+approved ``PreflightExpected`` of the run specification and are UNCONFIRMED
+without it; PF-10 also needs the out-of-VM record of the manifest digest;
+PF-12 is recomputed from the per-ancestor owner and mode (W51 3.4).
 """
 
 from __future__ import annotations
@@ -105,17 +111,27 @@ def load_record(path: Path, key: bytes, manifest: Manifest) -> list[dict[str, An
 # ---------------------------------------------------------------- J1 (D58-01, R05, R06)
 
 
+_FROM_REGISTER: Any = object()
+
+
 def judge_j1(
     register: dict[str, Any],
     request: dict[str, Any],
     killed: dict[str, Any],
     *,
     uncertainty_ns: int,
+    recorded_ino: Any = _FROM_REGISTER,
 ) -> Verdict:
     """Q = t_dispatch - B, J = t_kill_start - t_dispatch,
     L = max(0, U_term - t_kill_start), E = declared uncertainty (counted
     once; the exact B of timing 3 adds no truncation). PASS only when
-    every value is present, typed and consistent and Q + J + L + E <= 1 s."""
+    every value is present, typed and consistent and Q + J + L + E <= 1 s.
+
+    W53 (T17-F2): the EMPTY read must be of the RECORDED cgroup identity:
+    ``recorded_ino`` is the identity the record holds before the KILLED
+    event (``_identity_of``; the systemd layout records it after the
+    registration). Called without it, the registration's ``cg_ino`` is that
+    identity. No recorded identity is never a match."""
     if register.get("timing") != TIMING_VERSION:
         return Verdict(UNCONFIRMED, ("not the exact-B timing: B is not known exactly",))
     if _int(uncertainty_ns) is None or uncertainty_ns < 0:
@@ -130,10 +146,10 @@ def judge_j1(
         return Verdict(UNCONFIRMED, ("not a request and its confirmation",))
     if not _same(register.get("boot_id"), basis.get("boot_id"), confirm.get("boot_id")):
         return Verdict(UNCONFIRMED, ("the times are not of one (named) boot",))
-    inos = [confirm.get("expected_ino"), obs.get("ino")]
-    if "cg_ino" in register:
-        inos.append(register["cg_ino"])
-    if not _same(*inos):
+    identity = _int(register.get("cg_ino")) if recorded_ino is _FROM_REGISTER else recorded_ino
+    if _int(identity) is None:
+        return Verdict(UNCONFIRMED, ("no recorded cgroup identity to compare the read with",))
+    if not _same(confirm.get("expected_ino"), obs.get("ino"), identity):
         return Verdict(UNCONFIRMED, ("the observation is not of the recorded cgroup",))
     if confirm.get("confirmation_basis") != "same_cgroup_empty" or obs.get("state") != "empty":
         return Verdict(UNCONFIRMED, ("U_term needs a same-identity EMPTY observation",))
@@ -403,7 +419,12 @@ def replay(
 
 
 def _judge_episode(
-    events: list[dict[str, Any]], register: dict[str, Any], k: int, *, uncertainty_ns: int
+    events: list[dict[str, Any]],
+    register: dict[str, Any],
+    k: int,
+    *,
+    uncertainty_ns: int,
+    recorded_ino: int | None,
 ) -> tuple[Verdict, Verdict]:
     j2 = judge_j2(events, k)
     seq = _dict(events[k].get("basis")).get("request_seq")
@@ -411,7 +432,16 @@ def _judge_episode(
         return Verdict(UNCONFIRMED, ("no request: J1 cannot be judged",)), j2
     if events[seq].get("receipt_id") != register.get("receipt_id"):
         return Verdict(UNCONFIRMED, ("the request is another receipt's",)), j2
-    return judge_j1(register, events[seq], events[k], uncertainty_ns=uncertainty_ns), j2
+    return (
+        judge_j1(
+            register,
+            events[seq],
+            events[k],
+            uncertainty_ns=uncertainty_ns,
+            recorded_ino=recorded_ino,
+        ),
+        j2,
+    )
 
 
 # ---------------------------------------------------------------- closure (D64-02)
@@ -669,7 +699,15 @@ def judge_population(
                 if problem:
                     (missing if absent else reasons).append(f"event {k}: {problem}")
             elif state == "KILLED":
-                results.extend(_judge_episode(events, register, k, uncertainty_ns=uncertainty_ns))
+                results.extend(
+                    _judge_episode(
+                        events,
+                        register,
+                        k,
+                        uncertainty_ns=uncertainty_ns,
+                        recorded_ino=_identity_of(h, k),
+                    )
+                )
             before = str(state)
         if expect == "fault_case":
             # D64-07: a fault case's outcome is judged by its case evaluation
@@ -845,18 +883,31 @@ def judge_noexec(output: str) -> Verdict:
 
 # ---------------------------------------------------------------- preflight (R09)
 
-
-def _check_kernel(f: dict[str, Any]) -> str | None:
-    if not re.fullmatch(r"\d+\.\d+[\w.\-+]*", str(f.get("release", ""))):
-        return "no kernel release"
-    need = {
+# W53 (W51-D3): the five tracepoints the capability discovery needs, with fork
+REQUIRED_TRACEPOINTS = frozenset(
+    {
         "cgroup:cgroup_rmdir",
         "cgroup:cgroup_attach_task",
         "sched:sched_process_exit",
+        "sched:sched_process_fork",
         "signal:signal_generate",
     }
-    have = set(f.get("tracepoints") or [])
-    return None if need <= have else f"tracepoints missing: {sorted(need - have)}"
+)
+MIN_KERNEL = (5, 14)  # SG1_AND_SR04_PLAN.md 3 (line 76), D53
+
+
+def _check_kernel(f: dict[str, Any], ctx: _Context) -> _Problem:
+    release = f.get("release")
+    found = re.fullmatch(r"(\d+)\.(\d+)[\w.\-+]*", release) if isinstance(release, str) else None
+    if found is None:
+        return "no kernel release"
+    if (int(found[1]), int(found[2])) < MIN_KERNEL:
+        return f"kernel {release} is older than 5.14"
+    have = f.get("tracepoints")
+    if not isinstance(have, list) or not all(isinstance(t, str) for t in have):
+        return "the tracepoints are not a list of names"
+    missing = REQUIRED_TRACEPOINTS - set(have)
+    return f"tracepoints missing: {sorted(missing)}" if missing else None
 
 
 REQUIRED_UNIT_SETTINGS = {
@@ -867,7 +918,351 @@ REQUIRED_UNIT_SETTINGS = {
     "RestartUSec": "1s",  # D57: RestartSec=1 is the primary E-6 configuration
     "WatchdogUSec": "5s",
     "Delegate": "yes",
+    # W53 (W51-D13, P109 X2): D55 PF-03; the A unit's NotifyAccess=main
+    "NotifyAccess": "main",
 }
+
+# W53 (W51-D7, D55 PF-05): the approved daemon.json, exactly
+# (deploy/deadline-supervisor/daemon.json.example; W50 BC-5)
+REQUIRED_DAEMON_JSON: Mapping[str, Any] = MappingProxyType(
+    {
+        "userns-remap": "default",
+        "no-new-privileges": True,
+        "icc": False,
+        "live-restore": False,
+        "log-driver": "json-file",
+        "log-opts": {"max-size": "1m", "max-file": "1"},
+        "exec-opts": ["native.cgroupdriver=cgroupfs"],
+    }
+)
+
+# W53 (W51-D2, OD-87-2 A + e6-harness, W50 1.1): the approved roles
+APPROVED_ROLES = frozenset({"p1", "p2", "ds", "collector", "authority", "harness"})
+PROCEDURES = frozenset({"destruction", "stop_test", "vm_lifetime"})
+
+
+@dataclass(frozen=True)
+class Unconfirmed:
+    """A preflight item that cannot be decided (no approved value, no
+    out-of-VM record, a fact it depends on is not shown): never PASS."""
+
+    reason: str
+
+
+_Problem = str | Unconfirmed | None
+
+
+@dataclass(frozen=True)
+class PreflightExpected:
+    """W53: what the preflight facts are compared with, approved WITH the
+    run (``qualification.preflight_expected``), never taken from the facts.
+    ``users`` maps each approved role to its approved account name."""
+
+    users: Mapping[str, str]
+    docker_version: str
+    storage_approval_ref: str
+    environment_doc_sha256: str
+    preparation_doc_sha256: str
+    procedure_sha256: Mapping[str, str]
+
+
+_EXPECTED_KEYS = frozenset(
+    {
+        "users",
+        "docker_version",
+        "storage_approval_ref",
+        "environment_doc_sha256",
+        "preparation_doc_sha256",
+        "procedure_sha256",
+    }
+)
+
+
+def _hex64(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def preflight_expected(doc: Any) -> PreflightExpected:
+    """The approved preflight expectation, or ``BoundsError``."""
+    if not isinstance(doc, Mapping) or set(doc) != _EXPECTED_KEYS:
+        raise BoundsError("the preflight expectation is malformed")
+    users, procedures = doc["users"], doc["procedure_sha256"]
+    if not isinstance(users, Mapping) or set(users) != APPROVED_ROLES:
+        raise BoundsError("the approved users are not the approved roles")
+    names = list(users.values())
+    if not all(_str(n) for n in names) or len(set(names)) != len(names):
+        raise BoundsError("every approved role needs its own named account")
+    if not (_str(doc["docker_version"]) and _str(doc["storage_approval_ref"])):
+        raise BoundsError("the Docker version and the storage approval must be named")
+    if not (_hex64(doc["environment_doc_sha256"]) and _hex64(doc["preparation_doc_sha256"])):
+        raise BoundsError("the approved documents need their SHA-256")
+    if not isinstance(procedures, Mapping) or set(procedures) != PROCEDURES:
+        raise BoundsError("the approved procedures are not the three procedures")
+    if not all(_hex64(v) for v in procedures.values()):
+        raise BoundsError("an approved procedure without its SHA-256")
+    return PreflightExpected(
+        MappingProxyType(dict(users)),
+        doc["docker_version"],
+        doc["storage_approval_ref"],
+        doc["environment_doc_sha256"],
+        doc["preparation_doc_sha256"],
+        MappingProxyType(dict(procedures)),
+    )
+
+
+@dataclass(frozen=True)
+class _Context:
+    facts: Mapping[str, Any]
+    expected: PreflightExpected | None
+    ledger: Mapping[str, Any]
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """Equal values of the same JSON types (``True`` is not ``1``)."""
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return set(a) == set(b) and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    return type(a) is type(b) and a == b
+
+
+def _pf03(f: dict[str, Any], ctx: _Context) -> _Problem:
+    settings = f.get("unit_settings")
+    if not isinstance(settings, Mapping) or not _strict_equal(settings, REQUIRED_UNIT_SETTINGS):
+        return "unit settings differ or no invocation id"
+    return None if _str(f.get("invocation_id")) else "unit settings differ or no invocation id"
+
+
+def _security_options(value: Any) -> list[dict[str, str]] | None:
+    """``docker info``'s SecurityOptions as structure: a list of
+    ``name=X[,key=value...]`` strings, each key once, each name once."""
+    if not isinstance(value, list) or not value:
+        return None
+    parsed: list[dict[str, str]] = []
+    for option in value:
+        if not isinstance(option, str):
+            return None
+        fields: dict[str, str] = {}
+        for part in option.split(","):
+            key, sep, val = part.partition("=")
+            if not (sep and key and val) or key in fields:
+                return None
+            fields[key] = val
+        if "name" not in fields:
+            return None
+        parsed.append(fields)
+    names = [o["name"] for o in parsed]
+    return parsed if len(set(names)) == len(names) else None
+
+
+def _pf05(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved Docker version")
+    version = f.get("docker_version")
+    if not isinstance(version, str) or version != ctx.expected.docker_version:
+        return "not the approved fixed Docker version"
+    options = _security_options(f.get("security_options"))
+    if options is None:
+        return "the security options are not a list of name=... options"
+    if "userns" not in {o["name"] for o in options}:
+        return "userns-remap is not among the security options"
+    if f.get("cgroup_driver") != "cgroupfs":
+        return "the cgroup driver is not cgroupfs"
+    daemon = f.get("daemon_json")
+    if not isinstance(daemon, Mapping) or not _strict_equal(daemon, REQUIRED_DAEMON_JSON):
+        return "daemon.json is not the approved one (no-new-privileges, icc, logs, userns-remap)"
+    return None
+
+
+def _layout(ctx: _Context) -> dict[str, int] | str:
+    """The UID of each approved role, as PF-07 shows it, or the problem."""
+    assert ctx.expected is not None
+    users = _dict(ctx.facts.get("PF-07")).get("users")
+    if not isinstance(users, Mapping) or set(users) != set(ctx.expected.users):
+        return "the users are not the approved roles"
+    uids: dict[str, int] = {}
+    for role, entry in users.items():
+        if not isinstance(entry, Mapping) or set(entry) != {"name", "uid"}:
+            return f"the user {role} is malformed"
+        uid = _count(entry["uid"], minimum=1)
+        if entry["name"] != ctx.expected.users[role] or uid is None:
+            return f"the user {role} is not its approved non-root account"
+        uids[role] = uid
+    if len(set(uids.values())) != len(uids):
+        return "two roles share a UID"
+    return uids
+
+
+def _mode(value: Any) -> int | None:
+    if not isinstance(value, str) or re.fullmatch(r"[0-7]{3,4}", value) is None:
+        return None
+    return int(value, 8)
+
+
+def _reaches(uid: int, gids: list[int], sock: Mapping[str, Any]) -> bool | None:
+    """Whether ``uid`` with ``gids`` may connect (write) to the socket."""
+    owner, group, mode = _int(sock.get("uid")), _int(sock.get("gid")), _mode(sock.get("mode"))
+    if owner is None or group is None or mode is None:
+        return None
+    if uid == owner:
+        return bool(mode & 0o200)
+    if group in gids:
+        return bool(mode & 0o020)
+    return bool(mode & 0o002)
+
+
+def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved user layout")
+    uids = _layout(ctx)
+    if isinstance(uids, str):
+        return uids
+    if f.get("ds_cap_eff") != "0000000000000000":
+        return "the DS keeps a capability"
+    sock, gids = f.get("docker_socket"), f.get("p1_gids")
+    if (
+        not isinstance(sock, Mapping)
+        or not isinstance(gids, list)
+        or not all(_int(g) is not None for g in gids)
+    ):
+        return "the Docker socket and P1's groups are not shown"
+    reach = _reaches(uids["p1"], gids, sock)
+    if reach is None:
+        return "the Docker socket's owner, group or mode is malformed"
+    if reach or f.get("p1_reaches_docker_socket", False) is not False:
+        return "P1 can reach the Docker socket"
+    return None
+
+
+def _pf06(f: dict[str, Any], ctx: _Context) -> _Problem:
+    """The container under the reserved parent, and the parent still owned
+    by the DS UID that PF-07 shows (W53, P109 X1: never just ``>= 1``)."""
+    owner = _count(f.get("parent_owner_uid"), minimum=0)
+    if f.get("container_cgroup_under_parent") is not True or owner is None:
+        return "A1 placement with userns-remap not shown"
+    if ctx.expected is None:
+        return Unconfirmed("no approved user layout")
+    uids = _layout(ctx)
+    if isinstance(uids, str):
+        return Unconfirmed(f"the DS UID is not shown (PF-07: {uids})")
+    return None if owner == uids["ds"] else "the parent cgroup is not owned by the DS UID"
+
+
+def canonical_sha256(value: Any) -> str:
+    """W51 3.1: SHA-256 of the canonical JSON (sorted keys, no spaces, UTF-8)."""
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _relative(path: Any) -> bool:
+    if not isinstance(path, str) or not path or path.startswith("/") or "\x00" in path:
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def _pf10(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved storage")
+    manifest = f.get("manifest")
+    if not isinstance(manifest, list) or not manifest:
+        return "no manifest"
+    for entry in manifest:
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry) != {"path", "bytes", "sha256"}
+            or not _relative(entry["path"])
+            or _count(entry["bytes"], minimum=0) is None
+            or not _hex64(entry["sha256"])
+        ):
+            return "a manifest entry is malformed"
+    paths = [entry["path"] for entry in manifest]
+    if len(set(paths)) != len(paths):
+        return "a path is listed twice in the manifest"
+    digest = f.get("manifest_sha256")
+    if digest != canonical_sha256(manifest):
+        return "the manifest digest is not of the manifest"
+    if f.get("storage_approval_ref") != ctx.expected.storage_approval_ref:
+        return "not the approved storage"
+    if f.get("storage_approval_ref_source_sha256") != ctx.expected.environment_doc_sha256:
+        return "the storage approval is not from the approved environment document"
+    recorded = _dict(ctx.ledger.get("PF-10")).get("manifest_sha256")
+    if not _hex64(recorded):
+        return Unconfirmed("no out-of-VM record of the manifest digest")
+    return None if recorded == digest else "the manifest digest differs from the out-of-VM record"
+
+
+def _pf11(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved procedures")
+    shown = f.get("approved_procedure_sha256")
+    if not isinstance(shown, Mapping) or set(shown) != PROCEDURES:
+        return "the three procedures are not shown"
+    if any(shown[k] != ctx.expected.procedure_sha256[k] for k in PROCEDURES):
+        return "a procedure is not the approved one"
+    if f.get("source") != ctx.expected.preparation_doc_sha256:
+        return "the procedures are not from the approved preparation document"
+    return None
+
+
+def _area_path(value: Any) -> str | None:
+    """A normalized absolute path below ``/`` (file_broker ``_area``)."""
+    if not isinstance(value, str) or not value.startswith("/") or value == "/" or "\x00" in value:
+        return None
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        return None
+    return value
+
+
+def _entry(value: Any, keys: frozenset[str]) -> tuple[Mapping[str, Any], int, int] | None:
+    if not isinstance(value, Mapping) or set(value) != keys:
+        return None
+    uid, mode = _count(value["uid"], minimum=0), _mode(value["mode"])
+    if uid is None or mode is None or not isinstance(value["is_dir"], bool):
+        return None
+    return value, uid, mode
+
+
+_ANCESTOR_KEYS = frozenset({"path", "is_dir", "uid", "mode", "sticky"})
+_AREA_KEYS = frozenset({"path", "is_dir", "uid", "mode", "dev"})
+
+
+def _pf12_safe(f: dict[str, Any]) -> bool | str:
+    """W51 3.4: file_broker's ``_safe_ancestor`` and ``_private_dir``
+    (``src/agent_core/adapters/file_broker.py:208-221``) recomputed from the
+    per-ancestor facts. A malformed fact is a problem (str), never safe."""
+    area, euid = _area_path(f.get("area")), _count(f.get("euid"), minimum=0)
+    ancestors = f.get("ancestors")
+    if area is None or euid is None or not isinstance(ancestors, list):
+        return "the managed area, the run user or the ancestors are not shown"
+    parts = area.split("/")[1:]
+    want = ["/"] + ["/" + "/".join(parts[:i]) for i in range(1, len(parts))]
+    if len(ancestors) != len(want):
+        return "the ancestors are not exactly the chain from / to the area"
+    safe = True
+    for item, path in zip(ancestors, want, strict=True):
+        found = _entry(item, _ANCESTOR_KEYS)
+        if found is None or found[0]["path"] != path or not isinstance(found[0]["sticky"], bool):
+            return "an ancestor is malformed or out of order"
+        entry, uid, mode = found
+        if bool(mode & 0o1000) and not entry["sticky"]:
+            return "an ancestor's mode and sticky flag disagree"
+        ok_owner = entry["is_dir"] and uid in (0, euid)
+        safe = safe and ok_owner and (not (mode & 0o022) or bool(entry["sticky"]))
+    own = _entry(f.get("area_entry"), _AREA_KEYS)
+    if own is None or own[0]["path"] != area or _count(own[0]["dev"], minimum=0) is None:
+        return "the area itself is not shown"
+    entry, uid, mode = own
+    return safe and entry["is_dir"] and uid == euid and not (mode & 0o077)
+
+
+def _pf12(f: dict[str, Any], ctx: _Context) -> _Problem:
+    safe = _pf12_safe(f)
+    if isinstance(safe, str):
+        return safe
+    flag = f.get("ancestors_safe", safe)
+    if not isinstance(flag, bool) or flag != safe:
+        return "the ancestors_safe flag contradicts the per-ancestor facts"
+    return None if safe else "an ancestor or the area is not safe (D57 8.4)"
 
 
 def _count(value: Any, *, minimum: int) -> int | None:
@@ -875,7 +1270,7 @@ def _count(value: Any, *, minimum: int) -> int | None:
     return n if n is not None and n >= minimum else None
 
 
-def _pf09(f: dict[str, Any]) -> str | None:
+def _pf09(f: dict[str, Any], ctx: _Context) -> _Problem:
     if _count(f.get("vm_cpus"), minimum=1) is None:
         return "vm_cpus must be an integer >= 1"
     if _count(f.get("vm_memory_bytes"), minimum=1) is None:
@@ -885,7 +1280,7 @@ def _pf09(f: dict[str, Any]) -> str | None:
     return None
 
 
-def _pf13(f: dict[str, Any]) -> str | None:
+def _pf13(f: dict[str, Any], ctx: _Context) -> _Problem:
     """Collected AND satisfied: the conservative budget Q + J + L + E of
     every trial within 1 000 ms, over at least the approved trial count."""
     trials = _count(f.get("timing_trials"), minimum=1)
@@ -901,47 +1296,25 @@ def _pf13(f: dict[str, Any]) -> str | None:
     return None if total <= FINAL_BOUND_NS else f"the budget {total} ns exceeds 1 000 ms"
 
 
-PREFLIGHT: dict[str, Callable[[dict[str, Any]], str | None]] = {
+PREFLIGHT: dict[str, Callable[[dict[str, Any], _Context], _Problem]] = {
     "PF-01": _check_kernel,
-    "PF-02": lambda f: (
+    "PF-02": lambda f, ctx: (
         None
         if f.get("cgroup_fs") == "cgroup2"
         and f.get("cgroup_kill") is True
         and f.get("v1_mounts") == []
         else "not cgroup v2 only with cgroup.kill"
     ),
-    "PF-03": lambda f: (
-        None
-        if f.get("unit_settings") == REQUIRED_UNIT_SETTINGS and _str(f.get("invocation_id"))
-        else "unit settings differ or no invocation id"
-    ),
-    "PF-04": lambda f: (
+    "PF-03": _pf03,
+    "PF-04": lambda f, ctx: (
         None
         if f.get("apparmor_mode") == "enforce" and _str(f.get("profile"))
         else "AppArmor not enforcing the profile"
     ),
-    "PF-05": lambda f: (
-        None
-        if _str(f.get("docker_version"))
-        and "name=userns" in (f.get("security_options") or [])
-        and f.get("cgroup_driver") == "cgroupfs"
-        else "Docker settings differ"
-    ),
-    "PF-06": lambda f: (
-        None
-        if f.get("container_cgroup_under_parent") is True
-        and _count(f.get("parent_owner_uid"), minimum=1) is not None
-        else "A1 placement with userns-remap not shown"
-    ),
-    "PF-07": lambda f: (
-        None
-        if isinstance(f.get("uids"), list)
-        and len(set(f["uids"])) == 3
-        and all(_count(u, minimum=1) is not None for u in f["uids"])
-        and f.get("ds_cap_eff") == "0000000000000000"
-        else "privilege separation not shown"
-    ),
-    "PF-08": lambda f: (
+    "PF-05": _pf05,
+    "PF-06": _pf06,
+    "PF-07": _pf07,
+    "PF-08": lambda f, ctx: (
         None
         if isinstance(f.get("egress_probe_results"), list)
         and f["egress_probe_results"]
@@ -949,24 +1322,16 @@ PREFLIGHT: dict[str, Callable[[dict[str, Any]], str | None]] = {
         else "egress not shown blocked"
     ),
     "PF-09": _pf09,
-    "PF-10": lambda f: (
-        None
-        if _str(f.get("export_manifest_sha256")) and _str(f.get("storage_approval_ref"))
-        else "export not bound"
-    ),
-    "PF-11": lambda f: (
-        None if _str(f.get("cleanup_procedure_sha256")) else "no fixed cleanup procedure"
-    ),
-    "PF-12": lambda f: (
-        None if f.get("ancestors_safe") is True else "non-VM regression environment not shown"
-    ),
+    "PF-10": _pf10,
+    "PF-11": _pf11,
+    "PF-12": _pf12,
     "PF-13": _pf13,
-    "PF-14": lambda f: (
+    "PF-14": lambda f, ctx: (
         None
         if _count(f.get("clock_conversion_bound_ns"), minimum=0) is not None
         else "the clock bound must be a non-negative integer"
     ),
-    "PF-15": lambda f: (
+    "PF-15": lambda f, ctx: (
         None
         if _count(f.get("fsync_p100_ns"), minimum=0) is not None
         and _count(f.get("fsync_samples"), minimum=1) is not None
@@ -975,17 +1340,29 @@ PREFLIGHT: dict[str, Callable[[dict[str, Any]], str | None]] = {
 }
 
 
-def judge_preflight(facts: Mapping[str, Any]) -> dict[str, Verdict]:
+def judge_preflight(
+    facts: Mapping[str, Any],
+    expected: PreflightExpected | None = None,
+    *,
+    ledger: Mapping[str, Any] | None = None,
+) -> dict[str, Verdict]:
     """Each item PASSES only on its own specific measured facts; a missing
-    item is UNCONFIRMED; a generic ``{"ok": true}`` is never enough."""
+    item is UNCONFIRMED; a generic ``{"ok": true}`` is never enough.
+    ``expected`` is the APPROVED expectation (W53); an item that needs it
+    is UNCONFIRMED without it. ``ledger`` is the out-of-VM operator's record
+    (``{"PF-10": {"manifest_sha256": ...}}``), never part of the facts."""
+    ctx = _Context(facts, expected, ledger if isinstance(ledger, Mapping) else {})
     verdicts: dict[str, Verdict] = {}
     for item, check in PREFLIGHT.items():
         found = facts.get(item)
         if not isinstance(found, dict):
             verdicts[item] = Verdict(UNCONFIRMED, ("no facts",))
             continue
-        problem = check(found)
-        verdicts[item] = Verdict(FAIL, (problem,)) if problem else Verdict(PASS)
+        problem = check(found, ctx)
+        if isinstance(problem, Unconfirmed):
+            verdicts[item] = Verdict(UNCONFIRMED, (problem.reason,))
+        else:
+            verdicts[item] = Verdict(FAIL, (problem,)) if problem else Verdict(PASS)
     return verdicts
 
 
@@ -1110,6 +1487,8 @@ class Qualification:
     load_max: float
     uncertainty_max_ns: int
     preflight_required: tuple[str, ...]
+    # W53: the approved values the preflight facts are compared with
+    preflight_expected: PreflightExpected
 
 
 @dataclass(frozen=True)
@@ -1468,6 +1847,7 @@ _QUAL_KEYS = frozenset(
         "load_range",
         "uncertainty_max_ns",
         "preflight_required",
+        "preflight_expected",
     }
 )
 REQUIRED_SOURCES = frozenset({"timing", "uncertainty", "trace", "preflight"})
@@ -1499,6 +1879,7 @@ def _qualification(doc: Any) -> Qualification:
     required = tuple(doc["preflight_required"])
     if not required or len(set(required)) != len(required) or not set(required) <= set(PREFLIGHT):
         raise BoundsError("the required preflight items are not known items")
+    expected = preflight_expected(_thaw(doc["preflight_expected"]))
     return Qualification(
         env["id"],
         env["config_digest"],
@@ -1508,6 +1889,7 @@ def _qualification(doc: Any) -> Qualification:
         float(hi),
         uncertainty,
         required,
+        expected,
     )
 
 
@@ -1595,12 +1977,19 @@ def load_run_spec(
     return spec
 
 
-def judge_qualification(facts: Mapping[str, Any], spec: RunSpec) -> dict[str, Verdict]:
+def judge_qualification(
+    facts: Mapping[str, Any],
+    spec: RunSpec,
+    *,
+    ledger: Mapping[str, Any] | None = None,
+) -> dict[str, Verdict]:
     """D64-03: the preflight and timing facts judged against the APPROVED
     qualification: from the approved environment and configuration, each
     measurement from its approved source, at least the approved trials,
     within the approved load, an uncertainty measured and within the
-    approved bound. A well-formed fact from elsewhere is not evidence."""
+    approved bound. A well-formed fact from elsewhere is not evidence.
+    W53: the preflight items against the approved ``preflight_expected``
+    and the out-of-VM ``ledger``."""
     q = spec.qualification
     verdicts: dict[str, Verdict] = {}
     env = _dict(facts.get("environment"))
@@ -1641,7 +2030,7 @@ def judge_qualification(facts: Mapping[str, Any], spec: RunSpec) -> dict[str, Ve
         verdicts["uncertainty"] = Verdict(FAIL, ("the measured uncertainty exceeds its bound",))
     else:
         verdicts["uncertainty"] = Verdict(PASS, (), {"uncertainty_ns": q.uncertainty_max_ns})
-    judged = judge_preflight({**items, "PF-13": pf13})
+    judged = judge_preflight({**items, "PF-13": pf13}, q.preflight_expected, ledger=ledger)
     for item in q.preflight_required:
         verdicts[item] = judged[item]
     return verdicts
