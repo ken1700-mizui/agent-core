@@ -2,7 +2,7 @@
 
 > 状態：**DRAFT**（合同の最終審査の前。何も承認しない。開発者が書いた試験と、実装した agent 自身の確認は、独立の審査ではない）
 >
-> 範囲：P107-01（案 A）・P107-02（案 R1）・lock の出口（案 L1）。実装は `tests/prototypes/c6_foundation/` の中だけ（`foundation.py` の `SyntheticOwner._dispose`・`rescan`・`_rescan`、`_Life` に欄を一つ、新しい試験のファイル、既存の試験の `rescan` の呼び出しに鍵を足すだけの変更）。`Budget`・`_Ledger`・`OwnershipRegistry`・`_Claims`・`_Gate`・`_running`・`_exclusive`・`_invocation` は変えていない（AST で同一を確認、12 章）。製品のコード（`src/`）、C1〜C5、依存関係、CI、他の branch は変えていない。C6-B は始めていない。
+> 範囲：P107-01（案 A）・P107-02（案 R1）・lock の出口（案 L1）。追加として、Codex の D106 会計表の D106A-02 と掃除の二重の占有（17・18 章）。実装は `tests/prototypes/c6_foundation/` の中だけ（`foundation.py` の `SyntheticOwner._dispose`・`rescan`・`_rescan`、`_Life` に欄を一つ、新しい試験のファイル、既存の試験の `rescan` の呼び出しに鍵を足すだけの変更）。`Budget`・`_Ledger`・`OwnershipRegistry`・`_Claims`・`_Gate`・`_running`・`_exclusive`・`_invocation` は変えていない（AST で同一を確認、12 章）。製品のコード（`src/`）、C1〜C5、依存関係、CI、他の branch は変えていない。C6-B は始めていない。
 >
 > 証拠の区別：【実験】＝この session で実行して確かめた。【静的】＝コードと文書を読んで確かめた。【提案】＝候補で、未承認。
 >
@@ -19,6 +19,8 @@
 - **変異【実験】**：A1〜A3・R1-M1〜M3・L1（窓に CALL・JUMP_BACKWARD・RESUME・CALL_FUNCTION_EX）をすべて振る舞いで検出。D105 の M1・M2'〜M6'、D107 の N1〜N6、P106 の集合、D97〜D103 の集合を再実行し、生き残り 0（10 章）。
 - **保存【実験】**：D105 の 30 の組の表は凍結 D101 とバイト単位で同一、P106 の連鎖の表（108 行）も同一（両 UID）。D107 の C4-N1 の掃引は違反 0（9 章）。
 - **回帰【実験】**：D107 の集合と C6-A の全試験を、両 branch・有効 UID 1000 と 0・`-W error::ResourceWarning`・既定の fd の上限で走らせ、すべて通った（A 1893・B 2016・D80 2・C6-A 939、失敗 0）。静的検査（ruff format・ruff check・mypy・lint-imports・secret scan）も両 branch で通った。変異は D108 の 6 と既存の集合のすべてで生き残り 0。
+- **追加：D106A-02【実験】**：Codex の D106 会計表（凍結 D105、624 条件、違反 32）の D106A-02（24 条件）。取得が attempt を記録した後に中断すると、UNACQUIRED・失敗なし・未解決の表示も偽で、回復が要ることが外から分からなかった。lifecycle の記録から導く `acquisition_unresolved` を `completion()` に出すようにした（attempt を記録する代入で立ち、完了・拒否・処分の引き継ぎの代入で戻る）。acquire の一回の中断の掃引で、隠れた点は凍結 D107 の行 32・命令 182 から 0 に（17 章）。
+- **追加：掃除の二重の占有【実験】**：案 A の確認。dispose の一回の中断の掃引で、回復の後に掃除の走査が 2 回分占められる点は、凍結 D107（ample）の行 12・命令 76 から 0 に。UNCONFIRMED の後でも 0（18 章）。
 - C6-A は合同の最終審査まで**未受入**。Phase 2 は 9/15 のまま。CI の起動はしていない。
 
 ## 2. 起点と最終の SHA
@@ -27,7 +29,9 @@
 |---|---|---|
 | 起点（凍結 D107、D107 の P106 の文書のコミット） | `fed1a24a45401cb079f87f23017f1c5fc6714814` | `2b49a7f81b3bd760f287373ff878efb303dbfc3c` |
 | D108 の実装 | `d60e57cddbc9903f0882c3f3e8eef215106e2482` | `c6c32d6e5e4858bea72050f90e1019079ffab9af`（A の `cherry-pick -x`） |
-| D108 の文書（この版） | この文書を含むコミット（SHA は報告に記す） | 同じ |
+| D108 の文書（最初の版） | `aeb287d23e3d06d35d0221a0743f927d82c7937f` | `b0c5dc0f4865368936a8a0b0e82d1434fa15cacd`（`cherry-pick -x`） |
+| 追加の実装（D106A-02・掃除の占有の試験） | `3021794046cf17bc23fd5d198a266282c8966933` | `b719af4c1fd8e89f372f23d491c3abfe4f888502`（`cherry-pick -x`、patch-id `5903e6209e7a8ea5bf9d24a5c8ce684b90797e68`） |
+| 追加の文書（この版） | この文書を含むコミット（SHA は報告に記す） | 同じ |
 
 - 実装の patch-id は両方 `be31cab84c0328c0005c512f06b3de6d907528c3`。
 - 作業の開始時に、リモートとローカルの先頭が上の起点と一致し、両方の作業ツリーが空であることを確かめた。
@@ -500,6 +504,8 @@ ruff・mypy・lint-imports は `wt-a` の固定した venv の実行ファイル
 5. **R1 は公開の関数の形を変える**：`rescan` は鍵が必須。呼び出し側は同じ要求のやり直しに同じ鍵を使う責任を持つ。違う鍵は新しい再走査として会計される。
 6. **L1 は CPython の版に依存する**：3.12 以外では試験が失敗する。free-threaded の build、3.13 以降、トレーサー・計測の仕組みは主張しない（8 章）。registry の関数の部分は実際の signal での実測が無い（静的な根拠だけ）。
 7. 一回の中断の型：二回目の中断、C の水準の非同期の中断、プロセスの終了は含まない（D99 以来の範囲）。
+8. **D106A-02 の表示は `completion()` の欄だけ**：`state` は UNACQUIRED のまま、`failures` も空のまま（失敗は dispose が記録する）。`state` を変える案は、D101 の遷移の表と既存の試験を変えるので採らなかった（17.3）。
+9. **Codex の D106 会計表の条件ごとの照合は未確認**：表と報告の全文はこの session に無い。D106A-02 の 24 条件と掃除の 16 条件は、指示に書かれた点と型に当たる点を掃引で網羅して確かめた。D106A-01 の内容はこの session に無い（未確認の項目、触れていない）。
 
 ## 15. 合同の最終審査への要件の提案【提案】
 
@@ -508,11 +514,164 @@ ruff・mypy・lint-imports は `wt-a` の固定した venv の実行ファイル
 3. `rescan` の公開の形の変更（鍵が必須）と、既存の試験の変更が鍵を足すだけであること（6.3）を確かめる。
 4. L1：8 章の主張の境界を受け入れるか決める。受け入れるなら、版を上げるときの再確認の手順（8 章 4）を運用の決まりにする。計測の仕組みによる中断まで主張したい場合は L2 を別に検討する（守られているクラスの変更になる）。
 5. 14 章の 1（acquire の UNRESOLVED）を、C6-A の範囲で直すか、限界として受け入れるか決める。
-6. 変異の結果（10 章）と回帰（11 章）を独立に再実行する。実装した agent の確認（13 章）は独立の審査ではない。
+6. 変異の結果（10 章・19 章）と回帰（11 章・19 章）を独立に再実行する。実装した agent の確認（13 章）は独立の審査ではない。
+7. D106A-02：表示を `Outcome.acquisition_unresolved`（記録から導く性質）にした設計（17.3）を受け入れるか決める。Codex の 24 条件を独立の道具で照らし、17.5 の HIDDEN 0 を確かめる。
+8. 掃除の二重の占有：Codex の 16 条件が案 A の後に 0 になること（18.2）を、Codex の表の道具で確かめる。
 
 ## 16. 支出の確認
 
 費用 $0。有料の API・実際のモデル・外部の VM・E-5/E-6・validation/holdout・特権の試験・deploy は使っていない。subagent は使っていない。注入はすべて sys.monitoring。
+
+## 17. 追加：D106A-02（取得の途中の中断が外から見て分からない）【実験・静的】
+
+### 17.1 出所と条件
+
+- 出所：Codex が凍結 D105 で作った C6-A の会計の中断の表（624 条件、違反 32、指摘 D106A-01・D106A-02）。D106A-02（LOW）は、そのうち 24 条件。この表と Codex の報告の全文はこの session に無い。内容は D108 への追加の指示に書かれた範囲だけで、条件ごとの対応は**未確認の項目**。
+- Codex の再現：acquire で `attempted` を確定した直後、または claim の token を `_life` に載せる直前・直後で一回中断する。
+- Codex の観測：もう一度の acquire は拒否される。一方で、中断の直後の公開の状態は UNACQUIRED、失敗の記録は空、会計と所有の未解決の表示も偽。dispose で中断が記録され、正しく回復し、漏れも二重の消費も無い。
+
+### 17.2 再現（凍結 D107、`hidden_detail.py`・`counts_add.py`）
+
+- 試験 `test_d106a_02_an_interrupted_acquisition_is_visible_at_once` の三つの点（attempt の確定の直後＝`SyntheticOwner._commit` の `return` の一回目、token の確定の行の直前、token の確定の直後＝`return` の二回目）× 2 例外：凍結 D107 では 6 とも失敗する（表示が無い）。Codex の観測（UNACQUIRED・失敗なし・再度の acquire は拒否・dispose で回復）も同じ。
+- acquire の一回の中断の掃引（行 2199 点・命令 17375 点、各例外）で、「`attempted` が確定し、取得は終わっておらず、状態は UNACQUIRED か ACQUIRING で、取得の未解決の表示が無い」点（HIDDEN）は、行 32・命令 182。内訳（UID 0、RuntimeError）：
+  - **何も見えない**点（UNACQUIRED・失敗なし・`ownership_unresolved` も偽）は行 16・命令 81：`_Life.__init__`（`_commit` の中の `replace`）、`_commit` の代入の後、`_acquire` の attempt の確定と token の確定の周り。
+  - UNACQUIRED だが、claim が HELD なので `ownership_unresolved` は真の点：行 14・命令 96（`commit_claim` の後、ACQUIRING への遷移の前）。
+  - ACQUIRING の点：行 2・命令 5（状態そのものが取得中を示す）。
+- 凍結 D107 では、FAILED に終わった取得（失敗は記録される）でも、「取得が終わっておらず回復が要る」ことを示す専用の表示は無い（掃引の MISMATCH 行 2135・命令 17034）。
+
+### 17.3 設計
+
+- 表示：`Outcome.acquisition_unresolved`（新しい欄）。真なら、`completion()` の理由に「the acquisition is unresolved: dispose to recover」を足し、`eligible_for_success` を偽にする。
+- 値は lifecycle の記録（`_Life`）から導く性質 `_Life.acquisition_unresolved` で、新しい欄は持たない：
+  `attempted and not acquired and state not in {DISPOSING, DISPOSED, CLEANUP_INCOMPLETE}`。
+- D101 の原則（一つの不変の記録を一回の代入で替える）との関係：表示は記録の関数なので、記録を替える一回の代入で同時に変わり、別の段階は無い。
+  - 立つ：`self._commit(attempted=True)`（attempt を記録する代入そのもの）。
+  - 戻る：取得の完了（`_transition(RETAINED, acquired=True, …)`）、claim の拒否（`_commit(attempted=False, claim=None)`、何も登録されていないので回復は不要）、取得を引き継ぐ処分（`_enter_disposal` の DISPOSING への遷移。中断は失敗として記録される）。
+  - FAILED に終わった取得（例：不正な源）では、処分が回復するまで真のまま。取得は完了も回復もしていないため。
+- 欄を足す設計を採らなかった理由：既存の D101 の試験 `test_a_clean_lifecycle_makes_exactly_ten_owner_commits`（各 commit が替える欄の一覧）と `test_the_sweep_reaches_every_reported_boundary`（`_acquire` の行の文字列）が、欄の追加で失敗する。assertion を変えずに済む、導いた性質を選んだ（最初に欄の版を試して、この 2 つの失敗を確かめた）。
+- `ownership_unresolved` を流用しなかった理由：D101 の試験（`done.ownership_unresolved is (claim is ClaimStatus.HELD)` など）がその意味を固定している。また、正常な取得の後は claim が HELD なので `ownership_unresolved` は真のままで、「完了の後は偽」を表せない。
+- 守られているクラスは変えていない（AST、`ast_diff_vs_d107.txt`・`ast_diff_vs_d108impl.txt`）。D108 の実装（`aeb287d` の時点）からの変更は `Outcome`、`_Life`（性質の追加）、`_RECOVERING`（定数）、`SyntheticOwner.completion` だけ。`_acquire`・`_enter_disposal`・`_commit`・`_transition` は同一。
+
+### 17.4 試験（`test_d108_c6_acquisition_and_cleanup_occupancy.py`、22 のうち 12）
+
+| 試験 | 数 | 内容 |
+|---|---|---|
+| `test_d106a_02_an_interrupted_acquisition_is_visible_at_once` | 6 | 三つの点 × 2 例外。中断の直後に UNACQUIRED・失敗なしのまま表示が真で理由がある。再度の acquire は拒否され、表示は真のまま。dispose で DISPOSED、中断が記録され、registry は空、源の処分 0、表示は偽 |
+| `test_a_completed_acquisition_clears_the_indicator` | 1 | 取得の前は偽、RETAINED の後は偽（`attempted` は真）、処分の後も偽 |
+| `test_a_refused_claim_clears_the_indicator` | 1 | DuplicateOwnership の後、`attempted` は偽で表示も偽 |
+| `test_a_failed_acquisition_stays_unresolved_until_disposed` | 1 | 不正な源で FAILED：処分まで真、処分の後は偽 |
+| `test_a_single_interruption_anywhere_in_acquire_is_never_hidden` | 4 | 行・命令 × 2 例外の掃引。HIDDEN 0、表示＝「attempt が確定し取得が終わっていない」、dispose で回復し表示は偽、registry の漏れ 0 |
+| （補助）`test_sweep_watches_are_the_d108_ones` | 1 | 掃引の対象に `_acquire` と `_commit` が入っていること |
+
+- 凍結 D107（試験だけを写す）：22 のうち 15 failed／7 passed（`red_add_on_frozen_d107.txt`。D106A-02 の 11 と、17.4 の掃除の占有の ample の 4）。
+- 訂正の後：22 passed。C6-A の全試験 961 passed（939＋22）。
+
+### 17.5 掃引の数（`counts_add_*.txt`、両 UID で同一、各例外で同一）
+
+| 木 | 行（2199／2203 点） | 命令（17375／17403 点） |
+|---|---|---|
+| 凍結 D107 | HIDDEN 32・MISMATCH 2135・attempt の前 32 | HIDDEN 182・MISMATCH 17034・attempt の前 159 |
+| D108 の実装（`aeb287d`、この追加の前） | HIDDEN 34・MISMATCH 2136・attempt の前 33 | HIDDEN 196・MISMATCH 17041・attempt の前 166 |
+| 最終 | **HIDDEN 0**・表示が立ち回復で戻る 2170・attempt の前 33 | **HIDDEN 0**・表示が立ち回復で戻る 17237・attempt の前 166 |
+
+- 「attempt の前」は、attempt の確定の前の中断（何も起きていない。再度の acquire が通る）。最終では、表示が立った点はすべて dispose で DISPOSED になり、表示は偽、registry は空。
+- 点の数が D107 と D108 で違うのは、`_dispose` の訂正（案 A）で行と命令が増えたため。
+
+### 17.6 変異（`m_d108b_full.txt`：追加の試験のファイル 22 だけ、`-x` なし）
+
+| 変異 | 結果 | 検出した試験 |
+|---|---|---|
+| D1 表示を立てない（常に偽） | 11 failed | 三つの点・FAILED・掃引 |
+| D2 完了の時に戻さない（`not acquired` を外す） | 5 failed | 完了の試験・掃引 4 |
+| D3 別の代入で立てる（欄 `flagged` を足し、attempt の確定の後の二回目の `_commit` で立てる） | 7 failed | attempt の確定の直後の点 2・拒否の試験・掃引 4 |
+| D4 処分で戻さない（状態の条件を外す） | 11 failed | 三つの点・FAILED・掃引 |
+
+- すべて振る舞いで検出。各変異の後、`foundation.py` は元とバイト単位で同一。C6-A の全試験（`-x`）での再実行は 19 章。
+
+## 18. 追加：掃除の二重の占有（案 A の確認）【実験】
+
+### 18.1 出所と条件
+
+- 出所：同じ Codex の D106 会計表（凍結 D105）の 16 条件。CLEANUP の UNRESOLVED 1 と SETTLED 1 が同時に残る。確定の消費は 1 だが、未解決を含めて使える予算が 2 回分減る。
+- 要件：案 A の後、記録から試していない（NOT_ATTEMPTED）と分かる掃除の走査の UNRESOLVED は解放される。回復の後に UNRESOLVED と SETTLED が同時に残るのは、結果が本当に分からない場合（UNCONFIRMED の後）だけ。
+
+### 18.2 試験と掃引（`test_cleanup_is_occupied_twice_only_when_the_outcome_is_unknown`、8）
+
+- dispose の行（497 点）と命令（3689 点）に一回中断し、その後 dispose を最大三回（UNCONFIRMED なら繰り返さない）。掃除の走査の「確定の実際の量＋UNRESOLVED の量」が 1 を超える点を数える。予算は tight（SCANS 2・予備 1）と ample（SCANS 4・予備 2）、両例外。
+- 分類：`single`（1 以下）、`unconfirmed`（UNCONFIRMED、1）、`double-after-unconfirmed`（UNCONFIRMED の後の 2 以上、許す）、`DOUBLE`（それ以外の 2 以上、違反）、`UNACCOUNTED`（源の処分の回数が確定の量を超える、違反）。
+
+| 木 | 予算 | 行 | 命令 |
+|---|---|---|---|
+| 凍結 D107 | tight | single 386・unconfirmed 107 | single 2841・unconfirmed 820 |
+| 凍結 D107 | ample | **DOUBLE 12**・single 374・unconfirmed 107 | **DOUBLE 76**・single 2765・unconfirmed 820 |
+| D108 の実装（`aeb287d`） | tight／ample | single 389・unconfirmed 108 | single 2862・unconfirmed 827 |
+| 最終 | tight／ample | single 389・unconfirmed 108 | single 2862・unconfirmed 827 |
+
+- 両 UID・両例外で同じ数（`counts_add_*.txt`）。
+- 凍結 D107 の tight で DOUBLE が 0 なのは、二回目の処分が予算の超過で拒否される（P107-01 の取り残し）から。ample では回復が二つ目の走査を確定し、最初の走査は UNRESOLVED のまま残る。これが Codex の観測と同じ型。凍結 D107 の DOUBLE の数（行 12・命令 76）は、P107-01 の取り残しの点の数（7.1）と同じ。同じ窓（`begin` の後、UNCONFIRMED の記録の前）の点と考えられるが、点ごとの照合はしていない。
+- 案 A の後は、`DOUBLE` 0。**`double-after-unconfirmed` も 0**：UNCONFIRMED の後は処分を繰り返さないので、掃除の走査は UNRESOLVED の 1 つだけ残る。つまり、要件の「同時に残るのは UNCONFIRMED の後だけ」より強く、同時に残る点は 0 だった。
+- 変異：A1（NOT_ATTEMPTED でも None に戻す）は、この試験の ample の 4 で検出される（`m_d108b_full.txt`）。
+
+## 19. 追加の後の再実行【実験】
+
+追加の実装のコミット（A `3021794`・B `b719af4`）の上で、D108 と同じ手順を繰り返した。
+
+### 19.1 変異の再実行（`out/mut/`、最終の木の写し三つ、C6-A の全試験 961 を `-x`）
+
+| 集合 | 検出 | 適用されない | 生き残り |
+|---|---|---|---|
+| 追加の変異 D1〜D4・A1（`mut_d108b`、`m_d108b.txt`） | 5 | 0 | 0 |
+| D108 の A1〜A3・R1-M1〜M3（`mut_d108`、`m_d108.txt`） | 6 | 0 | 0 |
+| D107 の N1〜N6（N4b を含む 7、`m_d107.txt`） | 7 | 0 | 0 |
+| D105 の M1（`m_d105.txt`） | 1 | 6（D108 の 10.2 と同じ） | 0 |
+| D105 の移植 G2'・H1'（`m_ports105.txt`） | 2 | 0 | 0 |
+| P106 の集合（`m_p106.txt`） | 10 | 0 | 0 |
+| D103 の G1〜G8（`m_g.txt`、G1 は `m_g1.txt`） | 7（＋G1 1） | 1（G2） | 0 |
+| D103 の挑戦の H1〜H3（`m_h.txt`） | 2 | 1（H1） | 0 |
+| D101（`m_d101.txt`） | 10 | 4（N6・N7・N11・N12） | 0 |
+| D101 の訂正版（`m_d101b.txt`） | 2 | 0 | 0 |
+| D101 の移植（`m_d101ports.txt`） | 4 | 0 | 0 |
+| D99（`m_c6.txt`） | 10 | 2（M3・M8c） | 0 |
+| D97 由来（`m_c6d97.txt`） | 11 | 0 | 0 |
+
+- 生き残り 0。適用されない変異は D108 の 10.2 と同じ集合。三つの写しとも、全部の実行の後に `foundation.py` は元とバイト単位で同一（`done1`〜`done3`）。
+- `-x` では、D3（別の代入で立てる）を最初に止めたのは D101 の `test_a_clean_lifecycle_makes_exactly_ten_owner_commits`（owner の commit の数を固定する試験）。追加の試験のファイルだけの実行（17.6）では、追加の試験 7 が検出する。D97 の「size が正でない源を受け入れる」は、最初に追加の `test_a_failed_acquisition_stays_unresolved_until_disposed` で止まる（検出には変わりない）。
+
+### 19.2 回帰（`reg/runs/`、`reg/runall108b.sh`、11 章と同じ環境と集合）
+
+開始 2026-12-05T23:38:44Z、終了 2026-12-06T00:03:42Z。UID 0 の basetemp は `/root/d108b-basetemp/bt/...`（root 0700）。
+
+| 実行 | 結果 | 有効 UID（試験の数） | `ulimit -n` |
+|---|---|---|---|
+| A の D107 の集合（51 ファイル）・UID 1000／0 | 1893 passed／1893 passed | 1000（1893）／0（1893） | 20000（既定） |
+| B の D107 の集合（61 ファイル）・UID 1000／0 | 2016 passed／2016 passed | 1000（2016）／0（2016） | 20000 |
+| B の D80 の二つ・UID 1000／0 | 2 passed（34 deselected）／同じ | 1000（2）／0（2） | 20000 |
+| A の C6-A の全試験・UID 1000／0 | 961 passed／961 passed | 1000（961）／0（961） | 20000 |
+| B の C6-A の全試験・UID 1000／0 | 961 passed／961 passed | 1000（961）／0（961） | 20000 |
+
+- 失敗 0・エラー 0・skip 0（`-W error::ResourceWarning`）。C6-A は 939＋追加の 22＝961。
+
+### 19.3 保存した性質（最終の木、`out/matrix_final_*`・`chain_final_*`・`c4n1_final_*`・`c4n1budget_final_*`）
+
+| 性質 | 結果 |
+|---|---|
+| D105 の 30 の組の表（凍結 D101 と比べる） | 両 UID でバイト単位で同一（30 行） |
+| P106 の連鎖の表 | 両 UID で、先頭の行を除いてバイト単位で同一（108 行） |
+| D107 の C4-N1 の掃引（行 423・owner の命令 3297 点 × 2 例外） | 違反の点 0（両 UID） |
+| D107 の `Budget` の命令の掃引 | 両 UID・両例外で 484 点、lock が残る／deadlock 18（9 章と同じ窓）、照合 466、違反 0 |
+
+### 19.4 静的検査（追加の実装のコミットの上で、`out/static_add_impl.txt`）
+
+| 検査 | A（`3021794`） | B（`b719af4`） |
+|---|---|---|
+| `ruff format --check .` | 382 files already formatted | 429 files already formatted |
+| `ruff check .` | All checks passed | All checks passed |
+| `mypy` | no issues in 382 source files | no issues in 429 source files |
+| `PYTHONPATH=src lint-imports` | 10 kept, 0 broken | 10 kept, 0 broken |
+| `secret_scan.py --mode index`／`--mode commit --rev HEAD` | rc 0／rc 0 | rc 0／rc 0 |
+
+- 両 branch の追加の実装の patch-id は同じ `5903e6209e7a8ea5bf9d24a5c8ce684b90797e68`（A で作り、B に `cherry-pick -x`）。
+- 追加の作業の出力は `/tmp/d108b/` に置き、別の tar.gz にまとめた（名前と SHA-256 は報告に記す）。主なもの：`scripts/counts_add.py`・`hidden_detail.py`・`ast_diff.py`・`mut_d108b.py`・`preserve108b.sh`・`mutall108b.sh`・`run2b.sh`、`reg/runall108b.sh`、`doc_add.md`、`out/` の全部。凍結 D107 の上の赤の記録（`red_add_on_frozen_d107.txt`）と、コミットの前の C6-A の実行（`c6_add_precommit.txt`）は `/tmp/d108/out/` で作り、`/tmp/d108b/out/` に写して同じ tar に入れた。
 
 ## 付録：実行したスクリプトと出力
 
