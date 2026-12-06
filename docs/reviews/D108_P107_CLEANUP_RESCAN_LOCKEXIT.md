@@ -7,6 +7,8 @@
 > 証拠の区別：【実験】＝この session で実行して確かめた。【静的】＝コードと文書を読んで確かめた。【提案】＝候補で、未承認。
 >
 > 注：Codex の P107 の報告の全文はこの session に無い。P107-01・P107-02・lock の出口の内容は、D108 の指示と下調べ（`d108_precheck_evidence.tar.gz`、SHA-256 `57268f6656051ad3a25fe2902a33dcb2d6a3cf9dd82cb9421b5c6ec5b2700bd2`）で独立に再現したものに基づく。
+>
+> D110 での訂正（C6-A 最終の内部点検の F02・F04・F05）：1 章の L1、8 章の主張・根拠 3・4、7.4 の注、14 章の 2・6。訂正した箇所には「D110 で訂正」と書いた。元の文の誤りは消さずに、何をどう直したかを残した。
 
 ---
 
@@ -14,7 +16,7 @@
 
 - **P107-01（案 A）【実験】**：凍結 D107 で、SCANS の上限 2・掃除の予備 1、`self._commit(source_disposal=SourceDisposal.UNCONFIRMED)` の行で一回中断すると、掃除の走査が UNRESOLVED で予備を占め、以後の `dispose` はすべて BudgetExceeded で、源は永久に処分されない（取り残し）。`_dispose` の失敗の処理で、`abandon` の実際の量を記録から決めるように直した：源が戻ったら 1、記録が NOT_ATTEMPTED なら 0、それ以外（試行の後で結果不明）は None。UNCONFIRMED の処分は従来どおり繰り返さない。一回の中断の掃引（6 つの公開の操作 × 行・命令 × 2 例外、最も厳しい予算）で取り残しは凍結 D107 の行 12・命令 76 点（各例外）から **0** に。実際の signal でも凍結 D107 の取り残し 186（UID 0）・188（UID 1000） から **0** に。
 - **P107-02（案 R1）【実験】**：凍結 D107 で、終わった再走査の尾での中断の後のやり直しは二重に計上され（行 2・命令 14 点）、予算に余裕が無いと同じ点で BudgetExceeded→FAILED になった。`rescan` に呼び出し側の鍵を必須の引数として加え、完了した鍵を二つの消費と同じ `try` の中で `_Life` に一回の代入で確定し、同じ鍵のやり直しは記録から答える（何も消費しない）。違う鍵は新しい再走査（回数の制限なし）。鍵つきの掃引（行 416・命令 3257 点 × 2 予算 × 2 例外）で二重 **0**・予算による拒否 **0**。不変条件「鍵が記録されていれば二つの消費は確定済み」を各点で確かめた。
-- **lock の出口（案 L1）【静的・実験】**：`foundation.py` の 19 の `with self._lock:` すべてについて、`dis` で入口の隙間 0、出口の窓（21 の出口、`__exit__` の CALL を含め 96 命令）に CPython 3.12 の signal・非同期例外の処理の点（RESUME oparg<2、JUMP_BACKWARD、CALL 系、CALL_FUNCTION_EX、INSTRUMENTED_*）が `__exit__` の CALL の前に無いこと、さらに窓の命令が `NOP`・`SWAP`・`LOAD_CONST` だけ（コードを走らせない）であることを試験で確かめる。版が 3.12 でなければ試験は**失敗**する（skip しない）。計測（sys.monitoring）で窓に注入すると lock が残る点（202 回、すべて窓の点）は「計測でだけ届く」として違反（0）と別の欄に数える。
+- **lock の出口（案 L1）【静的・実験】**：`foundation.py` の 19 の `with self._lock:` すべてについて、`dis` で入口の隙間 0、出口の窓（21 の出口、`__exit__` の CALL を含め 96 命令）に CPython 3.12 の signal・非同期例外の処理の点（RESUME oparg<2、JUMP_BACKWARD、CALL 系、CALL_FUNCTION_EX、INSTRUMENTED_*）が `__exit__` の CALL の前に無いこと、さらに窓の命令が `NOP`・`SWAP`・`LOAD_CONST` だけ（コードを走らせない）であることを試験で確かめる。版が 3.12 でなければ試験は**失敗**する（skip しない）。主張の版（D110 で訂正、F04）：CPython 3.12.3 で確認済み。ほかの 3.12.x では、静的な試験がその場の interpreter の命令の並びを毎回確かめる。3.13 以後・free-threaded・トレーサーは主張しない（8 章）。計測（sys.monitoring）で窓に注入すると lock が残る点（202 回、すべて窓の点）は「計測でだけ届く」として違反（0）と別の欄に数える。
 - **試験【実験】**：新しい `test_d108_c6_cleanup_rescan_lockexit.py`（98）。凍結 D107（鍵の引数を外す一行だけの手直し、6.1）で 61 failed／37 passed、訂正の後 98 passed。C6-A の全試験 939 passed（841＋98）。既存の試験は `rescan` に鍵を足すだけで、assertion は変えていない（6.3）。
 - **変異【実験】**：A1〜A3・R1-M1〜M3・L1（窓に CALL・JUMP_BACKWARD・RESUME・CALL_FUNCTION_EX）をすべて振る舞いで検出。D105 の M1・M2'〜M6'、D107 の N1〜N6、P106 の集合、D97〜D103 の集合を再実行し、生き残り 0（10 章）。
 - **保存【実験】**：D105 の 30 の組の表は凍結 D101 とバイト単位で同一、P106 の連鎖の表（108 行）も同一（両 UID）。D107 の C4-N1 の掃引は違反 0（9 章）。
@@ -265,12 +267,14 @@
 | 凍結 D107・UID 0 | runs 19643：**STRANDED 186**・disposed 4554・unconfirmed 1091 | runs 22834：clean 501・recorded 16179・DOUBLE 0 | runs 21385：clean 460・recorded 15603・REFUSED 0 |
 | 凍結 D107・UID 1000 | runs 20105：**STRANDED 188**・disposed 4541・unconfirmed 1164 | runs 21461：clean 500・recorded 15760・DOUBLE 0 | runs 20877：clean 410・recorded 15608・REFUSED 0 |
 
-- lock の出口（`signal_probe.py`、D108、20 秒、20 µs の間隔の timer）：UID 0：loops 137809・KeyboardInterrupt の送出 135005・lock が残った回 **0**・着地点 79（`Budget` の関数への着地あり、`OwnershipRegistry` への着地 0）。UID 1000：loops 138577・送出 135731・lock が残った回 **0**・着地点 81。
+- lock の出口（`signal_probe.py`、D108、20 秒、20 µs の間隔の timer）：UID 0：loops 137809・KeyboardInterrupt の送出 135005・lock が残った回 **0**・着地点 79（`Budget` の関数への着地あり、`OwnershipRegistry` への着地 0。点検者の別の計測では registry にも着地があり lock は残らなかった：8 章 3、D110 で訂正）。UID 1000：loops 138577・送出 135731・lock が残った回 **0**・着地点 81。
 - 実際の signal での P107-02 の二重は D107 でも 0（3.2）。R1 は模型の上の穴を塞ぐ訂正で、実際の signal の数は変わらないことの確認として載せる。
 
 ## 8. L1 の主張の境界と根拠
 
-**主張**：CPython 3.12.3 の通常の実行（GIL のある build、トレーサー・計測の仕組みなし）では、signal の handler と非同期の例外（`PyThreadState_SetAsyncExc`）は、`foundation.py` の 19 の `with self._lock:` の入口の隙間と出口の窓に届かない。したがって、それらによる中断で lock が残ることは無い。
+**主張の版（D110 で訂正、F04）**：CPython 3.12.3 で確認済み。ほかの 3.12.x では、静的な試験がその場の interpreter の命令の並びを毎回確かめる。3.13 以後・free-threaded・トレーサーは主張しない。（D108 の元の文は「CPython 3.12.3 では」とだけ書き、コードの版の検査が 3.12 の全体を通すことと合っていなかった。コードの版の検査は 3.12 のまま。どの命令が eval breaker を検査するかの分類は、下の 1 の v3.12.3 のソースを読んで決めたもの。）
+
+**主張**：通常の実行（GIL のある build、トレーサー・計測の仕組みなし）では、signal の handler と非同期の例外（`PyThreadState_SetAsyncExc`）は、`foundation.py` の 19 の `with self._lock:` の入口の隙間と出口の窓に届かない。したがって、それらによる中断で lock が残ることは無い。
 
 **主張しない**：free-threaded の build、CPython 3.13 以降（と 3.11 以前）、他の実装、トレーサー・プロファイラ・sys.monitoring などの計測の仕組み（窓に届く：7.3）、C の水準の中断、プロセスの終了、`Budget`・registry の lock を他の thread が持つ場合の公平性。
 
@@ -282,8 +286,8 @@
    - `Python/ceval.c`・`Python/ceval_gil.c`：`handle_eval_breaker` → `_Py_HandlePending`（1021 行）→ `handle_signals`（840 行）・非同期の例外（451 行）。signal の handler と非同期の例外は、ここ以外では走らない。
    - `Modules/_threadmodule.c`：`acquire_timed`（95〜125 行）。lock の取得が中断された（`PY_LOCK_INTR`）ときだけ pending calls を走らせ、取得できたときは走らせない。よって `BEFORE_WITH` の `__enter__` の中で handler が走るのは lock を持つ前だけ。
 2. 測った数（8 章の試験と 7.3）：19 の区画、21 の出口、入口の隙間 0、窓の命令 96（`__exit__` の CALL の前は `LOAD_CONST` 63・`SWAP` 11・`NOP` 1 だけ）、eval breaker の命令 0。窓の唯一の CALL は `__exit__`（`threading.Lock` の C の関数）で、その検査は呼び出しが戻った後（lock の解放の後）。
-3. 実測：本物の SIGALRM→KeyboardInterrupt で lock が残った回数 0（下調べ 約 13.5 万回×2 UID、D108 約 13.8 万回×2 UID でも 0）。registry の関数への着地は下調べで 0 回だったので、registry の部分は静的な根拠だけ。
-4. 版の依存：試験は 3.12 以外で失敗する。版を上げるときは、上の 1 を新しい版で読み直し、試験の `_is_breaker` と `WINDOW_ALLOWED` を見直す。
+3. 実測：本物の SIGALRM→KeyboardInterrupt で lock が残った回数 0（下調べ 約 13.5 万回×2 UID、D108 約 13.8 万回×2 UID でも 0）。registry の関数への着地（D110 で訂正、F05）：D108 は「registry への実 signal の着地は 0」と書いたが、C6-A 最終の内部点検の計測（`out/rsig/lock.txt`、点検者の二つの木（A・B）× 2 UID、各 10 万回）では 10 万回あたり 1,584〜1,779 回着地し（A の木で UID 1000 が 1,584・UID 0 が 1,779、B の木で UID 1000 が 1,749・UID 0 が 1,707）、lock が残った回は 0 だった。D108 の下調べと 7.4 の計測が着地 0 だった理由は未確認（未確認の項目。計測の打ち方の違いによる可能性があるが、D110 では再計測も比較もしていない）。registry の部分にも、静的な根拠に加えて点検者の実測がある。
+4. 版の依存：試験は 3.12 以外で失敗する。主張の版は上のとおり（3.12.3 で確認済み、ほかの 3.12.x は静的な試験が毎回確かめる）。版を上げるときは、上の 1 を新しい版で読み直し、試験の `_is_breaker` と `WINDOW_ALLOWED` を見直す。
 
 ## 9. 保存した性質【実験】
 
@@ -498,11 +502,11 @@ ruff・mypy・lint-imports は `wt-a` の固定した venv の実行ファイル
 ## 14. 残る限界
 
 1. **acquire の中の同じ種類の箇所（直していない）**：`acquire` で、`begin` の後、読み込み・組み立ての前に中断すると、READ_BYTES（下調べで 24 点）・WRITE_COPY_BYTES（2 点）の予約が UNRESOLVED で残る。acquisition は失敗し（FAILED）、源の取り残しにはならない。影響は完了の報告に「accounting is unresolved」（`accounting_unresolved=True`）が出ることだけ。D108 の範囲（掃除の予約）の外として残す。
-2. **案 A の処理の中の二度目の中断（範囲外）**：失敗の処理の中（`abandon` の前）でもう一度中断すると、掃除の予約は IN_PROGRESS のまま残りうる（`_recover` が記録する）。一回の中断の型の外。
+2. **失敗の処理の中の中断（D110 で訂正、F02）**：D108 はここを「案 A の処理の中の二度目の中断（範囲外）。一回の中断の型の外」と書いたが、この境界は不完全だった。操作が**自然に失敗し**（源の読み込み・組み立て・源の `dispose` の失敗、予算の拒否）、**その失敗の処理の中に一回の中断が入る**と、一回の中断の型の中で予約が IN_PROGRESS／RESERVED のまま残り、`dispose` でも閉じなかった（C6F-N1、凍結 D105 から既存）。dispose の失敗の記録が中断されると、源自身の例外も記録から失われた。これは D110 が扱う（`docs/reviews/D110_C6F_N1_FAILURE_PATH_CLOSURE.md`）。D110 の後は、中断された閉じる処理の予約を lifecycle の記録に残し、次の `dispose` が記録から閉じる。中断が二回入る場合（一回目が失敗の原因、二回目が `abandon`）も同じ。
 3. **UNCONFIRMED は繰り返さない**：UNCONFIRMED の記録の後の中断（行 108・命令 827 点）では、源が実際には呼ばれていなくても（源の呼び出しの行での中断）処分を繰り返さない。D101 の設計どおり（試行の後は結果不明として扱う）。
 4. **R1 の鍵の後の FAILED**：13 章 C2。
 5. **R1 は公開の関数の形を変える**：`rescan` は鍵が必須。呼び出し側は同じ要求のやり直しに同じ鍵を使う責任を持つ。違う鍵は新しい再走査として会計される。
-6. **L1 は CPython の版に依存する**：3.12 以外では試験が失敗する。free-threaded の build、3.13 以降、トレーサー・計測の仕組みは主張しない（8 章）。registry の関数の部分は実際の signal での実測が無い（静的な根拠だけ）。
+6. **L1 は CPython の版に依存する（D110 で訂正、F04・F05）**：CPython 3.12.3 で確認済み。ほかの 3.12.x では、静的な試験がその場の interpreter の命令の並びを毎回確かめる。3.13 以後・free-threaded・トレーサーは主張しない（8 章）。3.12 以外では試験が失敗する。registry の関数の部分は、D108 は「実測が無い（静的な根拠だけ）」と書いたが、点検者の実測で着地があり、lock が残った回は 0 だった（8 章 3）。
 7. 一回の中断の型：二回目の中断、C の水準の非同期の中断、プロセスの終了は含まない（D99 以来の範囲）。
 8. **D106A-02 の表示は `completion()` の欄だけ**：`state` は UNACQUIRED のまま、`failures` も空のまま（失敗は dispose が記録する）。`state` を変える案は、D101 の遷移の表と既存の試験を変えるので採らなかった（17.3）。
 9. **Codex の D106 会計表の条件ごとの照合は未確認**：表と報告の全文はこの session に無い。D106A-02 の 24 条件と掃除の 16 条件は、指示に書かれた点と型に当たる点を掃引で網羅して確かめた。D106A-01 の内容はこの session に無い（未確認の項目、触れていない）。
