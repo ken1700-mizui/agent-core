@@ -12,6 +12,15 @@
 >
 > **命令とパスの例は、どれも実の VM で確かめていない。** 確かめたのは、リポジトリの文書とコード、C02 の保存の証拠の中身だけである。
 
+> **W52 での変更（2026-12-06）**：③の P108、設計担当の決定、オーナーの判断（2026-12-06）に合わせた。設計の中身（14 項目、出力の形式、T18-F5 の直し）は変えていない。
+>
+> - 項目 6：利用者に harness を加えた（OD-87-2 の決定）。
+> - W51-D2・D3・D7（判定器の弱点）は、W49 の W-C6 の対象に入った。
+> - W51-D4（PF-12 の書き方）は W49 の 1.3・5.2・5.4 と W50 の 1.3・BC-1 に反映した。
+> - W51-D8（host の識別）は W50 の BC-1・E1-1・E2-1 に反映した。
+> - W51-D1・D5 は W49 5.4 に反映した。
+> - 6 章の「W50 で後で合わせる点」は W52 で済んだ。7 章に W52 での扱いの列を加えた。
+
 ## 0. 前提
 
 ### 0.1 ラベル
@@ -164,8 +173,8 @@
 
 | 欄 | 内容 |
 |---|---|
-| 読むもの | `getent passwd` で、W50 1.1 の利用者（p1・p2・ds・collector・authority）。<br>`getent group docker`。<br>動いている DS のプロセスの `/proc/<pid>/status` の `Uid` と `CapEff`（pid は `systemctl show -p MainPID`）。<br>Docker の socket（`/run/docker.sock` など）の `fstatat`（所有者、group、mode） |
-| 期待 | UID がすべて違い、どれも 0 でない。<br>DS の `CapEff` が `0000000000000000`【確認済み：判定器の PF-07、A の `e6_evidence.py:936〜943`】。<br>p1・p2・collector・authority が `docker` group に入っていない。<br>socket は root と `docker` group の外から書けない |
+| 読むもの | `getent passwd` で、W50 1.1 の利用者（p1・p2・ds・collector・authority・harness。harness は W52 で追加）。<br>`getent group docker`。<br>動いている DS のプロセスの `/proc/<pid>/status` の `Uid` と `CapEff`（pid は `systemctl show -p MainPID`）。<br>Docker の socket（`/run/docker.sock` など）の `fstatat`（所有者、group、mode） |
+| 期待 | UID がすべて違い、どれも 0 でない。harness の UID から、権威の置き場と anchor の鍵の置き場を読めない（W52 で追加。`fstatat` の所有者と mode で確かめる）。<br>DS の `CapEff` が `0000000000000000`【確認済み：判定器の PF-07、A の `e6_evidence.py:936〜943`】。<br>p1・p2・collector・authority が `docker` group に入っていない。<br>socket は root と `docker` group の外から書けない |
 | 止め方 | 読めない → UNCONFIRMED。UID の重複・0・capability あり・p1 が socket に届く → FAIL |
 | 権限 | root は要らない【推測：`/proc/<pid>/status` は既定で一般の利用者が読める】 |
 | 壊さない根拠 | 読むだけ |
@@ -174,7 +183,7 @@
 
 - 今の判定器の PF-07 は、UID が**ちょうど 3 つ**であることを要求する（`len(set(f["uids"])) == 3`、A の `e6_evidence.py:939`）。
 - W49（OD-87-2 の推奨 A）は管理の root を含めて 6 つ、W50 1.1 は root を除いて p1・p2・ds・collector・authority の 5 つである。
-- OD-87-2 が決まったら、W-C6 で判定器を合わせる。7 章 W51-D2。
+- W52 の追記：OD-87-2 は「案 A に harness の UID を加える」に決まった（W49 4.2.3）。管理の root を含めて 7 つ、root を除くと 6 つ。判定器は W-C6 で合わせる（W49 6.1）。7 章 W51-D2。
 
 ### 項目 7：ptrace と dump（PF なし。OD-87-4 のための追加。条件つき）
 
@@ -269,7 +278,8 @@ E2 では、運用者が VM の外で host の側の規則（W50 E2-2）を記�
   - W49 5.4 の項目 13（「`/` と祖先の所有者 → root の所有」）
   - W50 の BC-1
   - W50 1.3 の 12 行
-- この設計は D57 8.4 に従う。NV-1 の環境を E-6 の VM にするか別にするかはオーナーが決める（7 章 W51-D4）。
+- この設計は D57 8.4 に従う。NV-1 の環境を E-6 の VM にするか別にするかは、W49 7.4 の OD-W49-20 にした（2026-12-06 の判断に名前が無い）。
+- W52 の追記：W49 の 5.4 の項目 13・5.2 の 12 行と、W50 の BC-1・1.3 の 12 行は、D57 8.4 の規則に直した。
 - 判定器の PF-12 は真偽値一つ（`ancestors_safe`）しか見ない（T17-F3）。3.4 の欄で中身を照合できるようにする。
 
 ### 項目 14：userns-remap と A1 の両立（PF-06。PF-04 の実際の閉じ込めを兼ねる）
@@ -516,7 +526,7 @@ PF の定義：PF-01〜12 は D55 11 章（532〜543 行）、PF-13〜15 は D57
 
 E2 では、項目 10 の結果と、host の側の規則（W50 E2-2）の記録を、運用者が VM の外で照らす。E1 では、事業者の firewall の規則（W50 E1-2）と照らす。
 
-**W50 で後で合わせる点**（W50 は変えていない）【提案】：
+**W50 で後で合わせる点**（W51 の時点では W50 を変えていない。**W52 で次の 4 つとも W50 に反映した**）【提案】：
 
 - BC-1 に、machine-id と product_uuid の SHA-256 の記録を加える（3.2 の 1。`expected_host` の出どころ）。
 - E1-1／E2-1 に、VM の外から見た識別子（インスタンスの識別子／guest の UUID）の記録を加える。
@@ -539,6 +549,19 @@ E2 では、項目 10 の結果と、host の側の規則（W50 E2-2）の記録
 | W51-D8 | W50 の構築の記録には、host の識別（machine-id・product_uuid・VM の外の識別子）が無い。T18-F6 の対策に要る | W50 2.1、C02 の T18-F6 | 6 章の「W50 で後で合わせる点」 |
 
 ---
+
+### 7.1 W52 での扱い
+
+| ID | W52 での扱い |
+|---|---|
+| W51-D1 | W49 5.4 の共通の規則を、この設計（読むだけの項目は最後まで読み、10・14 の前で止める）に直した |
+| W51-D2 | W49 6.1 の W-C6 の対象に加えた。OD-87-2 は「案 A ＋ harness」に決まったので、判定器は 7 つ（root を除くと 6 つ）の配置に合わせる |
+| W51-D3 | W49 6.1 の W-C6 の対象に加えた（カーネルの版の 5.14 以上の比較、`sched:sched_process_fork`） |
+| W51-D4 | W49 の 1.3・5.2 の 12 行・5.4 の項目 13 と、W50 の 1.3 の 12 行・BC-1 を、D57 8.4 の規則に直した。NV-1 の環境の選択は W49 7.4 の OD-W49-20 |
+| W51-D5 | W49 5.4 の項目 2 に PF-03 を加えた |
+| W51-D6 | 変えていない（記録だけにして、確かめは区分 6 か本番） |
+| W51-D7 | W49 6.1 の W-C6 の対象に加えた（承認した固定の版、no-new-privileges、icc、`daemon.json`） |
+| W51-D8 | W50 の BC-1（machine-id・product_uuid の SHA-256）、E1-1（インスタンスの識別子）、E2-1（guest の UUID）に加えた |
 
 ## 8. 確かめていないこと（推測しない）
 
