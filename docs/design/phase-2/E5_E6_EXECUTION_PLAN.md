@@ -47,6 +47,22 @@ GitHub の runner の環境の事実（cgroup v2、systemd、AppArmor）は、**
 | 記録 | 担当がオーナーに直接返す |
 | 前提（E-6 の前に満たす） | 次の5つ。<br>- Docker と DS の接続<br>- 取り出しと入力の展開の実装<br>- E-5 の結果の確認<br>- 審査の合格<br>- オーナーの承認 |
 
+### 2.1 正式な受入の判定の理由の一覧（D115 で追加。**DRAFT**）
+
+D114 の判断 5（設計担当の決定）により、正式な受入（`e6_trust.formal_acceptance`）が返す理由の接頭辞を一覧にする。これまで一覧は無く、理由は各 D の文書に散らばっていた。
+
+- 理由はどれも試験の支え（`tests/support/`）の中の判定の理由で、外部の契約（IPC の形、拒否の符号、記録の形式）ではない。
+- 理由を変えるのは判定器の変更なので、この一覧の変更もオーナーの承認が要る（AGENTS.md 4 章 5）。
+
+| 理由の接頭辞 | 判定 | いつ | 出どころ |
+|---|---|---|---|
+| `E6_ANCHOR_REFUSED` | `FAIL` | anchor が、合成の `OwnerAnchor`（旗が `True`）でも、起動器が発行してまだ閉じていない `LauncherAnchor` でもない。ほかの何よりも先に判定する | D114（T17-F4） |
+| `E6_NO_TRUSTED_LAUNCHER` | `UNCONFIRMED` | anchor が合成。信頼された起動器が無い | D66-01・D67 |
+| `E6_LAUNCHER_NOT_DEPLOYED` | `UNCONFIRMED` | 起動器の anchor だが、配置の分離（アカウント `e6-authority`・`e6-harness`）が一致しない | D114 |
+| `E6_NO_PERMIT` | （起動器の拒否） | 起動の許可が無い、型が違う、MAC が合わない。判定ではなく `LaunchRefusedError` の理由 | D114 |
+
+C6 の最小の版（D115）の `E6_C6_*` は、受入の経路にまだつないでいない（W-C3 でつなぐ）ので、この一覧には入れない。一覧は `docs/reviews/D115_C6_MINIMAL.md` にある。
+
 ## 3. 試験の成功と、安全の条件の達成の区別（D20）
 
 | 項目 | 今の試験の結果 | 安全の条件の判定 |
