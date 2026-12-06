@@ -1176,18 +1176,26 @@ def test_the_successful_outcome_reports_claim_and_source_disposal() -> None:
 
 def test_a_secondary_accounting_recovery_failure_is_recorded() -> None:
     # The read fails (primary); the conservative abandon of its reservation
-    # is itself interrupted (secondary). The primary propagates; the
-    # reservation stays IN_PROGRESS -- held, never released.
+    # is itself interrupted (secondary). The reservation stays IN_PROGRESS
+    # -- held, never released. D111 (H01): the interruption itself
+    # propagates (never swallowed), with the primary in its chain; both
+    # are recorded. (Before D111 the primary propagated instead.)
     class Failing(Source):
         def read_chunk(self, offset: int, length: int) -> bytes:
             raise OSError("primary")
 
     owner = _owner(Failing())
-    point = At(Budget._commit, COMMIT, RuntimeError("secondary"), caller=Budget.abandon)
-    with _inject(point), pytest.raises(OSError, match="primary"):
+    secondary = RuntimeError("secondary")
+    point = At(Budget._commit, COMMIT, secondary, caller=Budget.abandon)
+    with _inject(point), pytest.raises(RuntimeError, match="secondary") as caught:
         owner.acquire()
-    assert owner.failures[0] == "during acquisition: OSError('primary')"
-    assert "accounting recovery: RuntimeError('secondary')" in owner.failures
+    assert caught.value is secondary
+    assert isinstance(caught.value.__context__, OSError)
+    assert owner.failures[0] == "during acquisition: RuntimeError('secondary')"
+    assert (
+        "accounting recovery: RuntimeError('secondary') while handling OSError('primary')"
+        in owner.failures
+    )
     assert _balance(owner.budget, R.READ_BYTES) == ResourceBalance(0, 8, 0)
     assert owner.completion().accounting_unresolved
 
