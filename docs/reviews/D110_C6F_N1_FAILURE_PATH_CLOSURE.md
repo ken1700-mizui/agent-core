@@ -10,7 +10,7 @@
 
 ## 1. 要約
 
-- **C6F-N1（LOW、既存、fail closed）【実験】**：凍結 177fee2 で、自然に失敗する操作（源の読み込み・組み立て・源の `dispose` の失敗、予算の拒否）の失敗の処理の中に一回の中断が入ると、予約が IN_PROGRESS／RESERVED のまま残り、`dispose` でも閉じなかった。点検者の 7 点（readfail/079・083、asmfail/103、budget/059、dispose!raise/025・026・027）を両 UID・両例外（RuntimeError・KeyboardInterrupt）で再現した（各点 4 条件、計 28 条件すべて違反、両 UID 同一）。025/026 では源自身の例外も記録から失われた。
+- **C6F-N1（LOW、既存、fail closed）【実験】**：凍結 177fee2 で、自然に失敗する操作（源の読み込み・組み立て・源の `dispose` の失敗、予算の拒否）の失敗の処理の中に一回の中断が入ると、予約が IN_PROGRESS／RESERVED のまま残り、`dispose` でも閉じなかった。点検者の 7 点（readfail/079・083、asmfail/103、budget/059、dispose!raise/025・026・027）を両 UID・両例外（RuntimeError・KeyboardInterrupt）で再現した（各点 4 条件、計 28 条件すべて違反、両 UID 同一）。025 では源自身の例外も記録から失われた（026 は 177fee2 でも記録が残っていた。D111 で訂正、H02）。
 - **新たに見つけた同じ種類の点【実験】**：`_acquire` の「during acquisition」の記録が中断されると、自然な失敗（源の例外）が記録から失われる（readfail・asmfail、各例外 1 条件）。点検者の 7 点の外。D110 で一緒に直した。
 - **訂正【実験】**：
   1. 失敗の記録（`_acquire` の 4 か所、`_rescan`、`_submit`、`_dispose`）を入れ子の `try` で守り、記録が中断されたら `while recording <自然な失敗>: <中断>` を記録して中断を上げる。自然な失敗（源の例外を含む）は失われない。
@@ -55,7 +55,7 @@
 D101 の原則（lifecycle の確定は `_commit` の一回の代入、副作用は記録から決め、繰り返さない、fail closed）を変えずに、二つを足した。
 
 1. **記録の保護**：失敗の記録の呼び出しを入れ子の `try` に入れる。記録が中断されたら `_interrupted_record(primary, secondary)` で「while recording」の行を `_recovery_failures` に足し、中断を上げる（自然な失敗は呼び出し元へは中断に置き換わるが、記録には残る）。
-2. **閉じる手順の保持**：失敗の処理の `abandon` を `try` に入れ、中断されたら `_keep_unclosed(handle, actual, secondary)` で `_Life.unclosed` に `(handle, actual)` を一回の代入で足し、`accounting recovery: ...` を記録する。`actual` は、閉じる手順を走らせた時点で分かっていた量（`_accounted` の `known`、`_acquire_claimed` の `copied`、`_dispose` の A1〜A3、`_spend` は None）。
+2. **閉じる手順の保持**：失敗の処理の `abandon` を `try` に入れ、中断されたら `_keep_unclosed(handle, actual, secondary)` で `_Life.unclosed` に `(handle, actual)` を一回の代入で足し、`accounting recovery: ...` を記録する。（D111、H01：D110 のこの形は中断を飲み込み、自然な失敗を上げ直していた。D111 の後は `_keep_unclosed(handle, actual, primary, secondary)` が自然な失敗も記録し、中断の instance そのものを上げる。`docs/reviews/D111_H01_INTERRUPTION_NOT_SWALLOWED.md`）`actual` は、閉じる手順を走らせた時点で分かっていた量（`_accounted` の `known`、`_acquire_claimed` の `copied`、`_dispose` の A1〜A3、`_spend` は None）。
 3. **dispose の閉じ**：`_dispose` の最初（DISPOSED・UNCONFIRMED の拒否より前）に、`unclosed` があれば `_close_unclosed()` がすべてを `abandon(handle, actual)` で閉じ、その後で `unclosed=()` を一回の代入で確定する。途中で中断されたら記録を残したまま上げ、次の `dispose` が同じ記録から閉じる（`abandon` は冪等なので、すでに閉じたものは触れない）。
 4. **閉じる量の決まり**（`Budget.abandon` の既存の意味）：PREPARED・RESERVED → RELEASED（0）、IN_PROGRESS → 量が分かれば SETTLED、None なら UNRESOLVED、閉じた記録はそのまま。
 
@@ -128,7 +128,8 @@ D101 の原則（lifecycle の確定は `_commit` の一回の代入、副作用
 
 - D101 の遷移の表、D105 の 30 の組、P106 の連鎖：10 章。
 - 副作用（源の `dispose`）は繰り返さない：`_close_unclosed` は会計だけ。UNCONFIRMED の処分は従来どおり繰り返さない。
-- 呼び出し元が受け取る例外：自然な失敗の処理が中断されなければ従来どおり一次の例外。中断されたら中断が上がり、自然な失敗は記録に残る（以前は注入した中断が記録され、一次の例外が上がる場合があった。079/083/103/059/027）。
+- 呼び出し元が受け取る例外：自然な失敗の処理が中断されなければ従来どおり一次の例外。
+  - **D111 で訂正（H01）**：D110 の時点でここに書いた「中断されたら中断が上がり、自然な失敗は記録に残る（079/083/103/059/027）」は**誤り**だった。D110 では、閉じる手順（`abandon`）への中断は飲み込まれ、079・083・103・059 では呼び出し元に自然な失敗（`SourceFault`・`BudgetExceeded`）が届き、`_dispose` の閉じる点（027）では `dispose` が普通に戻った（177fee2 と同じ振る舞い。D111 で凍結 a724ff3 について両 UID・両例外で再現した）。D110 で中断が呼び出し元に上がったのは、失敗の記録が中断された場合（025・026、during acquisition など）だけだった。D111 の後は、記録（予約の保持と自然な失敗）を残したうえで、中断の instance そのものが上がり、自然な失敗はその `__context__` から辿れる。詳細は `docs/reviews/D111_H01_INTERRUPTION_NOT_SWALLOWED.md`。
 
 ## 10. 保存した性質【実験】
 
@@ -224,10 +225,11 @@ F06（wp10 の断続的な失敗、環境）・F07（D106A-02 の表示は `comp
 
 1. **計測でだけ届く点**：7.2 の D110 の「計測でだけ届く」点（handler の入口・出口の、eval breaker を検査しない命令）は、sys.monitoring などで注入すると予約が残る・自然な失敗が記録されないことがある。主張は L1 と同じ版の境界（CPython 3.12.3 で確認済み。ほかの 3.12.x は命令の並びが同じことを試験では確かめていない。3.13 以後・free-threaded・トレーサーは主張しない）。この点の静的な試験は D110 では足していない。
 2. **二回以上の中断**：閉じる手順の二回目の中断（`_keep_unclosed` の中）や、`dispose` の閉じの中断が続く場合は、一回の中断の型の外。`_close_unclosed` の中断は記録を残す（試験あり）が、`_keep_unclosed` の確定の前の二回目の中断は記録を残せない。
-3. **呼び出し元が受け取る例外**：記録が中断されたとき、呼び出し元は自然な失敗ではなく中断を受け取る（自然な失敗は記録だけに残る）。`KeyboardInterrupt` を自然な失敗に置き換えないための選択。
+3. **呼び出し元が受け取る例外**：記録が中断されたとき、呼び出し元は自然な失敗ではなく中断を受け取る（自然な失敗は記録だけに残る）。`KeyboardInterrupt` を自然な失敗に置き換えないための選択。ただし D110 では閉じる手順への中断がこの選択に従っていなかった（9 章の訂正、D111 の H01）。D111 の後は閉じる手順への中断も同じ扱い。
 4. **点検者の会計表の再実行**：8 章のとおり行っていない。
 5. 一回の中断の型：C の水準の非同期の中断、プロセスの終了は含まない（D99 以来の範囲）。
 6. 実装した agent 自身の確認は独立の審査ではない。
+7. **記録の中断による遷移の飛び（D111 で記録、H03）【実験】**：失敗の記録（`_acquire` の during acquisition などの記録、`_dispose` の `cleanup:` の記録）が書かれる途中で中断されると、`while recording <自然な失敗>: <中断>` を記録して中断を上げるので、その記録の後の遷移（FAILED への遷移、`_settle_failed_disposal`）は走らない。所有者は ACQUIRING か DISPOSING のまま残る。acquire のやり直しは `attempted` で拒まれ、次の `dispose` が回復する：ACQUIRING からは「the acquisition was interrupted: acquiring」を記録して処分し DISPOSED、DISPOSING からは試行済みで未確認の源の処分を繰り返さずに CLEANUP_INCOMPLETE を確定する。試験で固定した（`test_d111_c6_interruption_not_swallowed.py` の `test_h03_*`）。検証の段階（`_submit`・`_rescan`）の記録の中断では RETAINED のまま残り、やり直しが受け付けられて許容量を再び消費した（D111-N1）。これは D111 で直した（D111 の文書 6 章）。
 
 ## 15. 費用
 
