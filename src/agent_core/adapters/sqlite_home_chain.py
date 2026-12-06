@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import hmac
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Final
@@ -43,6 +44,7 @@ from agent_core.types.ids import ExperimentId
 from agent_core.types.serialization import dump_json
 
 _MAC_DOMAIN: Final = b"agent-core/experiment-chain-mac/v1\x00"
+_MAC_FORM: Final = re.compile(r"[0-9a-f]{64}")
 _SCHEMA: Final = (
     """CREATE TABLE IF NOT EXISTS openings (
     home_id TEXT PRIMARY KEY,
@@ -144,6 +146,10 @@ class HomeChainStore:
         return hmac.new(self._key, message, hashlib.sha256).hexdigest()
 
     def _checked[M: BaseModel](self, kind: str, body: str, mac: str, model: type[M]) -> M:
+        # D113 (T23-F3): a stored MAC that is not 64 lower-case hex digits fails
+        # here as malformed (a non-ASCII one made compare_digest raise TypeError).
+        if type(mac) is not str or _MAC_FORM.fullmatch(mac) is None:
+            raise ChainIntegrityError(f"a {kind} record has a malformed MAC")
         if not hmac.compare_digest(self._mac(kind, body), mac):
             raise ChainIntegrityError(f"a {kind} record fails its MAC")
         try:

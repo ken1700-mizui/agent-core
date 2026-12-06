@@ -12,11 +12,16 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import stat
 from pathlib import Path
 
 from agent_core.types.monitor import Heartbeat
 from agent_core.types.safety import SecretKey
+
+# D113 (T23-F3): a stored MAC is 64 lower-case hex digits. Anything else (a
+# non-ASCII character made compare_digest raise TypeError) is unauthentic.
+_MAC_FORM = re.compile(r"[0-9a-f]{64}")
 
 _DOMAIN = b"agent-core/monitor-heartbeat/v1\x00"
 
@@ -68,7 +73,7 @@ class HeartbeatFile:
             return None, True
         except (OSError, ValueError, KeyError, TypeError):
             return None, False
-        if not hmac.compare_digest(mac, self._mac(body)):
+        if _MAC_FORM.fullmatch(mac) is None or not hmac.compare_digest(mac, self._mac(body)):
             return None, False
         try:
             return Heartbeat.model_validate_json(body), True
