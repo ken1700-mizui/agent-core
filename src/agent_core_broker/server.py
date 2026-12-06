@@ -114,6 +114,10 @@ class _BackendError(Exception):
     ``RETRY_BUDGET_MS`` was spent (the last error is its ``__cause__``)."""
 
 
+def _grace(entry: dict[str, Any]) -> int:
+    return int(entry.get("grace_ms", 0))
+
+
 def _keep(errors: list[str], text: str) -> None:
     errors.append(text[:300])
     del errors[:-_KEPT_ERRORS]
@@ -390,7 +394,7 @@ class Broker:
                 record = self._usable_record()
                 if request.owner_epoch < record.epoch:
                     raise _RefusedError(ipc.RefusalCode.STALE_EPOCH)
-                self._tick(record)
+                self._tick_before(record)
                 result = self._dispatch(request, body, record)
             except _RefusedError as refused:
                 return self._response(request, refusal=refused.code)
@@ -398,6 +402,20 @@ class Broker:
                 self._record, self.record_error = None, f"{exc.code}: {exc}"
                 return self._response(request, refusal=ipc.RefusalCode.RECORD_UNAVAILABLE)
         return self._response(request, body=result)
+
+    def _tick_before(self, record: ExecutionRecord) -> None:
+        """D116 (P113-F1): the tick before a request. A record error is the
+        record's (RECORD_UNAVAILABLE); any other error that still escapes the
+        tick is recorded, keeps new starts refused, and the request is answered
+        with a refusal (SANDBOX_FAILURE) -- never left unanswered."""
+        try:
+            self._tick(record)
+        except (ExecutionRecordError, _RefusedError):
+            raise
+        except Exception as exc:
+            _keep(self.backend_errors, f"tick: {type(exc).__name__}: {exc}")
+            self.backend_unhealthy = self.backend_unhealthy or f"tick: {type(exc).__name__}"
+            raise _RefusedError(ipc.RefusalCode.SANDBOX_FAILURE) from exc
 
     def _backend(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
         """D112 (T11-F1, C2-N1): one backend call, tried at most
@@ -411,7 +429,10 @@ class Broker:
         ``time_limit`` of what is left, and none starts once it is spent (the
         failure that remains is recorded and raised as before). Before every
         retry, every other execution already past its deadline is stopped first
-        (``_enforce_due``), so a due deadline never waits for these retries."""
+        (``_enforce_due``), so a due deadline never waits for these retries.
+
+        D116 (P113-F1): an error that is neither a Docker nor an OS error is
+        recorded and raised as ``_BackendError`` at once (not retried)."""
         last: Exception | None = None
         spent = 0
         for attempt in range(BACKEND_ATTEMPTS):
@@ -427,11 +448,17 @@ class Broker:
                     return call(*args)  # the first try: Docker's own timeout
                 with self.sandbox.time_limit(left / 1000):
                     return call(*args)
-            except StagingCleanupError:
+            except (StagingCleanupError, ExecutionRecordError):
                 raise  # its own rule (D22): recorded, refused, retried by the next reap
             except (DockerError, OSError) as exc:
                 last = exc
                 _keep(self.backend_errors, f"{what}: {type(exc).__name__}: {exc}")
+            except Exception as exc:
+                # D116 (P113-F1): any other error (an answer the backend cannot
+                # parse, a bug) is not transient: recorded, not retried, and it
+                # is this call's failure like a Docker error that remains.
+                _keep(self.backend_errors, f"{what}: {type(exc).__name__}: {exc}")
+                raise _BackendError(what) from exc
             if attempt:
                 spent += self._clock.monotonic_ms() - began
         raise _BackendError(what) from last
@@ -819,23 +846,34 @@ class Broker:
                 continue
             if self._handled is not None and receipt in self._handled:
                 continue
-            if not self._expired(entry):
-                continue
-            if self._handled is not None:
-                self._handled.add(receipt)
-            self._stop_due_once(record, receipt, int(entry.get("grace_ms", 0)))
+            try:
+                if not self._expired(entry):
+                    continue
+                if self._handled is not None:
+                    self._handled.add(receipt)
+                self._stop_due_once(record, receipt, _grace(entry))
+            except ExecutionRecordError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- D116: this receipt's failure, recorded
+                self._due_failed(f"due {receipt}", exc)
 
     def _stop_due_once(self, record: ExecutionRecord, receipt: ReceiptId, grace_ms: int) -> None:
+        # D116 (P113-F1): any error of the backend (not only Docker's or the
+        # OS's) is this receipt's failure: recorded, new starts refused.
         try:
             seen = self.sandbox.observe(receipt)
-        except (DockerError, OSError) as exc:
+        except ExecutionRecordError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- recorded; stopped all the same
             self._due_failed(f"observe {receipt}", exc)  # stopped all the same
         else:
             if seen is None or seen.state is not SandboxState.RUNNING:
                 return
         try:
             stopped = self.sandbox.stop(receipt, grace_ms)
-        except (DockerError, OSError) as exc:
+        except ExecutionRecordError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- recorded; the next tick tries again
             self._due_failed(f"stop {receipt}", exc)
             return
         if stopped:
@@ -863,43 +901,85 @@ class Broker:
             entries = [e for e in record.accepted() if e["state"] == SandboxState.ACCEPTED.value]
 
             def urgency(entry: dict[str, Any]) -> float:
-                left = self._left_ms(entry, now, boot)
+                try:
+                    left = self._left_ms(entry, now, boot)
+                except Exception:  # noqa: BLE001 -- D116: judged (and recorded) in its turn
+                    return float("-inf")  # an unreadable deadline goes first (closed side)
                 return float("-inf") if left is None else float(left)
 
             for entry in sorted(entries, key=urgency):
                 receipt = ReceiptId(entry["receipt_id"])
                 if receipt in self._handled:  # stopped (or tried) between retries
                     continue
-                expired = self._expired(entry)
-                if expired:
-                    self._handled.add(receipt)
                 try:
-                    seen = self._backend("observe", self.sandbox.observe, receipt)
-                except _BackendError:
-                    unhealthy = unhealthy or f"observe {receipt}"
-                    if not expired:
-                        continue
-                else:
-                    if seen is None or seen.state is not SandboxState.RUNNING:
-                        continue
-                if not expired:
-                    continue
-                try:
-                    stopped = self._backend(
-                        "stop",
-                        self.sandbox.stop,
-                        receipt,
-                        int(entry.get("grace_ms", 0)),
-                    )
-                except _BackendError:
-                    unhealthy = unhealthy or f"stop {receipt}"
-                    continue
-                if stopped:
-                    record.stopped(receipt, reason="deadline")
+                    failed = self._tick_one(record, entry, receipt)
+                except ExecutionRecordError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 -- D116: this receipt's failure
+                    # D116 (P113-F1): anything else that fails while this
+                    # receipt is handled is this receipt's failure: recorded,
+                    # new starts refused; if it is (or cannot be shown not to
+                    # be) past its deadline it is stopped all the same (one
+                    # try, closed side). The other receipts are still enforced.
+                    _keep(self.backend_errors, f"tick {receipt}: {type(exc).__name__}: {exc}")
+                    failed = f"tick {receipt}"
+                    self._stop_if_due(record, entry, receipt)
+                unhealthy = unhealthy or failed
             self._enforce_due()  # what fell due during the tick
             self.backend_unhealthy = unhealthy or self._due_failure
         finally:
             self._handled = None
+
+    def _stop_if_due(
+        self, record: ExecutionRecord, entry: dict[str, Any], receipt: ReceiptId
+    ) -> None:
+        """D116: after an unexpected failure of one receipt in a tick, the
+        receipt is stopped (one try) when it is past its deadline or when that
+        cannot be told (closed side), with no grace when its grace cannot be
+        read."""
+        try:
+            due = self._expired(entry)
+        except Exception as exc:  # noqa: BLE001 -- recorded; closed side: due
+            _keep(self.backend_errors, f"due {receipt}: {type(exc).__name__}: {exc}")
+            due = True
+        if not due:
+            return
+        self._handled.add(receipt)  # type: ignore[union-attr]
+        try:
+            grace = _grace(entry)
+        except Exception as exc:  # noqa: BLE001 -- recorded; closed side: no grace
+            _keep(self.backend_errors, f"grace {receipt}: {type(exc).__name__}: {exc}")
+            grace = 0
+        self._stop_due_once(record, receipt, grace)
+
+    def _tick_one(
+        self, record: ExecutionRecord, entry: dict[str, Any], receipt: ReceiptId
+    ) -> str | None:
+        """One receipt of a tick: observed, and stopped when past its deadline
+        (stopped all the same when it cannot be observed). Returns what failed
+        (``None`` when nothing did)."""
+        failed: str | None = None
+        expired = self._expired(entry)
+        if expired:
+            self._handled.add(receipt)  # type: ignore[union-attr]
+        try:
+            seen = self._backend("observe", self.sandbox.observe, receipt)
+        except _BackendError:
+            failed = f"observe {receipt}"
+            if not expired:
+                return failed
+        else:
+            if seen is None or seen.state is not SandboxState.RUNNING:
+                return None
+        if not expired:
+            return None
+        try:
+            stopped = self._backend("stop", self.sandbox.stop, receipt, _grace(entry))
+        except _BackendError:
+            return failed or f"stop {receipt}"
+        if stopped:
+            record.stopped(receipt, reason="deadline")
+        return failed
 
     # ------------------------------------------------------------ sockets
 

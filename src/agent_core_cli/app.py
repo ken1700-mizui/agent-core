@@ -37,6 +37,7 @@ from agent_core.types.errors import (
     JournalError,
     RuntimeLockHeldError,
     StoredFormatUnsupportedError,
+    StoredRuleUnsupportedError,
     WorkspaceRejectedError,
 )
 from agent_core.types.ids import RunId
@@ -44,6 +45,7 @@ from agent_core.types.records import RunStatus
 from agent_core_cli import demo, views
 from agent_core_cli.environment import (
     FORMAT_GUIDANCE,
+    RULE_GUIDANCE,
     CliError,
     Hooks,
     Session,
@@ -211,6 +213,9 @@ def _refused(stderr: TextIO, exc: BaseException) -> int:
         return EXIT_FAILURE
     if isinstance(exc, CapacityLimitedError):
         stderr.write(f"error: {exc.code} ({exc.work})\n")
+        return EXIT_FAILURE
+    if isinstance(exc, StoredRuleUnsupportedError):  # D116 (P113-F4): fixed codes only
+        stderr.write(f"error: {exc.code} ({', '.join(exc.reasons)}): {RULE_GUIDANCE}\n")
         return EXIT_FAILURE
     if isinstance(exc, StoredFormatUnsupportedError):
         stderr.write(f"error: {exc.code}: {FORMAT_GUIDANCE}\n")

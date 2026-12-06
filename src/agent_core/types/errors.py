@@ -675,6 +675,23 @@ class StoredFormatUnsupportedError(SafetyError):
     code = "STORED_FORMAT_UNSUPPORTED"
 
 
+class StoredRuleUnsupportedError(StoredFormatUnsupportedError):
+    """D116 (P113-F4): at open, the stored rules hold what this version refuses
+    when it is written (D112): a deny pattern that would match nothing (in a
+    stored Policy, ``POLICY_DENY_PATTERN``, or the deny list,
+    ``DENY_LIST_PATTERN``) or a stop scope whose id is not of its kind
+    (``STOP_SCOPE_ID``). The journal is not opened and nothing is rewritten or
+    migrated (closed side). ``reasons`` are the fixed codes; ``found`` names
+    each record as ``(reason, tenant or scope type, stored value)`` for the
+    owner (never part of the message)."""
+
+    code = "STORED_RULE_UNSUPPORTED"
+
+    def __init__(self, *reasons: str, found: tuple[tuple[str, str, str], ...] = ()) -> None:
+        super().__init__(*reasons)
+        self.found: tuple[tuple[str, str, str], ...] = found
+
+
 class CostBasisMissingError(CostError):
     """No trusted basis for the required amount (no installed price table, no
     price for the model, or no recorded descriptor): nothing is reserved (WP09-R01)."""

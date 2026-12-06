@@ -35,6 +35,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import stat
 import time
 from dataclasses import asdict, dataclass, field
@@ -227,12 +228,25 @@ class Diagnosis:
         return all(self.checks.values()) and self.confinement_verified
 
 
+_RFC3339 = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})")
+
+
 def _parse_time(text: str) -> float | None:
+    """A Docker time (RFC 3339, as Go's RFC3339Nano writes it: the fraction
+    is left out when it is zero, D116 P113-F1) as a POSIX timestamp; ``None``
+    for no time. Anything else raises ``ValueError``."""
     if not text or text.startswith("0001-"):
         return None
-    head, _, rest = text.partition(".")
-    fraction = rest.rstrip("Z")[:6].ljust(6, "0") if rest else "000000"
-    return datetime.fromisoformat(f"{head}.{fraction}+00:00").timestamp()
+    match = _RFC3339.fullmatch(text)
+    if match is None:
+        raise ValueError(f"not an RFC 3339 time: {text[:64]!r}")
+    head, fraction, zone = match.groups()
+    micros = (fraction or "")[:6].ljust(6, "0")
+    offset = "+00:00" if zone == "Z" else zone
+    try:
+        return datetime.fromisoformat(f"{head}.{micros}{offset}").timestamp()
+    except ValueError as exc:
+        raise ValueError(f"not an RFC 3339 time: {text[:64]!r}") from exc
 
 
 def _demux(data: bytes) -> bytes:
