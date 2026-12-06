@@ -1,0 +1,1339 @@
+"""D115 (W-C2): the minimal C6 -- the verified bytes are used inside one process.
+
+Property tests for ``support.e6_c6`` (OD-87-7(a)), written BEFORE the module.
+The plan is W49 (``dev/plan-c-sg1`` 541067b) 2.3 stages 1-13 without stage 6's
+memfd and without the cross-process part (H-14); OD-87-3 option A (immutable
+``bytes`` in the process), OD-87-5 (the stage-12 digest is a detection
+layer), OD-87-8 (a WAL-free checkpointed image; the expected head from the DS
+record), OD-87-9 (a second or concurrent consumption is refused at once).
+
+Properties (D95 7.4, D99): S-C6-1, 3 (the 2.3 form), 4 (in-process), 5-12,
+14, 15, and S-C6-16..20 inherited from C6-A; plus the stage-1 launcher gate,
+the stage-3 lock identity (C3) and the C2 refusals (N1-9).
+
+Everything is synthetic. The ``p1_journal_head`` DS event is written by the
+fixture: the real DS does not write it (an open owner question, D115 doc).
+Injection uses ``sys.monitoring``. Every test runs on UID 1000 and 0.
+"""
+
+from __future__ import annotations
+
+import copy
+import fcntl
+import gc
+import hashlib
+import importlib
+import inspect
+import os
+import pickle
+import sqlite3
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_core.adapters.sqlite_journal import SqliteJournal
+from agent_core.adapters.system import OsRandomSource, SystemClock
+from agent_core.types.ids import RunId
+from agent_core_supervisor.diagnostic import DiagnosticWriter, RequiredObservation
+from agent_core_supervisor.record import FileIdentity, OwnershipPolicy, SupervisorRecord
+from prototypes.c6_foundation.foundation import (
+    AcquisitionPolicy,
+    OwnershipRegistry,
+    Resource,
+)
+from support import builders as b
+from support import e6_harness as harness
+from support import e6_launcher as lm
+from support import e6_trust as trust
+from support import supervisor_world as dsw
+from support.e6_identity import TrustAnchor
+from support.fakes import append_next
+
+RKEY = b"d115-record-key-0123456789abcdef"  # synthetic DS record key
+DKEY = b"d115-diagnostic-key-0123456789ab"  # synthetic DS diagnostic key
+RECORD = "ds.log"
+JOURNAL = "p1-journal.db"
+LOCK = RECORD + ".lock"
+FILES = (RECORD, RECORD + ".head", RECORD + ".diag", RECORD + ".diag.head", JOURNAL)
+REQ = (RequiredObservation("removal", "r-0", None),)
+TENANT = str(b.TENANT)
+BIG = 1 << 22
+DEADLINE = 1_000_000
+OWNER_KEY = bytes(range(32))
+NOW = 1_000_000_000_000
+HOUR = 3600 * 10**9
+HARNESS = 65534 if os.geteuid() != 65534 else 65533
+V_SHA = "f" * 40
+
+
+@pytest.fixture
+def c6() -> ModuleType:
+    """The C6 module (absent before D115: every test using it fails)."""
+    return importlib.import_module("support.e6_c6")
+
+
+# ---------------------------------------------------------------- fixtures
+
+
+class Ticks:
+    """A synthetic clock in ticks; ``step`` advances it on every reading."""
+
+    def __init__(self, t: int = 0, step: int = 0) -> None:
+        self.t, self.step = t, step
+
+    def now(self) -> int:
+        value = self.t
+        self.t += self.step
+        return value
+
+
+def _fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def _image(producer: Path, events: int) -> bytes:
+    """A WAL-free checkpointed image (``VACUUM INTO`` through a read-only
+    connection) of a producer journal with ``events`` events."""
+    producer.mkdir(mode=0o700, exist_ok=True)
+    path = producer / "journal.db"
+    journal = SqliteJournal.open(path, clock=SystemClock(), random=OsRandomSource())
+    try:
+        run = b.new_id(RunId)
+        for n in range(events):
+            append_next(
+                journal, b.event_draft(owner_epoch=journal.owner_epoch, run_id=run if n else None)
+            )
+        dest = producer / f"image-{events}.db"
+        src = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        try:
+            src.execute("VACUUM INTO ?", (str(dest),))
+        finally:
+            src.close()
+    finally:
+        journal.close()
+    return dest.read_bytes()
+
+
+def _head(image: bytes) -> tuple[int, str]:
+    snap = SqliteJournal.open_verified_bytes(image, max_bytes=BIG)
+    try:
+        head = snap.verify_tenant(b.TENANT)
+        assert head is not None
+        return head.tenant_seq, str(head.head_hash)
+    finally:
+        snap.close()
+
+
+def _write(path: Path, data: bytes, mode: int = 0o600) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.chmod(path, mode)
+
+
+def build_source(
+    root: Path,
+    *,
+    events: int = 3,
+    image: bytes | None = None,
+    head: tuple[int, str] | None = None,
+    head_events: list[dict[str, Any]] | None = None,
+    diag_target: str = "r-0",
+) -> Path:
+    """The retained evidence directory: the DS record, its head and lock, the
+    diagnostic and its head, and the P1 journal image (synthetic)."""
+    d = root / "retained"
+    d.mkdir(mode=0o700, parents=True)
+    data = image if image is not None else _image(root / "producer", events)
+    seq, digest = head if head is not None else _head(data)
+    _write(d / JOURNAL, data)
+    record = SupervisorRecord.create(d / RECORD, RKEY)
+    try:
+        if head_events is None:
+            head_events = [
+                {"kind": "p1_journal_head", "journal": JOURNAL, "tenant": TENANT,
+                 "tenant_seq": seq, "head_hash": digest}
+            ]  # fmt: skip
+        for event in head_events:
+            record.append(event)
+    finally:
+        record.close()
+    rid, _, _ = SupervisorRecord.verify_bytes(
+        (d / RECORD).read_bytes(), (d / (RECORD + ".head")).read_bytes(), RKEY,
+        max_record_bytes=BIG, max_head_bytes=4096, max_lines=1000,
+    )  # fmt: skip
+    w = DiagnosticWriter(d / RECORD, DKEY, rid, start_thread=False)
+    w.begin("s1", required=list(REQ))
+    w.submit("removal", site="t", target=diag_target, result="removed_by_ds", start_ns=1,
+             return_ns=2)  # fmt: skip
+    w.seal("s1")
+    assert w.run_pending()
+    assert w.close()
+    assert w.failed is None
+    return d
+
+
+def inventory(c6: ModuleType, d: Path) -> Any:
+    entries = {}
+    for name in sorted(os.listdir(d)):
+        if name == LOCK:
+            continue
+        data = (d / name).read_bytes()
+        entries[name] = c6.InventoryEntry(len(data), hashlib.sha256(data).hexdigest())
+    return c6.RetainedInventory(
+        entries=entries,
+        directory=FileIdentity.of(os.stat(d)),
+        lock=FileIdentity.of(os.stat(d / LOCK)),
+    )
+
+
+def policy(**over: Any) -> AcquisitionPolicy:
+    limits = {r: BIG for r in Resource}
+    limits.update({Resource.TRAVERSAL_DEPTH: 1, Resource.SCANS: 8, Resource.SQLITE_UNITS: 16,
+                   Resource.INVENTORY_ENTRIES: 64})  # fmt: skip
+    reserve = {r: 0 for r in Resource}
+    reserve.update({Resource.SCANS: 2})
+    limits.update(over.pop("limits", {}))
+    reserve.update(over.pop("reserve", {}))
+    return AcquisitionPolicy(
+        limits=limits, cleanup_reserve=reserve, deadline=over.pop("deadline", DEADLINE)
+    )
+
+
+def config(c6: ModuleType, s: SimpleNamespace, **over: Any) -> Any:
+    args: dict[str, Any] = {
+        "ownership": OwnershipPolicy(uid=os.geteuid(), forbidden_mode=0o077),
+        "limits": c6.Limits(
+            max_record_bytes=BIG,
+            max_head_bytes=4096,
+            max_lines=1000,
+            max_diagnostic_bytes=BIG,
+            max_required=64,
+            max_journal_bytes=BIG,
+            max_entries=64,
+        ),
+        "record_key": RKEY,
+        "diagnostic_key": DKEY,
+        "query": c6.DiagnosticQuery(scope="s1", required=REQ),
+        "acquisition": policy(),
+        "clock": s.clock,
+        "registry": s.registry,
+    }
+    args.update(over)
+    return c6.Config(**args)
+
+
+class _Identity:
+    def __call__(self, anchor: TrustAnchor) -> None:
+        return None
+
+
+def _launcher(tmp: Path, name: str) -> tuple[Any, Any]:
+    spec, _, _ = harness.population_run(tmp / f"ds-{name}")
+    inputs = tmp / f"inputs-{name}"
+    inputs.mkdir()
+    files = {lm.RUNSPEC_INPUT: trust.runspec_input(spec)}
+    for n, content in files.items():
+        (inputs / n).write_bytes(content)
+        os.chmod(inputs / n, 0o444)
+    store = tmp / f"authority-{name}"
+    store.mkdir(mode=0o700)
+    _write(store / "owner.key", OWNER_KEY, 0o400)
+    evidence = tmp / f"evidence-{name}"
+    evidence.mkdir(mode=0o700)
+    owner = lm.OwnerAuthority(f"anchor-{name}", OWNER_KEY)
+    launcher = lm.TrustedLauncher.open(
+        store / "owner.key", anchor_id=f"anchor-{name}", harness_uid=HARNESS,
+        identity=_Identity(), is_revoked=owner.is_revoked, clock_ns=lambda: NOW,
+        record_key=dsw.DS_KEY, evidence_root=evidence,
+    )  # fmt: skip
+    permit = owner.authorize(
+        launch_id=f"launch-{name}", issued_ns=NOW - 10, not_after_ns=NOW + HOUR,
+        identity=TrustAnchor(V_SHA, spec.execution_sha, spec.digest),
+        collector_id=f"collector-{name}", provenance="synthetic", inputs=files,
+    )  # fmt: skip
+    return launcher, launcher.launch(permit, inputs)
+
+
+@pytest.fixture
+def s(tmp_path: Path, c6: ModuleType) -> Iterator[SimpleNamespace]:
+    launcher, launch = _launcher(tmp_path, "main")
+    ns = SimpleNamespace(
+        tmp=tmp_path, launcher=launcher, launch=launch, clock=Ticks(),
+        registry=OwnershipRegistry(), fds=[], dirs={},
+    )  # fmt: skip
+    ns.d = build_source(tmp_path / "src")
+    ns.inv = inventory(c6, ns.d)
+    yield ns
+    for fd in ns.fds:
+        os.close(fd)
+    launcher.close()
+
+
+def dir_fd(s: SimpleNamespace, d: Path | None = None) -> int:
+    fd = os.open(d or s.d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    s.fds.append(fd)
+    return fd
+
+
+def pipeline(c6: ModuleType, s: SimpleNamespace, **over: Any) -> Any:
+    d = over.pop("d", None)
+    return c6.Pipeline(
+        over.pop("anchor", s.launcher.anchor),
+        over.pop("launch", s.launch),
+        over.pop("dir_fd", None) or dir_fd(s, d),
+        over.pop("inventory", s.inv),
+        over.pop("layout", c6.Layout(record=RECORD, journals=(c6.JournalEntry(JOURNAL, TENANT),))),
+        over.pop("config", None) or config(c6, s, **over),
+    )
+
+
+def _use_all(lease: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {name: lease.bytes(name) for name in FILES}
+    out["events"] = lease.events()
+    out["rows"] = lease.diagnostic_rows()
+    with lease.journal(JOURNAL) as snap:
+        out["epoch"], out["instance"] = snap.owner_epoch, snap.instance_id
+        out["journal_head"] = snap.verify_tenant(b.TENANT)
+    return out
+
+
+def _lock_is_free(d: Path) -> bool:
+    fd = os.open(d / LOCK, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+class Monitor:
+    """``sys.monitoring`` LINE injection in one code object at the first line
+    containing ``marker`` (the D114 pattern)."""
+
+    def __init__(self, func: Callable[..., Any], marker: str, nth: int = 0) -> None:
+        self.code = func.__code__
+        lines, start = inspect.getsourcelines(func)
+        hits = [start + i for i, text in enumerate(lines) if marker in text]
+        assert hits, f"no line with {marker!r} in {func.__qualname__}"
+        self.line = hits[nth]
+        self.action: Callable[[], None] = lambda: None
+        self.only: set[threading.Thread] | None = None
+        self.calls = 0
+
+    def __enter__(self) -> Monitor:
+        mon = sys.monitoring
+        self.tool = next(i for i in range(6) if mon.get_tool(i) is None)
+        mon.use_tool_id(self.tool, "d115")
+
+        def on_line(code: Any, line: int) -> Any:
+            if (
+                code is self.code
+                and line == self.line
+                and (self.only is None or threading.current_thread() in self.only)
+            ):
+                self.calls += 1
+                self.action()
+            return None
+
+        mon.register_callback(self.tool, mon.events.LINE, on_line)
+        mon.set_local_events(self.tool, self.code, mon.events.LINE)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        mon = sys.monitoring
+        mon.set_local_events(self.tool, self.code, 0)
+        mon.register_callback(self.tool, mon.events.LINE, None)
+        mon.free_tool_id(self.tool)
+
+
+def _raise(exc: BaseException) -> Callable[[], None]:
+    def go() -> None:
+        raise exc
+
+    return go
+
+
+_OPENS: list[str] = []
+_WATCH = threading.local()
+
+
+def _audit(event: str, args: tuple[Any, ...]) -> None:
+    if getattr(_WATCH, "on", False) and event == "open":
+        _OPENS.append(repr(args[:1]))
+
+
+sys.addaudithook(_audit)
+
+
+# ---------------------------------------------------------------- the path (S-C6-1, 15)
+
+
+def test_the_environment_is_recorded() -> None:
+    print(f"\nD115 euid={os.geteuid()} sqlite={sqlite3.sqlite_version}")
+
+
+def test_s1_the_happy_path_runs_stages_1_to_13_in_order(c6: ModuleType, s: Any) -> None:
+    before = _fds()
+    p = pipeline(c6, s)
+    assert p.state is None
+    assert p.history == ()
+    evidence = p.verify()
+    st = c6.State
+    linear = [st.INPUT_ACCEPTED, st.BUDGETED, st.SOURCE_RETAINED, st.PROVENANCE_BOUND,
+              st.ACQUIRED, st.BOUND, st.VERIFIED, st.ISSUED]  # fmt: skip
+    assert list(p.history) == linear
+    outcome = p.consume(evidence, _use_all)
+    assert outcome.accepted is True
+    assert outcome.reason == ""
+    assert list(p.history) == [
+        *linear,
+        st.LEASED,
+        st.IN_USE,
+        st.POST_VERIFIED,
+        st.DISPOSING,
+        st.DISPOSED,
+        st.ACCEPTED,
+    ]
+    assert outcome.state is st.ACCEPTED
+    assert outcome.cleanup_confirmed is True
+    result = outcome.result
+    for name in FILES:
+        assert result[name] == (s.d / name).read_bytes()
+    assert result["events"][0]["kind"] == "p1_journal_head"
+    assert result["rows"]
+    assert result["journal_head"].tenant_seq == 3
+    assert _fds() == before + 1  # only the test's own directory descriptor
+    assert _lock_is_free(s.d)
+    assert s.registry.held() == ()
+    trace = list(p.trace)
+    order = ["launch", "budget", "claim_prepared", "claim_committed", "lock", "provenance",
+             "acquired", "digests", "inventory", "C1", "C4", "C5:" + JOURNAL, "issued",
+             "leased", "post_verified", "lease_end", "disposal_authority", "unlock",
+             "claim_released"]  # fmt: skip
+    assert [t for t in trace if t in order] == order
+
+
+STAGE_FUNCS = ["_stage1", "_stage2", "_stage3", "_stage4", "_stage5", "_stage6", "_stage7",
+               "_stage8", "_stage9"]  # fmt: skip
+# the line each stage completes on (stage 6 has no state of its own: no memfd)
+MARKER = {name: "self._move(" for name in STAGE_FUNCS} | {"_stage6": '"digests"'}
+
+
+@pytest.mark.parametrize("stage", STAGE_FUNCS)
+@pytest.mark.parametrize("kind", ["error", "interrupt"])
+def test_s1_no_descriptor_lock_or_claim_is_left_on_any_failure(
+    c6: ModuleType, s: Any, stage: str, kind: str
+) -> None:
+    p = pipeline(c6, s)
+    before = _fds()
+    func = getattr(c6.Pipeline, stage)
+    exc: BaseException = RuntimeError("injected") if kind == "error" else KeyboardInterrupt()
+    with Monitor(func, MARKER[stage]) as m:
+        m.action = _raise(exc)
+        if kind == "error":
+            with pytest.raises(c6.C6RefusedError) as info:
+                p.verify()
+            assert info.value.outcome.accepted is False
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                p.verify()
+    assert _fds() == before
+    assert _lock_is_free(s.d)
+    assert s.registry.held() == ()
+    assert p.history[-1] is c6.State.REJECTED
+    assert c6.State.ISSUED not in p.history
+    assert p.budget is None or p.budget.outstanding() == 0
+
+
+def test_s1_consumers_cannot_receive_the_provisional_acquisition(c6: ModuleType, s: Any) -> None:
+    with pytest.raises(TypeError):
+        c6.VerifiedEvidence()
+    with pytest.raises(TypeError):
+        c6.Lease()
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    seen: list[Any] = []
+
+    def use(lease: Any) -> None:
+        stack, found = [evidence, lease], set()
+        while stack:
+            obj = stack.pop()
+            if id(obj) in found or isinstance(obj, (type, ModuleType)):
+                continue
+            found.add(id(obj))
+            if type(obj).__name__ == "_Provisional":
+                seen.append(obj)
+            if isinstance(obj, c6.Pipeline):
+                continue  # the pipeline is the authority, not the consumer's view
+            stack.extend(r for r in gc.get_referents(obj) if not isinstance(r, c6.Pipeline))
+        for name in dir(lease):
+            if not name.startswith("__"):
+                value = getattr(lease, name)
+                if type(value).__name__ == "_Provisional":
+                    seen.append(value)
+
+    assert p.consume(evidence, use).accepted
+    assert seen == []
+
+
+# ---------------------------------------------------------------- stage 1 (C6-D issuance)
+
+
+def test_stage1_only_a_live_launcher_anchor_and_its_own_launch_start(
+    c6: ModuleType, s: Any
+) -> None:
+    synthetic = trust.OwnerAnchor("anchor-synthetic", b"synthetic-owner-anchor-key-d115")
+    other_launcher, other_launch = _launcher(s.tmp, "other")
+    try:
+        cases = {
+            "synthetic": dict(anchor=synthetic),
+            "foreign-launch": dict(launch=other_launch),
+            "foreign-anchor": dict(anchor=other_launcher.anchor),
+            "not-a-launch": dict(launch=object()),
+        }
+        for name, over in cases.items():
+            p = pipeline(c6, s, **over)
+            with pytest.raises(c6.C6RefusedError, match="E6_C6_LAUNCH") as info:
+                p.verify()
+            assert info.value.outcome.accepted is False, name
+            assert c6.State.BUDGETED not in p.history, name
+    finally:
+        other_launcher.close()
+    closed_launcher, closed_launch = _launcher(s.tmp, "closed")
+    closed_launcher.close()
+    p = pipeline(c6, s, anchor=closed_launcher.anchor, launch=closed_launch)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_LAUNCH"):
+        p.verify()
+    assert _lock_is_free(s.d)
+    assert s.registry.held() == ()
+
+
+# ---------------------------------------------------------------- S-C6-3 (the used bytes)
+
+
+def test_s3_the_used_bytes_are_the_verified_bytes(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    for name in FILES:
+        assert evidence.digest(name) == s.inv.entries[name].sha256
+
+    def use(lease: Any) -> None:
+        for name in FILES:
+            data = lease.bytes(name)
+            assert type(data) is bytes
+            assert data is lease.bytes(name)
+            assert hashlib.sha256(data).hexdigest() == s.inv.entries[name].sha256
+            assert lease.digest(name) == s.inv.entries[name].sha256
+
+    assert p.consume(evidence, use).accepted
+
+
+def test_s3_no_path_is_opened_during_consumption(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+
+    def use(lease: Any) -> dict[str, Any]:
+        _OPENS.clear()
+        _WATCH.on = True
+        try:
+            return _use_all(lease)
+        finally:
+            _WATCH.on = False
+
+    assert p.consume(evidence, use).accepted
+    assert _OPENS == []
+
+
+@pytest.mark.parametrize("how", ["rename", "in-place", "directory"])
+def test_s3_replacing_the_source_after_verification_does_not_reach_the_use(
+    c6: ModuleType, s: Any, how: str
+) -> None:
+    """N1-1, N1-2, N1-3: the use keeps the verified bytes; stage 12 detects."""
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    original = (s.d / RECORD).read_bytes()
+
+    def use(lease: Any) -> bytes:
+        if how == "rename":
+            _write(s.d / "tmp", b"replaced")
+            os.rename(s.d / "tmp", s.d / RECORD)
+        elif how == "in-place":
+            fd = os.open(s.d / RECORD, os.O_WRONLY)
+            try:
+                os.pwrite(fd, b"X", 0)
+            finally:
+                os.close(fd)
+        else:
+            os.rename(s.d, s.d.with_name("moved"))
+            s.d.mkdir(mode=0o700)
+            _write(s.d / RECORD, b"replaced")
+        data: bytes = lease.bytes(RECORD)
+        return data
+
+    outcome = p.consume(evidence, use)
+    if how == "directory":
+        # the held directory descriptor still names the original directory
+        assert outcome.accepted is True
+        assert outcome.result == original
+        return
+    assert outcome.accepted is False
+    assert "E6_C6_POST_DIGEST" in outcome.reason
+    assert outcome.result is None
+    assert p.trace.index("post_verify_failed") < p.trace.index("unlock")
+
+
+def test_n1_6_content_changed_before_verification_is_refused(c6: ModuleType, s: Any) -> None:
+    fd = os.open(s.d / (RECORD + ".diag"), os.O_WRONLY)
+    try:
+        os.pwrite(fd, b"Y", 3)
+    finally:
+        os.close(fd)
+    p = pipeline(c6, s)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_DIGEST"):
+        p.verify()
+    assert c6.State.BOUND not in p.history
+
+
+# ---------------------------------------------------------------- S-C6-4 (one consumption)
+
+
+def test_s4_a_second_consumption_is_refused_at_once(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    assert p.consume(evidence, lambda lease: 1).accepted
+    history = p.history
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_CONSUMED"):
+        p.consume(evidence, lambda lease: 2)
+    assert p.history == history
+
+
+def test_s4_a_concurrent_consumption_is_refused_without_waiting(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(lease: Any) -> int:
+        entered.set()
+        assert release.wait(10)
+        return 1
+
+    out: dict[str, Any] = {}
+    t = threading.Thread(target=lambda: out.setdefault("first", p.consume(evidence, slow)))
+    t.start()
+    try:
+        assert entered.wait(10)
+        refused = threading.Event()
+
+        def second() -> None:
+            with pytest.raises(c6.C6RefusedError, match=r"E6_C6_BUSY|E6_C6_CONSUMED"):
+                p.consume(evidence, lambda lease: 2)
+            refused.set()
+
+        t2 = threading.Thread(target=second)
+        t2.start()
+        t2.join(2)
+        assert refused.is_set(), "the second consumption waited"
+    finally:
+        release.set()
+        t.join(10)
+    assert out["first"].accepted
+    assert out["first"].result == 1
+
+
+def test_s4_foreign_or_altered_evidence_is_refused(c6: ModuleType, s: Any) -> None:
+    other_d = build_source(s.tmp / "src2")
+    p, q = pipeline(c6, s), pipeline(c6, s, d=other_d, inventory=inventory(c6, other_d))
+    ep, eq = p.verify(), q.verify()
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_EVIDENCE"):
+        p.consume(eq, lambda lease: 1)
+    assert p.state is c6.State.ISSUED
+    name = next(n for n in type(ep).__slots__ if "digest" in n)
+    digests = dict(getattr(ep, name))
+    digests[RECORD] = "0" * 64
+    object.__setattr__(ep, name, digests)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_EVIDENCE"):
+        p.consume(ep, lambda lease: 1)
+    assert p.abandon().accepted is False
+    assert q.consume(eq, lambda lease: 1).accepted
+
+
+# ---------------------------------------------------------------- S-C6-5/6/8 (the lease, disposal)
+
+
+def test_s5_the_lease_ends_only_after_stage_12(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    kept: list[Any] = []
+    observed: list[tuple[bool, bool]] = []
+    with Monitor(c6.Pipeline._stage12, "self._read(") as m:
+        m.action = lambda: observed.append((kept[0].active, p._lock.released))
+        assert p.consume(evidence, lambda lease: kept.append(lease)).accepted
+    assert observed
+    assert all(active and not released for active, released in observed)
+    assert p.trace.index("post_verified") < p.trace.index("lease_end")
+    lease = kept[0]
+    assert lease.active is False
+    calls = (
+        lambda: lease.bytes(RECORD),
+        lease.events,
+        lease.diagnostic_rows,
+        lambda: lease.digest(RECORD),
+        lambda: lease.journal(JOURNAL).__enter__(),
+    )
+    for call in calls:
+        with pytest.raises(c6.C6RefusedError, match="E6_C6_LEASE_ENDED"):
+            call()
+
+
+def test_s6_disposal_follows_stage_12(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    assert p.consume(p.verify(), lambda lease: None).accepted
+    t = list(p.trace)
+    assert t.index("post_verified") < t.index("disposal_authority") < t.index("unlock")
+    assert t.index("unlock") < t.index("claim_released")
+
+
+def test_s6_a_cleanup_failure_is_cleanup_incomplete_not_retried_and_refused(
+    c6: ModuleType, s: Any
+) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    with Monitor(c6.Pipeline._unlock, "release()") as m:
+        m.action = _raise(OSError("injected close failure"))
+        outcome = p.consume(evidence, lambda lease: 1)
+    assert m.calls == 1  # never retried
+    assert outcome.accepted is False
+    assert outcome.cleanup_confirmed is False
+    assert "E6_C6_CLEANUP_INCOMPLETE" in outcome.reason
+    st = c6.State
+    assert list(p.history[-3:]) == [st.DISPOSING, st.CLEANUP_INCOMPLETE, st.REJECTED]
+    assert s.registry.held() != ()  # the responsibility stays explicit
+    assert outcome.result is None
+    p._lock.release()  # the test's own cleanup of the injected leftover
+
+
+def test_s8_a_post_use_digest_mismatch_is_detected_before_release(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+
+    def use(lease: Any) -> None:
+        fd = os.open(s.d / JOURNAL, os.O_RDWR)
+        try:
+            os.pwrite(fd, bytes([os.pread(fd, 1, 200)[0] ^ 0xFF]), 200)  # one byte changed
+        finally:
+            os.close(fd)
+
+    outcome = p.consume(evidence, use)
+    assert outcome.accepted is False
+    assert "E6_C6_POST_DIGEST" in outcome.reason
+    t = list(p.trace)
+    assert t.index("post_verify_failed") < t.index("lease_end") < t.index("unlock")
+    assert c6.State.POST_VERIFIED not in p.history
+
+
+# ------------------------------------------------- S-C6-7, 14 (issuance needs checks)
+
+
+def test_s7_issuance_requires_binding_and_verification(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_NOT_ISSUED"):
+        p.consume(object(), lambda lease: 1)
+    for stage in ("_stage7", "_stage8"):
+        q = pipeline(c6, s)
+        with Monitor(getattr(c6.Pipeline, stage), "self._move(") as m:
+            m.action = _raise(RuntimeError("injected"))
+            with pytest.raises(c6.C6RefusedError):
+                q.verify()
+        assert c6.State.ISSUED not in q.history
+        assert not any(type(o).__name__ == "VerifiedEvidence" and o._pipeline is q
+                       for o in gc.get_objects())  # fmt: skip
+    evidence = p.verify()
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_STATE"):
+        p.verify()
+    assert p.consume(evidence, lambda lease: 1).accepted
+
+
+@pytest.mark.parametrize(
+    "case", ["diag-incomplete", "record-partial", "diag-wrong-key", "record-wrong-key"]
+)
+def test_s14_incomplete_verification_never_issues(
+    c6: ModuleType, s: Any, case: str, tmp_path: Path
+) -> None:
+    d = s.d
+    over: dict[str, Any] = {}
+    if case == "diag-incomplete":
+        d = build_source(tmp_path / "x", diag_target="r-9")
+    elif case == "record-partial":
+        with open(d / RECORD, "ab") as f:
+            f.write(b'{"partial')
+    elif case == "diag-wrong-key":
+        over["diagnostic_key"] = b"another-diagnostic-key-0123456789"
+    else:
+        over["record_key"] = b"another-record-key-0123456789abcd"
+    p = pipeline(c6, s, d=d, inventory=inventory(c6, d), **over)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_VERIFY"):
+        p.verify()
+    assert c6.State.VERIFIED not in p.history
+
+
+def test_s14_every_verification_ran_before_issuance(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    p.verify()
+    t = list(p.trace)
+    for check in ("C1", "C4", "C5:" + JOURNAL):
+        assert t.index(check) < t.index("issued")
+    p.abandon()
+
+
+# ---------------------------------------------------------------- S-C6-9, 16, 20 (accounting)
+
+
+def _counting(c6: ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    reads: list[str] = []
+    real = c6.read_at
+
+    def counted(dir_fd: int, name: str, *a: Any, **k: Any) -> Any:
+        reads.append(name)
+        return real(dir_fd, name, *a, **k)
+
+    monkeypatch.setattr(c6, "read_at", counted)
+    return reads
+
+
+def _sizes(s: Any) -> int:
+    return sum(e.size for e in s.inv.entries.values())
+
+
+BUDGET_CASES = ["exact", "one-over", "cumulative", "scans", "cleanup-reserve",
+                "expired-before-start", "expired-during-work", "write-copy-short"]  # fmt: skip
+
+
+@pytest.mark.parametrize("case", BUDGET_CASES)
+def test_s9_s20_the_budget_is_checked_before_every_operation(
+    c6: ModuleType, s: Any, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    total = _sizes(s)
+    largest = max(e.size for e in s.inv.entries.values())
+    acq: AcquisitionPolicy
+    if case == "exact":  # stage 5 and stage 12 each read every file once
+        acq = policy(limits={Resource.READ_BYTES: 2 * total, Resource.WRITE_COPY_BYTES: total})
+    elif case == "one-over":
+        acq = policy(limits={Resource.READ_BYTES: 2 * total - 1})
+    elif case == "cumulative":
+        acq = policy(limits={Resource.READ_BYTES: total - 1})
+    elif case == "scans":
+        acq = policy(limits={Resource.SCANS: 2}, reserve={Resource.SCANS: 2})
+    elif case == "cleanup-reserve":  # work uses everything but the reserve
+        acq = policy(limits={Resource.SCANS: 3}, reserve={Resource.SCANS: 2})
+    elif case == "expired-before-start":
+        acq = policy(deadline=0)
+    elif case == "expired-during-work":
+        acq = policy(deadline=5)
+        s.clock.step = 1
+    else:
+        acq = policy(limits={Resource.WRITE_COPY_BYTES: total - 1})
+    reads = _counting(c6, monkeypatch)
+    p = pipeline(c6, s, acquisition=acq)
+    accepted = None
+    refused = None
+    try:
+        accepted = p.consume(p.verify(), lambda lease: None).accepted
+    except c6.C6RefusedError as exc:
+        refused = exc
+    if refused is not None:
+        assert refused.outcome.accepted is False
+        reason = refused.code
+    else:
+        reason = p.outcome.reason
+    assert _lock_is_free(s.d)
+    assert s.registry.held() == ()
+    if case in ("exact", "cleanup-reserve"):
+        assert accepted is True
+        return
+    assert accepted is not True
+    if case == "one-over":  # the last stage-12 read was refused BEFORE reading
+        assert "E6_C6_BUDGET" in reason
+        assert reads.count(JOURNAL) == 1
+        assert len(reads) == 2 * len(FILES) - 1
+    elif case == "cumulative":
+        assert "E6_C6_BUDGET" in reason
+        assert len(reads) < len(FILES)
+    elif case == "scans":
+        assert "E6_C6_BUDGET" in reason
+        assert "inventory" not in p.trace
+    elif case == "expired-before-start":
+        assert "E6_C6_DEADLINE" in reason
+        assert reads == []
+        assert c6.State.BUDGETED not in p.history
+    elif case == "expired-during-work":
+        assert "E6_C6_DEADLINE" in reason
+    else:
+        assert "E6_C6_BUDGET" in reason
+        assert reads == []
+    assert largest > 0
+
+
+def test_s20_a_missing_cleanup_reserve_is_refused_before_anything(
+    c6: ModuleType, s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = _counting(c6, monkeypatch)
+    p = pipeline(c6, s, acquisition=policy(reserve={Resource.SCANS: 0}))
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_BUDGET"):
+        p.verify()
+    assert reads == []
+    assert "lock" not in p.trace
+
+
+@pytest.mark.parametrize("point", ["read_at(", "settle("])
+def test_s16_an_interrupted_read_settles_all_or_nothing(c6: ModuleType, s: Any, point: str) -> None:
+    p = pipeline(c6, s)
+    with Monitor(c6.Pipeline._read, point) as m:
+        m.action = _raise(KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            p.verify()
+    assert m.calls == 1
+    budget = p.budget
+    assert budget.held(Resource.READ_BYTES) == 0
+    assert budget.outstanding() == 0
+    first = s.inv.entries[RECORD].size
+    if point == "read_at(":  # interrupted before the read returned: unknown actual
+        assert budget.unresolved(Resource.READ_BYTES) == first
+        assert budget.consumed(Resource.READ_BYTES) == 0
+    else:  # the read returned: its known actual is settled, never lost
+        assert budget.unresolved(Resource.READ_BYTES) == 0
+        assert budget.consumed(Resource.READ_BYTES) == first
+    assert _lock_is_free(s.d)
+    assert s.registry.held() == ()
+    assert p.history[-1] is c6.State.REJECTED
+
+
+def test_s16_an_interruption_inside_the_budget_commit_is_atomic(c6: ModuleType, s: Any) -> None:
+    from prototypes.c6_foundation import foundation as fd
+
+    p = pipeline(c6, s)
+    with Monitor(fd.Budget._commit, "self._ledger = nxt") as m:
+        m.only = {threading.current_thread()}
+        fired: list[int] = []
+
+        def once() -> None:  # the 4th commit (the first read's settlement), once
+            fired.append(1)
+            if len(fired) == 4:
+                raise KeyboardInterrupt
+
+        m.action = once
+        with pytest.raises(KeyboardInterrupt):
+            p.verify()
+    assert p.budget.held(Resource.READ_BYTES) == 0
+    assert p.budget.outstanding() == 0
+    assert _lock_is_free(s.d)
+    assert s.registry.held() == ()
+
+
+# ---------------------------------------------------------------- S-C6-17, 18 (ownership)
+
+
+def test_s17_a_second_pipeline_on_the_same_source_is_refused_and_never_releases_it(
+    c6: ModuleType, s: Any
+) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    q = pipeline(c6, s)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_SOURCE") as info:
+        q.verify()
+    assert "DuplicateOwnership" in repr(info.value.__cause__) or "claimed" in str(info.value)
+    assert len(s.registry.held()) == 1  # p's claim survives q's disposal
+    assert "lock" not in q.trace
+    assert p.consume(evidence, lambda lease: 1).accepted
+    assert s.registry.held() == ()
+    t = list(p.trace)
+    assert t.index("claim_prepared") < t.index("claim_committed") < t.index("lock")
+
+
+def test_s17_an_interruption_after_the_claim_commit_is_recovered_by_status(
+    c6: ModuleType, s: Any
+) -> None:
+    p = pipeline(c6, s)
+    with Monitor(c6.Pipeline._stage3, "claim_committed") as m:
+        m.action = _raise(KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            p.verify()
+    assert s.registry.held() == ()
+    assert _lock_is_free(s.d)
+    assert "claim_status" in p.trace
+
+
+def test_s18_disposal_is_exclusive_and_blocks_acquisition(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    entered, release = threading.Event(), threading.Event()
+    results: dict[str, Any] = {}
+    worker = threading.Thread(target=lambda: results.setdefault("c", p.consume(evidence, len)))
+    with Monitor(c6.Pipeline._unlock, "release()") as m:
+        m.only = {worker}
+
+        def hold() -> None:
+            entered.set()
+            assert release.wait(10)
+
+        m.action = hold
+        worker.start()
+        try:
+            assert entered.wait(10)
+            assert p.state is c6.State.DISPOSING
+            done = threading.Event()
+
+            def second() -> None:
+                with pytest.raises(c6.C6RefusedError, match="E6_C6_BUSY"):
+                    p.abandon()
+                done.set()
+
+            t2 = threading.Thread(target=second)
+            t2.start()
+            t2.join(2)
+            assert done.is_set(), "a concurrent disposal waited"
+            q = pipeline(c6, s)
+            with pytest.raises(c6.C6RefusedError, match="E6_C6_SOURCE"):
+                q.verify()
+            assert "lock" not in q.trace
+        finally:
+            release.set()
+            worker.join(10)
+    assert results["c"].accepted is False  # len(lease) is a TypeError: the use failed
+    assert "E6_C6_USE" in results["c"].reason
+    assert s.registry.held() == ()
+    assert _lock_is_free(s.d)
+
+
+# ---------------------------------------------------------------- S-C6-19 (no copies)
+
+
+def test_s19_pipelines_evidence_and_leases_are_never_copied(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    kept: list[Any] = []
+    assert p.consume(evidence, kept.append).accepted
+    for obj in (p, evidence, kept[0]):
+        for op in (copy.copy, copy.deepcopy, pickle.dumps):
+            with pytest.raises(TypeError):
+                op(obj)
+
+
+# ---------------------------------------------------------------- S-C6-10 (C5 in the lease)
+
+
+def test_s10_c5_consumption_happens_only_during_the_lease(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    snaps: list[Any] = []
+    facts: dict[str, Any] = {}
+
+    def use(lease: Any) -> None:
+        with lease.journal(JOURNAL) as snap:
+            snaps.append(snap)
+            facts["epoch"], facts["instance"] = snap.owner_epoch, snap.instance_id
+            head = snap.verify_tenant(b.TENANT)
+            facts["direct"] = (TENANT, head.tenant_seq, str(head.head_hash))
+        assert snap.closed  # closed when the use leaves the block
+        facts["head"] = lease.journal_head(JOURNAL)
+        facts["kept"] = snap
+
+    assert p.consume(evidence, use).accepted
+    assert all(snap.closed for snap in snaps)
+    assert type(facts["epoch"]) is int
+    assert type(facts["instance"]) is str
+    assert facts["head"] == facts["direct"]
+    assert facts["head"][1] == 3
+    from agent_core.types.errors import JournalError
+
+    with pytest.raises(JournalError):
+        facts["kept"].read_tenant(b.TENANT, after_tenant_seq=0, limit=1)
+
+
+def test_s10_a_journal_left_open_by_the_use_is_closed_by_the_lease_end(
+    c6: ModuleType, s: Any
+) -> None:
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    held: list[Any] = []
+
+    def use(lease: Any) -> None:
+        cm = lease.journal(JOURNAL)
+        held.append(cm.__enter__())  # never exited by the use
+
+    assert p.consume(evidence, use).accepted
+    assert held[0].closed
+
+
+# ---------------------------------------------------------------- S-C6-11 (provenance)
+
+
+def _source_with(c6: ModuleType, s: Any, name: str, **kw: Any) -> tuple[Path, Any]:
+    d = build_source(s.tmp / name, **kw)
+    return d, inventory(c6, d)
+
+
+def test_s11_a_wal_image_is_refused(c6: ModuleType, s: Any) -> None:
+    # The same image with only the header changed to WAL: its head equals the DS
+    # head, so only the WAL check can refuse it (D115: M-C2-11a survived when the
+    # WAL image came from another journal and the head mismatch refused it).
+    clean = _image(s.tmp / "w", 3)
+    image = clean[:18] + b"\x02\x02" + clean[20:]
+    d, inv = _source_with(c6, s, "wal", image=image, head=_head(clean))
+    p = pipeline(c6, s, d=d, inventory=inv)
+    with pytest.raises(c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .* is not a WAL-free image"):
+        p.verify()
+    assert c6.State.VERIFIED not in p.history
+    assert "C5:" + JOURNAL not in p.trace
+
+
+def test_s11_an_older_image_than_the_ds_head_is_refused(c6: ModuleType, s: Any) -> None:
+    d, inv = _source_with(c6, s, "old", image=_image(s.tmp / "o", 2),
+                          head=_head(_image(s.tmp / "o3", 3)))  # fmt: skip
+    p = pipeline(c6, s, d=d, inventory=inv)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_PROVENANCE"):
+        p.verify()
+
+
+@pytest.mark.parametrize("case", ["hash", "none", "two", "other-journal", "tenant"])
+def test_s11_the_expected_head_comes_only_from_the_verified_ds_record(
+    c6: ModuleType, s: Any, case: str
+) -> None:
+    seq, digest = _head(_image(s.tmp / f"h-{case}", 3))
+    event = {"kind": "p1_journal_head", "journal": JOURNAL, "tenant": TENANT,
+             "tenant_seq": seq, "head_hash": digest}  # fmt: skip
+    events = {
+        "hash": [{**event, "head_hash": "sha256:" + "0" * 64}],
+        "none": [{"kind": "event", "n": 1}],
+        "two": [event, event],
+        "other-journal": [event, {**event, "journal": "other.db"}],
+        "tenant": [{**event, "tenant": "tnt_other"}],
+    }[case]
+    d, inv = _source_with(c6, s, f"head-{case}", head_events=events)
+    p = pipeline(c6, s, d=d, inventory=inv)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_PROVENANCE"):
+        p.verify()
+
+
+def test_s11_a_wal_sidecar_in_the_source_is_refused(c6: ModuleType, s: Any) -> None:
+    _write(s.d / (JOURNAL + "-wal"), b"\x37\x7f\x06\x82")
+    p = pipeline(c6, s)  # the inventory was taken before the sidecar appeared
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_INVENTORY"):
+        p.verify()
+    inv = inventory(c6, s.d)  # an inventory that lists it: not part of the layout
+    with pytest.raises(c6.C6RefusedError, match=r"E6_C6_INVENTORY|E6_C6_PROVENANCE"):
+        pipeline(c6, s, inventory=inv).verify()
+
+
+# ---------------------------------------------------------------- S-C6-12 (inventory binding)
+
+
+@pytest.mark.parametrize("case", ["missing", "extra", "inventory-missing", "inventory-extra"])
+def test_s12_the_inventory_is_complete(c6: ModuleType, s: Any, case: str) -> None:
+    inv = s.inv
+    if case == "missing":
+        os.unlink(s.d / (RECORD + ".diag.head"))
+    elif case == "extra":
+        _write(s.d / "notes.txt", b"extra")
+    elif case == "inventory-missing":
+        entries = dict(inv.entries)
+        del entries[RECORD + ".diag.head"]
+        inv = c6.RetainedInventory(entries=entries, directory=inv.directory, lock=inv.lock)
+    else:
+        _write(s.d / "notes.txt", b"extra")
+        inv = inventory(c6, s.d)
+    p = pipeline(c6, s, inventory=inv)
+    with pytest.raises(c6.C6RefusedError, match=r"E6_C6_INVENTORY|E6_C6_ACQUIRE"):
+        p.verify()
+    assert c6.State.BOUND not in p.history
+    assert _lock_is_free(s.d)
+
+
+def test_s12_a_file_removed_after_acquisition_is_missing_at_binding(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    with Monitor(c6.Pipeline._stage7, "expected = set(") as m:
+        m.action = lambda: os.unlink(s.d / (RECORD + ".diag.head"))
+        with pytest.raises(c6.C6RefusedError, match="E6_C6_INVENTORY"):
+            p.verify()
+    assert m.calls == 1
+    assert c6.State.BOUND not in p.history
+    assert _lock_is_free(s.d)
+
+
+# ---------------------------------------------------------------- stage 3 (C3) and C2 (N1-8, N1-9)
+
+
+def test_stage3_the_lock_must_be_the_retained_inode(c6: ModuleType, s: Any) -> None:
+    os.link(s.d / LOCK, s.tmp / "old-lock")  # keeps the old inode (no number reuse)
+    _write(s.d / "new.lock", b"")
+    os.rename(s.d / "new.lock", s.d / LOCK)
+    p = pipeline(c6, s)  # s.inv names the old lock inode
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_SOURCE"):
+        p.verify()
+    assert "lock" not in p.trace
+    assert c6.State.SOURCE_RETAINED not in p.history
+    assert _lock_is_free(s.d)
+
+
+def test_stage3_a_held_lock_is_refused_without_waiting(c6: ModuleType, s: Any) -> None:
+    fd = os.open(s.d / LOCK, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        p = pipeline(c6, s)
+        before = _fds()
+        with pytest.raises(c6.C6RefusedError, match="E6_C6_SOURCE"):
+            p.verify()
+        assert _fds() == before
+        assert s.registry.held() == ()
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("case", ["symlink", "fifo", "hardlink", "loose-mode", "other-owner"])
+def test_c2_unsafe_files_are_refused_without_blocking(c6: ModuleType, s: Any, case: str) -> None:
+    target = s.d / (RECORD + ".diag")
+    over: dict[str, Any] = {}
+    if case == "symlink":
+        os.rename(target, s.d.parent / "outside")
+        os.symlink(s.d.parent / "outside", target)
+    elif case == "fifo":
+        os.unlink(target)
+        os.mkfifo(target, 0o600)
+    elif case == "hardlink":
+        os.link(target, s.d.parent / "second-name")
+    elif case == "loose-mode":
+        os.chmod(target, 0o644)
+    elif os.geteuid() == 0:  # one evidence file owned by another account
+        os.chown(target, 1000, 1000)
+    else:  # UID 1000 cannot give a file away: the authority is another account
+        over["ownership"] = OwnershipPolicy(uid=0, forbidden_mode=0o077)
+    p = pipeline(c6, s, **over)
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            p.verify()
+        except c6.C6RefusedError as exc:
+            box["exc"] = exc
+        done.set()
+
+    t = threading.Thread(target=run, daemon=True)  # a blocked open must not hang the run
+    t.start()
+    t.join(10)
+    assert done.is_set(), "C2 blocked"
+    if case == "other-owner" and os.geteuid() != 0:  # the lock (C3) is refused first
+        assert box["exc"].code == "E6_C6_SOURCE"
+    else:
+        assert box["exc"].code == "E6_C6_ACQUIRE"
+    assert c6.State.ACQUIRED not in p.history
+    assert _lock_is_free(s.d)
+
+
+# ---------------------------------------------------------------- S-C6-15 (the table)
+
+
+TABLE = {
+    None: {"INPUT_ACCEPTED", "FAILED"},
+    "INPUT_ACCEPTED": {"BUDGETED", "FAILED"},
+    "BUDGETED": {"SOURCE_RETAINED", "FAILED"},
+    "SOURCE_RETAINED": {"PROVENANCE_BOUND", "FAILED"},
+    "PROVENANCE_BOUND": {"ACQUIRED", "FAILED"},
+    "ACQUIRED": {"BOUND", "FAILED"},
+    "BOUND": {"VERIFIED", "FAILED"},
+    "VERIFIED": {"ISSUED", "FAILED"},
+    "ISSUED": {"LEASED", "FAILED"},
+    "LEASED": {"IN_USE", "FAILED"},
+    "IN_USE": {"POST_VERIFIED", "FAILED"},
+    "POST_VERIFIED": {"DISPOSING"},
+    "FAILED": {"DISPOSING"},
+    "DISPOSING": {"DISPOSED", "CLEANUP_INCOMPLETE"},
+    "DISPOSED": {"ACCEPTED", "REJECTED"},
+    "CLEANUP_INCOMPLETE": {"REJECTED"},
+    "ACCEPTED": set(),
+    "REJECTED": set(),
+}
+
+
+def _check_history(history: tuple[Any, ...]) -> None:
+    prev: str | None = None
+    for state in history:
+        assert state.name in TABLE[prev], f"{prev} -> {state.name}"
+        prev = state.name
+    if history and history[-1].name == "ACCEPTED":
+        names = [x.name for x in history]
+        assert "POST_VERIFIED" in names
+        assert names[-2] == "DISPOSED"
+        assert "FAILED" not in names
+
+
+def test_s15_the_table_is_the_d95_table(c6: ModuleType) -> None:
+    got = {(k.name if k else None): {v.name for v in vs} for k, vs in c6.TRANSITIONS.items()}
+    assert got == TABLE
+
+
+def test_s15_every_history_follows_the_table(c6: ModuleType, s: Any, tmp_path: Path) -> None:
+    histories = []
+    p = pipeline(c6, s)
+    p.consume(p.verify(), lambda lease: None)
+    histories.append(p.history)
+    q = pipeline(c6, s)
+    q.verify()
+    q.abandon()
+    histories.append(q.history)
+    r = pipeline(c6, s)
+    r.consume(r.verify(), lambda lease: 1 / 0)
+    histories.append(r.history)
+    d, inv = _source_with(c6, s, "t1", diag_target="r-9")
+    t = pipeline(c6, s, d=d, inventory=inv)
+    with pytest.raises(c6.C6RefusedError):
+        t.verify()
+    histories.append(t.history)
+    for h in histories:
+        _check_history(h)
+    assert histories[0][-1].name == "ACCEPTED"
+    assert all(h[-1].name == "REJECTED" for h in histories[1:])
+
+
+def test_s15_a_transition_outside_the_table_is_refused(c6: ModuleType, s: Any) -> None:
+    p = pipeline(c6, s)
+    p.verify()
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_STATE"):
+        p._move(c6.State.ACCEPTED)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_STATE"):
+        p._move(c6.State.POST_VERIFIED)
+    assert p.state is c6.State.ISSUED
+    assert p.abandon().accepted is False
+    _check_history(p.history)
+
+
+def test_s15_accepted_needs_a_successful_stage_12(c6: ModuleType, s: Any) -> None:
+    """Even from DISPOSED (a table edge), ACCEPTED is refused after a failure."""
+    p = pipeline(c6, s)
+    evidence = p.verify()
+    tried: list[str] = []
+
+    def attempt() -> None:
+        try:
+            p._move(c6.State.ACCEPTED)
+        except c6.C6RefusedError as exc:
+            tried.append(exc.code)
+        else:
+            tried.append("moved")
+
+    with Monitor(c6.Pipeline._finish, "accepted = self._state is") as m:
+        m.action = attempt
+        outcome = p.consume(evidence, lambda lease: 1 / 0)
+    assert p.history[-2] is c6.State.DISPOSED
+    assert tried == ["E6_C6_STATE"]
+    assert outcome.accepted is False
