@@ -344,6 +344,19 @@ def anchor_problem(anchor: LauncherAnchor) -> str:
     return ""
 
 
+def launch_problem(anchor: LauncherAnchor, launch: object) -> str:
+    """D115 (C6 stage 1): why the trusted launcher does not stand behind this
+    launch ("" when it does): the anchor is issued and live
+    (``anchor_problem``) and the launch is the very one its launcher admitted."""
+    problem = anchor_problem(anchor)
+    if problem:
+        return problem
+    launcher = anchor._launcher
+    if type(launch) is not Launch or launcher._launches.get(launch.launch_id) is not launch:
+        return "the launch was not admitted by the launcher that issued the anchor"
+    return ""
+
+
 def qualification(
     anchor: LauncherAnchor, collector: CollectorTrust, grant: trust.LaunchGrant
 ) -> tuple[str, str] | None:
