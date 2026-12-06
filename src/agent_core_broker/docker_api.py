@@ -7,13 +7,22 @@ stream socket to the daemon's socket path. No TCP, no TLS, no other host.
 Every call has a timeout (B1A-05): a slow or stuck daemon raises, it never
 blocks the broker indefinitely. The API version is fixed (``API_VERSION``) and
 checked against the daemon's supported range before use.
+
+D113: ``time_limit`` shortens every timeout inside its block to what is left of
+it (and refuses a call once nothing is left), so P2 can bound the time of its
+retries. Like the timeout itself, the bound applies to each blocking socket
+operation of a call.
 """
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import socket
+import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +64,30 @@ class DockerAPI:
             raise ValueError("the Docker socket path must be absolute")
         self._path = path
         self._timeout = timeout_s
+        self._limit = threading.local()  # D113: the end of the current time_limit
+
+    @contextlib.contextmanager
+    def time_limit(self, seconds: float) -> Iterator[None]:
+        """D113: every call in the block ends within ``seconds`` (each timeout is
+        cut to what is left; none starts once nothing is left). Nested limits
+        keep the earlier end. Per thread."""
+        outer: float | None = getattr(self._limit, "end", None)
+        end = time.monotonic() + max(0.0, seconds)
+        self._limit.end = end if outer is None else min(outer, end)
+        try:
+            yield
+        finally:
+            self._limit.end = outer
+
+    def _timeout_for(self, timeout_s: float | None) -> float:
+        timeout = timeout_s or self._timeout
+        end: float | None = getattr(self._limit, "end", None)
+        if end is None:
+            return timeout
+        left = end - time.monotonic()
+        if left <= 0:
+            raise DockerError("the time limit of the call is spent")
+        return min(timeout, left)
 
     def raw(
         self,
@@ -67,7 +100,7 @@ class DockerAPI:
         versioned: bool = True,
     ) -> tuple[int, bytes]:
         url = f"/v{API_VERSION}{endpoint}" if versioned else endpoint
-        conn = _UnixConnection(self._path, timeout_s or self._timeout)
+        conn = _UnixConnection(self._path, self._timeout_for(timeout_s))
         try:
             headers = {"Content-Type": content_type} if body is not None else {}
             conn.request(method, url, body=body, headers=headers)

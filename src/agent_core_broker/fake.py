@@ -20,6 +20,7 @@ program) and ``start_delay_s`` (a slow backend call).
 
 from __future__ import annotations
 
+import contextlib
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,6 +90,11 @@ class FakeSandbox:
 
     def outputs_of(self, receipt_id: ReceiptId) -> tuple[OutputFile, ...]:
         return self.outputs.get(receipt_id, ())
+
+    def time_limit(self, seconds: float) -> contextlib.AbstractContextManager[None]:
+        """D113: the fake's calls never block, so there is nothing to cut."""
+        del seconds
+        return contextlib.nullcontext()
 
     created: dict[ReceiptId, tuple[str, str]] = field(default_factory=dict)  # receipt -> (cid, ref)
 

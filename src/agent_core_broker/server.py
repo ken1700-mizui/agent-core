@@ -101,12 +101,17 @@ class _RefusedError(Exception):
 # D112 (T11-F1, C2-N1): a backend (Docker) call is tried at most this many times
 # when it fails with a transient error (a timeout, an unexpected answer).
 BACKEND_ATTEMPTS = 3
+# D113 (T11-F1 follow-up): the retries of one backend operation (every try after
+# the first) take at most this long in total. A retry runs under the sandbox's
+# ``time_limit`` of what is left, and none starts once it is spent. Provisional
+# (with BACKEND_ATTEMPTS): the production values are decided before B8 (OD-87-10).
+RETRY_BUDGET_MS = 3_000
 _KEPT_ERRORS = 100
 
 
 class _BackendError(Exception):
-    """A backend call that still failed after ``BACKEND_ATTEMPTS`` tries (the
-    last error is its ``__cause__``)."""
+    """A backend call that still failed after ``BACKEND_ATTEMPTS`` tries or once
+    ``RETRY_BUDGET_MS`` was spent (the last error is its ``__cause__``)."""
 
 
 def _keep(errors: list[str], text: str) -> None:
@@ -211,6 +216,10 @@ class Broker:
         self.backend_errors: list[str] = []
         self.response_errors: list[str] = []
         self.backend_unhealthy: str | None = None
+        # D113: receipts whose expiry this tick already handled (None outside a
+        # tick) and failures of the deadline enforcement done between retries.
+        self._handled: set[ReceiptId] | None = None
+        self._due_failure: str | None = None
 
     @classmethod
     def open(
@@ -395,16 +404,36 @@ class Broker:
         ``BACKEND_ATTEMPTS`` times on a transient error; every failed try is
         recorded in ``backend_errors``. A failure that remains raises
         ``_BackendError``: a request is answered SANDBOX_FAILURE, a tick keeps
-        new starts refused. Nothing ends the watchdog or ``serve()`` silently."""
+        new starts refused. Nothing ends the watchdog or ``serve()`` silently.
+
+        D113: the retries (every try after the first) take at most
+        ``RETRY_BUDGET_MS`` in total: each runs under the sandbox's
+        ``time_limit`` of what is left, and none starts once it is spent (the
+        failure that remains is recorded and raised as before). Before every
+        retry, every other execution already past its deadline is stopped first
+        (``_enforce_due``), so a due deadline never waits for these retries."""
         last: Exception | None = None
-        for _ in range(BACKEND_ATTEMPTS):
+        spent = 0
+        for attempt in range(BACKEND_ATTEMPTS):
+            left = RETRY_BUDGET_MS - spent
+            if attempt:
+                self._enforce_due()
+                if left <= 0:
+                    _keep(self.backend_errors, f"{what}: the retry budget is spent")
+                    break
+            began = self._clock.monotonic_ms()
             try:
-                return call(*args)
+                if not attempt:
+                    return call(*args)  # the first try: Docker's own timeout
+                with self.sandbox.time_limit(left / 1000):
+                    return call(*args)
             except StagingCleanupError:
                 raise  # its own rule (D22): recorded, refused, retried by the next reap
             except (DockerError, OSError) as exc:
                 last = exc
                 _keep(self.backend_errors, f"{what}: {type(exc).__name__}: {exc}")
+            if attempt:
+                spent += self._clock.monotonic_ms() - began
         raise _BackendError(what) from last
 
     def _answering(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
@@ -761,46 +790,116 @@ class Broker:
             if record is not None and record.broken is None:
                 self._tick(record)
 
+    def _left_ms(self, entry: dict[str, Any], now: int, boot: tuple[str, int] | None) -> int | None:
+        """What is left of an execution's deadline (``<= 0``: expired), or None
+        when the deadline cannot be restored safely (stopped at once)."""
+        if entry.get("accepted_by", str(self._instance)) == str(self._instance):
+            return int(entry["deadline_ms"]) - (now - int(entry["started_ms"]))
+        if boot is not None and entry.get("boot_id") == boot[0]:
+            # Accepted before a restart of P2: the boot clock still counts (S-R02).
+            return int(entry["deadline_ms"]) - (boot[1] - int(entry["started_boot_ms"]))
+        return None
+
+    def _expired(self, entry: dict[str, Any]) -> bool:
+        left = self._left_ms(entry, self._clock.monotonic_ms(), self._boot_now())
+        return left is None or left <= 0
+
+    def _enforce_due(self) -> None:
+        """D113: stop every live execution already past its deadline (and not
+        handled by the current tick), with one try of each backend call and no
+        retries (it calls the sandbox directly, so it never nests); a failure is
+        recorded and keeps new starts refused (the next tick tries again).
+        Called before every retry, and at the end of a tick."""
+        record = self._record
+        if record is None or record.broken is not None:
+            return
+        for entry in record.accepted():
+            receipt = ReceiptId(entry["receipt_id"])
+            if record.state(receipt) is not SandboxState.ACCEPTED:
+                continue
+            if self._handled is not None and receipt in self._handled:
+                continue
+            if not self._expired(entry):
+                continue
+            if self._handled is not None:
+                self._handled.add(receipt)
+            self._stop_due_once(record, receipt, int(entry.get("grace_ms", 0)))
+
+    def _stop_due_once(self, record: ExecutionRecord, receipt: ReceiptId, grace_ms: int) -> None:
+        try:
+            seen = self.sandbox.observe(receipt)
+        except (DockerError, OSError) as exc:
+            self._due_failed(f"observe {receipt}", exc)  # stopped all the same
+        else:
+            if seen is None or seen.state is not SandboxState.RUNNING:
+                return
+        try:
+            stopped = self.sandbox.stop(receipt, grace_ms)
+        except (DockerError, OSError) as exc:
+            self._due_failed(f"stop {receipt}", exc)
+            return
+        if stopped:
+            record.stopped(receipt, reason="deadline")
+
+    def _due_failed(self, what: str, exc: Exception) -> None:
+        _keep(self.backend_errors, f"{what}: {type(exc).__name__}: {exc}")
+        self._due_failure = self._due_failure or what
+        self.backend_unhealthy = self.backend_unhealthy or what
+
     def _tick(self, record: ExecutionRecord) -> None:
         """D112 (T11-F1): a backend call that still fails after its retries is
         recorded and leaves ``backend_unhealthy`` set (new starts refused) until
         a tick succeeds; an expired execution that cannot be observed is
-        stopped all the same (closed side). Nothing is raised for it."""
-        now = self._clock.monotonic_ms()
-        boot = self._boot_now()
+        stopped all the same (closed side). Nothing is raised for it.
+
+        D113: expired executions are handled first, then the others by what is
+        left of their deadlines; each one's expiry is judged when it is reached,
+        and deadlines that fall due during the tick are enforced before every
+        retry and once more at its end."""
         unhealthy: str | None = None
-        for entry in record.accepted():
-            if entry["state"] != SandboxState.ACCEPTED.value:
-                continue
-            receipt = ReceiptId(entry["receipt_id"])
-            if entry.get("accepted_by", str(self._instance)) == str(self._instance):
-                expired = now - int(entry["started_ms"]) >= int(entry["deadline_ms"])
-            elif boot is not None and entry.get("boot_id") == boot[0]:
-                # Accepted before a restart of P2: the boot clock still counts (S-R02).
-                expired = boot[1] - int(entry["started_boot_ms"]) >= int(entry["deadline_ms"])
-            else:
-                expired = True  # the deadline cannot be restored safely: stop now
-            try:
-                seen = self._backend("observe", self.sandbox.observe, receipt)
-            except _BackendError:
-                unhealthy = unhealthy or f"observe {receipt}"
+        self._handled, self._due_failure = set(), None
+        try:
+            now, boot = self._clock.monotonic_ms(), self._boot_now()
+            entries = [e for e in record.accepted() if e["state"] == SandboxState.ACCEPTED.value]
+
+            def urgency(entry: dict[str, Any]) -> float:
+                left = self._left_ms(entry, now, boot)
+                return float("-inf") if left is None else float(left)
+
+            for entry in sorted(entries, key=urgency):
+                receipt = ReceiptId(entry["receipt_id"])
+                if receipt in self._handled:  # stopped (or tried) between retries
+                    continue
+                expired = self._expired(entry)
+                if expired:
+                    self._handled.add(receipt)
+                try:
+                    seen = self._backend("observe", self.sandbox.observe, receipt)
+                except _BackendError:
+                    unhealthy = unhealthy or f"observe {receipt}"
+                    if not expired:
+                        continue
+                else:
+                    if seen is None or seen.state is not SandboxState.RUNNING:
+                        continue
                 if not expired:
                     continue
-            else:
-                if seen is None or seen.state is not SandboxState.RUNNING:
+                try:
+                    stopped = self._backend(
+                        "stop",
+                        self.sandbox.stop,
+                        receipt,
+                        int(entry.get("grace_ms", 0)),
+                    )
+                except _BackendError:
+                    unhealthy = unhealthy or f"stop {receipt}"
                     continue
-            if not expired:
-                continue
-            try:
-                stopped = self._backend(
-                    "stop", self.sandbox.stop, receipt, int(entry.get("grace_ms", 0))
-                )
-            except _BackendError:
-                unhealthy = unhealthy or f"stop {receipt}"
-                continue
-            if stopped:
-                record.stopped(receipt, reason="deadline")
-        self.backend_unhealthy = unhealthy
+                if stopped:
+                    record.stopped(receipt, reason="deadline")
+            self._enforce_due()  # what fell due during the tick
+            self.backend_unhealthy = unhealthy or self._due_failure
+        finally:
+            self._handled = None
 
     # ------------------------------------------------------------ sockets
 
