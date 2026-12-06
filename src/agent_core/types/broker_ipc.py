@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import struct
 from enum import StrEnum
 from typing import Any, Literal, Self
@@ -151,9 +152,16 @@ def _parse(data: bytes) -> dict[str, Any]:
     return parsed
 
 
+_MAC_FORM = re.compile(r"[0-9a-f]{64}")
+
+
 def _verify(parsed: dict[str, Any], key: SecretKey, direction: bytes) -> None:
+    """D112 (T23-F1): a MAC that is not 64 lowercase hex digits is refused before
+    the comparison (``compare_digest`` raises TypeError on non-ASCII text)."""
     mac = parsed.get("mac")
-    if not isinstance(mac, str) or not hmac.compare_digest(mac, _mac(key, direction, parsed)):
+    if not isinstance(mac, str) or _MAC_FORM.fullmatch(mac) is None:
+        raise IpcAuthenticationError("the message MAC does not verify")
+    if not hmac.compare_digest(mac, _mac(key, direction, parsed)):
         raise IpcAuthenticationError("the message MAC does not verify")
 
 

@@ -54,6 +54,7 @@ from agent_core.types.safety import (
     RunGrant,
     SignedApproval,
     StopScopeType,
+    require_supported_deny_patterns,
 )
 from agent_core.types.tools import ToolRegistration
 from agent_core.types.values import MAX_INT64, Budget, Count, Digest, Identifier
@@ -325,6 +326,22 @@ class InstallRunGrant(FrozenModel):
     grant: RunGrant
 
 
+GLOBAL_SCOPE_ID = "global"
+
+
+def _scope_id_fits(scope_type: StopScopeType, scope_id: str) -> None:
+    """D112 (T01-F2): the scope id is one the stop readers look up (the PDP, the
+    ledger, the loop): ``"global"`` for GLOBAL, a tenant id for TENANT, a run id
+    for RUN. Any other id would be recorded STOPPED and stop nothing."""
+    if scope_type is StopScopeType.GLOBAL:
+        if scope_id != GLOBAL_SCOPE_ID:
+            raise ValueError(f"a global stop's scope id is {GLOBAL_SCOPE_ID!r}")
+    elif scope_type is StopScopeType.TENANT:
+        TenantId(scope_id)  # InvalidIdError (a ValueError) when it is not a tenant id
+    else:
+        RunId(scope_id)
+
+
 class StopScope(FrozenModel):
     """K1-K3 (C1 11.1): no new permit, consumption or receipt claim in the scope.
     Increments ``revocation_gen``; a tenant or global stop also the access epoch."""
@@ -332,6 +349,11 @@ class StopScope(FrozenModel):
     op: Literal["stop_scope"]
     scope_type: StopScopeType
     scope_id: Annotated[str, Field(min_length=1, max_length=128)]
+
+    @model_validator(mode="after")
+    def _known_scope(self) -> Self:
+        _scope_id_fits(self.scope_type, self.scope_id)
+        return self
 
 
 class ResumeScope(FrozenModel):
@@ -341,6 +363,11 @@ class ResumeScope(FrozenModel):
     scope_type: StopScopeType
     scope_id: Annotated[str, Field(min_length=1, max_length=128)]
     stop_seq: Count
+
+    @model_validator(mode="after")
+    def _known_scope(self) -> Self:
+        _scope_id_fits(self.scope_type, self.scope_id)
+        return self
 
 
 class RevokeAccess(FrozenModel):
@@ -352,6 +379,11 @@ class DenyResource(FrozenModel):
     op: Literal["deny_resource"]
     tenant_id: TenantId
     path: RelPath
+
+    @model_validator(mode="after")
+    def _supported(self) -> Self:
+        require_supported_deny_patterns((self.path,))  # D112 (T01-F1): never fails open
+        return self
 
 
 class RevokeApproval(FrozenModel):
