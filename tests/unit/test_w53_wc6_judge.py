@@ -54,6 +54,8 @@ EXPECTED_DOC: dict[str, Any] = {
     "environment_doc_sha256": "1" * 64,
     "preparation_doc_sha256": "2" * 64,
     "procedure_sha256": {"destruction": "3" * 64, "stop_test": "4" * 64, "vm_lifetime": "5" * 64},
+    # W56: only P2 is approved for the Docker socket
+    "docker_socket_roles": ["p2"],
 }
 UNIT = {
     "KillMode": "control-group",
@@ -124,7 +126,10 @@ def _pf07(**change: Any) -> dict[str, Any]:
         "docker_socket": {"uid": 0, "gid": 999, "mode": "0660"},
         # W55: the groups of every role, the docker group and the stores
         "docker_group_gid": 999,
-        "groups": {r: {"primary": UIDS[r], "gids": [UIDS[r]]} for r in USERS},
+        # W56: P2 alone in the docker group (the approved socket role)
+        "groups": {
+            r: {"primary": UIDS[r], "gids": [UIDS[r], *([999] if r == "p2" else [])]} for r in USERS
+        },
         "protected_stores": {
             "authority_store": {
                 "path": "/var/lib/agentcore-e6-authority",
@@ -132,6 +137,7 @@ def _pf07(**change: Any) -> dict[str, Any]:
                 "uid": UIDS["authority"],
                 "gid": UIDS["authority"],
                 "mode": "0700",
+                "extended_acl": False,
             },
             "anchor_key": {
                 "path": "/var/lib/agentcore-e6-authority/anchor.key",
@@ -139,6 +145,7 @@ def _pf07(**change: Any) -> dict[str, Any]:
                 "uid": UIDS["authority"],
                 "gid": UIDS["authority"],
                 "mode": "0400",
+                "extended_acl": False,
             },
         },
     }
@@ -417,8 +424,9 @@ def test_pf07_an_unshown_socket_is_never_safe(change: dict[str, Any]) -> None:
 
 def test_pf07_a_group_readable_but_not_writable_socket_is_safe() -> None:
     # W55: P1 in the docker group is a FAIL of its own, so the socket's group
-    # here is another group (the write bit is what is judged)
-    facts = _pf07(groups=_p1_in(998), docker_socket={"uid": 0, "gid": 998, "mode": "0640"})
+    # here is another group (the write bit is what is judged); W56: P2, the
+    # approved socket role, owns it and so reaches it
+    facts = _pf07(groups=_p1_in(998), docker_socket={"uid": UIDS["p2"], "gid": 998, "mode": "0640"})
     assert _one("PF-07", facts).result == e6.PASS
 
 

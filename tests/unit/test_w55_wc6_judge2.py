@@ -55,6 +55,8 @@ EXPECTED_DOC: dict[str, Any] = {
     "environment_doc_sha256": "1" * 64,
     "preparation_doc_sha256": "2" * 64,
     "procedure_sha256": dict(PROCEDURES),
+    # W56: only P2 is approved for the Docker socket
+    "docker_socket_roles": ["p2"],
 }
 UNIT = {
     "KillMode": "control-group",
@@ -113,6 +115,7 @@ def _store(path: str, *, is_dir: bool, mode: str, **change: Any) -> dict[str, An
         "uid": UIDS["authority"],
         "gid": UIDS["authority"],
         "mode": mode,
+        "extended_acl": False,  # W56
     }
     entry.update(change)
     return entry
@@ -124,7 +127,10 @@ def _pf07(**change: Any) -> dict[str, Any]:
         "ds_cap_eff": CAP0,
         "docker_socket": {"uid": 0, "gid": DOCKER_GID, "mode": "0660"},
         "docker_group_gid": DOCKER_GID,
-        "groups": {r: {"primary": UIDS[r], "gids": [UIDS[r]]} for r in USERS},
+        # W56: P2 alone in the docker group (the approved socket role)
+        "groups": {
+            r: {"primary": UIDS[r], "gids": [UIDS[r], *([999] if r == "p2" else [])]} for r in USERS
+        },
         "protected_stores": {
             "authority_store": _store("/var/lib/agentcore-e6-authority", is_dir=True, mode="0700"),
             "anchor_key": _store(
@@ -481,30 +487,30 @@ def test_f3_pf07_the_old_p1_gids_form_is_refused() -> None:
 # ---------------------------------------------------------------- PF-07: designer's decisions
 
 
-@pytest.mark.parametrize("role", ["p1", "p2", "collector", "authority", "harness"])
-def test_pf07_no_role_but_the_ds_is_in_the_docker_group(role: str) -> None:
-    label = {"p1": "P1", "p2": "P2"}.get(role, role)
-    # even with a socket the group cannot write: the membership is judged
-    facts = _pf07(
-        groups=_groups(role, DOCKER_GID),
-        docker_socket={"uid": 0, "gid": DOCKER_GID, "mode": "0600"},
-    )
+# W56: W55 had the roles reversed (P2 barred, the DS not judged). The
+# approved socket role is P2 alone (E5_E6_EXECUTION_PLAN 230); every other
+# role, the DS included, must be outside the docker group and the socket.
+_P2_OWNS_SOCKET = {"uid": UIDS["p2"], "gid": DOCKER_GID, "mode": "0600"}
+
+
+@pytest.mark.parametrize("role", ["p1", "ds", "collector", "authority", "harness"])
+def test_pf07_no_role_but_p2_is_in_the_docker_group(role: str) -> None:
+    label = {"p1": "P1", "ds": "DS"}.get(role, role)
+    # the group cannot write the socket (P2 reaches it as its owner): the
+    # membership itself is judged
+    facts = _pf07(groups=_groups(role, DOCKER_GID), docker_socket=_P2_OWNS_SOCKET)
     verdict = _one("PF-07", facts)
     assert verdict.result == e6.FAIL, role
     assert verdict.reasons == (f"{label} is in the docker group",), role
 
 
-def test_pf07_the_ds_may_be_in_the_docker_group() -> None:
-    assert _one("PF-07", _pf07(groups=_groups("ds", DOCKER_GID))).result == e6.PASS
-
-
-@pytest.mark.parametrize("role", ["p2", "collector", "authority", "harness"])
-def test_pf07_no_role_but_the_ds_reaches_the_docker_socket(role: str) -> None:
-    label = {"p2": "P2"}.get(role, role)
-    owned = _pf07(docker_socket={"uid": UIDS[role], "gid": DOCKER_GID, "mode": "0600"})
+@pytest.mark.parametrize("role", ["ds", "collector", "authority", "harness"])
+def test_pf07_no_role_but_p2_reaches_the_docker_socket(role: str) -> None:
+    label = {"ds": "DS"}.get(role, role)
+    owned = _pf07(docker_socket={"uid": UIDS[role], "gid": DOCKER_GID, "mode": "0660"})
     by_group = _pf07(
         groups=_groups(role, 4321),
-        docker_socket={"uid": 0, "gid": 4321, "mode": "0660"},
+        docker_socket={"uid": UIDS["p2"], "gid": 4321, "mode": "0660"},
     )
     for facts in (owned, by_group):
         verdict = _one("PF-07", facts)

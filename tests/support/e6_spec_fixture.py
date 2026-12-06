@@ -34,6 +34,8 @@ def expected_doc() -> dict[str, Any]:
             "stop_test": "b" * 64,
             "vm_lifetime": "c" * 64,
         },
+        # W56: only P2 is approved for the Docker socket (E5_E6_EXECUTION_PLAN 230)
+        "docker_socket_roles": ["p2"],
     }
 
 
@@ -113,8 +115,15 @@ def good_items() -> dict[str, Any]:
             "ds_cap_eff": "0000000000000000",
             "docker_socket": {"uid": 0, "gid": 999, "mode": "0660"},
             "docker_group_gid": 999,
-            # W55: every role's groups (primary among them); the DS is not judged
-            "groups": {role: {"primary": UIDS[role], "gids": [UIDS[role]]} for role in USERS},
+            # W55: every role's groups (primary among them); W56: P2 alone in
+            # the docker group (999)
+            "groups": {
+                role: {
+                    "primary": UIDS[role],
+                    "gids": [UIDS[role], *([999] if role == "p2" else [])],
+                }
+                for role in USERS
+            },
             "protected_stores": {
                 "authority_store": {
                     "path": "/var/lib/agentcore-e6-authority",
@@ -122,6 +131,7 @@ def good_items() -> dict[str, Any]:
                     "uid": UIDS["authority"],
                     "gid": UIDS["authority"],
                     "mode": "0700",
+                    "extended_acl": False,
                 },
                 "anchor_key": {
                     "path": "/var/lib/agentcore-e6-authority/anchor.key",
@@ -129,6 +139,7 @@ def good_items() -> dict[str, Any]:
                     "uid": UIDS["authority"],
                     "gid": UIDS["authority"],
                     "mode": "0400",
+                    "extended_acl": False,
                 },
             },
         },
