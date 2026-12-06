@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 
 from agent_core.types.errors import ApprovalRejectedError
 from agent_core.types.ledger import LedgerBatch
@@ -31,6 +32,10 @@ from agent_core.types.safety import (
 from agent_core.types.serialization import dump_json
 
 OWNER_LEDGER_DOMAIN = b"agent-core/owner-ledger-batch/v1\x00"
+# D114 (the D113 finding): a ledger MAC is 64 lower-case hex digits; any other
+# text is refused as malformed before ``hmac.compare_digest``, which raises
+# ``TypeError`` for non-ASCII text (as in D112 T23-F1 and D113 T23-F3)
+_MAC_FORM = re.compile(r"[0-9a-f]{64}")
 
 
 def _mac(key: SecretKey, approval: ExactApproval) -> str:
@@ -68,7 +73,9 @@ def ledger_mac(key: SecretKey, batch: LedgerBatch) -> str:
 
 
 def verify_ledger_mac(key: SecretKey, batch: LedgerBatch, mac: str) -> bool:
-    return type(mac) is str and hmac.compare_digest(ledger_mac(key, batch), mac)
+    if type(mac) is not str or _MAC_FORM.fullmatch(mac) is None:
+        return False
+    return hmac.compare_digest(ledger_mac(key, batch), mac)
 
 
 def verify_signature(key: SecretKey, signed: SignedApproval) -> ExactApproval:
