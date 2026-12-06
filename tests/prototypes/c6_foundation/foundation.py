@@ -982,6 +982,9 @@ class _Life:
     verification: Verification = Verification.NOT_RUN
     source_disposal: SourceDisposal = SourceDisposal.NOT_ATTEMPTED
     rescans: frozenset[Hashable] = frozenset()  # completed rescan requests (D108, P107-02)
+    # reservations whose closing step was interrupted, with the actual known
+    # when it ran; ``dispose`` closes them from this record (D110, C6F-N1)
+    unclosed: tuple[tuple[ReservationHandle, int | None], ...] = ()
 
     @property
     def acquisition_unresolved(self) -> bool:
@@ -1202,13 +1205,39 @@ class SyntheticOwner:
         self._verification_failures.append(reason)
         self._transition(OwnerState.FAILED, verification=Verification.FAILED)
 
-    def _recover(self, what: str, step: Callable[[], object]) -> None:
-        """Run a recovery step inside a failure handler. Its own failure is
-        recorded separately and never replaces the primary exception."""
+    def _keep_unclosed(
+        self, handle: ReservationHandle, actual: int | None, secondary: BaseException
+    ) -> None:
+        """A failure handler's closing step was interrupted (D110, C6F-N1):
+        keep the reservation and the actual known when the step ran in the
+        lifecycle record (ONE assignment), so ``dispose`` closes it from the
+        record. The close is idempotent: a reservation the interrupted step
+        did close is left as it is. Then record the interruption."""
+        self._commit(unclosed=(*self._life.unclosed, (handle, actual)))
+        self._recovery_failures.append(f"accounting recovery: {secondary!r}")
+
+    def _interrupted_record(self, primary: BaseException, secondary: BaseException) -> None:
+        """A failure record was interrupted while it was written (D110,
+        C6F-N1): record the natural failure it was handling with the
+        interruption, so the natural failure is never lost. The caller
+        re-raises the interruption."""
+        self._recovery_failures.append(f"while recording {primary!r}: {secondary!r}")
+
+    def _close_unclosed(self) -> None:
+        """Close every kept reservation from the record, with its recorded
+        actual: settled when known (0 when the record proves nothing was
+        consumed), released if it never began, held UNRESOLVED only when
+        the outcome is unknown. Accounting only: no side effect is repeated.
+        The record is cleared with ONE assignment after all of them closed;
+        an interrupted close keeps them all for the next ``dispose``."""
+        budget = self._budget
         try:
-            step()
-        except BaseException as secondary:  # noqa: BLE001 -- recorded; primary kept
-            self._recovery_failures.append(f"{what}: {secondary!r}")
+            for handle, actual in self._life.unclosed:
+                budget.abandon(handle, actual)  # idempotent
+            self._commit(unclosed=())
+        except BaseException as exc:
+            self._cleanup_failures.append(f"accounting closure: {exc!r}")
+            raise
 
     def _claim_status(self, what: str) -> ClaimStatus | None:
         """The exact claim's status; None if unknown (recorded)."""
@@ -1240,12 +1269,20 @@ class SyntheticOwner:
         try:
             identity = capture_source(self._source)
         except BaseException as exc:
-            self._fail_work(f"invalid source: {exc!r}")
+            try:
+                self._fail_work(f"invalid source: {exc!r}")
+            except BaseException as interruption:
+                self._interrupted_record(exc, interruption)
+                raise
             raise
         try:
             claim = self._registry.prepare_claim(identity.resource_id, self)
         except BaseException as exc:
-            self._fail_work(f"claim preparation: {exc!r}")
+            try:
+                self._fail_work(f"claim preparation: {exc!r}")
+            except BaseException as interruption:
+                self._interrupted_record(exc, interruption)
+                raise
             raise
         self._commit(claim=claim)  # owner-bound, recorded before the commit
         try:
@@ -1254,7 +1291,11 @@ class SyntheticOwner:
             self._commit(attempted=False, claim=None)  # refused: nothing registered
             raise
         except BaseException as exc:
-            self._work_failures.append(f"during claim: {exc!r}")
+            try:
+                self._work_failures.append(f"during claim: {exc!r}")
+            except BaseException as interruption:
+                self._interrupted_record(exc, interruption)
+                raise
             status = self._claim_status("claim recovery")
             mine = None if status is ClaimStatus.UNCOMMITTED else identity
             self._transition(OwnerState.FAILED, identity=mine)
@@ -1264,7 +1305,11 @@ class SyntheticOwner:
             data = self._acquire_claimed(identity)
             self._transition(OwnerState.RETAINED, acquired=True, retained=data)
         except BaseException as exc:
-            self._work_failures.append(f"during acquisition: {exc!r}")
+            try:
+                self._work_failures.append(f"during acquisition: {exc!r}")
+            except BaseException as interruption:
+                self._interrupted_record(exc, interruption)
+                raise
             if self._life.state is OwnerState.ACQUIRING:
                 self._transition(OwnerState.FAILED)
             raise
@@ -1276,7 +1321,10 @@ class SyntheticOwner:
         try:
             budget.consume(handle)
         except BaseException:
-            self._recover("accounting recovery", lambda: budget.abandon(handle))
+            try:
+                budget.abandon(handle)
+            except BaseException as secondary:  # noqa: BLE001 -- kept; dispose closes it (D110)
+                self._keep_unclosed(handle, None, secondary)
             raise
 
     def _accounted(
@@ -1294,7 +1342,10 @@ class SyntheticOwner:
             known = amount
             budget.settle(handle, amount)
         except BaseException:
-            self._recover("accounting recovery", lambda: budget.abandon(handle, known))
+            try:
+                budget.abandon(handle, known)
+            except BaseException as secondary:  # noqa: BLE001 -- kept; dispose closes it (D110)
+                self._keep_unclosed(handle, known, secondary)
             raise
         return result
 
@@ -1331,7 +1382,10 @@ class SyntheticOwner:
             copied = len(data)
             budget.settle(copy, copied)
         except BaseException:
-            self._recover("accounting recovery", lambda: budget.abandon(copy, copied))
+            try:
+                budget.abandon(copy, copied)
+            except BaseException as secondary:  # noqa: BLE001 -- kept; dispose closes it (D110)
+                self._keep_unclosed(copy, copied, secondary)
             raise
         return data
 
@@ -1373,7 +1427,11 @@ class SyntheticOwner:
             self._spend(Resource.READ_BYTES, len(life.retained))
             self._commit(rescans=life.rescans | {request})  # completed: one commit
         except BaseException as exc:
-            self._fail_verification(f"mandatory rescan: {exc!r}")
+            try:
+                self._fail_verification(f"mandatory rescan: {exc!r}")
+            except BaseException as interruption:
+                self._interrupted_record(exc, interruption)
+                raise
             raise
 
     def submit_for_verification(self, sqlite_units: object, temp_bytes: object) -> None:
@@ -1398,7 +1456,11 @@ class SyntheticOwner:
             self._spend(Resource.TEMP_STORAGE_BYTES, temp)
             self._transition(OwnerState.VERIFICATION_PENDING)
         except BaseException as exc:
-            self._fail_verification(f"verification allowance: {exc!r}")
+            try:
+                self._fail_verification(f"verification allowance: {exc!r}")
+            except BaseException as interruption:
+                self._interrupted_record(exc, interruption)
+                raise
             raise
 
     def pass_verification(self) -> None:
@@ -1446,6 +1508,8 @@ class SyntheticOwner:
         self._exclusive(self._dispose)
 
     def _dispose(self) -> None:
+        if self._life.unclosed:  # kept by an interrupted failure handler (D110, C6F-N1)
+            self._close_unclosed()
         life = self._life
         if life.state is OwnerState.DISPOSED:
             raise InvalidTransition("disposal already completed")
@@ -1497,9 +1561,9 @@ class SyntheticOwner:
                 raise ForeignOwnership(f"the claim is {status.value}: no disposal authority")
             self._transition(OwnerState.DISPOSED, retained=None)
         except BaseException as exc:
-            self._cleanup_failures.append(f"cleanup: {exc!r}")
+            # close the reservation first, then record (D110, C6F-N1): an
+            # interruption of the record can no longer leave it open
             if handle is not None:
-                cleanup = handle
                 # the actual from the record (D108, P107-01): the attempt is recorded
                 # BEFORE the source is called, so NOT_ATTEMPTED proves it never ran
                 if returned:
@@ -1508,7 +1572,15 @@ class SyntheticOwner:
                     actual = 0
                 else:
                     actual = None  # attempted, outcome unknown: held unresolved
-                self._recover("accounting recovery", lambda: budget.abandon(cleanup, actual))
+                try:
+                    budget.abandon(handle, actual)
+                except BaseException as secondary:  # noqa: BLE001 -- kept; the next dispose closes it
+                    self._keep_unclosed(handle, actual, secondary)
+            try:
+                self._cleanup_failures.append(f"cleanup: {exc!r}")
+            except BaseException as interruption:
+                self._interrupted_record(exc, interruption)
+                raise
             self._settle_failed_disposal()
             if not isinstance(exc, Exception):
                 raise
@@ -1568,7 +1640,11 @@ class SyntheticOwner:
             reasons.append("ownership is unresolved")
         if life.acquisition_unresolved:
             reasons.append("the acquisition is unresolved: dispose to recover")
-        accounting = self._budget.outstanding() > 0 or self._budget.unresolved_total() > 0
+        accounting = (
+            bool(life.unclosed)
+            or self._budget.outstanding() > 0
+            or self._budget.unresolved_total() > 0
+        )
         if accounting:
             reasons.append("accounting is unresolved")
         expired: bool | None
