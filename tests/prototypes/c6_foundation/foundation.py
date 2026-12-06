@@ -1206,15 +1206,24 @@ class SyntheticOwner:
         self._transition(OwnerState.FAILED, verification=Verification.FAILED)
 
     def _keep_unclosed(
-        self, handle: ReservationHandle, actual: int | None, secondary: BaseException
+        self,
+        handle: ReservationHandle,
+        actual: int | None,
+        primary: BaseException,
+        secondary: BaseException,
     ) -> None:
         """A failure handler's closing step was interrupted (D110, C6F-N1):
         keep the reservation and the actual known when the step ran in the
         lifecycle record (ONE assignment), so ``dispose`` closes it from the
         record. The close is idempotent: a reservation the interrupted step
-        did close is left as it is. Then record the interruption."""
+        did close is left as it is. Then record the interruption with the
+        natural failure the handler was handling. The caller re-raises the
+        interruption itself (D111, H01): it is never swallowed, and the
+        natural failure stays reachable from its ``__context__``."""
         self._commit(unclosed=(*self._life.unclosed, (handle, actual)))
-        self._recovery_failures.append(f"accounting recovery: {secondary!r}")
+        self._recovery_failures.append(
+            f"accounting recovery: {secondary!r} while handling {primary!r}"
+        )
 
     def _interrupted_record(self, primary: BaseException, secondary: BaseException) -> None:
         """A failure record was interrupted while it was written (D110,
@@ -1222,6 +1231,14 @@ class SyntheticOwner:
         interruption, so the natural failure is never lost. The caller
         re-raises the interruption."""
         self._recovery_failures.append(f"while recording {primary!r}: {secondary!r}")
+
+    def _verification_failed(self) -> None:
+        """A verification failure record was interrupted (D111-N1): the
+        failure is recorded with the interruption; commit FAILED (unless the
+        interrupted step already did), so a retry is refused and consumes
+        nothing, as after an uninterrupted failure. The caller re-raises."""
+        if self._life.state is not OwnerState.FAILED:
+            self._transition(OwnerState.FAILED, verification=Verification.FAILED)
 
     def _close_unclosed(self) -> None:
         """Close every kept reservation from the record, with its recorded
@@ -1239,15 +1256,25 @@ class SyntheticOwner:
             self._cleanup_failures.append(f"accounting closure: {exc!r}")
             raise
 
-    def _claim_status(self, what: str) -> ClaimStatus | None:
-        """The exact claim's status; None if unknown (recorded)."""
+    def _claim_status(self, what: str, primary: BaseException) -> ClaimStatus | None:
+        """The exact claim's status, queried by the handler of ``primary``;
+        None if unknown. A failed query is recorded. The registry's own
+        refusal (a ``FoundationError``, e.g. a forged owner) is its answer:
+        unknown. Any other failure of the query (an interruption) propagates
+        when the handled failure is an ordinary one (D111, H01: never
+        swallowed; the caller commits its fail-closed state first, in a
+        ``finally``). When the handled failure is itself an interruption,
+        that one is kept and the query reports unknown (an interruption is
+        never replaced by another exception)."""
         claim = self._life.claim
         if claim is None:
             return None
         try:
             return self._registry.status(claim, self)
-        except BaseException as secondary:  # noqa: BLE001 -- recorded; primary kept
+        except BaseException as secondary:
             self._recovery_failures.append(f"{what}: {secondary!r}")
+            if isinstance(primary, Exception) and not isinstance(secondary, FoundationError):
+                raise
             return None
 
     # ----------------------------------------------------------- acquisition
@@ -1296,9 +1323,12 @@ class SyntheticOwner:
             except BaseException as interruption:
                 self._interrupted_record(exc, interruption)
                 raise
-            status = self._claim_status("claim recovery")
-            mine = None if status is ClaimStatus.UNCOMMITTED else identity
-            self._transition(OwnerState.FAILED, identity=mine)
+            status: ClaimStatus | None = None
+            try:
+                status = self._claim_status("claim recovery", exc)
+            finally:  # unknown keeps the claim as ours (fail closed); a query failure propagates
+                mine = None if status is ClaimStatus.UNCOMMITTED else identity
+                self._transition(OwnerState.FAILED, identity=mine)
             raise
         self._transition(OwnerState.ACQUIRING, identity=identity)
         try:
@@ -1320,11 +1350,13 @@ class SyntheticOwner:
         handle = budget.prepare(resource, amount, purpose)
         try:
             budget.consume(handle)
-        except BaseException:
+        except BaseException as primary:
             try:
                 budget.abandon(handle)
-            except BaseException as secondary:  # noqa: BLE001 -- kept; dispose closes it (D110)
-                self._keep_unclosed(handle, None, secondary)
+            except BaseException as secondary:
+                self._keep_unclosed(handle, None, primary, secondary)
+                if isinstance(primary, Exception):
+                    raise  # the interruption itself (D111, H01); dispose closes the kept one
             raise
 
     def _accounted(
@@ -1341,11 +1373,13 @@ class SyntheticOwner:
             result = op(offset, amount)
             known = amount
             budget.settle(handle, amount)
-        except BaseException:
+        except BaseException as primary:
             try:
                 budget.abandon(handle, known)
-            except BaseException as secondary:  # noqa: BLE001 -- kept; dispose closes it (D110)
-                self._keep_unclosed(handle, known, secondary)
+            except BaseException as secondary:
+                self._keep_unclosed(handle, known, primary, secondary)
+                if isinstance(primary, Exception):
+                    raise  # the interruption itself (D111, H01); dispose closes the kept one
             raise
         return result
 
@@ -1381,11 +1415,13 @@ class SyntheticOwner:
                 raise InvalidSource("the assembled copy has the wrong size")
             copied = len(data)
             budget.settle(copy, copied)
-        except BaseException:
+        except BaseException as primary:
             try:
                 budget.abandon(copy, copied)
-            except BaseException as secondary:  # noqa: BLE001 -- kept; dispose closes it (D110)
-                self._keep_unclosed(copy, copied, secondary)
+            except BaseException as secondary:
+                self._keep_unclosed(copy, copied, primary, secondary)
+                if isinstance(primary, Exception):
+                    raise  # the interruption itself (D111, H01); dispose closes the kept one
             raise
         return data
 
@@ -1431,6 +1467,7 @@ class SyntheticOwner:
                 self._fail_verification(f"mandatory rescan: {exc!r}")
             except BaseException as interruption:
                 self._interrupted_record(exc, interruption)
+                self._verification_failed()
                 raise
             raise
 
@@ -1460,6 +1497,7 @@ class SyntheticOwner:
                 self._fail_verification(f"verification allowance: {exc!r}")
             except BaseException as interruption:
                 self._interrupted_record(exc, interruption)
+                self._verification_failed()
                 raise
             raise
 
@@ -1563,25 +1601,33 @@ class SyntheticOwner:
         except BaseException as exc:
             # close the reservation first, then record (D110, C6F-N1): an
             # interruption of the record can no longer leave it open
-            if handle is not None:
-                # the actual from the record (D108, P107-01): the attempt is recorded
-                # BEFORE the source is called, so NOT_ATTEMPTED proves it never ran
-                if returned:
-                    actual: int | None = 1
-                elif self._life.source_disposal is SourceDisposal.NOT_ATTEMPTED:
-                    actual = 0
-                else:
-                    actual = None  # attempted, outcome unknown: held unresolved
-                try:
-                    budget.abandon(handle, actual)
-                except BaseException as secondary:  # noqa: BLE001 -- kept; the next dispose closes it
-                    self._keep_unclosed(handle, actual, secondary)
             try:
-                self._cleanup_failures.append(f"cleanup: {exc!r}")
-            except BaseException as interruption:
-                self._interrupted_record(exc, interruption)
-                raise
-            self._settle_failed_disposal()
+                if handle is not None:
+                    # the actual from the record (D108, P107-01): the attempt is recorded
+                    # BEFORE the source is called, so NOT_ATTEMPTED proves it never ran
+                    if returned:
+                        actual: int | None = 1
+                    elif self._life.source_disposal is SourceDisposal.NOT_ATTEMPTED:
+                        actual = 0
+                    else:
+                        actual = None  # attempted, outcome unknown: held unresolved
+                    try:
+                        budget.abandon(handle, actual)
+                    except BaseException as secondary:
+                        self._keep_unclosed(handle, actual, exc, secondary)
+                        if isinstance(exc, Exception):
+                            raise  # after the record below: the interruption itself (D111, H01)
+            finally:
+                # the failure is recorded and settled on both paths. An interrupted
+                # record keeps the failure with the interruption and propagates it;
+                # the settling then does not run (DISPOSING stays) and the next
+                # dispose settles it (D111, H03)
+                try:
+                    self._cleanup_failures.append(f"cleanup: {exc!r}")
+                except BaseException as interruption:
+                    self._interrupted_record(exc, interruption)
+                    raise
+                self._settle_failed_disposal(exc)
             if not isinstance(exc, Exception):
                 raise
 
@@ -1596,18 +1642,24 @@ class SyntheticOwner:
         if self._life.state is not OwnerState.DISPOSING:
             self._transition(OwnerState.DISPOSING)
 
-    def _settle_failed_disposal(self) -> None:
-        """After a failed or interrupted disposal: derive the truthful state.
-        Before DISPOSING nothing started (the owner stays as it was); after a
-        terminal commit nothing changes; otherwise DISPOSED only if the
-        source disposal was confirmed AND the release committed."""
+    def _settle_failed_disposal(self, exc: BaseException) -> None:
+        """After a failed or interrupted disposal (``exc``): derive the
+        truthful state. Before DISPOSING nothing started (the owner stays as
+        it was); after a terminal commit nothing changes; otherwise DISPOSED
+        only if the source disposal was confirmed AND the release committed.
+        The state is committed even when the status query fails; the query's
+        failure then propagates (D111, H01)."""
         if self._life.state is not OwnerState.DISPOSING:
             return
-        after = self._claim_status("cleanup recovery")
-        if after is ClaimStatus.RELEASED and self._life.source_disposal is SourceDisposal.CONFIRMED:
-            self._transition(OwnerState.DISPOSED, retained=None)
-        else:
-            self._transition(OwnerState.CLEANUP_INCOMPLETE)
+        after: ClaimStatus | None = None
+        try:
+            after = self._claim_status("cleanup recovery", exc)
+        finally:
+            confirmed = self._life.source_disposal is SourceDisposal.CONFIRMED
+            if after is ClaimStatus.RELEASED and confirmed:
+                self._transition(OwnerState.DISPOSED, retained=None)
+            else:
+                self._transition(OwnerState.CLEANUP_INCOMPLETE)
 
     # ------------------------------------------------------------ completion
 
