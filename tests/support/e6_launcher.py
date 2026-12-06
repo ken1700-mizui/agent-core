@@ -3,8 +3,8 @@
 The launcher (and the authority it holds) is the ONLY component that turns an
 owner PERMIT into a launch of the execution subject, and the ONLY source of a
 non-synthetic anchor (``LauncherAnchor``, L7). In its deployed form it runs in
-the VM under its own UID (``e6-authority``), the harness under another
-(``e6-harness``); guest root and kernel are TCB (OD-87-1, -2, -13). Here it
+the VM under its own UID (``agentcore-e6-authority``, W50 1.1), the harness
+under another (``agentcore-e6-harness``); guest root and kernel are TCB (OD-87-1, -2, -13). Here it
 runs in one process of this container (UID 1000 or 0): what that can show,
 and what only stage 3 (the VM) can, is listed in
 ``docs/reviews/D114_TRUSTED_LAUNCHER_MINIMAL.md``.
@@ -20,11 +20,21 @@ and what only stage 3 (the VM) can, is listed in
    ``deployed`` is decided by the accounts (``deployment_matches``), never by
    a caller: outside its deployed separation nothing the launcher made ever
    qualifies (``E6_LAUNCHER_NOT_DEPLOYED``).
-2. L2 -- a permit (exact type ``Permit``, MAC by the owner key over every
+2. L2 -- a permit (exact type ``Permit``, MAC by the permit key over every
    field: anchor, launch id, issue time, expiry, V, E, the canonical RunSpec
    digest, the collector and its provenance, the closed input list with a
    digest and a bound per input) is verified before anything is used; a MAC
    that is not 64 lower-case hex digits is refused before the comparison.
+   D116 (Q01-F1): every field is checked by EXACT type (``str``, ``int``; the
+   inventory a ``dict`` or ``MappingProxyType`` of ``str`` to ``InputEntry``
+   of ``str`` and ``int``); the inventory is copied ONCE, the MAC is computed
+   over a permit rebuilt from that copy, and only that copy is used after.
+   D116 (Q01-F7): the keys are derived per use from the owner key (HKDF-SHA256,
+   RFC 5869; ``derive_keys``): the permit key signs permits, the record key
+   the record (L11), the bundle key grants, bundles and evidence. The
+   launcher keeps the derived keys only; the anchor (handed to formal
+   acceptance) holds the bundle key only, so whoever holds it can neither
+   sign a permit nor forge the record.
 3. L8 -- one launch per permit, marked ATOMICALLY in this process: the
    admission holds a lock it never waits for (OD-87-9), so a concurrent
    admission is refused at once; a launch id is consumed when admitted (a
@@ -52,9 +62,18 @@ and what only stage 3 (the VM) can, is listed in
 9. L9 -- every failure raises (``LaunchRefusedError`` or the authority's
    ``TrustError``) and is recorded; nothing partial is handed over.
 10. L11 -- every operation and refusal is recorded in a MAC chain under the
-    owner key (``OperationRecord``; ``verify_record`` for the owner, outside
-    the VM); a closed record ends with ``close`` (truncation is detected).
-    Neither the owner key nor its digest is recorded.
+    record key (``OperationRecord``; ``verify_record`` for the owner, outside
+    the VM, from the owner key); a closed record ends with ``close``
+    (truncation is detected). No key nor its digest is recorded. D116: each
+    line must be the canonical encoding of what it holds (no duplicated key,
+    no ``\r``, Q01-F4); the ``open`` row holds a random session id the owner
+    checks (``session=``) and every row a time ``at_ns`` (Q01-F5); a refusal
+    after authentication names the launch and the permit MAC, and an
+    interrupt (``BaseException``) is recorded before it is raised again
+    (``interrupted``, Q01-F6). D116 (W3): ``confirm_journal_head`` records the
+    P1 journal head the authority read itself after the run
+    (``p1_journal_head``, bound to the launch id); C6 takes its expected heads
+    only from those rows (``journal_head_rows``).
 
 Formal acceptance (``e6_trust.formal_acceptance``) takes only an
 ``OwnerAnchor`` (synthetic) or a ``LauncherAnchor`` this module issued and
@@ -76,7 +95,9 @@ import os
 import pwd
 import re
 import secrets
+import sqlite3
 import stat
+import tempfile
 import threading
 import time
 import weakref
@@ -86,6 +107,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from agent_core.adapters.sqlite_journal import SqliteJournal
+from agent_core.types.ids import TenantId
 from support import e6_evidence as e6
 from support import e6_trust as trust
 from support.e6_identity import IdentityError, TrustAnchor, verify_execution
@@ -93,10 +116,12 @@ from support.e6_observations import CollectorTrust, ObservationError, encode
 
 E6_LAUNCHER_NOT_DEPLOYED = (
     "E6_LAUNCHER_NOT_DEPLOYED: the trusted launcher does not run in its deployed "
-    "separation (accounts e6-authority and e6-harness); its runs never qualify"
+    "separation (accounts agentcore-e6-authority and agentcore-e6-harness); its "
+    "runs never qualify"
 )
-AUTHORITY_ACCOUNT = "e6-authority"
-HARNESS_ACCOUNT = "e6-harness"
+# D116 (Q01-F8): the account names of W50 1.1
+AUTHORITY_ACCOUNT = "agentcore-e6-authority"
+HARNESS_ACCOUNT = "agentcore-e6-harness"
 RUNSPEC_INPUT = trust.RUNSPEC_INPUT
 MAX_INPUT_BYTES = trust.MAX_GRANTED_INPUT  # the largest bound a permit may name
 MAX_INPUTS = 64
@@ -109,6 +134,19 @@ MIN_KEY, MAX_KEY = 32, 1024
 
 _PERMIT_DOMAIN = b"agent-core/e6-launch-permit/v1\n"
 _RECORD_DOMAIN = b"agent-core/e6-launcher-record/v1\n"
+# D116 (Q01-F7): HKDF (RFC 5869) salt and the per-use labels
+_HKDF_SALT = b"agent-core/e6-launcher-keys/v1"
+_INFO_PERMIT = b"agent-core/e6/permit-key/v1"
+_INFO_RECORD = b"agent-core/e6/record-key/v1"
+_INFO_BUNDLE = b"agent-core/e6/bundle-key/v1"
+_PERMIT_STR_FIELDS = (
+    "anchor_id", "launch_id", "approval_commit", "execution_sha", "spec_digest",
+    "collector_id", "provenance", "mac",
+)  # fmt: skip
+_PERMIT_INT_FIELDS = ("issued_ns", "not_after_ns")
+_SESSION = re.compile(r"[0-9a-f]{32}")
+JOURNAL_HEAD_OP = "p1_journal_head"
+MAX_JOURNAL_IMAGE = 1 << 30
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -122,6 +160,38 @@ class LaunchRefusedError(Exception):
 
 class RecordError(Exception):
     """The operation record is not a complete, authentic record."""
+
+
+# ---------------------------------------------------------------- keys per use (Q01-F7)
+
+
+def _hkdf(ikm: bytes, *, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    """HKDF-SHA256 (RFC 5869): extract, then expand to ``length`` bytes."""
+    if not 0 < length <= 255 * 32:
+        raise ValueError("HKDF: the length is out of range")
+    prk = hmac.new(salt or bytes(32), ikm, hashlib.sha256).digest()
+    out, block = b"", b""
+    for counter in range(1, -(-length // 32) + 1):
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        out += block
+    return out[:length]
+
+
+@dataclass(frozen=True, repr=False)
+class DerivedKeys:
+    """The per-use keys derived from the owner key (never the owner key)."""
+
+    permit: bytes
+    record: bytes
+    bundle: bytes
+
+
+def derive_keys(owner_key: bytes) -> DerivedKeys:
+    return DerivedKeys(
+        _hkdf(owner_key, salt=_HKDF_SALT, info=_INFO_PERMIT),
+        _hkdf(owner_key, salt=_HKDF_SALT, info=_INFO_RECORD),
+        _hkdf(owner_key, salt=_HKDF_SALT, info=_INFO_BUNDLE),
+    )
 
 
 # ---------------------------------------------------------------- the owner side (outside the VM)
@@ -182,7 +252,7 @@ class OwnerAuthority:
         if not (isinstance(given, bytes) and MIN_KEY <= len(given) <= MAX_KEY):
             raise LaunchRefusedError("the owner key is malformed")
         self._anchor_id = anchor_id
-        self._key = key
+        self._permit_key = derive_keys(key).permit  # Q01-F7: the permit key only
         self._revoked: set[str] = set()
 
     def authorize(
@@ -211,7 +281,7 @@ class OwnerAuthority:
         return self.sign(unsigned)
 
     def sign(self, permit: Permit) -> Permit:
-        return Permit(**{**permit.__dict__, "mac": _permit_mac(self._key, permit)})
+        return Permit(**{**permit.__dict__, "mac": _permit_mac(self._permit_key, permit)})
 
     def revoke(self, launch_id: str) -> None:
         self._revoked.add(launch_id)
@@ -224,8 +294,9 @@ class OwnerAuthority:
 
 
 def deployment_matches(euid: int, harness_uid: int) -> bool:
-    """The deployed separation: the launcher runs as the ``e6-authority``
-    account (not root) and the harness is the ``e6-harness`` account."""
+    """The deployed separation: the launcher runs as the
+    ``agentcore-e6-authority`` account (not root) and the harness is the
+    ``agentcore-e6-harness`` account (W50 1.1)."""
     try:
         authority = pwd.getpwnam(AUTHORITY_ACCOUNT).pw_uid
         harness = pwd.getpwnam(HARNESS_ACCOUNT).pw_uid
@@ -357,6 +428,24 @@ def launch_problem(anchor: LauncherAnchor, launch: object) -> str:
     return ""
 
 
+def journal_head_rows(anchor: LauncherAnchor, launch: object) -> tuple[dict[str, Any], ...]:
+    """D116 (W3, the D115 decision 1): the ``p1_journal_head`` rows the
+    authority recorded for THIS launch (``confirm_journal_head``), from its
+    operation record verified by the launcher itself (chain, canonical form,
+    its own session). C6 takes its expected heads from these rows only.
+    Raises ``RecordError`` when the launcher does not stand behind the anchor
+    and the launch, or the record does not verify."""
+    problem = launch_problem(anchor, launch)
+    if problem:
+        raise RecordError(problem)
+    assert type(launch) is Launch
+    rows = anchor._launcher.verified_record()
+    return tuple(
+        row for row in rows
+        if row.get("op") == JOURNAL_HEAD_OP and row.get("launch_id") == launch.launch_id
+    )  # fmt: skip
+
+
 def qualification(
     anchor: LauncherAnchor, collector: CollectorTrust, grant: trust.LaunchGrant
 ) -> tuple[str, str] | None:
@@ -380,12 +469,20 @@ def qualification(
 # ---------------------------------------------------------------- the record (L11)
 
 
-class OperationRecord:
-    """An append-only MAC chain of the launcher's operations under the owner
-    key: entry ``seq`` binds the previous entry's MAC; ``close`` seals it."""
+def _canonical(obj: Mapping[str, Any]) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
 
-    def __init__(self, key: bytes) -> None:
+
+class OperationRecord:
+    """An append-only MAC chain of the launcher's operations under the record
+    key: entry ``seq`` binds the previous entry's MAC; ``close`` seals it.
+    D116 (Q01-F5): the record has a random session id (in its ``open`` row)
+    and every row the time ``at_ns`` of the launcher's clock."""
+
+    def __init__(self, key: bytes, clock_ns: Callable[[], int] = time.time_ns) -> None:
         self._key = key
+        self._clock = clock_ns
+        self._session = secrets.token_hex(16)
         self._lines: list[bytes] = []
         self._prev = ""
         self._sealed = False
@@ -395,18 +492,27 @@ class OperationRecord:
     def sealed(self) -> bool:
         return self._sealed
 
+    @property
+    def session(self) -> str:
+        """The id the owner notes outside the VM and checks the record against."""
+        return self._session
+
     def append(self, op: str, **fields: str | int | bool) -> None:
         with self._lock:
             if self._sealed:
                 raise RecordError("the record is sealed")
             if len(self._lines) >= MAX_RECORD_ENTRIES:
                 raise RecordError("the record is full")
+            at_ns = self._clock()
+            if type(at_ns) is not int:
+                raise RecordError("the launcher's clock did not give an int")
             entry: dict[str, str | int | bool] = {
-                **fields, "seq": len(self._lines), "op": op, "prev": self._prev,
+                **fields, "seq": len(self._lines), "op": op, "prev": self._prev, "at_ns": at_ns,
             }  # fmt: skip
+            if not self._lines:
+                entry["session"] = self._session
             mac = hmac.new(self._key, _RECORD_DOMAIN + encode(entry), hashlib.sha256).hexdigest()
-            line = json.dumps({**entry, "mac": mac}, sort_keys=True, separators=(",", ":"))
-            self._lines.append(line.encode("ascii") + b"\n")
+            self._lines.append(_canonical({**entry, "mac": mac}))
             self._prev = mac
             if op == "close":
                 self._sealed = True
@@ -416,39 +522,80 @@ class OperationRecord:
             return b"".join(self._lines)
 
 
-def verify_record(data: bytes, key: bytes, *, sealed: bool = True) -> tuple[dict[str, Any], ...]:
-    """The owner's check of an exported record (outside the VM): every entry
-    authentic, in order, chained; with ``sealed``, ending with ``close``."""
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise RecordError(f"a duplicated key {key[:40]!r}")
+        obj[key] = value
+    return obj
+
+
+def _verify_record(
+    data: bytes, record_key: bytes, *, sealed: bool, session: str | None
+) -> tuple[dict[str, Any], ...]:
     if type(data) is not bytes or (data and not data.endswith(b"\n")):
         raise RecordError("the record is not a sequence of lines")
+    if b"\r" in data:
+        raise RecordError("the record holds a carriage return")
     entries: list[dict[str, Any]] = []
     prev = ""
-    for seq, raw in enumerate(data.splitlines()):
+    for seq, raw in enumerate(data.split(b"\n")[:-1]):
         try:
-            obj = json.loads(raw.decode("ascii"))
+            obj = json.loads(raw.decode("ascii"), object_pairs_hook=_no_duplicates)
+        except RecordError as exc:
+            raise RecordError(f"entry {seq}: {exc}") from exc
         except (UnicodeDecodeError, ValueError) as exc:
             raise RecordError(f"entry {seq} is not an ASCII JSON line") from exc
         if not isinstance(obj, dict):
             raise RecordError(f"entry {seq} is not an object")
+        if raw + b"\n" != _canonical(obj):  # Q01-F4: the bytes, not only the meaning
+            raise RecordError(f"entry {seq} is not in the canonical form")
         mac = obj.pop("mac", None)
         if not (isinstance(mac, str) and _HEX64.fullmatch(mac)):
             raise RecordError(f"entry {seq} has no well-formed MAC")
         if obj.get("seq") != seq or obj.get("prev") != prev:
             raise RecordError(f"entry {seq} is out of order or not chained")
+        if type(obj.get("at_ns")) is not int:
+            raise RecordError(f"entry {seq} has no time")
         try:
             body = encode(obj)
         except ObservationError as exc:
             raise RecordError(f"entry {seq} cannot be encoded: {exc}") from exc
-        expected = hmac.new(key, _RECORD_DOMAIN + body, hashlib.sha256).hexdigest()
+        expected = hmac.new(record_key, _RECORD_DOMAIN + body, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(mac, expected):
             raise RecordError(f"entry {seq} is not authentic")
         if entries and entries[-1]["op"] == "close":
             raise RecordError("an entry follows the close")
+        if seq == 0:
+            found: object = obj.get("session")
+            if obj.get("op") != "open" or not (
+                isinstance(found, str) and _SESSION.fullmatch(found)
+            ):
+                raise RecordError("the record does not open with a session")
+            if session is not None and not hmac.compare_digest(found, session):
+                raise RecordError("the record is of another session")
+        elif "session" in obj:
+            raise RecordError(f"entry {seq} names a session")
         entries.append(obj)
         prev = mac
+    if session is not None and not entries:
+        raise RecordError("the record is of another session")
     if sealed and (not entries or entries[-1]["op"] != "close"):
         raise RecordError("the record is not closed (truncated or still open)")
     return tuple(entries)
+
+
+def verify_record(
+    data: bytes, owner_key: bytes, *, sealed: bool = True, session: str | None = None
+) -> tuple[dict[str, Any], ...]:
+    """The owner's check of an exported record (outside the VM), from the
+    owner key (the record key is derived): every entry canonical, authentic,
+    in order, chained, with a time; the first is ``open`` with a session id
+    (equal to ``session`` when given); with ``sealed``, ending with ``close``."""
+    if type(owner_key) is not bytes:
+        raise RecordError("the owner key is not bytes")
+    return _verify_record(data, derive_keys(owner_key).record, sealed=sealed, session=session)
 
 
 # ---------------------------------------------------------------- the launcher
@@ -520,6 +667,39 @@ def _read_input(root: Path, name: str, entry: InputEntry) -> bytes:
     return data
 
 
+def _read_journal_head(path: Path, tenant: str) -> tuple[int, str]:
+    """W3: the head of ``tenant`` in the P1 journal at ``path``, read by the
+    authority itself: a checkpointed image (``VACUUM INTO`` through a
+    read-only connection, into a private directory), then the same check C6
+    applies (``SqliteJournal.open_verified_bytes`` and ``verify_tenant``)."""
+    if not path.is_file():
+        raise LaunchRefusedError("the P1 journal is not a file")
+    with tempfile.TemporaryDirectory(prefix="e6-head-") as private:
+        image = Path(private) / "image.db"
+        src = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        try:
+            src.execute("VACUUM INTO ?", (str(image),))
+        finally:
+            src.close()
+        fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if os.fstat(fd).st_size > MAX_JOURNAL_IMAGE:
+                raise LaunchRefusedError("the P1 journal image is larger than the launcher reads")
+            chunks: list[bytes] = []
+            while chunk := os.read(fd, 1 << 20):
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+    snap = SqliteJournal.open_verified_bytes(b"".join(chunks), max_bytes=MAX_JOURNAL_IMAGE)
+    try:
+        head = snap.verify_tenant(TenantId(tenant))
+    finally:
+        snap.close()
+    if head is None:
+        raise LaunchRefusedError("the P1 journal has no head for the tenant")
+    return head.tenant_seq, str(head.head_hash)
+
+
 def _reason(exc: BaseException) -> str:
     text = str(exc) if isinstance(exc, LaunchRefusedError) else f"{type(exc).__name__}: {exc}"
     return text[:MAX_REASON]
@@ -556,8 +736,12 @@ class TrustedLauncher:
         self._launches: dict[str, Launch] = {}
         self._by_grant: dict[str, Launch] = {}
         self._retained: set[str] = set()
-        self._record = OperationRecord(key)
-        self._anchor = LauncherAnchor(_MINT, anchor_id, key, self)
+        self._heads: set[tuple[str, str]] = set()  # (launch id, journal) confirmed
+        keys = derive_keys(key)  # Q01-F7: the owner key itself is not kept
+        self._permit_key = keys.permit
+        self._record_key = keys.record
+        self._record = OperationRecord(keys.record, clock_ns)
+        self._anchor = LauncherAnchor(_MINT, anchor_id, keys.bundle, self)
         _ISSUED.add(self._anchor)
         self._authority = trust.SyntheticLauncher(
             self._anchor, record_key=record_key, evidence_root=evidence_root
@@ -608,26 +792,70 @@ class TrustedLauncher:
     def record(self) -> OperationRecord:
         return self._record
 
+    def verified_record(self) -> tuple[dict[str, Any], ...]:
+        """The launcher's own check of its record so far (its record key; no
+        owner key): canonical, authentic, chained, of its own session."""
+        return _verify_record(
+            self._record.export(), self._record_key, sealed=False, session=self._record.session
+        )
+
     # ------------------------------------------------------------ admission
+
+    @staticmethod
+    def _exact_copy(permit: Permit) -> Permit:
+        """Q01-F1: every field by exact type; the inventory read ONCE into a
+        dict of rebuilt entries. Only the returned permit is used after."""
+        for name in _PERMIT_STR_FIELDS:
+            if type(getattr(permit, name, None)) is not str:
+                owner = "the permit is not the owner's: " if name == "mac" else ""
+                raise LaunchRefusedError(f"{owner}the permit's {name} is not a str")
+        for name in _PERMIT_INT_FIELDS:
+            if type(getattr(permit, name, None)) is not int:
+                raise LaunchRefusedError(f"the permit's {name} is not an int")
+        given: object = permit.inputs
+        if type(given) not in (dict, MappingProxyType):
+            raise LaunchRefusedError("the input inventory is not a dict or a mapping proxy")
+        assert isinstance(given, Mapping)
+        try:
+            copied = dict(given)  # the one read of the owner's inventory
+        except Exception as exc:  # a proxy over a mapping that fails: refused, recorded
+            raise LaunchRefusedError(f"the input inventory cannot be read: {exc!r}") from exc
+        if not 1 <= len(copied) <= MAX_INPUTS:
+            raise LaunchRefusedError("the input inventory is empty or too large")
+        entries: dict[str, InputEntry] = {}
+        for name, entry in copied.items():
+            if type(name) is not str:
+                raise LaunchRefusedError("the input inventory has a name that is not a str")
+            if not (
+                type(entry) is InputEntry
+                and type(entry.sha256) is str
+                and type(entry.max_bytes) is int
+            ):
+                raise LaunchRefusedError(f"the input inventory: {name[:128]!r} is malformed")
+            entries[name] = InputEntry(entry.sha256, entry.max_bytes)
+        return Permit(
+            permit.anchor_id, permit.launch_id, permit.issued_ns, permit.not_after_ns,
+            permit.approval_commit, permit.execution_sha, permit.spec_digest,
+            permit.collector_id, permit.provenance, MappingProxyType(entries), permit.mac,
+        )  # fmt: skip
 
     def _authenticate(self, permit: object) -> Permit:
         if permit is None:
             raise LaunchRefusedError("E6_NO_PERMIT: no owner permit")
         if type(permit) is not Permit:
             raise LaunchRefusedError("not a permit")
-        mac: object = permit.mac
+        copy = self._exact_copy(permit)
         try:
-            expected = _permit_mac(self._anchor.key, permit)
-        except (ObservationError, TypeError, ValueError, AttributeError) as exc:
+            expected = _permit_mac(self._permit_key, copy)
+        except (ObservationError, TypeError, ValueError) as exc:
             raise LaunchRefusedError(f"the permit is not the owner's ({exc})") from exc
         if not (
-            permit.anchor_id == self._anchor.anchor_id
-            and isinstance(mac, str)
-            and _HEX64.fullmatch(mac)
-            and hmac.compare_digest(mac, expected)
+            copy.anchor_id == self._anchor.anchor_id
+            and _HEX64.fullmatch(copy.mac)
+            and hmac.compare_digest(copy.mac, expected)
         ):
             raise LaunchRefusedError("the permit is not the owner's")
-        return permit
+        return copy
 
     @staticmethod
     def _check_shape(permit: Permit) -> TrustAnchor:
@@ -657,7 +885,7 @@ class TrustedLauncher:
         except IdentityError as exc:
             raise LaunchRefusedError(f"the identities are malformed: {exc}") from exc
 
-    def _admit(self, permit: object) -> tuple[Permit, TrustAnchor]:
+    def _admit(self, permit: object, seen: list[Permit]) -> tuple[Permit, TrustAnchor]:
         """Admission, atomic in this process: refused at once when another
         admission holds the gate (never waits), when the permit is not the
         owner's, used, revoked, expired, not yet valid or too long-lived,
@@ -669,6 +897,7 @@ class TrustedLauncher:
             if self._closed:
                 raise LaunchRefusedError("the launcher is closed")
             checked = self._authenticate(permit)
+            seen.append(checked)  # Q01-F6: a later refusal names the launch and the permit
             if checked.launch_id in self._used:
                 raise LaunchRefusedError("the permit was already used (one launch per permit)")
             if self._is_revoked(checked.launch_id):
@@ -694,6 +923,10 @@ class TrustedLauncher:
             self._identity(identity)  # L3: BEFORE any input is read
         except IdentityError as exc:
             raise LaunchRefusedError(f"the code is not the authorized identity: {exc}") from exc
+        except Exception as exc:  # Q01-F6: L9, refused as the launcher's own refusal
+            raise LaunchRefusedError(
+                f"the code identity check failed: {type(exc).__name__}: {exc}"
+            ) from exc
         try:
             present = {entry.name for entry in os.scandir(root)}
         except OSError as exc:
@@ -729,16 +962,24 @@ class TrustedLauncher:
         if not self._record.sealed:
             self._record.append(op, **fields)
 
+    @staticmethod
+    def _named(permit: Permit) -> dict[str, str | int | bool]:
+        return {"launch_id": permit.launch_id[:128], "permit_mac": permit.mac}
+
     def launch(self, permit: Permit | None, input_root: Path) -> Launch:
+        seen: list[Permit] = []
         try:
-            checked, identity = self._admit(permit)
-        except Exception as exc:
-            self._note("refused", reason=_reason(exc))
+            checked, identity = self._admit(permit, seen)
+        except BaseException as exc:  # Q01-F6: recorded, then raised again
+            named = self._named(seen[0]) if seen else {}
+            op = "refused" if isinstance(exc, Exception) else "interrupted"
+            self._note(op, reason=_reason(exc), **named)
             raise
         try:
             launch = self._prepare(checked, identity, Path(input_root))
-        except Exception as exc:
-            self._note("refused", launch_id=checked.launch_id, reason=_reason(exc))
+        except BaseException as exc:
+            op = "refused" if isinstance(exc, Exception) else "interrupted"
+            self._note(op, reason=_reason(exc), **self._named(checked))
             raise
         finally:
             self._active = None
@@ -751,6 +992,10 @@ class TrustedLauncher:
             collector_key_sha256=hashlib.sha256(launch.collector.key).hexdigest(),
             collector_session=launch.collector.session_id,
             provenance=launch.collector.provenance, not_after_ns=checked.not_after_ns,
+            inputs=json.dumps(
+                {name: e.sha256 for name, e in checked.inputs.items()},
+                sort_keys=True, separators=(",", ":"),
+            ),
         )  # fmt: skip
         return launch
 
@@ -800,6 +1045,44 @@ class TrustedLauncher:
             export_digest=bundle.export_digest, bundle_mac=bundle.mac,
         )  # fmt: skip
         return bundle
+
+    def confirm_journal_head(
+        self, launch: Launch, *, journal: str, tenant: str, path: Path
+    ) -> tuple[int, str]:
+        """D116 (W3): when the run has ended (P1 and P2 stopped, before C6),
+        the authority reads the P1 journal head ITSELF and records it, bound to
+        the launch id (``p1_journal_head``). C6's expected head comes only from
+        this row: the DS never sees the P1 journal, and a head written by P1 or
+        P2 would be the judged side declaring its own result. One confirmation
+        per journal and launch."""
+        try:
+            own = self._own(launch)
+            name: object = journal
+            if not (isinstance(name, str) and _NAME.fullmatch(name)):
+                raise LaunchRefusedError("the journal name is not a plain name")
+            given: object = tenant
+            if type(given) is not str:
+                raise LaunchRefusedError("the tenant is not a str")
+            if (own.launch_id, journal) in self._heads:
+                raise LaunchRefusedError(f"the head of {journal} is already confirmed")
+            try:
+                seq, digest = _read_journal_head(Path(path), tenant)
+            except LaunchRefusedError:
+                raise
+            except Exception as exc:  # L9: refused as the launcher's own refusal
+                raise LaunchRefusedError(
+                    f"the P1 journal head cannot be read: {type(exc).__name__}: {exc}"
+                ) from exc
+        except BaseException as exc:
+            op = "head_refused" if isinstance(exc, Exception) else "interrupted"
+            self._note(op, reason=_reason(exc))
+            raise
+        self._heads.add((own.launch_id, journal))
+        self._record.append(
+            JOURNAL_HEAD_OP, launch_id=own.launch_id, journal=journal, tenant=tenant,
+            tenant_seq=seq, head_hash=digest,
+        )  # fmt: skip
+        return seq, digest
 
     def close(self) -> None:
         """Ends the launcher: its anchor is no longer stood behind, its

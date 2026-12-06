@@ -13,7 +13,14 @@ immutable ``bytes`` in this process) and without any cross-process part
     ``acquire_lock_at`` from the retained ``dir_fd``; the lock is the
     retained inventory's lock inode ``(st_dev, st_ino)``;
 4.  provenance: the journal images are inventoried, no WAL sidecar is, and
-    the expected heads come only from the C1-verified DS record (OD-87-8);
+    the expected heads come only from the trusted launcher's operation
+    record: the ``p1_journal_head`` rows of THIS launch, which the authority
+    wrote after the run from the P1 journal it read itself (D116, W3; the
+    D115 decision 1 changes D95 7.2 stage 4, which took them from the DS
+    record: the real DS never sees the P1 journal, and a head written into
+    the DS record by P1 or P2 would be the judged side declaring its own
+    result). A missing row, a row of another launch or a record that does
+    not verify is ``E6_C6_PROVENANCE``;
 5.  every file is read with C2 ``read_at`` (bounded by its inventoried size,
     each read approved by the budget first) into a provisional acquisition
     that no consumer ever receives;
@@ -23,7 +30,7 @@ immutable ``bytes`` in this process) and without any cross-process part
     missing, nothing extra (S-C6-12);
 8.  C1 ``verify_bytes``, C4 ``verify_diagnostic_bytes`` and C5
     ``open_verified_bytes`` verify the same bytes; every one must have run
-    and passed (S-C6-14); each journal head equals the DS record's;
+    and passed (S-C6-14); each journal head equals the confirmed head;
 9.  ``VerifiedEvidence`` (bytes and digests, no path) is issued, MACed with
     the launcher anchor's key;
 10-11. one consumption, atomically with the lease start; a second or
@@ -36,9 +43,9 @@ immutable ``bytes`` in this process) and without any cross-process part
     ACCEPTED; otherwise ``CLEANUP_INCOMPLETE`` and a refusal (no retry).
 
 All values (limits, deadlines, keys) are injected and synthetic: none is an
-approved production value (OD-87-10). The DS event ``p1_journal_head`` is
-written by the synthetic fixtures only; the real DS does not write it (an
-open owner question, D115 doc). Process-local object identity is not OS
+approved production value (OD-87-10). A DS event ``p1_journal_head`` (still
+written by the synthetic fixtures; the DS layout is unchanged) is NOT read
+(D116, W3). Process-local object identity is not OS
 isolation: same-UID and in-process tampering are out of scope (N1-12).
 """
 
@@ -466,7 +473,7 @@ class Pipeline:
 
     __slots__ = (
         "_anchor", "_budget", "_checks", "_claim_committed", "_config", "_consumed", "_copy",
-        "_digests", "_dir_fd", "_events", "_evidence", "_failure", "_gate", "_heads",
+        "_digests", "_dir_fd", "_events", "_evidence", "_expected", "_failure", "_gate", "_heads",
         "_history", "_identities", "_inventory", "_launch", "_layout", "_lease", "_lock",
         "_outcome", "_post_ok", "_provisional", "_record_id", "_result", "_rows", "_state",
         "_token", "_trace",
@@ -506,6 +513,7 @@ class Pipeline:
         self._events = "[]"
         self._rows = "[]"
         self._heads: dict[str, tuple[str, int, str]] = {}
+        self._expected: dict[str, tuple[str, int, str]] = {}  # stage 4 (W3)
         self._evidence: VerifiedEvidence | None = None
         self._lease: Lease | None = None
         self._consumed = False
@@ -688,7 +696,8 @@ class Pipeline:
 
     def _stage4(self) -> None:
         """Provenance (OD-87-8): the images are inventoried, no WAL sidecar
-        is, and the expected heads will come from the DS record only."""
+        is, and the expected heads are the launcher's confirmed heads of this
+        launch (D116, W3)."""
         entries = self._inventory.entries
         if self._layout.record not in entries:
             raise C6RefusedError("E6_C6_PROVENANCE", "the DS record is not in the inventory")
@@ -700,6 +709,13 @@ class Pipeline:
                     raise C6RefusedError(
                         "E6_C6_PROVENANCE", f"{journal.name}{suffix}: a sidecar is not a snapshot"
                     )
+        anchor = self._anchor
+        assert type(anchor) is launchers.LauncherAnchor
+        try:
+            rows = launchers.journal_head_rows(anchor, self._launch)
+        except launchers.RecordError as exc:
+            raise C6RefusedError("E6_C6_PROVENANCE", f"the launcher's record: {exc}") from exc
+        self._expected = self._expected_heads(rows)
         self._trace.append("provenance")
         self._move(State.PROVENANCE_BOUND)
 
@@ -764,11 +780,12 @@ class Pipeline:
         self._trace.append("inventory")
         self._move(State.BOUND)
 
-    def _expected_heads(self, events: list[dict[str, Any]]) -> dict[str, tuple[str, int, str]]:
-        """The trusted expected heads: from the C1-verified DS record only."""
+    def _expected_heads(self, rows: tuple[dict[str, Any], ...]) -> dict[str, tuple[str, int, str]]:
+        """The trusted expected heads: the launcher's confirmed rows of this
+        launch only (W3), one per journal of the layout."""
         found: dict[str, tuple[str, int, str]] = {}
-        for event in events:
-            if type(event) is not dict or event.get("kind") != HEAD_EVENT:
+        for event in rows:
+            if type(event) is not dict or event.get("op") != launchers.JOURNAL_HEAD_OP:
                 continue
             journal, tenant = event.get("journal"), event.get("tenant")
             seq, digest = event.get("tenant_seq"), event.get("head_hash")
@@ -781,15 +798,17 @@ class Pipeline:
                 and _HEAD_HASH.fullmatch(digest) is not None
             ):
                 raise C6RefusedError(
-                    "E6_C6_PROVENANCE", "a malformed journal head in the DS record"
+                    "E6_C6_PROVENANCE",
+                    "a malformed confirmed journal head in the launcher's record",
                 )
             if journal in found:
-                raise C6RefusedError("E6_C6_PROVENANCE", f"two heads of {journal} in the DS record")
+                raise C6RefusedError("E6_C6_PROVENANCE", f"two confirmed heads of {journal}")
             found[journal] = (tenant, seq, digest)
         names = {j.name for j in self._layout.journals}
         if set(found) != names:
             raise C6RefusedError(
-                "E6_C6_PROVENANCE", f"the DS record heads {sorted(found)} are not {sorted(names)}"
+                "E6_C6_PROVENANCE",
+                f"the launcher's confirmed heads {sorted(found)} are not {sorted(names)}",
             )
         return found
 
@@ -823,7 +842,7 @@ class Pipeline:
             raise C6RefusedError("E6_C6_VERIFY", f"C4: {list(verdict.problems)}")
         self._checks.add("C4")
         self._trace.append("C4")
-        heads = self._expected_heads(events)
+        heads = self._expected  # stage 4: the launcher's confirmed heads (W3)
         for journal in self._layout.journals:
             self._approve(Resource.SQLITE_UNITS, 1)
             try:
@@ -844,7 +863,7 @@ class Pipeline:
                 or str(got.head_hash) != digest
             ):
                 raise C6RefusedError(
-                    "E6_C6_PROVENANCE", f"{journal.name}: the head is not the DS record's head"
+                    "E6_C6_PROVENANCE", f"{journal.name}: the head is not the confirmed head"
                 )
             self._heads[journal.name] = (tenant, seq, digest)
             self._checks.add("C5:" + journal.name)

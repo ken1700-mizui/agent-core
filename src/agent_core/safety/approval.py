@@ -81,8 +81,14 @@ def verify_ledger_mac(key: SecretKey, batch: LedgerBatch, mac: str) -> bool:
 def verify_signature(key: SecretKey, signed: SignedApproval) -> ExactApproval:
     if type(signed) is not SignedApproval or type(signed.approval) is not ExactApproval:
         raise ApprovalRejectedError(ApprovalReason.FORGED)
+    # D116 (Q01-F3): a SignedApproval built without validation (model_construct)
+    # may carry any owner_mac; the same form check as the ledger MAC, before
+    # hmac.compare_digest (TypeError on non-ASCII text)
+    mac: object = signed.owner_mac
+    if type(mac) is not str or _MAC_FORM.fullmatch(mac) is None:
+        raise ApprovalRejectedError(ApprovalReason.FORGED)
     expected = _mac(key, signed.approval)
-    if not hmac.compare_digest(expected, signed.owner_mac):
+    if not hmac.compare_digest(expected, mac):
         raise ApprovalRejectedError(ApprovalReason.FORGED)
     return signed.approval
 

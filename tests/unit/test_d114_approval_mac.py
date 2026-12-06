@@ -26,6 +26,10 @@ NON_ASCII = (
     "٣" * 64,  # ARABIC-INDIC DIGIT THREE
     "\uff10" * 64,  # FULLWIDTH DIGIT ZERO
     "0" * 63 + "\udcff",  # a lone surrogate
+    # D116 (Q01-F2): 64 hex digits and one more character; a search (not a
+    # fullmatch) of the form finds the digits and passes them on (mutant A-d)
+    "0" * 64 + "é",
+    "é" + "0" * 64,
 )
 ASCII_MALFORMED = ("g" * 64, "A" * 64, "0" * 63, "0" * 65, "", " " + "0" * 63, "0" * 64 + "\n")
 
