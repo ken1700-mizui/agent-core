@@ -1,6 +1,6 @@
 # W53：W-C6 判定器の弱点の訂正（E-6 判定器。DRAFT）
 
-状態：**DRAFT。** 別の枝 `dev/w-c6-judge` での先行開発。A 枝（`impl/phase-2-evaluation`）にも B 枝（`dev/weekend-e6-development`）にも取り込んでいない。正式な受入の状態、関門、E-6 の判断は何も変えない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。
+状態：**DRAFT。** 別の枝 `dev/w-c6-judge` での先行開発。（W55 の追加分は 12 章。）A 枝（`impl/phase-2-evaluation`）にも B 枝（`dev/weekend-e6-development`）にも取り込んでいない。正式な受入の状態、関門、E-6 の判断は何も変えない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。
 
 ## 0. 要約
 
@@ -308,3 +308,151 @@ Python 3.12.3、Linux（cloud の container）。commit `501cf44` の git の cl
 - A 枝・B 枝には push していない。B の木での確かめ（9 章）は手元の写しだけで行った。
 - subagent は使っていない。
 - 実装した agent 自身の確かめであり、独立の審査ではない。取り込みは③の点検の後に①が行う。
+
+---
+
+## 12. W55：判定器の直し2（P112 の直しと、設計担当の決定の追加分。DRAFT）
+
+状態：**DRAFT。** `dev/w-c6-judge` の `ffdd391` の上に積んだ。A 枝・B 枝には取り込んでいない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。`e6_trust.py` と起動器（D114）のモジュールには触っていない（`git diff --name-only ffdd391..3cb01ff` は下の 4 ファイルだけ）。
+
+### 12.1 起点と範囲
+
+| 項目 | 値 |
+|---|---|
+| 起点 | `dev/w-c6-judge` の `ffdd391a64e219c2afc02ffb70b92c2084a17c92`（W53） |
+| 読んだもの | agent-core-evidence の `claude/p112-evidence`（`adb77ce`）の `reviews/p112/`（`REPORT.md`、`scripts/p112_probe.py`、`scripts/p112_mutate.py` の変異の一覧 K01〜K32）。読んだだけで、変えていない |
+| 変えたもの | `tests/support/e6_evidence.py`（判定器）、`tests/support/e6_spec_fixture.py`（よい事実と VM の外の記録を新しい形に）、`tests/unit/test_w53_wc6_judge.py`（試験の補助を新しい形に）、新しい試験 `tests/unit/test_w55_wc6_judge2.py`、この文書 |
+| 判定器の blob | 凍結 `26c114a851699c7de583cc0f1c875893bd4e1b7b`（`ffdd391`）→ 訂正後 `88fe7622f78c3ec3603417b0cb03723aca253603` |
+| 新しい試験の blob | `1e5a20404b8e70850c649f45d38f4c1c3ce7723a`（93 件） |
+
+### 12.2 直しごとの再現・訂正・試験・変異
+
+再現は、凍結 `ffdd391` の clone で P112 の probe（153 ケース）を両 UID で走らせて行った。出力は P112 の `probe_ffdd391_0` と同じだった（UID 0 と UID 1000 でも同じ）。
+
+| # | 凍結 `ffdd391` での再現 | 訂正 | 試験（`test_w55_wc6_judge2.py`） | 変異 |
+|---|---|---|---|---|
+| F1 | ADV `PF12-sticky-flag-true-mode-0777` と `-777` が PASS | sticky を mode の bit（`0o1000`）から決める。旗は一致の確かめだけに使い、どちら向きの食い違いも FAIL（`an ancestor's mode and sticky flag disagree`）。mode は 4 桁の 8 進数だけ（`_mode4`）。3 桁は「祖先の形の不正」で FAIL | `test_f1_pf12_sticky_is_the_mode_bit_and_the_flag_must_agree`（"0777"＋旗 true、"777"＋旗 true、"1777"＋旗 false、"0755"＋旗 true など、計 10 件）、`test_f1_..._owned_by_another_user_is_unsafe` | K15（W55 の形に合わせた：sticky を旗から取る）、N01（3 桁を許す）、N02（食い違いの確かめを消す）、N03（W53 の片方向に戻す）、W53 の M30（合わせた） をすべて殺した |
+| F2 | 8 件の生き残り（P112） | 判定器は K15 を除いて既に正しく落とす（P112 の記録どおり）。守りを固定する試験を加えた | K10：`test_f2_k10_a_key_twice_in_one_option_is_malformed`（`name=apparmor,name=userns` など、計 3 件。理由の文まで確かめる）。K18：`test_f2_k18_the_area_must_be_a_directory`。K20：`test_f2_k20_an_empty_manifest_is_no_manifest`。K23：`test_f2_k23_an_extra_procedure_is_not_the_three_procedures`。K24：`test_f2_k24_unit_settings_are_compared_with_their_types`（`KillSignal` が数の 9 ほか）と `test_f2_k24_a_value_of_another_type_equal_as_text_is_not_the_setting`。K25：`test_f2_k25_res_pids_limit_is_exactly_the_text_64`（`"064"` など、計 5 件。`judge_isolation` と `judge_independent` の両方）。K31：`test_f2_k31_j1_identity_is_never_taken_from_the_killed_event_itself` | 8 件とも殺した（12.5）。K15 は F1 の試験で殺した |
+| F3 | ADV `PF07-gids-omit-primary` が PASS | 各役の主の group を必須の欄（`groups[役].primary`）にし、所属の一覧（`gids`）に含まれることを確かめる。空の一覧は「示されていない」で FAIL。古い `p1_gids` の形は FAIL（全ての役の group が要る） | `test_f3_pf07_every_role_shows_its_groups_with_its_primary`（5 件）、`test_f3_pf07_the_socket_in_p1s_primary_group_is_reached`、`test_f3_pf07_the_old_p1_gids_form_is_refused` | N04（主の group が一覧に無くても通す）、N05（`p1_gids` を許す）を殺した |
+| I1 | N-D7-e6（`["name=userns"]` だけ）が PASS | 設計担当の決定（下の PF-05）として実装。構造の不正（`_security_options` が `None`）は FAIL、AppArmor・seccomp の項目の形が不明なら UNCONFIRMED。問題が複数ある時は FAIL を優先（`_worst`） | `test_i1_pf05_apparmor_and_seccomp_are_required`（8 件）、`test_i1_pf05_an_unknown_form_is_unconfirmed_not_pass`（6 件）、`test_i1_pf05_docker_default_seccomp_profiles_pass`（2 件） | N19〜N29 を殺した |
+| I2 | — | `users` の項目は `{name, uid}` のまま。新しい事実は別の鍵（`groups`・`docker_group_gid`・`protected_stores`）に置いた | `test_i2_pf07_the_users_entries_stay_name_and_uid` | （W53 の M04〜M06 が引き続き殺される） |
+| I3 | PF11-ok が VM の外の記録なしで PASS | 設計担当の決定（下の PF-11）として実装 | `test_i3_*`（7 件） | N16〜N18 を殺した |
+| I4 | X1 の理由が `the DS UID is not shown (PF-07: the users are not the approved roles)` | PF-07 の項目そのものが無い時は `the DS UID is not shown (PF-07 is not shown)` | `test_i4_x1_without_pf07_says_pf07_is_not_shown` | N30 を殺した |
+| I5 | ADV `raw-dict-expected` が `AttributeError` | `judge_preflight` は `PreflightExpected` でない `expected` を承認なしとして扱う（承認の要る項目は UNCONFIRMED） | `test_i5_only_an_approved_expectation_is_an_approval`（生の dict と、同じ欄を持つ別の object） | N31 を殺した |
+| I6 | `expected/space-version`（`" "`）を受け入れる | `_name`：空でなく、前後に空白の無い文字列。利用者の名前、Docker の版、保管の承認の参照に使う | `test_i6_a_blank_or_padded_name_is_refused`（7 件） | N32・N33 を殺した |
+| PF-11（決定） | VM の外の記録と照らさない | 承認した仕様の値と照らした後、`ledger["PF-11"]["procedure_sha256"]`（三つの鍵ちょうど、どれも 64 桁の 16 進数）と照らす。記録が無い・形が違う → UNCONFIRMED（`no out-of-VM record of the procedure digests`）。食い違う → FAIL（`a procedure differs from the out-of-VM record`）。仕様との食い違いは記録が無くても FAIL | `test_i3_*` | N16〜N18 |
+| PF-07（決定） | p1 だけを判定 | p1・p2・collector・authority・harness のどれも `docker_group_gid` の group に入っていない（`P1 is in the docker group` など）、所有者・group・other の bit から socket に書けない（`... can reach the Docker socket`）。ds は判定しない（W51 項目 6 の一覧のとおり）。harness の UID と group から、`protected_stores` の `authority_store`（ディレクトリ：r か x で読めるとする）と `anchor_key`（ファイル：r）を読めない（`the harness can read the ...`）。置き場は `path`（絶対パス）・`is_dir`・`uid`・`gid`・4 桁の `mode` ちょうど。欠ければ FAIL | `test_pf07_*`（7 つの関数、24 件） | N06〜N15 |
+| PF-05（決定） | AppArmor・seccomp を要求しない | `name=apparmor`（鍵は `name` だけ）と `name=seccomp,profile=<既定>`（`builtin` か `default`）を必須。新しい事実 `docker_default_profile`（`/sys/kernel/security/apparmor/profiles` の行）が `docker-default (enforce)`。無い・`unconfined`・`complain` などは FAIL、形が不明は UNCONFIRMED | I1 の試験 | N19〜N29 |
+
+陽性のケース：`test_the_decided_layout_passes_every_judged_item` が、決まった配置の事実（PF-01・03・05・06・07・10・11・12）ですべて PASS になることを確かめる。
+
+### 12.3 P112 の probe を新しい木で走らせた結果
+
+`p112_probe.py` を、`3cb01ff` の clone で両 UID で走らせた。153 ケース。UID 0 と UID 1000 の出力は、`euid` の欄を除いて同じ。凍結 `ffdd391` と比べて結果が変わったのは 11 ケースで、どれも閉じた側への変化である。
+
+| ケース | 凍結 | 新しい木 | 理由 |
+|---|---|---|---|
+| ADV `PF12-sticky-flag-true-mode-0777` | PASS | FAIL | `an ancestor's mode and sticky flag disagree`（F1） |
+| ADV `PF12-sticky-flag-true-mode-777` | PASS | FAIL | `an ancestor is malformed or out of order`（F1） |
+| ADV `PF07-gids-omit-primary` | PASS | FAIL | 古い `p1_gids` の形（F3。新しい形では下の補いの probe で FAIL） |
+| ADV `raw-dict-expected` | EXCEPTION | UNCONFIRMED | I5 |
+| `expected/space-version` | ACCEPTED | BoundsError | I6 |
+| P109N `N-D7-e6` | PASS | FAIL | `AppArmor is not among the security options`（I1） |
+| ADV `PF05-opt-eq-in-value` | PASS | FAIL | AppArmor が無い（PF-05 の決定） |
+| P109N `N-D2-ok`（対照） | PASS | FAIL | 古い `p1_gids` の形。probe の事実が新しい必須の欄を持たない |
+| ADV `PF07-p1-owner-mode-0060` | PASS | FAIL | 同上 |
+| P109N `N-D7-ok`（対照） | PASS | FAIL | `docker_default_profile` が無い |
+| T17F3 `PF11-ok`（対照） | PASS | UNCONFIRMED | probe が VM の外の PF-11 の記録を渡さない |
+
+最後の 4 つは、P112 の probe の事実が W55 の新しい必須の欄を持たないことによる。そこで、PF-07・PF-05・PF-11 のケースを新しい形で書き直した補いの probe（`w55_probe_newform.py`、13 ケース。値は P112 の probe と同じ）を両 UID で走らせた。出力は両 UID で同じ。
+
+| ケース | 結果 |
+|---|---|
+| `N-D2-ok/new`（6 つの役、新しい形） | PASS |
+| `PF07-p1-owner-mode-0060/new`（p1 が所有、所有者の bit 0、group rw、p1 がその group。POSIX では届かない） | PASS |
+| `PF07-gids-omit-primary/new` | FAIL（`the groups of p1 are not shown with its primary group`） |
+| `PF07-socket-in-primary/new`（socket の group が p1 の主の group） | FAIL（`P1 can reach the Docker socket`） |
+| `PF07-harness-in-docker/new` | FAIL（`harness is in the docker group`） |
+| `PF07-harness-reads-key/new`（鍵が 0444） | FAIL（`the harness can read the anchor_key`） |
+| `N-D7-ok/new` | PASS |
+| `N-D7-e6/new` | FAIL（AppArmor が無い） |
+| `PF05-opt-eq-in-value/new`（`profile=a=b`） | UNCONFIRMED（`the seccomp profile is not a known default profile`） |
+| `PF05-complain/new` | FAIL（強制でない） |
+| `PF11-ok/new`（記録あり） | PASS |
+| `PF11-no-record/new` | UNCONFIRMED |
+| `PF11-record-differs/new` | FAIL |
+
+### 12.4 試験
+
+| 試験 | 凍結 `ffdd391` | 訂正後 `3cb01ff` |
+|---|---|---|
+| `test_w55_wc6_judge2.py`（93 件） | 64 failed、29 passed（両 UID で同じ） | 93 passed（両 UID） |
+| `test_w53_wc6_judge.py`（135 件。新しい形に合わせた） | —（凍結では W53 の形の補助で 134 件が通る） | 135 passed |
+
+凍結で通る 29 件は、F2 の守りを固定する試験（凍結の判定器も正しく落とすもの。変異で確かめた。12.5）と、正しい側の対照（"1777"＋旗 true、"0777"＋旗 false の不安全など）である。
+
+### 12.5 変異
+
+| 集合 | 当て方 | 結果 |
+|---|---|---|
+| P112 の K01〜K32（32 件。K04・K05・K06・K13・K14・K15・K27 の 7 件は W55 のコードの形に合わせた）＋ W55 の N01〜N33（33 件） | 訂正後の木の写しに一つずつ当て、W53 と W55 の試験を走らせる。生き残れば E-6 の全試験（31 ファイル）を走らせる | 65 件すべてを殺した |
+| W53 の M01〜M37（M02・M03・M11・M25・M30 の 5 件を合わせた） | 同上（W53 と W55 の試験） | 37 件すべてを殺した |
+| P112 の生き残り 8 件のうち F1 以外の 7 件（K10・K18・K20・K23・K24・K25・K31） | **凍結 `ffdd391` のコード**にそのまま当て、W55 の F2 の試験だけ（凍結で 15 件すべて通る）を走らせる | 7 件すべてを殺した |
+
+- 最初の実行では 3 件が生き残った（K24、N29、N31）。それぞれに試験を加えた（12.2）。
+- **K24 は JSON の値では等価な変異である。** `dict(settings) != REQUIRED_UNIT_SETTINGS` でも、数の `9` は文字列の `"9"` と等しくならない（必要な値はすべて文字列）。P112 の書いた壊れ方（`KillSignal` が数の 9）は、K24 でも落ちる。違いが出るのは、文字列の部分型の値だけである。そこで、`str` の部分型の値で K24 を殺す試験を加えた。事実は JSON から来るので、実害の無い差である。
+- N29（seccomp の項目の知らない鍵を許す）と N31（同じ欄を持つ別の object を承認とする）には、知らない鍵の試験と、別の object の試験を加えた。
+
+### 12.6 既存の試験と fixture の合わせ込み
+
+- `e6_spec_fixture.py`：`good_items()` の PF-07 を新しい形（`groups`・`docker_group_gid`・`protected_stores`）に、PF-05 に `docker_default_profile` を加えた。`good_ledger()` に PF-11 の記録を加えた。
+- `test_w53_wc6_judge.py`：補助（`_pf07`・`_pf05`・`LEDGER`）を新しい形にした。D2-f（p1 が socket の group、group が書ける）の理由の文は、socket の group が docker group なので `P1 is in the docker group` になった（group の所属を先に判定する）。docker group でない group が socket を持つケースを加え、そちらは `P1 can reach the Docker socket`。「group が読めて書けない socket は安全」の試験は、p1 が docker group に入ると決定により FAIL なので、socket の group を docker group でない group（998）にした。
+- 期待を緩めた試験は無い。
+
+### 12.7 止めて判断を仰ぐ点
+
+1. **PF-07 の事実の形。** `groups`（6 つの役の主の group と一覧）、`docker_group_gid`、`protected_stores` を必須にし、古い `p1_gids` の形は FAIL にした。点検（W51 項目 6）はこの形で出す必要がある。B の能力の検出にはまだ無い。
+2. **ds と docker group。** W51 項目 6 の一覧（p1・p2・collector・authority・harness）に従い、ds は判定していない（docker group にいても PASS）。ds も外すべきか。
+3. **harness の「読める」の定義。** ディレクトリは r か x（検索）があれば読めるとした（`0701` も FAIL）。名前を知っていれば中のファイルを開けるので、閉じた側に倒した。ACL は見ない。
+4. **PF-05 の既定の seccomp の profile と AppArmor の行。** 既定と数える profile を `builtin` と `default`、強制でない mode を `complain`・`kill`・`unconfined`・`prompt` とした。Docker と kernel が出す文字列の正確な形は実の環境で確かめていない【推測】。違えば UNCONFIRMED に倒れる（PASS にはならない）。
+5. **PF-11 の VM の外の記録の形。** `{"PF-11": {"procedure_sha256": {"destruction", "stop_test", "vm_lifetime"}}}`。誰が書き、どう渡すか。B の coordinator と replay は記録を運ばない（9 章の問題が PF-11 にも及ぶ）。
+6. **socket の mode の桁。** PF-12 と `protected_stores` は 4 桁に限ったが、Docker の socket の mode は 3 桁も受ける（setuid などの bit が判定に関わらないため）。揃えるか。
+7. **P112 の probe の対照。** 新しい必須の欄が無いので、P112 の probe の PF-07・PF-05・PF-11 の対照は FAIL か UNCONFIRMED になる（12.3）。③の次の点検は、補いの probe の形（新しい事実）を使う必要がある。
+
+### 12.8 B への取り込みの注意（追加）
+
+- B の `e6_capabilities.py` の `pf05` は `daemon_json` に加えて `docker_default_profile` も出さない。`pf07` に当たる検出（`groups`・`docker_group_gid`・`protected_stores`）も無い。
+- B の coordinator と replay は、VM の外の記録（PF-10 に加えて PF-11）を運ばない。W53 の 9 章の決定が要る。
+- B の木での試しは、W55 ではしていない。
+
+### 12.9 確かめた結果
+
+Python 3.12.3、Linux（cloud の container）。commit `3cb01ff` の git の clone で走らせた（UID 0 は root 所有の clone、UID 1000 は UID 1000 所有の clone。どちらも誰でも辿れる `/opt/w55` の下）。UID 1000 は `setpriv --reuid=1000 --regid=1000 --clear-groups env -i PATH=... HOME=...`。両方で `-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`。UID 0 の basetemp は root 所有 0700 の `/root/w55-bt0` の下。
+
+| 確認 | UID 0 | UID 1000 |
+|---|---|---|
+| 既定の試験の集合 | 5846 passed、141 deselected（rc 0） | 5846 passed、141 deselected（rc 0） |
+| E-6 の判定器の試験（`e6_` を読む 31 ファイル） | 1017 passed、3 deselected | 1017 passed、3 deselected |
+| `test_w55_wc6_judge2.py`（訂正後） | 93 passed | 93 passed |
+| `test_w55_wc6_judge2.py`（凍結 `ffdd391`） | 64 failed、29 passed | 64 failed、29 passed |
+| P112 の probe（153 ケース）と補いの probe（13 ケース） | 12.3 の表 | UID 0 と同じ |
+| 変異（65 ＋ 37 ＋ 凍結の 7） | すべて殺した | — |
+
+静的な検査（commit `3cb01ff` の clone で。`tools/secret_scan.py` は文書の commit の後にも走らせた）：
+
+| 検査 | 結果 |
+|---|---|
+| `ruff format --check .` | 386 files already formatted |
+| `ruff check .` | All checks passed |
+| `mypy` | no issues found in 386 source files |
+| `PYTHONPATH=src lint-imports` | Contracts: 10 kept, 0 broken |
+| `tools/secret_scan.py --mode worktree／index／commit` | すべて rc 0 |
+
+- W53 の時の `wp08` の失敗（`/home/ubuntu` が 0750）は、clone を `/opt` の下に置いたので起きなかった。
+
+### 12.10 守ったこと、していないこと
+
+- 有料の API、実のモデル、外部の VM、E-5／E-6 の実行、特権の試験、課金はしていない。試験は `-m "not privileged and not sandbox and not simulation and not e5 and not e6"` で走らせた。
+- A 枝・B 枝には push していない。`e6_trust.py` と起動器のモジュールには触っていない。
+- subagent は使っていない。
+- 実装した agent 自身の確かめであり、独立の審査ではない。
