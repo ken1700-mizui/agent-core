@@ -11,9 +11,13 @@ Properties (D95 7.4, D99): S-C6-1, 3 (the 2.3 form), 4 (in-process), 5-12,
 14, 15, and S-C6-16..20 inherited from C6-A; plus the stage-1 launcher gate,
 the stage-3 lock identity (C3) and the C2 refusals (N1-9).
 
-Everything is synthetic. The ``p1_journal_head`` DS event is written by the
-fixture: the real DS does not write it (an open owner question, D115 doc).
-Injection uses ``sys.monitoring``. Every test runs on UID 1000 and 0.
+Everything is synthetic. The ``p1_journal_head`` DS event is still written by
+the fixture (the DS layout and record form are unchanged), but since D116 (W3,
+the D115 decision 1) C6 does not read it: the expected head comes from the
+trusted launcher's operation record, where the authority confirmed the P1
+journal head it read itself after the run (``confirm_journal_head``; the
+fixture's producer journal stands for P1's). Injection uses
+``sys.monitoring``. Every test runs on UID 1000 and 0.
 """
 
 from __future__ import annotations
@@ -235,7 +239,7 @@ class _Identity:
         return None
 
 
-def _launcher(tmp: Path, name: str) -> tuple[Any, Any]:
+def _launcher(tmp: Path, name: str) -> tuple[Any, Any, Callable[[str], Any]]:
     spec, _, _ = harness.population_run(tmp / f"ds-{name}")
     inputs = tmp / f"inputs-{name}"
     inputs.mkdir()
@@ -254,22 +258,39 @@ def _launcher(tmp: Path, name: str) -> tuple[Any, Any]:
         identity=_Identity(), is_revoked=owner.is_revoked, clock_ns=lambda: NOW,
         record_key=dsw.DS_KEY, evidence_root=evidence,
     )  # fmt: skip
-    permit = owner.authorize(
-        launch_id=f"launch-{name}", issued_ns=NOW - 10, not_after_ns=NOW + HOUR,
-        identity=TrustAnchor(V_SHA, spec.execution_sha, spec.digest),
-        collector_id=f"collector-{name}", provenance="synthetic", inputs=files,
-    )  # fmt: skip
-    return launcher, launcher.launch(permit, inputs)
+
+    def launch(launch_id: str) -> Any:
+        permit = owner.authorize(
+            launch_id=launch_id, issued_ns=NOW - 10, not_after_ns=NOW + HOUR,
+            identity=TrustAnchor(V_SHA, spec.execution_sha, spec.digest),
+            collector_id=f"collector-{name}", provenance="synthetic", inputs=files,
+        )  # fmt: skip
+        return launcher.launch(permit, inputs)
+
+    return launcher, launch(f"launch-{name}"), launch
+
+
+def _producer(root: Path) -> Path:
+    """The P1 journal ``build_source`` made the image from (synthetic P1)."""
+    return root / "producer" / "journal.db"
+
+
+def confirm(s: SimpleNamespace, launch: Any, producer: Path, journal: str = JOURNAL) -> Any:
+    """D116 (W3): after the run, the authority reads the P1 journal head
+    itself and records it for the launch (the expected head of C6)."""
+    return s.launcher.confirm_journal_head(launch, journal=journal, tenant=TENANT, path=producer)
 
 
 @pytest.fixture
 def s(tmp_path: Path, c6: ModuleType) -> Iterator[SimpleNamespace]:
-    launcher, launch = _launcher(tmp_path, "main")
+    launcher, launch, again = _launcher(tmp_path, "main")
     ns = SimpleNamespace(
-        tmp=tmp_path, launcher=launcher, launch=launch, clock=Ticks(),
-        registry=OwnershipRegistry(), fds=[], dirs={},
+        tmp=tmp_path, launcher=launcher, launch=launch, again=again, clock=Ticks(),
+        registry=OwnershipRegistry(), fds=[], dirs={}, launches={},
     )  # fmt: skip
     ns.d = build_source(tmp_path / "src")
+    confirm(ns, launch, _producer(tmp_path / "src"))
+    ns.launches[ns.d] = launch
     ns.inv = inventory(c6, ns.d)
     yield ns
     for fd in ns.fds:
@@ -287,7 +308,7 @@ def pipeline(c6: ModuleType, s: SimpleNamespace, **over: Any) -> Any:
     d = over.pop("d", None)
     return c6.Pipeline(
         over.pop("anchor", s.launcher.anchor),
-        over.pop("launch", s.launch),
+        over.pop("launch", s.launches.get(d or s.d, s.launch)),  # the launch of that source
         over.pop("dir_fd", None) or dir_fd(s, d),
         over.pop("inventory", s.inv),
         over.pop("layout", c6.Layout(record=RECORD, journals=(c6.JournalEntry(JOURNAL, TENANT),))),
@@ -494,7 +515,7 @@ def test_stage1_only_a_live_launcher_anchor_and_its_own_launch_start(
     c6: ModuleType, s: Any
 ) -> None:
     synthetic = trust.OwnerAnchor("anchor-synthetic", b"synthetic-owner-anchor-key-d115")
-    other_launcher, other_launch = _launcher(s.tmp, "other")
+    other_launcher, other_launch, _ = _launcher(s.tmp, "other")
     try:
         cases = {
             "synthetic": dict(anchor=synthetic),
@@ -510,7 +531,7 @@ def test_stage1_only_a_live_launcher_anchor_and_its_own_launch_start(
             assert c6.State.BUDGETED not in p.history, name
     finally:
         other_launcher.close()
-    closed_launcher, closed_launch = _launcher(s.tmp, "closed")
+    closed_launcher, closed_launch, _ = _launcher(s.tmp, "closed")
     closed_launcher.close()
     p = pipeline(c6, s, anchor=closed_launcher.anchor, launch=closed_launch)
     with pytest.raises(c6.C6RefusedError, match="E6_C6_LAUNCH"):
@@ -652,8 +673,8 @@ def test_s4_a_concurrent_consumption_is_refused_without_waiting(c6: ModuleType, 
 
 
 def test_s4_foreign_or_altered_evidence_is_refused(c6: ModuleType, s: Any) -> None:
-    other_d = build_source(s.tmp / "src2")
-    p, q = pipeline(c6, s), pipeline(c6, s, d=other_d, inventory=inventory(c6, other_d))
+    other_d, other_inv = _source_with(c6, s, "src2")
+    p, q = pipeline(c6, s), pipeline(c6, s, d=other_d, inventory=other_inv)
     ep, eq = p.verify(), q.verify()
     with pytest.raises(c6.C6RefusedError, match="E6_C6_EVIDENCE"):
         p.consume(eq, lambda lease: 1)
@@ -773,7 +794,7 @@ def test_s14_incomplete_verification_never_issues(
     d = s.d
     over: dict[str, Any] = {}
     if case == "diag-incomplete":
-        d = build_source(tmp_path / "x", diag_target="r-9")
+        d, _ = _source_with(c6, s, "x", diag_target="r-9")
     elif case == "record-partial":
         with open(d / RECORD, "ab") as f:
             f.write(b'{"partial')
@@ -1078,8 +1099,16 @@ def test_s10_a_journal_left_open_by_the_use_is_closed_by_the_lease_end(
 # ---------------------------------------------------------------- S-C6-11 (provenance)
 
 
-def _source_with(c6: ModuleType, s: Any, name: str, **kw: Any) -> tuple[Path, Any]:
+def _source_with(
+    c6: ModuleType, s: Any, name: str, *, producer: Path | None = None, **kw: Any
+) -> tuple[Path, Any]:
+    """Another retained source, with its own launch whose P1 journal head the
+    authority confirmed from ``producer`` (by default the journal the image
+    was made from)."""
     d = build_source(s.tmp / name, **kw)
+    launch = s.again(f"launch-{name}")
+    confirm(s, launch, producer or _producer(s.tmp / name))
+    s.launches[d] = launch
     return d, inventory(c6, d)
 
 
@@ -1089,7 +1118,8 @@ def test_s11_a_wal_image_is_refused(c6: ModuleType, s: Any) -> None:
     # WAL image came from another journal and the head mismatch refused it).
     clean = _image(s.tmp / "w", 3)
     image = clean[:18] + b"\x02\x02" + clean[20:]
-    d, inv = _source_with(c6, s, "wal", image=image, head=_head(clean))
+    d, inv = _source_with(c6, s, "wal", image=image, head=_head(clean),
+                          producer=s.tmp / "w" / "journal.db")  # fmt: skip
     p = pipeline(c6, s, d=d, inventory=inv)
     with pytest.raises(c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .* is not a WAL-free image"):
         p.verify()
@@ -1097,32 +1127,81 @@ def test_s11_a_wal_image_is_refused(c6: ModuleType, s: Any) -> None:
     assert "C5:" + JOURNAL not in p.trace
 
 
-def test_s11_an_older_image_than_the_ds_head_is_refused(c6: ModuleType, s: Any) -> None:
+def test_s11_an_older_image_than_the_confirmed_head_is_refused(c6: ModuleType, s: Any) -> None:
     d, inv = _source_with(c6, s, "old", image=_image(s.tmp / "o", 2),
-                          head=_head(_image(s.tmp / "o3", 3)))  # fmt: skip
+                          head=_head(_image(s.tmp / "o3", 3)),
+                          producer=s.tmp / "o3" / "journal.db")  # fmt: skip
     p = pipeline(c6, s, d=d, inventory=inv)
     with pytest.raises(c6.C6RefusedError, match="E6_C6_PROVENANCE"):
         p.verify()
 
 
-@pytest.mark.parametrize("case", ["hash", "none", "two", "other-journal", "tenant"])
-def test_s11_the_expected_head_comes_only_from_the_verified_ds_record(
+@pytest.mark.parametrize("case", ["none", "other-launch", "other-journal", "mismatch"])
+def test_s11_the_expected_head_comes_only_from_the_launchers_confirmation(
     c6: ModuleType, s: Any, case: str
 ) -> None:
-    seq, digest = _head(_image(s.tmp / f"h-{case}", 3))
-    event = {"kind": "p1_journal_head", "journal": JOURNAL, "tenant": TENANT,
-             "tenant_seq": seq, "head_hash": digest}  # fmt: skip
-    events = {
-        "hash": [{**event, "head_hash": "sha256:" + "0" * 64}],
-        "none": [{"kind": "event", "n": 1}],
-        "two": [event, event],
-        "other-journal": [event, {**event, "journal": "other.db"}],
-        "tenant": [{**event, "tenant": "tnt_other"}],
-    }[case]
-    d, inv = _source_with(c6, s, f"head-{case}", head_events=events)
-    p = pipeline(c6, s, d=d, inventory=inv)
-    with pytest.raises(c6.C6RefusedError, match="E6_C6_PROVENANCE"):
+    """D116 (W3): stage 4 takes the expected head from the launcher's record
+    (the ``p1_journal_head`` row of THIS launch). The DS record of every case
+    holds a head event equal to the retained image (``build_source``): before
+    D116 that was the expected head, and these cases were accepted."""
+    root = s.tmp / f"head-{case}"
+    d = build_source(root)
+    launch = s.again(f"launch-head-{case}")
+    if case == "other-launch":
+        confirm(s, s.again(f"launch-other-{case}"), _producer(root))
+    elif case == "other-journal":
+        confirm(s, launch, _producer(root), journal="other.db")
+    elif case == "mismatch":
+        _image(s.tmp / "mm", 3)
+        confirm(s, launch, s.tmp / "mm" / "journal.db")
+    p = pipeline(c6, s, d=d, inventory=inventory(c6, d), launch=launch)
+    with pytest.raises(c6.C6RefusedError, match="E6_C6_PROVENANCE") as info:
         p.verify()
+    assert info.value.outcome.accepted is False
+    assert c6.State.VERIFIED not in p.history
+    if case != "mismatch":  # decided at stage 4, before any acquisition
+        assert c6.State.ACQUIRED not in p.history
+        assert "provenance" not in p.trace
+
+
+@pytest.mark.parametrize("how", ["another-journal", "later-state"])
+def test_w3_a_journal_replaced_after_the_confirmation_is_refused(
+    c6: ModuleType, s: Any, how: str
+) -> None:
+    """D116 (W3): the authority confirmed P1's head after the run; then the
+    journal is replaced (by another journal's image, or by a later state of
+    the same journal) and the DS record's head event declares the replacement
+    (what the judged side could write). The confirmed head refuses it."""
+    root = s.tmp / f"replaced-{how}"
+    root.mkdir(mode=0o700)
+    _image(root / "producer", 3)
+    launch = s.again(f"launch-replaced-{how}")
+    confirm(s, launch, _producer(root))
+    if how == "another-journal":
+        image = _image(s.tmp / f"other-p1-{how}", 3)
+    else:
+        image = _image(root / "producer", 1)  # one more event after the confirmation
+    d = build_source(root, image=image)  # the DS head event is the replacement's head
+    p = pipeline(c6, s, d=d, inventory=inventory(c6, d), launch=launch)
+    with pytest.raises(c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .*confirmed head"):
+        p.verify()
+    assert c6.State.VERIFIED not in p.history
+
+
+def test_w3_a_launcher_record_that_does_not_verify_is_refused(c6: ModuleType, s: Any) -> None:
+    """The expected head is taken only from a record that verifies (chain)."""
+    record = s.launcher.record
+    lines = record._lines
+    last = lines[-1]
+    lines[-1] = last.replace(b'"tenant_seq":', b'"tenant_seq":1', 1)
+    try:
+        p = pipeline(c6, s)
+        with pytest.raises(c6.C6RefusedError, match="E6_C6_PROVENANCE: the launcher's record"):
+            p.verify()
+        assert c6.State.ACQUIRED not in p.history
+    finally:
+        lines[-1] = last
+    assert pipeline(c6, s).verify() is not None  # the restored record verifies again
 
 
 def test_s11_a_wal_sidecar_in_the_source_is_refused(c6: ModuleType, s: Any) -> None:
