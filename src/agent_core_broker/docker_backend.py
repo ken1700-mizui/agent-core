@@ -326,6 +326,11 @@ class DockerSandbox:
     def ready(self) -> bool:
         return self.diagnosis is not None and self.diagnosis.fixed_programs_allowed
 
+    def time_limit(self, seconds: float) -> contextlib.AbstractContextManager[None]:
+        """D113: every Docker call inside the block ends within ``seconds``
+        (see ``DockerAPI.time_limit``); P2 bounds its retries with it."""
+        return self.api.time_limit(seconds)
+
     def knows_program(self, ref: str) -> bool:
         return self.ready and ref in _BY_REF
 
