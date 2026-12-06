@@ -565,3 +565,131 @@ Python 3.12.3、Linux（cloud の container）。commit `ae4ee71` の git の cl
 - A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py` には触っていない。
 - subagent は使っていない。
 - 実装した agent 自身の確かめであり、独立の審査ではない。
+
+## 14. W57：P114 の直し（J1〜J4・PL4）と I3（DRAFT）
+
+状態：**DRAFT。** `dev/w-c6-judge` の `8effd42` の上に積んだ（判定器と試験の commit `b70bbe7`、この章の commit はその次）。A 枝・B 枝には取り込んでいない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない（`git diff --name-only 8effd42..b70bbe7` は下の 7 ファイルだけ）。
+
+### 14.1 起点と範囲
+
+| 項目 | 値 |
+|---|---|
+| 起点 | `dev/w-c6-judge` の `8effd42`（W56） |
+| 読んだもの | agent-core-evidence `claude/p114-evidence`（`ebd1644`）の `reviews/p114/`（報告、probe、変異の一覧）。`SHA256SUMS` は一致した |
+| 指摘 | P114 の J1〜J4（判定器）、PL4（PF-07 の group の所属）、I3（この文書の 12 章の 2 か所）。PL1〜PL3 は計画書（14.6） |
+| 変えたもの | `tests/support/e6_evidence.py`（判定器）、`tests/support/e6_spec_fixture.py`（承認の値とよい事実）、`tests/unit/test_w53_wc6_judge.py`・`test_w55_wc6_judge2.py`・`test_w56_wc6_judge3.py`（新しい形に合わせた）、新しい試験 `tests/unit/test_w57_wc6_judge4.py`、この文書 |
+| 判定器の blob | 凍結 `878564ab1aa43ad9953f3e6a40cf0a802e426d9f`（`8effd42`）→ 訂正後 `ea066c2c52c5f0d8a538ec2106715d4d56995387` |
+| 新しい試験の blob | `34e54834a499dfd7f4fbc48f0cd18533724f4712`（33 の関数、117 件。凍結の判定器でもそのまま走るよう、自己完結にした） |
+
+### 14.2 訂正の中身
+
+1. **J1：Docker の socket の ACL。** socket の欄は `uid`・`gid`・`mode` と任意の `extended_acl`（真偽値）だけ（`_SOCKET_KEYS`、`_well_formed_acl`）。余分な鍵、真偽値でない `extended_acl` → FAIL（`the Docker socket's owner, group or mode is malformed`）。ACL の事実が無い → UNCONFIRMED（`the ACL of the Docker socket is not shown`）、拡張の ACL がある → UNCONFIRMED（`the Docker socket has an extended ACL`）。mode からの FAIL（役が届く・届かない）が先に立つ（`_worst`）。
+2. **J2：承認の役は必須で `["p2"]` ちょうど。** `docker_socket_roles` を `_EXPECTED_KEYS` に入れ、任意の欄の集合を消した。欠ければ `the preflight expectation is malformed`。値は list で `["p2"]` に厳密に等しい（`_strict_equal`。`APPROVED_SOCKET_ROLES`）。それ以外（p1 を含む、全部の役、ds だけ、`["p2","ds"]`、空、重複、`"P2"`、tuple、文字列）は `BoundsError`（`the Docker socket roles are not exactly ["p2"]`）。W56 の「欠ければ UNCONFIRMED」の枝は消した（W56 の判断 2）。
+3. **J3：権威の置き場と鍵のパスを承認に持たせる。** `PreflightExpected` に `authority_store_path`・`anchor_key_path` を加え、必須にした。どちらも正規化した絶対のパスで、鍵は置き場の下（`store + "/"` で始まる）。そうでなければ `BoundsError`（`the authority's store and the anchor key below it need their paths`）。事実の側は、形の不正（`uid`・`gid` も 0 以上の整数。bool は不正）→ パスが承認と違う（`the X is not at its approved path`）→ 種類（置き場はディレクトリ、鍵はファイル。`not a directory`／`not a file`）→ harness が読める（`the harness can read the X`）→ 所有者が authority でない（`the X is not owned by the authority`）→ ACL の順に見る。
+4. **PL4：`agentcore-ipc` と `agentcore-ds` の所属。** 事実に `ipc_group_gid`・`ds_group_gid` を加えた。無いか 0 以上の整数でない → FAIL（`the agentcore-ipc and agentcore-ds groups are not shown`）。docker・ipc・ds の GID のどれか 2 つが同じ → FAIL（`two of the docker, agentcore-ipc and agentcore-ds groups share a GID`）。`IPC_GROUP_ROLES = {p1, p2}`、`DS_GROUP_ROLES = {ds, p2}` の役が入っていない → FAIL（`P1 is not in the agentcore-ipc group` など）、ほかの役が入っている → FAIL（`DS is in the agentcore-ipc group` など）。役は判定器の定数で、承認の値ではない（14.7）。
+5. **J4：P114 の生き残り。** 14.5 の表。
+
+### 14.3 再現（凍結 `8effd42`）と訂正後
+
+`/opt/w57/scripts/w57_repro.py` で、各木の受ける形の事実を作って判定した（凍結の木では新しい欄を渡しても読まない）。UID 0 と UID 1000 の出力は、`euid` の欄を除いて同じ。P114 自身の probe（`p114_probe.py` の写し）も凍結の木で走らせ、P114 の出力と同じ結果を得た（両 UID で同じ）。
+
+| # | ケース | 凍結 `8effd42` | 訂正後 `b70bbe7` |
+|---|---|---|---|
+| 対照 | E-5 の配置（W57 の事実と承認） | PASS | PASS |
+| J1-a | socket に拡張の ACL（`extended_acl: true`） | **PASS** | UNCONFIRMED（`has an extended ACL`） |
+| J1-b | socket の ACL の事実が無い | **PASS** | UNCONFIRMED（`is not shown`） |
+| J1-c | `extended_acl: "no"` | **PASS** | FAIL（形の不正） |
+| J1-d | socket に余分な鍵 | **PASS** | FAIL（形の不正） |
+| J1-e | socket が 0666 で拡張の ACL | FAIL（`P1 can reach`） | FAIL（`P1 can reach`。mode の FAIL が先） |
+| J2-a〜d | 役が `["p1","p2"]`・全部・`["ds"]`・`["p2","ds"]`（事実はその役が docker group にいる） | **PASS** | `BoundsError`（`not exactly ["p2"]`） |
+| J2-e〜g | 空・重複・`"P2"` | `BoundsError`（W56 の理由） | `BoundsError`（`not exactly ["p2"]`） |
+| J2-h | 役の欄が無い | **UNCONFIRMED** | `BoundsError`（`malformed`） |
+| J3-a | 置き場が別のパス（囮） | **PASS** | FAIL（`not at its approved path`） |
+| J3-b | 置き場と鍵の種類が入れ替わる | **PASS** | FAIL（`not a file`） |
+| J3-c | 鍵が置き場の外 | **PASS** | FAIL（`not at its approved path`） |
+| J3-d | 置き場が root の所有 | **PASS** | FAIL（`not owned by the authority`） |
+| J3-e | 鍵が p2 の所有 | **PASS** | FAIL（`not owned by the authority`） |
+| J3-f・g | 承認で鍵が置き場の外・パスが無い | （凍結は欄を受けない） | `BoundsError` |
+| PL4-a | 二つの GID が無い | **PASS** | FAIL（`not shown`） |
+| PL4-b・c | p1・p2 が `agentcore-ipc` にいない | **PASS** | FAIL |
+| PL4-d・e | ds・harness が `agentcore-ipc` にいる | **PASS** | FAIL |
+| PL4-f | p2 が `agentcore-ds` にいない | **PASS** | FAIL |
+| PL4-g・h | p1・collector が `agentcore-ds` にいる | **PASS** | FAIL |
+| PL4-i | `agentcore-ipc` の GID が docker の GID と同じ | **PASS** | FAIL（`share a GID`） |
+
+### 14.4 試験
+
+| 試験 | 凍結 `8effd42` | 訂正後 `b70bbe7` |
+|---|---|---|
+| `test_w57_wc6_judge4.py`（117 件） | 64 failed、53 passed（両 UID で同じ。失敗の一覧も同じ） | 117 passed（両 UID） |
+| `test_w53_wc6_judge.py`（135 件）＋`test_w55_wc6_judge2.py`（92 件）＋`test_w56_wc6_judge3.py`（37 件） | — | 264 passed |
+
+- 凍結で通る 53 件：対照、mode からの FAIL（凍結でも正しい）、凍結も別の理由で拒む承認の値（空・重複・知らない役）、凍結も受ける形の J4 の試験の一部（P114 の生き残りの変異は凍結の判定器には無いので、凍結では通るのが正しい）など。
+- 主な試験：J1（ACL の欠け・拡張・形・余分な鍵、FAIL が先）、J2（15 の悪い値、欠け）、J3（承認のパスの欠け 2 件と形 11 件、事実の囮・種類・外・所有者 9 件、所有者と group の形 24 件）、PL4（欠け、GID の重複、必須の役、余分な役、GID の形）、J4（14.5）。
+- 既存の試験の直し：承認の値に二つのパスを加え、事実に `ipc_group_gid`・`ds_group_gid`・各役の所属（E-5 の配置）を加えた。`extended_acl` を書いていない古い試験の socket は、補助で `extended_acl: False` を足す（J1 の前の試験の意図を保つため）。W56 の「承認の値が無ければ UNCONFIRMED」「役は承認から取る（`["p2","ds"]` で PASS）」の試験は、J2 の決定に合わせて `BoundsError` を確かめる試験に書き換えた。期待を緩めた試験は無い。
+
+### 14.5 J4：P114 の生き残り 11 件
+
+| 変異 | 中身 | 結果 | 殺した試験・理由 |
+|---|---|---|---|
+| Y29 | PF-06 で親の cgroup を P2 が持っても PASS | 殺した | `test_j4_y29_pf06_the_parent_owned_by_another_role_fails`（p2・p1・collector・authority・harness） |
+| Y17 | 置き場のディレクトリを x（検索）だけで読めるとする | 殺した | `test_j4_y17_a_store_the_harness_may_list_is_read`（0704・0740・0770） |
+| Y22 | AppArmor の行を前方一致で比べる | 殺した | `test_j4_y22_a_line_that_only_starts_like_enforce_is_unconfirmed`（3 行） |
+| Y02 | 所有者に所有者の bit が無いと group・other に落ちる | 殺した | `test_j4_y02_the_owner_class_alone_applies_to_the_owner`（p2 が socket を持ち 0060） |
+| Y05 | `groups` に余分な役の鍵 | 殺した | `test_j4_y05_...` |
+| Y06 | 役の項目に余分な鍵 | 殺した | `test_j4_y06_...` |
+| Y21 | 強制でない mode から `prompt` を落とす | 殺した | `test_j4_y21_prompt_is_not_enforcing` |
+| Y23 | 空の profile の行を UNCONFIRMED にする | 殺した | `test_j4_y23_an_empty_profile_line_is_not_shown` |
+| Y32 | docker group の GID に bool・負の数 | 殺した | `test_j4_y32_the_docker_group_gid_is_a_count`（True・False・-1） |
+| Y33 | 承認の役に `"P2"` のような知らない役 | 殺した | J2 の `test_j2_any_socket_roles_but_exactly_p2_are_refused`（`["P2"]`） |
+| Y16 | ファイルを w でも「読める」とする（0o4 → 0o6）。**厳しくする向き** | 生き残った | 同値ではない（harness が書けるだけの鍵を FAIL にする）。判定器は W55 の決定で読みだけを見るので、今の試験では殺せない。W50 BC-10 は「読めず、書けない」と書く。判断を仰ぐ（14.7 の 1） |
+
+### 14.6 変異
+
+| 集合 | 当て方 | 結果 |
+|---|---|---|
+| P114 の変異（34 件。W57 のコードに合わせて当て直したものを含む：Y11・Y12・Y13・Y15・Y16・Y17・Y33） | 訂正後の木の写しに一つずつ当て、W53〜W57 の試験を走らせる。生き残れば E-6 の全試験を走らせる | 33 件を殺した。Y16（厳しくする向き）が生き残った（14.5） |
+| W57 の Z01〜Z30 | 同上 | 最初の実行で 29 件を殺した。Z12（置き場の `gid` に bool を受ける）が生き残った。`test_j3_a_malformed_owner_or_group_of_a_store_fails`（24 件）を加え、殺した |
+
+- 最後の実行（`w57_mutants_final.json`）：64 件のうち 63 件を殺し、Y16 だけが生き残った。
+- Z01〜Z30 の中身：J2（W56 の形に戻す、p2 を含めば可、tuple、欠ければ p2）、J3（鍵が置き場の下でなくてよい、`/` の無い前方一致、パスを比べない、置き場だけ比べる、種類・所有者を見ない、root の所有を許す、`gid`・`uid` の bool）、J1（ACL を見ない、欠けだけ・拡張だけを見る、余分な鍵、真偽値でない旗、ACL が FAIL に勝つ）、PL4（欠けを問題にしない、GID の重複、役の集合の変更、必須・余分を見ない、ipc だけ、所属を見ない、GID の形）。
+- 注：Z22〜Z25 は役の集合の定数を変える変異で、必須と許可が同時に変わるため、対照（E-5 の配置で PASS）で殺された。純粋に緩める向き（必須を見ない・余分を見ない）は Z26・Z27 で、どちらも PL4 の試験で殺した。
+- W53・W55・W56 の変異の集合は、W57 では当て直していない（W57 で変えた PF-07 の部分は、P114 の当て直しと Z の変異で覆った）。
+
+### 14.7 止めて判断を仰ぐ点
+
+1. **harness の書き（Y16）。** W50 BC-10 は「p1・p2・ds・collector・harness から読めず、書けない」と書くが、判定器は読みだけを見る（W55 の決定）。harness が鍵や置き場に書ける配置も PASS になる。書きも FAIL にするか（勧め：する）。W57 では決定の外なので入れていない。
+2. **PL4 の役は定数。** `agentcore-ipc` と `agentcore-ds` に入ってよい役は判定器の定数で、`docker_socket_roles` のような承認の値ではない。根拠は A の配置（`os_layout.py` 22〜23 行、DS の unit 13・54・55 行）。承認の値にするか。
+3. **パスの食い違いは FAIL。** 置き場や鍵が承認のパスに無い時、事実を読み違えた可能性もあるが、閉じた側として FAIL にした（UNCONFIRMED ではない）。
+4. **古い試験の補助。** `extended_acl` を書いていない W53・W55・W56 の試験の socket は、補助で `false` を足した。J1 の意図（欠ければ UNCONFIRMED）は W57 の試験で確かめる。
+
+### 14.8 確かめた結果
+
+Python 3.12.3、Linux（cloud の container）。commit `b70bbe7` の git の clone で走らせた（UID 0 は root 所有の clone、UID 1000 は UID 1000 所有の clone）。UID 1000 は `setpriv --reuid=1000 --regid=1000 --clear-groups env -i PATH=... HOME=...`。両方で `-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`、fd の上限は既定のまま。UID 0 の basetemp は root 所有 0700 の `/root/w57-rbt0` の下。
+
+| 確認 | UID 0 | UID 1000 |
+|---|---|---|
+| 既定の試験の集合 | 5999 passed、141 deselected（rc 0） | 5999 passed、141 deselected（rc 0） |
+| E-6 の判定器の試験（`e6_` を読む 33 ファイル） | 1170 passed、3 deselected（rc 0） | 1170 passed、3 deselected（rc 0） |
+| `test_w57_wc6_judge4.py`（訂正後） | 117 passed | 117 passed |
+| `test_w57_wc6_judge4.py`（凍結 `8effd42`） | 64 failed、53 passed | 64 failed、53 passed（失敗の一覧も同じ） |
+| 再現（14.3） | 14.3 の表 | UID 0 と同じ（`euid` を除く） |
+| P114 の probe（凍結） | P114 の出力と同じ | UID 0 と同じ |
+| 変異（64 件） | 14.6 の表 | — |
+
+静的な検査（commit `b70bbe7` の clone で。`tools/secret_scan.py` は文書の commit の後にも走らせた）：
+
+| 検査 | 結果 |
+|---|---|
+| `ruff format --check .` | 388 files already formatted |
+| `ruff check .` | All checks passed |
+| `mypy` | no issues found in 388 source files |
+| `PYTHONPATH=src lint-imports` | Contracts: 10 kept, 0 broken |
+| `tools/secret_scan.py --mode worktree／index／commit` | すべて rc 0 |
+
+### 14.9 守ったこと、していないこと
+
+- 有料の API、実のモデル、外部の VM、E-5／E-6 の実行、特権の試験、課金はしていない。試験は `-m "not privileged and not sandbox and not simulation and not e5 and not e6"` で走らせた。
+- A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない。
+- subagent は使っていない。
+- 実装した agent 自身の確かめであり、独立の審査ではない。
