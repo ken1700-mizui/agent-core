@@ -53,6 +53,8 @@
 > - P111 F12：E1-5 に止める条件を加えた。予定の停止が使えず、オーナーの毎日の確認に頼る時は、`idle_shutdown_s` を 1 日以上にする（E1-5、BC-13、1.2）。
 > - P111 F13：2.4 と 2.5 の表に「誰が」の列を加えた。D-6 と C-1 はオーナーがする。停止の資格情報の取り消しを D-6・C-1 の後（新しい D-7）に移した。消し残りが見つかった時は、消してから D-6 をやり直す。
 > - P111 I3：NR-5 の「DS が FAIL_SAFE でない」の確かめ方を書いた。
+>
+> **W55 での変更**：NR-4 の `supervisor.py` の行番号を、今の A（`impl/phase-2-evaluation` の `5252936`）に合わせた（`open` の docstring は 290 行）。NR-3 の `record.py` 8〜10 行・83〜88 行と、NR-5 の `__main__.py` 180 行の `serving` の行は、`5252936` でも同じ行にあることを確かめた。ほかは変えていない。
 
 ## 0. 前提
 
@@ -341,7 +343,7 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 | NR-1 | W51 の点検の結果が全体 PASS であることを確かめる | 点検の `record_digest` | PASS でない |
 | NR-2 | DS の unit を止める（`systemctl stop`。例。未確認） | 止めた時刻 | 止まらない |
 | NR-3 | 点検用の記録と、それに付くファイル（`<記録>.head` と `<記録>.lock`。A の `src/agent_core_supervisor/record.py` 8〜10 行・83〜88 行【確認済み】）を、VM の中の証拠のディレクトリの点検の場所へ移し、SHA-256 を記録する。DS の記録の置き場（`/var/lib/agentcore-ds/`）には何も残さない（記録か head が残っていると、初期化は拒まれる。A の `record.py` 653 行【確認済み】）。**W51 の manifest（W51 3.3）は、この移動の後に作る**。manifest のパスは移した後のパスで、D-1 の時のパスと一致する（W54。P111 F10） | 移したファイルと SHA-256、manifest のファイルの SHA-256 | 移せない |
-| NR-4 | ds の UID で `agent_core_supervisor init --record /var/lib/agentcore-ds/deadline-supervisor.log --key-file <DS の鍵>` を走らせ、本番の記録を新しく作る（DS は記録が無いと作らずに FAIL_SAFE になる。A の `src/agent_core_supervisor/supervisor.py` 275 行の docstring【確認済み】）。unit の設定は変えない | 作成の時刻、新しい記録の SHA-256 | 作れない |
+| NR-4 | ds の UID で `agent_core_supervisor init --record /var/lib/agentcore-ds/deadline-supervisor.log --key-file <DS の鍵>` を走らせ、本番の記録を新しく作る（DS は記録が無いと作らずに FAIL_SAFE になる。A の `src/agent_core_supervisor/supervisor.py` の `open` の docstring。A `5252936` の 290 行（W55 で合わせた）【確認済み】）。unit の設定は変えない | 作成の時刻、新しい記録の SHA-256 | 作れない |
 | NR-5 | DS の unit を始め、`InvocationID` が変わり、DS が FAIL_SAFE でないことを確かめる。**確かめ方**（W54。P111 I3）：(1) 新しい `InvocationID` の journal に、DS が起動の時に出す `serving (OK)` の行があること（例：`journalctl -u agentcore-deadline-supervisor.service _SYSTEMD_INVOCATION_ID=<新しい InvocationID>`。例。未確認）。DS は `READY=1` を送った後に `serving (<状態>)` を出し、状態は `OK`・`FAIL_SAFE`・`UNCONFIRMED_STOP`・`UNAVAILABLE` のどれか【確認済み：A `dfe1e09` の `src/agent_core_supervisor/__main__.py` 179〜180 行、`src/agent_core/types/supervisor.py` 58〜62 行の `DsHealth`】。(2) 加えて、p2 の UID から、DS の鍵で封をした `status` の照会を送り、`health` が `OK` であること（DS は p2 の UID の接続だけに答える。A の `src/agent_core_supervisor/server.py` 34〜35・43〜44 行、`client.py` 89〜90 行【確認済み】。照会の道具は【提案】） | 新しい `InvocationID`、journal の行、照会の結果 | `OK` でない（FAIL_SAFE を含む）、または始まらない |
 | NR-6 | W51 の読むだけの項目（1〜9、11、12）をもう一度走らせ、`config_digest` が NR-1 の時と一致することを確かめる。`config_digest` の入力は W51 3.1.1 の定義による（設定だけ。`InvocationID`・`MainPID`・`boot_id`・DS の記録の中身などは入力に無い。W54。P111 F1） | 新しい `config_digest` | 一致しない |
 
