@@ -38,8 +38,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from agent_core.types.errors import AgentCoreError
 from agent_core.types.ids import ReceiptId
@@ -71,6 +72,16 @@ def entry_hash(entry: dict[str, Any]) -> str:
     fields = {k: v for k, v in entry.items() if k not in ("hash", "mac")}
     data = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
     return "sha256:" + hashlib.sha256(_DOMAIN + data).hexdigest()
+
+
+# D113 (T23-F3): a stored MAC is 64 lower-case hex digits. Anything else (a
+# non-ASCII character made compare_digest raise TypeError, which escaped the
+# typed ExecutionRecordError) is refused as malformed before the comparison.
+_MAC_FORM = re.compile(r"[0-9a-f]{64}")
+
+
+def _well_formed(mac: object) -> TypeGuard[str]:
+    return type(mac) is str and _MAC_FORM.fullmatch(mac) is not None
 
 
 def _mac(key: SecretKey, text: str) -> str:
@@ -210,7 +221,9 @@ class ExecutionRecord:
             if entry.get("prev") != previous or entry.get("hash") != entry_hash(entry):
                 raise ExecutionRecordError("an execution record entry does not match its chain")
             mac = entry.get("mac")
-            if not isinstance(mac, str) or not hmac.compare_digest(mac, _mac(key, entry["hash"])):
+            if not _well_formed(mac):
+                raise ExecutionRecordError("an execution record entry has a malformed MAC")
+            if not hmac.compare_digest(mac, _mac(key, entry["hash"])):
                 raise ExecutionRecordError("an execution record entry has no valid MAC")
             if number == 1 and (entry.get("kind"), entry.get("format")) != ("genesis", FORMAT):
                 raise ExecutionRecordError("the execution record has no genesis entry")
@@ -231,7 +244,9 @@ class ExecutionRecord:
             raise ExecutionRecordError("the execution record head is missing") from exc
         body = f"{head.get('record_id')}:{head.get('seq')}:{head.get('hash')}"
         mac = head.get("mac")
-        if not isinstance(mac, str) or not hmac.compare_digest(mac, _mac(self._key, body)):
+        if not _well_formed(mac):
+            raise ExecutionRecordError("the execution record head has a malformed MAC")
+        if not hmac.compare_digest(mac, _mac(self._key, body)):
             raise ExecutionRecordError("the execution record head has no valid MAC")
         if head.get("record_id") != self.record_id:
             raise ExecutionRecordError("the head names another record_id")
