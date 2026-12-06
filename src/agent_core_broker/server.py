@@ -98,6 +98,22 @@ class _RefusedError(Exception):
         self.code = code
 
 
+# D112 (T11-F1, C2-N1): a backend (Docker) call is tried at most this many times
+# when it fails with a transient error (a timeout, an unexpected answer).
+BACKEND_ATTEMPTS = 3
+_KEPT_ERRORS = 100
+
+
+class _BackendError(Exception):
+    """A backend call that still failed after ``BACKEND_ATTEMPTS`` tries (the
+    last error is its ``__cause__``)."""
+
+
+def _keep(errors: list[str], text: str) -> None:
+    errors.append(text[:300])
+    del errors[:-_KEPT_ERRORS]
+
+
 _BODIES: dict[ipc.RequestKind, type[BaseModel]] = {
     ipc.RequestKind.PREPARE: PrepareRequest,
     ipc.RequestKind.START: StartRequest,
@@ -136,7 +152,12 @@ class Watchdog:
             try:
                 self._broker.tick()
             except ExecutionRecordError as exc:
-                self.errors.append(str(exc))  # the record is then unusable: starts refused
+                _keep(self.errors, str(exc))  # the record is then unusable: starts refused
+            except Exception as exc:  # noqa: BLE001 -- D112: recorded; starts refused
+                # D112 (T11-F1): an unexpected error in one tick never ends the
+                # watchdog. Recorded; new starts are refused until a tick succeeds.
+                _keep(self.errors, f"{type(exc).__name__}: {exc}")
+                self._broker.backend_unhealthy = f"tick: {type(exc).__name__}"
             self.ticks += 1
             self.max_delay_s = max(self.max_delay_s, time.monotonic() - scheduled)
 
@@ -184,6 +205,12 @@ class Broker:
         self._lock = threading.Lock()
         # Connections that ended before the answer was sent (last 100 kinds).
         self.connection_errors: list[str] = []
+        # D112: backend errors (each failed try), replies too large for the frame,
+        # and why the last tick could not enforce every deadline (None: it could;
+        # otherwise new starts are refused before acceptance).
+        self.backend_errors: list[str] = []
+        self.response_errors: list[str] = []
+        self.backend_unhealthy: str | None = None
 
     @classmethod
     def open(
@@ -327,7 +354,15 @@ class Broker:
             "refusal": None if refusal is None else refusal.value,
             "body": body if refusal is None else None,
         }
-        return ipc.frame(ipc.encode_request(ipc.sign_response(data, self._key)))
+        payload = ipc.encode_request(ipc.sign_response(data, self._key))
+        if len(payload) > ipc.MAX_MESSAGE_BYTES and refusal is None:
+            # D112 (T11-F5): a reply too large for the frame (e.g. COLLECT within
+            # P2's own output limits, non-ASCII paths) is found before it is sent
+            # and answered as a refusal; nothing is copied out.
+            kind = "" if request is None else request.kind.value
+            _keep(self.response_errors, f"{kind}: reply too large ({len(payload)} bytes)")
+            return self._response(request, refusal=ipc.RefusalCode.SANDBOX_FAILURE)
+        return ipc.frame(payload)
 
     # ------------------------------------------------------------ handling
 
@@ -354,6 +389,31 @@ class Broker:
                 self._record, self.record_error = None, f"{exc.code}: {exc}"
                 return self._response(request, refusal=ipc.RefusalCode.RECORD_UNAVAILABLE)
         return self._response(request, body=result)
+
+    def _backend(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
+        """D112 (T11-F1, C2-N1): one backend call, tried at most
+        ``BACKEND_ATTEMPTS`` times on a transient error; every failed try is
+        recorded in ``backend_errors``. A failure that remains raises
+        ``_BackendError``: a request is answered SANDBOX_FAILURE, a tick keeps
+        new starts refused. Nothing ends the watchdog or ``serve()`` silently."""
+        last: Exception | None = None
+        for _ in range(BACKEND_ATTEMPTS):
+            try:
+                return call(*args)
+            except StagingCleanupError:
+                raise  # its own rule (D22): recorded, refused, retried by the next reap
+            except (DockerError, OSError) as exc:
+                last = exc
+                _keep(self.backend_errors, f"{what}: {type(exc).__name__}: {exc}")
+        raise _BackendError(what) from last
+
+    def _answering(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
+        """A backend call while answering a request: a failure that remains is
+        the request's SANDBOX_FAILURE (nothing is changed by it)."""
+        try:
+            return self._backend(what, call, *args)
+        except _BackendError as exc:
+            raise _RefusedError(ipc.RefusalCode.SANDBOX_FAILURE) from exc
 
     def _usable_record(self) -> ExecutionRecord:
         if self._record is None or self._record.broken is not None:
@@ -456,6 +516,9 @@ class Broker:
         if not self.sandbox.knows_program(body.program_ref):
             raise _RefusedError(ipc.RefusalCode.PROGRAM_REFUSED)
         record.raise_epoch(body.owner_epoch)
+        if self.backend_unhealthy is not None:
+            # D112 (T11-F1): the last tick could not enforce every deadline
+            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # before acceptance
         boot = self._boot_now()
         if boot is None:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # before acceptance
@@ -580,7 +643,7 @@ class Broker:
         state = record.state(receipt_id)
         if state is not SandboxState.ACCEPTED:
             return state
-        seen = self.sandbox.observe(receipt_id)
+        seen = self._answering("observe", self.sandbox.observe, receipt_id)
         if seen is None:
             return state  # nothing live (e.g. after a restart): stays ACCEPTED (unknown)
         if seen.state is SandboxState.FINISHED:
@@ -623,11 +686,11 @@ class Broker:
     def _stop(self, body: StopRequest, record: ExecutionRecord) -> StopResult:
         self._known(body.receipt_id, body.attempt_id, record)
         state = self._observe(body.receipt_id, record)
-        live = self.sandbox.observe(body.receipt_id) is not None
+        live = self._answering("observe", self.sandbox.observe, body.receipt_id) is not None
         if (
             state is SandboxState.RUNNING
             and live
-            and self.sandbox.stop(body.receipt_id, body.grace_ms)
+            and self._answering("stop", self.sandbox.stop, body.receipt_id, body.grace_ms)
         ):
             state = self._observe(body.receipt_id, record)
         return StopResult(
@@ -673,10 +736,15 @@ class Broker:
             raise _RefusedError(ipc.RefusalCode.NOT_FINISHED)
         if state is not SandboxState.REAPED:
             try:
-                self.sandbox.reap(body.receipt_id)
+                self._backend("reap", self.sandbox.reap, body.receipt_id)
             except StagingCleanupError as exc:
                 # not reaped: recorded, refused, retried by the next reap (D22)
                 record.update(body.receipt_id, cleanup_error=type(exc).__name__)
+                raise _RefusedError(ipc.RefusalCode.SANDBOX_FAILURE) from exc
+            except _BackendError as exc:
+                # D112 (C2-N1): the same rule for a Docker error in the removal
+                cause = exc.__cause__
+                record.update(body.receipt_id, cleanup_error=type(cause).__name__)
                 raise _RefusedError(ipc.RefusalCode.SANDBOX_FAILURE) from exc
             record.reaped(body.receipt_id)
             self._release(body.receipt_id)
@@ -694,15 +762,17 @@ class Broker:
                 self._tick(record)
 
     def _tick(self, record: ExecutionRecord) -> None:
+        """D112 (T11-F1): a backend call that still fails after its retries is
+        recorded and leaves ``backend_unhealthy`` set (new starts refused) until
+        a tick succeeds; an expired execution that cannot be observed is
+        stopped all the same (closed side). Nothing is raised for it."""
         now = self._clock.monotonic_ms()
         boot = self._boot_now()
+        unhealthy: str | None = None
         for entry in record.accepted():
             if entry["state"] != SandboxState.ACCEPTED.value:
                 continue
             receipt = ReceiptId(entry["receipt_id"])
-            seen = self.sandbox.observe(receipt)
-            if seen is None or seen.state is not SandboxState.RUNNING:
-                continue
             if entry.get("accepted_by", str(self._instance)) == str(self._instance):
                 expired = now - int(entry["started_ms"]) >= int(entry["deadline_ms"])
             elif boot is not None and entry.get("boot_id") == boot[0]:
@@ -710,8 +780,27 @@ class Broker:
                 expired = boot[1] - int(entry["started_boot_ms"]) >= int(entry["deadline_ms"])
             else:
                 expired = True  # the deadline cannot be restored safely: stop now
-            if expired and self.sandbox.stop(receipt, int(entry.get("grace_ms", 0))):
+            try:
+                seen = self._backend("observe", self.sandbox.observe, receipt)
+            except _BackendError:
+                unhealthy = unhealthy or f"observe {receipt}"
+                if not expired:
+                    continue
+            else:
+                if seen is None or seen.state is not SandboxState.RUNNING:
+                    continue
+            if not expired:
+                continue
+            try:
+                stopped = self._backend(
+                    "stop", self.sandbox.stop, receipt, int(entry.get("grace_ms", 0))
+                )
+            except _BackendError:
+                unhealthy = unhealthy or f"stop {receipt}"
+                continue
+            if stopped:
                 record.stopped(receipt, reason="deadline")
+        self.backend_unhealthy = unhealthy
 
     # ------------------------------------------------------------ sockets
 
@@ -734,6 +823,11 @@ class Broker:
             # the execution record already says what was done; P1 asks with status.
             self.connection_errors.append(type(exc).__name__)
             del self.connection_errors[:-100]
+        except Exception as exc:  # noqa: BLE001 -- D112: recorded; serve() continues
+            # D112 (T11-F1, T11-F5, T23-F1): any other error while answering one
+            # connection is recorded and the connection dropped without an answer
+            # (P1 asks with status); serve() continues with the next connection.
+            _keep(self.connection_errors, f"{type(exc).__name__}: {exc}")
         finally:
             sock.close()
 

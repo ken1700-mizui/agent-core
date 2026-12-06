@@ -85,6 +85,19 @@ def _no_dotdot(values: tuple[str, ...]) -> None:
             raise ValueError("paths are relative and never contain '..'")
 
 
+def require_supported_deny_patterns(values: tuple[str, ...]) -> None:
+    """D112 (T01-F1): a deny pattern is one of the two forms the matcher
+    (``agent_core.safety.paths.matches``) supports: an exact path, or ``dir/**``
+    for everything under ``dir/``. Any other wildcard (``**``, ``dir/*``,
+    ``*.key``, ``a/**/b``) would match nothing, so the deny would fail open: it
+    is refused here instead (closed side)."""
+    _no_dotdot(values)
+    for value in values:
+        prefix = value[:-3] if value.endswith("/**") else value
+        if "*" in prefix:  # (an empty prefix cannot pass the path pattern)
+            raise ValueError("a deny pattern is an exact path or 'dir/**' (no other wildcard)")
+
+
 class SecretKey:
     """Key bytes that never appear in repr, str, logs or serialized records."""
 
@@ -354,7 +367,7 @@ class Policy(FrozenModel):
         require_unique([(t.tool_id, t.version) for t in self.tools], "tool pins")
         if ModelProviderKind.LIVE in self.model_providers:
             raise ValueError("live providers are not allowed in Phase 1")
-        _no_dotdot(self.deny_resources)
+        require_supported_deny_patterns(self.deny_resources)
         return self
 
     def policy_hash(self) -> str:

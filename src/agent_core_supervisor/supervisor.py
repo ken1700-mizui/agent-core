@@ -237,6 +237,18 @@ class Supervisor:
         self._lock = threading.Lock()
         self._targets: dict[str, dict[str, Any]] = {}
         self._reserved: dict[str, dict[str, Any]] = {}  # A1: reserved, not yet registered
+        # D112 (T07-F2): lookups without a walk over every registration. A
+        # target name -> its receipt (registered or reserved), a container id
+        # -> its receipt, and the registrations each cycle enforces: all but
+        # the closed ones whose cgroup is gone (the same entry objects as in
+        # ``_targets``). A retired one returns as soon as the delegated root
+        # holds its name again (DS-03). Its state changes only by a release,
+        # which ends with its parent absent (A1) or its scope gone: it stays
+        # retired, as it would be retired again.
+        self._by_target: dict[str, str] = {}
+        self._by_container: dict[str, str] = {}
+        self._live: dict[str, dict[str, Any]] = {}
+        self.listing_error: str | None = None  # the last cycle's listing failure
         self._cleanup: dict[str, str] = {}  # A1: parent -> why its removal failed
         self._checked = False  # D30-01: a complete enforcement cycle has run
         self._cycle_errors = 0
@@ -248,6 +260,9 @@ class Supervisor:
             except (KeyError, TypeError, ValueError) as exc:
                 self._targets.clear()
                 self._reserved.clear()
+                self._live.clear()
+                self._by_target.clear()
+                self._by_container.clear()
                 self._record = None
                 record.close()
                 self.record_error = f"the record does not replay: {type(exc).__name__}"
@@ -330,6 +345,7 @@ class Supervisor:
     def _apply(self, event: dict[str, Any], index: int | None = None) -> None:
         if event["kind"] == "reserve":
             self._reserved[event["receipt_id"]] = dict(event)
+            self._by_target[event["target"]] = event["receipt_id"]
         elif event["kind"] == "unreserve":
             self._reserved.pop(event["receipt_id"], None)
         elif event["kind"] == "reserve_state":  # D30-01
@@ -342,7 +358,10 @@ class Supervisor:
             self._episode(r, before, r["kill_state"], index)
         elif event["kind"] == "register":
             self._reserved.pop(event["receipt_id"], None)
-            self._targets[event["receipt_id"]] = dict(event, state=S.REGISTERED.value)
+            entry = self._targets[event["receipt_id"]] = dict(event, state=S.REGISTERED.value)
+            self._live[event["receipt_id"]] = entry
+            self._by_target[event["target"]] = event["receipt_id"]
+            self._by_container[event["container_id"]] = event["receipt_id"]
         elif event["kind"] == "members":  # D39-R02: processes seen in it
             entry = (self._reserved if event["reserved"] else self._targets)[event["receipt_id"]]
             entry.setdefault("members", []).extend([int(p), int(s)] for p, s in event["members"])
@@ -927,11 +946,26 @@ class Supervisor:
             durable=False,
         )
 
+    def _entry_of(self, target: str) -> tuple[str, dict[str, Any]] | None:
+        """D112 (T07-F2): the registration (else the reservation) that holds
+        ``target``, from the index (a name belongs to one receipt: A1 derives
+        it from the receipt, the systemd layout from a container id that is
+        never registered twice)."""
+        receipt = self._by_target.get(target)
+        if receipt is None:
+            return None
+        entry = self._targets.get(receipt)
+        if entry is None:
+            entry = self._reserved.get(receipt)
+        if entry is None or entry["target"] != target:
+            return None
+        return receipt, entry
+
     def _ino_of(self, target: str) -> int | None:
-        for entry in (*self._targets.values(), *self._reserved.values()):
-            if entry["target"] == target and entry.get("cg_ino") is not None:
-                return int(entry["cg_ino"])
-        return None
+        found = self._entry_of(target)
+        if found is None or found[1].get("cg_ino") is None:
+            return None
+        return int(found[1]["cg_ino"])
 
     def register(self, reg: Registration) -> TargetView:
         with self._lock:
@@ -940,7 +974,7 @@ class Supervisor:
             receipt = str(reg.receipt_id)
             if receipt in self._targets:
                 raise DsRefusedError(DsRefusal.DUPLICATE, "receipt already registered")
-            if any(t["container_id"] == reg.container_id for t in self._targets.values()):
+            if reg.container_id in self._by_container:  # D112: the index
                 raise DsRefusedError(DsRefusal.DUPLICATE, "container already registered")
             identity: dict[str, Any] = {}  # D39-R02: the reserved parent's identity
             if self._a1:
@@ -1033,6 +1067,8 @@ class Supervisor:
             elif self._cgroups.exists(t["target"]):
                 raise DsRefusedError(DsRefusal.STATE_MISMATCH, "the target exists before its start")
             self._set(str(receipt), S.CONFIRMED, durable=True, confirmed_at_ms=now)
+            # D112 (T07-F1): CONFIRMED may run, so its B now plans the next wake-up
+            self._wake.set()
             return self._view(str(receipt))
 
     def started(self, receipt: ReceiptId, pid: int) -> TargetView:
@@ -1053,6 +1089,7 @@ class Supervisor:
                 raise DsRefusedError(DsRefusal.NOT_A_MEMBER, "not the registered cgroup")
             if member and t["state"] == S.CONFIRMED.value:
                 self._set(str(receipt), S.ATTACHED, **self._identity_at_start(t, pid))
+                self._wake.set()  # D112 (T07-F1): re-plan the next wake-up
             # None: the process is already gone (finished); it stays CONFIRMED,
             # watched until released, like any start not seen.
             return self._view(str(receipt))
@@ -1165,10 +1202,8 @@ class Supervisor:
         return outcome
 
     def _receipt_of(self, target: str) -> str | None:
-        for receipt, entry in (*self._targets.items(), *self._reserved.items()):
-            if entry["target"] == target:
-                return receipt
-        return None
+        found = self._entry_of(target)
+        return None if found is None else found[0]
 
     # ------------------------------------------------------------ D59: drain (D58-04)
 
@@ -1252,18 +1287,57 @@ class Supervisor:
                 return
             self._cycle_errors = 0
             boot = self._boot_now()
+            self._plan_cycle()
             dispatched = self._dispatch_due(boot)
-            for receipt, t in list(self._targets.items()):
+            for receipt, t in list(self._live.items()):
                 self._enforce(receipt, t, S(t["state"]), boot, dispatched.get(receipt))
             if self._a1:
                 self._enforce_reservations(boot)
                 for target in list(self._cleanup):
                     self._remove_parent(target, site="cleanup_retry")
-                for t in self._targets.values():
+                for t in list(self._live.values()):
                     if t["state"] in (S.RELEASED.value, S.KILLED.value):
                         self._remove_parent(t["target"], site="closed_target")
             if boot is not None and self._cycle_errors == 0 and self._cgroups.unavailable() is None:
                 self._checked = True  # D30-01: every read of a complete cycle succeeded
+
+    def _plan_cycle(self) -> None:
+        """D112 (T07-F2): which registrations this cycle enforces, from ONE
+        listing of the delegated root. A registration whose name is listed
+        is enforced again (DS-03: a parent recreated by someone else, a
+        container that runs again); a closed one (KILLED, RELEASED,
+        EXPIRED_UNSEEN) whose name is not listed leaves the cycle (a failed
+        removal is retried from ``_cleanup`` all the same). For such a one
+        ``_enforce`` does nothing (absent, and no process can be in it:
+        ``_may_have_run``), and on cgroup v2 a target can exist only as a
+        directory of that root, which the listing shows. A listing that fails: every registration is
+        enforced, as before D112 (closed side)."""
+        try:
+            names = self._cgroups.targets()
+        except (CgroupError, OSError) as exc:
+            self.listing_error = f"{type(exc).__name__}: {exc}"[:200]
+            for receipt in self._targets:  # the fallback walks every registration
+                self._live.setdefault(receipt, self._targets[receipt])
+            return
+        self.listing_error = None
+        listed = set(names)
+        for name in listed:
+            found = self._entry_of(name)
+            if found is not None and found[0] in self._targets:
+                self._live.setdefault(found[0], found[1])
+        for receipt, t in list(self._live.items()):
+            if S(t["state"]) in _CLOSED and t["target"] not in listed and self._reported(t):
+                del self._live[receipt]
+
+    def _reported(self, t: dict[str, Any]) -> bool:
+        """D112: a closed target leaves the cycle only once nothing more would
+        be reported for it: A1 removes the parent of a KILLED or RELEASED one
+        every cycle and reports a changed outcome (D57 4.3), so it stays until
+        this instance has reported ``absent_before`` for it (later identical
+        outcomes are not reported). The diagnostic record is unchanged."""
+        if not self._a1 or t["state"] not in (S.RELEASED.value, S.KILLED.value):
+            return True
+        return self._removals.get(t["target"]) == "absent_before|"
 
     def _dispatch_due(self, boot: tuple[str, int] | None) -> dict[str, _Dispatched]:
         """D58-01, D58-03: every target whose deadline enforcement is due (a
@@ -1278,7 +1352,7 @@ class Supervisor:
         if boot is None:
             return {}
         due = []
-        for receipt, t in self._targets.items():
+        for receipt, t in self._live.items():
             state = S(t["state"])
             expired = boot[0] != t["boot_id"] or boot[1] >= t["deadline_boot_ms"]
             if state in _KILLING or (state in _RUN_ALLOWED and expired):
@@ -1312,7 +1386,7 @@ class Supervisor:
             wait = period_s - (self._mono() - self._period_started)
             boot = self._boot_now()
             if boot is not None:
-                for t in self._targets.values():
+                for t in self._live.values():  # D112: run states are never retired
                     if S(t["state"]) in _RUN_ALLOWED and t["boot_id"] == boot[0]:
                         left = t["deadline_boot_ms"] - boot[1]
                         wait = min(wait, max(left, 0) / 1000 + 0.001)
