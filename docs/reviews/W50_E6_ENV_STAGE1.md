@@ -29,6 +29,18 @@
 > - W51 の項目 14 のための最小の image の事前の取得を BC-2 に加えた。
 > - 0.3 の未決の表と 6 章のオーナー記入の一覧を、2026-12-06 の判断に合わせた。
 > - 事前の点検の中身の参照先に W51 を加えた（0.2、2.2）。
+>
+> **W52 追記2（P109 の反映。agent-core-evidence `claude/p109-evidence` `d7fbb7f`）**：
+>
+> - P109-01：止まった時の破棄の期限（決めなければ破棄）と、D-1 の失敗の期限を 2.0 に加えた。
+> - P109-02：寿命の上限と遊休の停止を守らせる段（E1-5、BC-13）を加えた。
+> - P109-03：事業者の予算の警告を設定する段を E1-0 に加えた。強い上限を使えるかは【未確認】。
+> - P109-04：D-6 の確認の一覧を D-3 と同じにし、停止の資格情報の取り消し（D-5）を加えた。
+> - P109-05：libvirt の snapshot・nvram・storage の volume の削除を R-2・R-3・R-7 に加えた。
+> - P109-06：`cgroup.delegated` を相対のパスにした。`users` の追加と 0 の欄は、雛形と検証の規則の変更として明記した。
+> - P109-08：事前点検の項目 14 は点検用の DS の記録を使い、本番の DS の記録は点検の後に新しく作る段（2.2.1 の NR-1〜NR-6）を加えた。
+> - K-4：anchor の鍵を読めるのは authority と guest の root（TCB）と書き直した（1.1、BC-10、2.1.4）。
+> - K-6・K-7：権威と起動器を systemd の unit で動かす段を BC-10a に分けて書いた。`RuntimeMaxSec` と `max_run_s` の関係を 1.1 と BC-10a に書いた。
 
 ## 0. 前提
 
@@ -107,8 +119,8 @@
 | `users.collector`（雛形に無い。追加） | 【オーナー記入】（案：`agentcore-e6-collector`） | 同左 | OD-87-2 の決定（W49 4.2.3）。名前は【提案】 |
 | `users.authority`（雛形に無い。追加） | 【オーナー記入】（案：`agentcore-e6-authority`） | 同左 | OD-87-2 の決定（W49 4.2.3）。起動器と権威が動く UID（OD-87-13 の決定）。名前は【提案】 |
 | `users.harness`（雛形に無い。W52 で追加） | 【オーナー記入】（案：`agentcore-e6-harness`） | 同左 | OD-87-2 の決定（W49 4.2.3。P108 の H-05）。試験の harness（調整役）が動く UID。anchor・鍵・権威の置き場を読めず、書けない。名前は【提案】 |
-| 管理の root | 試験の担当の別のアカウント。使用を記録 | 同左 | D53 8.2、PF-07【確認済み】 |
-| `cgroup.delegated` | `/sys/fs/cgroup/system.slice/agentcore-deadline-supervisor.service` | 同左 | A の unit の `--cgroup-root`【確認済み】 |
+| 管理の root | 試験の担当の別のアカウント。使用を記録。guest の root は TCB（W49 4.2.2）で、anchor の鍵を含む VM の中のすべてを読める | 同左 | D53 8.2、PF-07【確認済み】。TCB の前提は OD-87-1 の B（オーナー承認済み（2026-12-06）。W52 追記2。P109 の K-4） |
+| `cgroup.delegated` | `system.slice/agentcore-deadline-supervisor.service`（`/sys/fs/cgroup` からの相対のパス） | 同左 | A の unit の `--cgroup-root`（`/sys/fs/cgroup/system.slice/agentcore-deadline-supervisor.service`）【確認済み】。R の検証の規則は相対のパスを要する（P109 の V1。W52 追記2 で訂正） |
 | `cgroup.v1_mounts_allowed` | `false` | `false` | R の雛形 |
 | `apparmor.profile` / `mode` | `docker-default` / `enforce`（【オーナー記入】で確定） | 同左 | E-5 で承認された profile は `docker-default (enforce)`（`src/agent_core_broker/docker_backend.py:321`、`E5_RUN_46166454491.md` 79 行）【確認済み】。E-6 で同じにするかはオーナーが決める |
 | `docker.userns_remap` | `default` | `default` | A の `daemon.json.example`【確認済み】 |
@@ -123,11 +135,16 @@
 | `trace.instance` | 【オーナー記入】（案：`agentcore-e6`） | 同左 | 名前は【提案】 |
 | `trace.record_tgid` | `true` | `true` | R の雛形 |
 | `emergency_stop.mechanism` | 事業者の API による電源の停止（VM の外から） | host での guest の強制停止（例：`virsh destroy`） | W49 5.2 の 14 行【提案】 |
-| `emergency_stop.max_run_s` | 【オーナー記入】 | 同左 | 1 回の実行の時間の上限 |
+| `emergency_stop.max_run_s` | 【オーナー記入】。0 にしない | 同左 | 1 回の実行の時間の上限で、VM の外の緊急の停止を引く期限。**`RuntimeMaxSec`（権威と起動器の unit の時間の上限）より長くする**：`max_run_s` ≥ `RuntimeMaxSec` ＋ 権威の unit の停止の時間（`TimeoutStopSec`）＋ 余裕。先に systemd が権威を止め、VM の外の停止は最後の手段になる（W52 追記2。P109 の K-7）【提案】 |
 | `vm_lifetime.destroy_after_run` | `true` | `true` | R の雛形 |
 | `vm_lifetime.procedure_sha256` | 【オーナー記入】（承認した 2.4（E1）または 2.6（E2）の本文の SHA-256） | 同左 | 1.4 |
 | `evidence.storage` | 【オーナー記入】 | 同左 | 新しい承認が要る（D53 8.2） |
 | `evidence.approval_ref` | 【オーナー記入】 | 同左 | 同上 |
+
+**雛形と検証の規則の変更**（W52 追記2。P109-06）【確認済み：P109 の `w50_fill_probe`】：
+
+- `users.collector`・`users.authority`・`users.harness` の追加は、R の検証の規則で拒否される（`section users is not exactly ['ds', 'p1', 'p2']`）。雛形（`environment.example.json`）と検証の規則（`tests/support/e6_preparation.py`）の変更が要る。OD-87-14 の取り込み（W49 4.2.9）と一緒に行う。
+- 数の欄の 0 は、R の規則で未記入として拒否される（`max_run_s`、`idle_shutdown_s`、`cost_inputs.egress_bytes` など）。この文書では 0 でない値を決めるか、規則の変更として書く（1.1、1.2、3.1 の該当する行）。
 
 ### 1.2 準備の欄（`preparation.example.json` の各欄）
 
@@ -139,7 +156,7 @@
 | `network.admin_path` | 【オーナー記入】（案：事業者のコンソール、または管理専用の SSH の鍵と送信元の IP の制限） | 【オーナー記入】（案：host のコンソール、`virsh console`） | 【提案】 |
 | `network.inbound` | `admin_only`（固定） | `admin_only`（固定） | R の検証の規則の `FIXED` |
 | `lifetime.max_vm_lifetime_s` | 【オーナー記入】（例：72 時間＝259 200） | 【オーナー記入】 | 例は W49 5.3 の 72 時間【提案】 |
-| `lifetime.idle_shutdown_s` | 【オーナー記入】 | 【オーナー記入】 | — |
+| `lifetime.idle_shutdown_s` | 【オーナー記入】。0 にしない（R の規則は 0 を未記入として拒否する。P109 の V6） | 【オーナー記入】。遊休の停止を使わないなら、規則の変更（0 を「使わない」と読む）として OD-87-14 の取り込みで扱う | BC-13（W52 追記2） |
 | `lifetime.destroy_after_run` | `true`（固定） | `true`（固定） | R の検証の規則の `FIXED` |
 | `administration.operator` | 【オーナー記入】（独立の担当の役割） | 同左 | SG1 計画 4 章 |
 | `administration.independent_of_workload` | `true`（固定） | `true`（固定） | R の検証の規則の `FIXED` |
@@ -210,6 +227,11 @@
 - 各段の始めに、要る承認の参照があることを確かめる。無ければ止める。
 - 各段で、した操作と結果を、VM の外の作業の記録に書く（時刻、操作の主、結果）。
 - 予期しない結果や不明の結果では止める。推測で先へ進まない（R の計画 3 章の最後の文）。
+- **止めた後の破棄**（W52 追記2。P109-01）【提案】：
+  - E1-1（VM の作成）の後にどこかの段で止めたら、オーナーが期限（【オーナー記入】。例：24 時間）の中に、破棄（2.4）か続行かを決める。**期限の中に決めなければ破棄する。**
+  - 止めている間も課金は続く。止めた時刻と期限を、VM の外の作業の記録に書く。
+  - E2 では、同じ期限で、戻し（2.6）か続行かを決める。
+- **D-1・R-1（証拠の取り出し）の失敗**：期限（【オーナー記入】）を設ける。期限を過ぎたら、取り出せた分だけを manifest に記録し、取り出せなかったものと理由を書いて、破棄に進む。
 - 秘密（API の資格情報、鍵）は、リポジトリ、証拠の置き場、VM の中の証拠のディレクトリに置かない。
 - 命令の名前は例である。実の VM で検証していない。
 
@@ -219,12 +241,12 @@
 
 | 段 | 誰が | すること | 記録 | 止める条件 |
 |---|---|---|---|---|
-| E1-0 | オーナー | 承認の参照（準備・配置・費用）をそろえる。独立の担当に、事業者のプロジェクトの権限を渡す。権限は、その VM の作成・停止・削除に限る | 承認の参照、権限の範囲 | 承認が一つでも無い |
+| E1-0 | オーナー | 承認の参照（準備・配置・費用）をそろえる。独立の担当に、事業者のプロジェクトの権限を渡す。権限は、その VM の作成・停止・削除に限る。**事業者の予算の警告を、月の上限（OD-W49-8a）の 50・90・100% でオーナーへ送るように設定する**（W52 追記2。P109-03）。予算の強い上限（超えたら資源を止める仕組み）を使えるかは、事業者ごとに【未確認】。使えるなら設定し、使えないなら警告と 2.0 の期限で代える | 承認の参照、権限の範囲、予算の警告の設定 | 承認が一つでも無い。予算の警告を設定できない |
 | E1-1 | 担当 | VM を作る。事業者・地域・型・イメージ・disk は【オーナー記入】。専有の vCPU の型が望ましい（1.3 の 16 行）。**VM の外から見た識別子（事業者のインスタンスの識別子）を記録する**（W52 で追加。W51-D8。W51 3.2 の `expected_host` の出どころ） | VM の識別子（インスタンスの識別子）、型、イメージの識別子、作成の時刻 | 承認と違う型・地域 |
 | E1-2 | 担当 | 事業者の firewall を設定する。受信は管理の経路だけ。送信は、BC-2 の取得が済むまでは package の取得先に限り、その後は全部拒否にする | firewall の規則の内容 | 送信の拒否を設定できない |
 | E1-3 | 担当 | 管理の経路を用意する。事業者のコンソール、または管理専用の SSH（鍵は担当が持つ。送信元の IP を制限） | 管理の経路の種類 | workload と同じ経路しか無い |
 | E1-4 | オーナー | 緊急の停止を登録する。VM の外から事業者の API で電源を切る手段で、資格情報はオーナーが持つ。期限（`max_run_s`）を記録 | 停止の手段、引ける人、期限 | VM の外から止められない |
-| E1-5 | 担当 | 寿命の上限を登録する。上限の時刻に破棄の手順（2.4）を始める予定を、VM の外に記録する | 上限の時刻 | — |
+| E1-5 | 担当 | 寿命の上限を登録する。上限の時刻に破棄の手順（2.4）を始める予定を、VM の外に記録する。**守らせる仕組み**（W52 追記2。P109-02）：事業者の側の予定の停止・削除を使えるなら設定する（使えるかは【未確認】）。使えないなら、オーナーが毎日、VM の外から事業者の資源の一覧を見て、上限を過ぎた資源があれば 2.4 を始める | 上限の時刻、予定の停止・削除の設定、または毎日の確認の記録 | — |
 
 #### 2.1.2 E2 だけの段
 
@@ -246,13 +268,15 @@
 | BC-3 | 利用者を作る：p1・p2・ds・collector・authority・harness（名前は 1.1。harness は W52 で追加）。ds は shell なし（R の `prepare_vm.sh` の計画の 3） | UID・GID の一覧 | PF-07 |
 | BC-4 | AppArmor を有効にし、決めた profile（1.1）を enforce で読み込む | profile の一覧 | PF-04 |
 | BC-5 | Docker を固定の版で入れ、`/etc/docker/daemon.json` を A の `daemon.json.example`（5.4 に写した）の値にする | `docker info` の写し、`daemon.json` の SHA-256 | PF-05・06 |
-| BC-6 | DS の unit を A の雛形（`agentcore-deadline-supervisor.service`）から入れる。`AGENTCORE_P2_UID` を BC-3 の p2 の UID に置き換える。鍵のファイル（`--key-file`）は ds だけが読める | unit の SHA-256、委任の cgroup の所有者 | PF-03・06・07 |
+| BC-6 | DS の unit を A の雛形（`agentcore-deadline-supervisor.service`）から入れる。`AGENTCORE_P2_UID` を BC-3 の p2 の UID に置き換える。鍵のファイル（`--key-file`）は ds だけが読める。DS の記録は `agent_core_supervisor init` で作る（記録を作る唯一の道。DS-01。A の `__main__.py` 89 行【確認済み】）。**この記録は点検用の記録**で、事前点検の項目 14 の登録が残る。本番の記録は点検の後に 2.2.1 で新しく作る（W52 追記2。P109-08） | unit の SHA-256、委任の cgroup の所有者、点検用の記録の作成の時刻 | PF-03・06・07 |
 | BC-7 | CPU・記憶・PID・disk の上限をかける | 上限の値 | PF-09 |
 | BC-8 | tracefs の instance を用意する（`record-tgid`、cgroup・sched・signal の tracepoint）。各 tracepoint の `format` のファイルを写して保存する（W49 5.4 の 8：T18-F1 の対処に要る） | instance の名前、`format` のファイルの SHA-256 | PF-01・14 |
 | BC-9 | 証拠のディレクトリを作る。鍵は置かない（R の `prepare_vm.sh` の計画の 10） | ディレクトリの所有者と mode | PF-10 |
-| BC-10 | 起動器と権威を、VM の中の authority の UID で置く（OD-87-13 の決定。W52 で統一）。systemd の unit で動かし、unit の時間の上限（例：`RuntimeMaxSec=`）を外側の期限にする（OD-87-11 の決定。値は B8 で固定）。harness の UID から、権威の置き場と鍵の置き場を読めず、書けないことを記録する。anchor の鍵はここでは置かない（2.1.4 で段階 3 の後に渡す） | 置き場、unit の SHA-256、時間の上限の値、置き場の所有者と mode | PF-07 |
+| BC-10 | 起動器と権威を、VM の中の authority の UID で置く（OD-87-13 の決定。W52 で統一）。権威の置き場と鍵の置き場は、所有者 authority、group・other の権限なしにする。**鍵を読めるのは authority と guest の root だけ**で、guest の root は TCB の前提で読める（W49 4.2.2。W52 追記2。P109 の K-4）。p1・p2・ds・collector・harness から読めず、書けないことを記録する。anchor の鍵はここでは置かない（2.1.4 で渡す） | 置き場、置き場の所有者と mode | PF-07 |
+| BC-10a | **権威と起動器の systemd の unit を入れる**（W52 追記2。P109 の K-6。OD-87-11 の決定）：`User=` は authority。unit の時間の上限 `RuntimeMaxSec=` を外側の期限にする。`max_run_s` ≥ `RuntimeMaxSec` ＋ `TimeoutStopSec` ＋ 余裕（1.1）。`RuntimeMaxSec` の値は B8 で固定し、それまでは仮の値を入れて記録する。unit は DS の unit と別にする【提案。unit の設定の名前は systemd の文書による。対象の版では未確認】 | unit の SHA-256、`User=`、`RuntimeMaxSec`、`TimeoutStopSec` の値 | W51 の項目 2 |
 | BC-11 | 送信の拒否が効いていることを、VM の外の側の規則として記録する。試験用の宛先への接続の試みは段階 3 で行う | 規則の写し | PF-08 |
 | BC-12 | `config_digest` の入力（上の記録の SHA-256 の一覧）をまとめる | 一覧 | 段階 3 で `config_digest` を計算 |
+| BC-13 | **遊休の停止を設定する**（W52 追記2。P109-02）：E1 は事業者の側の遊休の停止（使えるなら。【未確認】）か、VM の外の確認（E1-5 の毎日の確認で、作業の無い VM を止める）。E2 は host の側で guest を止める。値は `lifetime.idle_shutdown_s` | 設定の内容、値 | PF-09 |
 
 R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜BC-9 と、E1-4／E2-4（外部の緊急の停止と寿命の登録）に対応する【確認済み：R の `tools/e6/prepare_vm.sh` の `plan()`】。このスクリプトは `--apply` を実装していない（最後の行で `applying is not implemented` を返す）。この文書では使わない。
 
@@ -269,7 +293,7 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 | K-1 | オーナー | 承認の参照（区分 6 の測定の承認）があり、W51 の点検の `config_digest` が VM の外の台帳の値と一致することを確かめる | 承認の参照、`config_digest` | 承認が無い。digest が違う |
 | K-2 | オーナー | VM の外で、新しい anchor の鍵を作る（暗号として安全な乱数。長さは `e6_trust.py` の `anchor.key` の要件に従う【未確認：W52 では長さの要件を開いていない】）。鍵の識別（鍵の SHA-256 ではなく、別の識別の文字列）を決める | 鍵の識別、作った時刻（鍵の中身と SHA-256 は記録しない） | — |
 | K-3 | オーナー | 鍵の写しを VM の外のオーナーの管理の置き場に保つ。リポジトリ、証拠の置き場、VM の中の証拠のディレクトリには置かない（2.0） | 置き場の種類（中身は書かない） | — |
-| K-4 | オーナー（または管理の経路を持つ担当。オーナーが立ち会う） | 管理の経路（E1-3／E2-3）で、鍵を VM の中の権威の置き場へ渡す。所有者は authority、mode は 0400。workload の経路は使わない | 渡した時刻、置き場の所有者と mode | 管理の経路が使えない |
+| K-4 | オーナー（または管理の経路を持つ担当。オーナーが立ち会う） | 管理の経路（E1-3／E2-3）で、鍵を VM の中の権威の置き場へ渡す。所有者は authority、mode は 0400。workload の経路は使わない。この後、鍵を読めるのは authority と guest の root（TCB。W49 4.2.2）だけで、guest の root からは守らない（W52 追記2。P109 の K-4） | 渡した時刻、置き場の所有者と mode | 管理の経路が使えない |
 | K-5 | 担当 | p1・p2・ds・collector・harness の各 UID から鍵のファイルを読めないことを確かめる（例：各 UID で読みを試み、EACCES を確かめる。例。未確認） | 確かめた結果 | どれかの UID から読める |
 | K-6 | オーナー | 実行ごとに許可（launch id、期限）を発行し、VM の外の台帳に記録する（W49 4.4）。正式な実行（B9）の許可は、区分 7 の承認の後だけ発行する | launch id、期限 | — |
 | K-7 | — | 実行の後、VM の破棄（2.4／2.6）で VM の中の鍵が消える（D-4／R-6） | — | — |
@@ -284,6 +308,22 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 - 構築が済んだら、段階 3 の承認を待つ。
 - 段階 3 では、W49 5.4 の壊さない事前の点検（14 項目）から始める。項目ごとの設計と走らせる段は W51（2 章・6 章）。
 - 能力の検出の不具合（T18-F5）は、点検の前に直す（直しの設計は W51 4 章）。
+
+#### 2.2.1 本番の DS の記録を新しく作る段（W52 追記2。P109-08。設計担当の決定）【提案】
+
+事前点検の項目 14 は、BC-6 で作った**点検用の DS の記録**に予約と登録を書く（W51 1.5）。E-6 本番の DS の記録には、点検の登録を残さない。そのため、W51 の事前点検（項目 14 まで）が済んだ後、停止の試験（2.3）の前に、次を行う。
+
+| 段 | すること | 記録 | 止める条件 |
+|---|---|---|---|
+| NR-1 | W51 の点検の結果が全体 PASS であることを確かめる | 点検の `record_digest` | PASS でない |
+| NR-2 | DS の unit を止める（`systemctl stop`。例。未確認） | 止めた時刻 | 止まらない |
+| NR-3 | 点検用の記録と、それに付くファイル（`<記録>.head` と `<記録>.lock`。A の `src/agent_core_supervisor/record.py` 8〜10 行・83〜88 行【確認済み】）を、VM の中の証拠のディレクトリの点検の場所へ移し、SHA-256 を記録する。DS の記録の置き場（`/var/lib/agentcore-ds/`）には何も残さない（記録か head が残っていると、初期化は拒まれる。A の `record.py` 653 行【確認済み】） | 移したファイルと SHA-256 | 移せない |
+| NR-4 | ds の UID で `agent_core_supervisor init --record /var/lib/agentcore-ds/deadline-supervisor.log --key-file <DS の鍵>` を走らせ、本番の記録を新しく作る（DS は記録が無いと作らずに FAIL_SAFE になる。A の `src/agent_core_supervisor/supervisor.py` 275 行の docstring【確認済み】）。unit の設定は変えない | 作成の時刻、新しい記録の SHA-256 | 作れない |
+| NR-5 | DS の unit を始め、`InvocationID` が変わり、DS が FAIL_SAFE でないことを確かめる | 新しい `InvocationID` | FAIL_SAFE、または始まらない |
+| NR-6 | W51 の読むだけの項目（1〜9、11〜13）をもう一度走らせ、`config_digest` が NR-1 の時と一致することを確かめる（記録の中身は `config_digest` の入力に含めない） | 新しい `config_digest` | 一致しない |
+
+- DS の鍵は変えない（鍵の交換は設定の変更になるため）【提案】。
+- 点検用の記録は、点検の証拠として D-1／R-1 で取り出す。
 
 ### 2.3 緊急の停止の試験の手順（段階 3。適格の承認の後だけ）
 
@@ -311,8 +351,8 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 | D-2 | VM を止める（2.3 と同じ手段でよい） | 時刻 |
 | D-3 | VM を削除する。付いている disk、snapshot、image、固定の IP、firewall の規則、管理用の SSH の鍵の登録も削除する | 削除した資源の一覧 |
 | D-4 | VM の中に置いた鍵（anchor の鍵、収集の鍵、DS の鍵）が、VM と一緒に消えたことを記録する。収集の鍵と DS の鍵は、VM の外に写しが無いことを確かめる。anchor の鍵は、オーナーの写しが VM の外にある（B10 の照合のため。2.1.4 の K-3・K-8）ことを記録する（W52 で訂正） | 鍵の一覧（中身は書かない） |
-| D-5 | 担当に渡した事業者の権限を取り消す | 取り消しの時刻 |
-| D-6 | 確認：事業者の資源の一覧（VM・disk・snapshot・IP）に、その環境の資源が一つも残っていないことを確かめる | 一覧の確認の記録 |
+| D-5 | 担当に渡した事業者の権限を取り消す。E1-4 のオーナーの停止の API の資格情報も取り消す（または期限を切る）（W52 追記2。P109-04） | 取り消しの時刻 |
+| D-6 | 確認：事業者の資源の一覧に、その環境の資源が一つも残っていないことを確かめる。一覧は D-3 と同じ範囲：VM、disk、snapshot、image、固定の IP、firewall の規則、管理用の SSH の鍵の登録。加えて、自動の snapshot の予定、保管の bucket、予算の警告以外の予定の作業（W52 追記2。P109-04）。選択肢：環境のために事業者のプロジェクトを分けたなら、プロジェクトごと消す | 一覧の確認の記録 |
 
 ### 2.5 課金の終了の確認の手順（E1）
 
@@ -328,12 +368,12 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 | 段 | すること | 記録 |
 |---|---|---|
 | R-1 | 証拠を取り出す（D-1 と同じ）。host を経由して、VM の外の承認された保管先へ写す。host の一時の写しは消す | manifest の SHA-256 |
-| R-2 | guest を止め、定義を削除する（例：`virsh destroy`、`virsh undefine`） | 時刻 |
-| R-3 | guest の disk の image を消す。消去の方法は【オーナー記入】（通常の削除か、上書きの消去か） | 消した image の一覧 |
+| R-2 | guest を止め、定義を削除する（例：`virsh destroy`、`virsh undefine`）。guest の snapshot、nvram、storage pool の volume も消す範囲に含める（例：`virsh undefine` の snapshot・nvram・storage を消す選択肢。例。未確認）（W52 追記2。P109-05）【推測：これらが残りうる】 | 時刻、消した snapshot・nvram・volume の一覧 |
+| R-3 | guest の disk の image を消す。storage pool の volume として残っていないかも確かめる。消去の方法は【オーナー記入】（通常の削除か、上書きの消去か） | 消した image の一覧 |
 | R-4 | E2-2 で作った隔離したネットワークの定義と、host の firewall の規則を消す | 消した規則 |
 | R-5 | E2-1 で入れた package のうち、元の状態の記録（E2-0）に無かったものを、オーナーの判断で外す。外さないものは一覧に残す | 外した・残した package の一覧 |
 | R-6 | VM の中に置いた鍵が、image と一緒に消えたことを記録する（D-4 と同じ。anchor の鍵のオーナーの写しの扱いも D-4 と同じ） | 鍵の一覧（中身は書かない） |
-| R-7 | 確認：今の host の package の一覧・ネットワークの設定・firewall の規則・仮想化の設定を、E2-0 の元の状態の記録と比べる。違いがあれば理由を書く | 比べた結果 |
+| R-7 | 確認：今の host の package の一覧・ネットワークの設定・firewall の規則・仮想化の設定（guest の定義、snapshot、nvram、storage pool の volume を含む）を、E2-0 の元の状態の記録と比べる。違いがあれば理由を書く | 比べた結果 |
 
 ---
 
@@ -352,7 +392,7 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 | `expected_hours` | 【オーナー記入】（例：72、または D53 8.3 の例の 336） | 【オーナー記入】 | W49 5.3、D53 8.3 | 例 |
 | `runs` | 【オーナー記入】（正式な実行の回数。D55 12.1 区分 7 で決める） | 同左 | D55 12.1 | 未決定 |
 | `evidence_storage_bytes` | 【オーナー記入】 | 同左 | 参考：E-5 の証拠の ZIP は 2 つ（agent-core-evidence の `e5/`）。大きさは測っていない | 未確認 |
-| `egress_bytes` | ほぼ 0（送信は拒否。BC-2 の取得だけ） | 0 | R の雛形の `egress: deny` | 推測 |
+| `egress_bytes` | ほぼ 0（送信は拒否。BC-2 の取得だけ）。値は BC-2 の取得の量の見込みで、0 でない値を書く | BC-2 の取得の量の見込み（0 でない値）。R の規則は 0 を未記入として拒否する（P109 の V4）。0 と書くなら規則の変更が要る | R の雛形の `egress: deny` | 推測 |
 
 ### 3.2 雛形に無いが、見積もりに要る値（R の計画 4 章のオーナーの確認の項目と D53 8.3）
 
@@ -590,6 +630,8 @@ W52 の注：2026-12-06 のオーナーの判断で「残る判断」とされ�
 | 22 | 月の上限（E1） | 3.2 | W49 の案：$30。OD-W49-8a **［残る判断］** |
 | 23 | 準備・配置・適格・費用の各承認の参照 | 2.0、E1-0 | — |
 | 24 | anchor の鍵のオーナーの写しを、B10 の後に保つ期間（W52 で追加） | 2.1.4 の K-8 | 鍵を作って渡す役目の引き受け（OD-W49-11a）は W49 7.4 |
+| 25 | 止めた後に破棄か続行かを決める期限、D-1・R-1 の取り出しの失敗の期限（W52 追記2。P109-01） | 2.0 | 例：24 時間。期限の中に決めなければ破棄 |
+| 26 | `RuntimeMaxSec` の仮の値と、`max_run_s` との余裕（W52 追記2。K-7） | 1.1、BC-10a | `RuntimeMaxSec` の値そのものは B8 で固定。`max_run_s` は 0 にしない |
 
 ---
 

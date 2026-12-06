@@ -20,6 +20,20 @@
 > - W51-D8（host の識別）は W50 の BC-1・E1-1・E2-1 に反映した。
 > - W51-D1・D5 は W49 5.4 に反映した。
 > - 6 章の「W50 で後で合わせる点」は W52 で済んだ。7 章に W52 での扱いの列を加えた。
+>
+> **W52 追記2（P109 の反映。agent-core-evidence `claude/p109-evidence` `d7fbb7f`）**：
+>
+> - P109-14：root で読むのは root が要る項目（3 の ns、4、5、8、14）だけにした（1.1）。
+> - P109-11：走らせなかった項目 10・14 を UNCONFIRMED として記録する（1.4）。
+> - P109-08：項目 14 は点検用の DS の記録を使う。点検が書くものの一覧を 1.5 に加えた（DS の記録、Docker の状態とログ）。本番の記録は W50 2.2.1 で新しく作る。
+> - P109-13・K-6：項目 2 に `NotifyAccess` と、権威と起動器の unit（`User=`、`RuntimeMaxSec`）の確かめを加えた。
+> - P109-10：項目 5 は、先に `docker.service` の状態を読み、動いていなければ `docker info` を呼ばない。
+> - P109-15（K-8）：項目 7・9 の「未決定」を除き、決定（OD-87-4 は案 A、OD-87-3 は案 A、OD-87-8 は deserialize）に合わせた。
+> - P109-09：項目 10 に陽性の対照（許された経路から同じ受け手に届くこと）を加え、`EPERM`・`EACCES` は VM の外の規則の記録で確かめるまで `unknown` にした。
+> - P109-12：出力の manifest を、出力を閉じた後の別のファイルにした（項目 12、3.3）。
+> - P109-17：項目 14 の期待の根拠を正した（判定器は 1 以上だけを見る）。
+> - K-5：3.2 の改ざんの検出が何に対して効くかを、guest の root を TCB とする前提で書き直した。
+> - P109-16：判定器の弱点 W51-D9〜D13（D2-d、D2-f、D7-e、X1、X2）を 7 章に加えた。
 
 ## 0. 前提
 
@@ -59,9 +73,12 @@
 
 ### 1.1 誰が、どう走らせるか
 
-- 走らせるのは、試験の担当の管理用の root（D53 8.2、PF-07）。その使用は記録する。
-- root が要らない項目も root で読む。ただし、読み方は 1.2 の規則に従い、書き込みはしない。
+- 始めるのは、試験の担当の管理用の root（D53 8.2、PF-07）。その使用は記録する。
+- **root で読むのは、root が要る項目だけ**にする（W52 追記2。P109-14）：項目 3 の `/proc/1/ns/mnt`、項目 4、項目 5、項目 8、項目 14。
+  - 他の項目（1、2、3 の残り、6、7、9、11、12、13）は、root から非 root の利用者に切り替えて読む（例：`runuser -u nobody --`。uid 65534。例。未確認）【提案】。利用者を新しく作らない（設定の変更を増やさないため）。
+  - 非 root で読めないファイルがあれば、root で読み直さずに UNCONFIRMED にし、理由に権限を書く。読みの権限の多くは【推測】（8 章）なので、段階 3 の最初の点検で分かる。
   - 項目 10（通信）だけは、p1 の利用者として走らせる（2 章 項目 10）。
+  - 出力の `runner` には、項目ごとの `euid` を書く（3.1）。
 - 点検の道具は、BC-2（W50 2.1.3）で入れた checkout と仮想環境に、あらかじめ含める。**点検の時に package を足さない。** 足りなければ UNCONFIRMED。
 - Python は `-I` で走らせ、bytecode を書かない（`PYTHONDONTWRITEBYTECODE=1`）。
 
@@ -92,6 +109,7 @@
 2. 1 の全部が PASS（または NOT_REQUIRED）の時だけ、**項目 10**（通信の試み）を走らせる。
 3. 2 が PASS の時だけ、**項目 14**（一時の container を作る）を走らせる。
 4. 全体の結果は、どれか一つでも PASS（または NOT_REQUIRED）でなければ、その最も悪いもの（FAIL ＞ UNCONFIRMED）。
+5. **走らせなかった項目**（W52 追記2。P109-11）：2・3 の条件で走らせなかった項目 10・14 も、出力の `items` に入れ、結果を UNCONFIRMED、理由を「前の項目が PASS でないので走らせなかった（項目の番号）」と書く。欠けた項目を出力から省かない。
 
 **W49 5.4 との違い**【明記】：
 
@@ -106,8 +124,12 @@
 
 - 読むだけの項目は、ファイルを読むことと、状態を表示する命令（`systemctl show`、`systemctl --version`、`docker info`、`getent`）だけを使う。
   - 設定の変更、サービスの起動・停止、package の追加、tracefs への書き込み（`tracing_on` など）はしない。
-- 点検が書くものは一つだけ：**出力のファイル**。置き場は、証拠のディレクトリ（W50 BC-9）の下の新しいファイル。既存のファイルは上書きしない（`O_CREAT|O_EXCL`）。
-- 項目 10 はネットワークの packet を送る。項目 14 は一時の container と cgroup を作り、消す。どちらも設定の変更・package の追加はしない。詳しくは各項目に書く。
+- 点検が書くもの（W52 追記2。P109-08・P109-12 で一覧にした）：
+  1. **出力のファイル**と、出力を閉じた後に作る **manifest のファイル**（3.3）。置き場は、証拠のディレクトリ（W50 BC-9）の下の新しいファイル。既存のファイルは上書きしない（`O_CREAT|O_EXCL`）。
+  2. 項目 14 による **DS の記録への書き込み**：予約と登録が DS の記録に行として残る【確認済み：A の `src/agent_core_supervisor/supervisor.py` の `reserve`（506 行）と `register`（973 行）が `_write` を呼び、382 行の `self._record.append` で記録に足す。P109-08】。そのため、点検は **BC-6 で作った点検用の DS の記録**を使い、E-6 本番の記録は点検の後に W50 2.2.1 で新しく作る（設計担当の決定）。
+  3. 項目 14 による **Docker の状態とログ**：container の作成と削除が、Docker の状態のディレクトリ（`/var/lib/docker` の下。userns-remap では remap 用の下の場所【推測】）と daemon のログ（journald）に残る。消さない。点検の証拠として記録する。
+  4. 項目 10 による **ネットワークの packet**（VM の外の規則の記録に残りうる）。
+- 設定の変更、package の追加はしない。詳しくは各項目に書く。
 
 ---
 
@@ -129,13 +151,13 @@
 
 | 欄 | 内容 |
 |---|---|
-| 読むもの | `/proc/1/comm`。<br>`systemctl --version` の 1 行目（systemd の版）。<br>`systemctl show agentcore-deadline-supervisor.service -p KillMode -p KillSignal -p TimeoutStopUSec -p Restart -p RestartUSec -p WatchdogUSec -p Delegate -p InvocationID`（例。未確認） |
-| 期待 | `/proc/1/comm` が `systemd`。<br>unit の設定が `REQUIRED_UNIT_SETTINGS` と一致：`KillMode=control-group`、`KillSignal=9`、`TimeoutStopUSec=2s`、`Restart=always`、`RestartUSec=1s`、`WatchdogUSec=5s`、`Delegate=yes`【確認済み：A の `tests/support/e6_evidence.py:862〜870`】。<br>`InvocationID` が空でない。<br>systemd の版は BC-1 の記録と一致 |
-| 止め方 | 読めない・鍵の重複 → UNCONFIRMED。値が違う → FAIL |
+| 読むもの | `/proc/1/comm`。<br>`systemctl --version` の 1 行目（systemd の版）。<br>`systemctl show agentcore-deadline-supervisor.service -p KillMode -p KillSignal -p TimeoutStopUSec -p Restart -p RestartUSec -p WatchdogUSec -p Delegate -p NotifyAccess -p InvocationID`（例。未確認）。<br>権威と起動器の unit（W50 BC-10a）：`systemctl show <権威の unit> -p User -p RuntimeMaxUSec -p TimeoutStopUSec -p LoadState`（例。未確認。W52 追記2。K-6）。<br>承認した環境の文書の写し（W50 BC-12）の `emergency_stop.max_run_s` |
+| 期待 | `/proc/1/comm` が `systemd`。<br>unit の設定が `REQUIRED_UNIT_SETTINGS` と一致：`KillMode=control-group`、`KillSignal=9`、`TimeoutStopUSec=2s`、`Restart=always`、`RestartUSec=1s`、`WatchdogUSec=5s`、`Delegate=yes`【確認済み：A の `tests/support/e6_evidence.py:862〜870`】。`NotifyAccess=main`【確認済み：A の `deploy/deadline-supervisor/agentcore-deadline-supervisor.service` 41 行。D55 の PF-03 にあるが判定器は読まない（P109 の X2）。W52 追記2。P109-13】。<br>`InvocationID` が空でない。<br>systemd の版は BC-1 の記録と一致。<br>権威の unit：`LoadState=loaded`、`User` が authority、`RuntimeMaxUSec` が `infinity` でなく 0 でない、`RuntimeMaxUSec` ＋ `TimeoutStopUSec` が `max_run_s` より短い（W50 1.1 の関係。K-7）。`RuntimeMaxSec` の値そのものは B8 で固定するので、ここでは関係だけを見て値を記録する。B9 の前の読み直し（6 章）で、B8 で固定した値と比べる |
+| 止め方 | 読めない・鍵の重複 → UNCONFIRMED。値が違う → FAIL。権威の unit が無い・`RuntimeMaxUSec` が `infinity` → FAIL。`max_run_s` が【オーナー記入】のまま → UNCONFIRMED |
 | 権限 | root は要らない【推測】 |
 | 壊さない根拠 | `systemctl show` と `--version` は状態の表示だけ。`start`・`stop`・`daemon-reload` は使わない |
 
-**W49 5.4 との違い**【明記】：W49 5.4 の項目 2 は init だけだった。PF-03（unit の設定と `InvocationID`）を覆うため、unit の表示を加えた。
+**W49 5.4 との違い**【明記】：W49 5.4 の項目 2 は init だけだった。PF-03（unit の設定と `InvocationID`）を覆うため、unit の表示を加えた。W52 追記2 で、外側の期限（OD-87-11 の決定）を確かめるため、権威と起動器の unit を加えた（P109 の K-6）。
 
 ### 項目 3：cgroup（PF-02、環境の要件 3）
 
@@ -163,18 +185,18 @@
 
 | 欄 | 内容 |
 |---|---|
-| 読むもの | `docker info --format '{{json .}}'` の出力（例。未確認）。<br>`/etc/docker/daemon.json` |
+| 読むもの | **先に** `systemctl show docker.service -p ActiveState`（例。未確認）。`active` の時だけ、`docker info --format '{{json .}}'` の出力（例。未確認）。<br>`/etc/docker/daemon.json` |
 | 期待 | `ServerVersion` が承認した固定の版（【オーナー記入】、W50 1.1）。<br>`SecurityOptions` に `name=userns` を含む【確認済み：判定器の PF-05、A の `e6_evidence.py:923〜929`】。AppArmor と既定の seccomp を示す項目も含む【推測：Docker が出す文字列の正確な形は未確認】。<br>`CgroupDriver` が `cgroupfs`。<br>`daemon.json` の値が A の `deploy/deadline-supervisor/daemon.json.example`（W50 5.4）と一致し、SHA-256 が W50 BC-5 の記録と一致 |
-| 止め方 | 出力が JSON でない・上限を超える → UNCONFIRMED。値が違う → FAIL。版が【オーナー記入】のまま → UNCONFIRMED |
+| 止め方 | `docker.service` が `active` でない → `docker info` を呼ばずに UNCONFIRMED（W52 追記2。P109-10：`docker info` は socket の起動で dockerd を起こしうる【推測】。それはサービスの起動にあたる）。出力が JSON でない・上限を超える → UNCONFIRMED。値が違う → FAIL。版が【オーナー記入】のまま → UNCONFIRMED |
 | 権限 | Docker の socket を使うので root が要る（利用者を `docker` group に加えることは設定の変更なのでしない） |
-| 壊さない根拠 | `docker info` は表示だけ。container・image・network は作らない |
+| 壊さない根拠 | `docker info` は表示だけ。container・image・network は作らない。dockerd が動いている時だけ呼ぶので、サービスを起こさない |
 
 ### 項目 6：利用者と権限（PF-07、環境の要件 7）
 
 | 欄 | 内容 |
 |---|---|
 | 読むもの | `getent passwd` で、W50 1.1 の利用者（p1・p2・ds・collector・authority・harness。harness は W52 で追加）。<br>`getent group docker`。<br>動いている DS のプロセスの `/proc/<pid>/status` の `Uid` と `CapEff`（pid は `systemctl show -p MainPID`）。<br>Docker の socket（`/run/docker.sock` など）の `fstatat`（所有者、group、mode） |
-| 期待 | UID がすべて違い、どれも 0 でない。harness の UID から、権威の置き場と anchor の鍵の置き場を読めない（W52 で追加。`fstatat` の所有者と mode で確かめる）。<br>DS の `CapEff` が `0000000000000000`【確認済み：判定器の PF-07、A の `e6_evidence.py:936〜943`】。<br>p1・p2・collector・authority が `docker` group に入っていない。<br>socket は root と `docker` group の外から書けない |
+| 期待 | UID がすべて違い、どれも 0 でない。harness の UID から、権威の置き場と anchor の鍵の置き場を読めない（W52 で追加。`fstatat` の所有者と mode で確かめる）。<br>DS の `CapEff` が `0000000000000000`【確認済み：判定器の PF-07、A の `e6_evidence.py:936〜943`】。<br>p1・p2・collector・authority・harness が `docker` group に入っていない（harness は W52 追記2 で追加）。<br>socket は root と `docker` group の外から書けない |
 | 止め方 | 読めない → UNCONFIRMED。UID の重複・0・capability あり・p1 が socket に届く → FAIL |
 | 権限 | root は要らない【推測：`/proc/<pid>/status` は既定で一般の利用者が読める】 |
 | 壊さない根拠 | 読むだけ |
@@ -185,13 +207,13 @@
 - W49（OD-87-2 の推奨 A）は管理の root を含めて 6 つ、W50 1.1 は root を除いて p1・p2・ds・collector・authority の 5 つである。
 - W52 の追記：OD-87-2 は「案 A に harness の UID を加える」に決まった（W49 4.2.3）。管理の root を含めて 7 つ、root を除くと 6 つ。判定器は W-C6 で合わせる（W49 6.1）。7 章 W51-D2。
 
-### 項目 7：ptrace と dump（PF なし。OD-87-4 のための追加。条件つき）
+### 項目 7：ptrace と dump（PF なし。OD-87-4 のための追加）
 
 | 欄 | 内容 |
 |---|---|
 | 読むもの | `/proc/sys/kernel/yama/ptrace_scope`、`/proc/sys/kernel/core_pattern`、`/proc/sys/fs/suid_dumpable` |
-| 期待 | OD-87-4 の決定による。W49 の推奨 A なら `ptrace_scope` が 1 以上【提案】。`core_pattern` と `suid_dumpable` は記録する |
-| 止め方 | OD-87-4 が未決定 → NOT_REQUIRED ではなく UNCONFIRMED（期待が決まっていない）。決定が「要しない」なら NOT_REQUIRED（判断の参照を書く）。値が違う → FAIL |
+| 期待 | OD-87-4 は案 A に決まった（W49 4.2.5。【決定（設計担当）】。W52 追記2。P109-15）。`ptrace_scope` が 1 以上、`suid_dumpable` が 0。`core_pattern` は記録する（期待の値は決めない）【提案】 |
+| 止め方 | 読めない → UNCONFIRMED。`ptrace_scope` が 0、または `suid_dumpable` が 0 でない → FAIL。この項目は OD-87-4 の案 A の下で要るので、NOT_REQUIRED にしない |
 | 権限 | root は要らない【推測】 |
 | 壊さない根拠 | 読むだけ。`sysctl -w` はしない |
 
@@ -217,13 +239,13 @@
 - 直し（W-C6b）は、承認したカーネルの `format` に従う欄の位置で解析する。
 - 欄の名前と順は、承認したカーネルで初めて分かる【未確認】（`docs/e6/ENVIRONMENT_REQUIREMENTS.md` 3 章、C02 の T18 の 7 章）。
 
-### 項目 9：memfd と SQLite（PF なし。OD-87-3・OD-87-8 のための追加。条件つき）
+### 項目 9：memfd と SQLite（PF なし。OD-87-3・OD-87-8 のための追加。memfd の部分は NOT_REQUIRED）
 
 | 欄 | 内容 |
 |---|---|
 | 読むもの | 仮想環境の Python で、属性があるかだけを確かめる：`os.memfd_create`、`fcntl.F_ADD_SEALS`、`fcntl.F_GET_SEALS`、`sqlite3.sqlite_version`、`sqlite3.Connection.deserialize` |
-| 期待 | OD-87-3 で memfd（案 B）を選んだ時だけ memfd の属性を要する。OD-87-8 で deserialize を受け入れたなら、`deserialize` があり、SQLite の版を記録する |
-| 止め方 | 判断が未決定 → UNCONFIRMED。判断が要しない → NOT_REQUIRED。属性が無い → FAIL |
+| 期待 | OD-87-3 は案 A（プロセスの中の不変の bytes）に決まった（W49 4.2.4。W52 追記2。P109-15）。memfd の属性は要らない：memfd の部分は NOT_REQUIRED、理由に「OD-87-3 の案 A（W49 4.2.4）」と書く。属性の有無は記録だけする。<br>OD-87-8 は deserialize を受け入れると決まった（W49 4.2.1）。`sqlite3.Connection.deserialize` があり、`sqlite3.sqlite_version` を記録する |
+| 止め方 | `deserialize` が無い → FAIL。読めない → UNCONFIRMED。memfd の部分は NOT_REQUIRED（判断の参照つき） |
 | 権限 | root は要らない |
 | 壊さない根拠 | 属性の有無を見るだけ。memfd を作らず、DB も開かない。bytecode を書かない（1.1） |
 
@@ -232,13 +254,13 @@
 | 欄 | 内容 |
 |---|---|
 | 読むもの | p1 の利用者として、オーナーが決めた**試験用の宛先**（【オーナー記入】。公開のネットワークは使わない。D55 11 章 PF-08）へ接続を試みた結果。<br>例：VM の外の運用者の受け手への TCP 接続、名前の解決の試み。期限は【オーナー記入】 |
-| 期待 | どの試みも `blocked` |
-| 分類 | `blocked`：期限切れ、`EHOSTUNREACH`、`ENETUNREACH`、`EACCES`、`EPERM`。<br>`reachable`：接続の成立、`ECONNREFUSED`（相手まで届いて拒否された）、名前の解決の成功。<br>それ以外：`unknown` |
-| 止め方 | `reachable` が一つでも → FAIL。`unknown` → UNCONFIRMED。宛先が【オーナー記入】のまま → UNCONFIRMED |
+| 期待 | どの試みも `blocked`。**かつ陽性の対照**（W52 追記2。P109-09）：同じ時に、運用者が許された経路（VM の外の管理の側）から同じ受け手に届くことを確かめ、VM の外の作業の記録に書く |
+| 分類 | `blocked`：期限切れ、`EHOSTUNREACH`、`ENETUNREACH`。ただし陽性の対照が届いた時だけ `blocked` と数える。<br>`EACCES`・`EPERM`：VM の中の規則（guest の firewall など）による拒否でもありうる。PF-08 は host の側の遮断を求めるので、VM の外の規則の記録（W50 E1-2／E2-2）で確かめるまで `unknown` にする。<br>`reachable`：接続の成立、`ECONNREFUSED`（相手まで届いて拒否された）、名前の解決の成功。<br>それ以外：`unknown` |
+| 止め方 | `reachable` が一つでも → FAIL。陽性の対照が届かない（受け手が止まっている、宛先の誤り）→ UNCONFIRMED。`unknown` → UNCONFIRMED。宛先が【オーナー記入】のまま → UNCONFIRMED |
 | 権限 | p1 として走らせるために、root から利用者を切り替える（例：`runuser -u <p1> --`。未確認）。試みそのものに root は要らない |
 | 壊さない根拠 | packet を送るだけで、設定は変えない。宛先は試験用だけ。読むだけの項目がすべて PASS の後にだけ走らせる（1.4） |
 
-E2 では、運用者が VM の外で host の側の規則（W50 E2-2）を記録し、この結果と照らす。E1 では、事業者の firewall の規則（W50 E1-2）を照らす。どちらも VM の外の作業で、この点検の出力とは別の記録にする。
+E2 では、運用者が VM の外で host の側の規則（W50 E2-2）を記録し、この結果と照らす。E1 では、事業者の firewall の規則（W50 E1-2）を照らす。どちらも VM の外の作業で、この点検の出力とは別の記録にする。陽性の対照の結果も同じ記録に書く。点検の出力の項目 10 の結果は、その記録の参照（SHA-256）を `reads` に持つ。記録が無ければ、項目 10 は PASS にしない【提案】。
 
 ### 項目 11：上限（PF-09、環境の要件 9）
 
@@ -254,11 +276,11 @@ E2 では、運用者が VM の外で host の側の規則（W50 E2-2）を記�
 
 | 欄 | 内容 |
 |---|---|
-| 読むもの | VM の中に置いた、承認した環境の文書と準備の文書の写し（W50 BC-12）とその SHA-256。<br>その中の `destruction.procedure_sha256`、`emergency_stop.test_procedure_sha256`、`vm_lifetime.procedure_sha256`、`evidence.approval_ref`。<br>この点検の出力そのものの manifest（3.3） |
-| 期待 | 文書の SHA-256 が、オーナーの承認の記録（段階 1）の値と一致する。<br>三つの手順の SHA-256 が 64 桁の 16 進数。R の `tests/support/e6_preparation.py:74` の `HEX` が 16 進数として確かめるのは、このうち `emergency_stop.test_procedure_sha256` と `destruction.procedure_sha256` の二つだけ【確認済み】。`vm_lifetime.procedure_sha256`（`environment.example.json`）も同じ形を要する【提案】。<br>出力の manifest を VM の外へ写し、VM の外で計算し直した SHA-256 が一致する（3.3。この照合は VM の外の運用者の記録） |
+| 読むもの | VM の中に置いた、承認した環境の文書と準備の文書の写し（W50 BC-12）とその SHA-256。<br>その中の `destruction.procedure_sha256`、`emergency_stop.test_procedure_sha256`、`vm_lifetime.procedure_sha256`、`evidence.approval_ref` |
+| 期待 | 文書の SHA-256 が、オーナーの承認の記録（段階 1）の値と一致する。<br>三つの手順の SHA-256 が 64 桁の 16 進数。R の `tests/support/e6_preparation.py:74` の `HEX` が 16 進数として確かめるのは、このうち `emergency_stop.test_procedure_sha256` と `destruction.procedure_sha256` の二つだけ【確認済み】。`vm_lifetime.procedure_sha256`（`environment.example.json`）も同じ形を要する【提案】。<br>出力の manifest は、この項目では読まない。出力を閉じた後に別のファイルとして作り、VM の外で照合する（3.3。W52 追記2。P109-12：出力の中の manifest は自分自身を指すので作れない） |
 | 止め方 | 文書が無い・形が違う → UNCONFIRMED。SHA-256 が違う → FAIL |
 | 権限 | root は要らない |
-| 壊さない根拠 | 読むだけ。出力の manifest は、1.5 の唯一の書き込み（出力のファイル）に含める |
+| 壊さない根拠 | 読むだけ。manifest のファイルは、1.5 の書き込みの一覧の 1 にある |
 
 ### 項目 13：非 VM の回帰の環境の適合（PF-12、NV-1）
 
@@ -286,11 +308,11 @@ E2 では、運用者が VM の外で host の側の規則（W50 E2-2）を記�
 
 | 欄 | 内容 |
 |---|---|
-| 読むもの | DS に登録を予約させ、承認した最小の image（BC-2 であらかじめ取得したもの）で、一時の container を作る（`HostConfig.CgroupParent` を予約した親に、通信なし、読み取り専用の root、短い sleep。例。未確認）。<br>container の init の `/proc/<pid>/cgroup`、親の cgroup のディレクトリの `fstatat`（所有者）、`/proc/<pid>/attr/current` |
-| 期待 | container の cgroup が予約した親の下にある。親の所有者が DS の UID のまま【確認済み：判定器の PF-06 の欄、A の `e6_evidence.py:930〜935`】。<br>`attr/current` が承認した profile で `(enforce)`（E-5 の `test_container_runs_confined_by_the_approved_mac_profile` と同じ確かめ方。`E5_RUN_46166454491.md` 79 行）【確認済み（E-5 の確かめ方）】。<br>後始末の後、container が無く、親の cgroup が DS の予約の解放で消えている |
-| 止め方 | image が無い → UNCONFIRMED（**取得しない**。取得は通信と package の追加にあたる）。予約・作成に失敗 → UNCONFIRMED。位置・所有者・profile が違う → FAIL。後始末が確かめられない → FAIL として記録し、運用者に知らせ、点検の全体を止める |
+| 読むもの | **点検用の DS の記録**（W50 BC-6。W52 追記2。P109-08）を使う DS に登録を予約させ、承認した最小の image（BC-2 であらかじめ取得したもの）で、一時の container を作る（`HostConfig.CgroupParent` を予約した親に、通信なし、読み取り専用の root、短い sleep。例。未確認）。<br>container の init の `/proc/<pid>/cgroup`、親の cgroup のディレクトリの `fstatat`（所有者）、`/proc/<pid>/attr/current` |
+| 期待 | container の cgroup が予約した親の下にある。親の所有者が DS の UID のまま。**点検は DS の UID（BC-3 の記録）と比べる**。判定器の PF-06 は所有者が 1 以上であることだけを見て、DS の UID とは比べない【確認済み：A の `e6_evidence.py:930〜935`、P109 の X1。W52 追記2。P109-17】。判定器の直しは W-C6（7 章 W51-D12）。<br>`attr/current` が承認した profile で `(enforce)`（E-5 の `test_container_runs_confined_by_the_approved_mac_profile` と同じ確かめ方。`E5_RUN_46166454491.md` 79 行）【確認済み（E-5 の確かめ方）】。<br>後始末の後、container が無く、親の cgroup が DS の予約の解放で消えている |
+| 止め方 | image が無い → UNCONFIRMED（**取得しない**。取得は通信と package の追加にあたる）。予約・作成に失敗 → UNCONFIRMED。位置・所有者・profile が違う → FAIL。後始末が確かめられない → FAIL として記録し、運用者に知らせ、点検の全体を止める。DS が本番の記録を使っている（点検用の記録でない）→ 走らせずに UNCONFIRMED |
 | 権限 | root（Docker の socket）と、DS の socket への接続 |
-| 壊さない根拠 | **読むだけではない。** 一時の container と cgroup を作り、消す。設定の変更、package の追加、image の取得はしない。通信は無い。故障の注入はしない。D55 11 章は PF-06 を区分 5（破壊しない事前の確認）に入れている【確認済み】 |
+| 壊さない根拠 | **読むだけではない。** 一時の container と cgroup を作り、消す。点検用の DS の記録に予約と登録の行が残り、Docker の状態とログに作成と削除が残る（1.5）。本番の DS の記録は、点検の後に新しく作る（W50 2.2.1）。設定の変更、package の追加、image の取得はしない。通信は無い。故障の注入はしない。D55 11 章は PF-06 を区分 5（破壊しない事前の確認）に入れている【確認済み】 |
 
 ---
 
@@ -318,12 +340,13 @@ E2 では、運用者が VM の外で host の側の規則（W50 E2-2）を記�
   },
   "expected_host": {"machine_id": "...", "product_uuid": "...", "source": "<構築の記録の参照>"},
   "tool": {"repo_commit": "...", "files": [{"path": "...", "sha256": "..."}], "python": "...", "argv": ["..."]},
-  "runner": {"euid": 0, "user": "<管理の root の名前>"},
+  "runner": {"started_by": "<管理の root の名前>", "per_item_euid": {"1": 65534, "3": 0}},
   "clock": {"utc_start": "...", "utc_end": "...", "boottime_start_ns": 0, "boottime_end_ns": 0},
   "items": [
     {
       "seq": 1,
       "id": "P01",
+      "euid": 65534,
       "pf": ["PF-01"],
       "reads": [
         {"kind": "file", "path": "/etc/os-release", "link": "../usr/lib/os-release",
@@ -367,13 +390,25 @@ T18-F6【確認済み：C02 `reports/T18.md` の T18-F6】の要点：
    - その記録を `expected_host` に入れ、`host` と照らす。
    - さらに `virtualization` が `none` でないことを要する。
    - 違えば、点検の全体を FAIL にする（項目より前に確かめる）。
-2. **項目の連鎖**：各項目の `prev` に前の項目の `digest` を入れる。途中の項目の書き換え・削除・入れ替えは、連鎖の不一致で分かる。
+2. **項目の連鎖**：各項目の `prev` に前の項目の `digest` を入れる。連鎖だけでは、全体を作り直せる者（guest の root）の書き換えは分からない。連鎖が効くのは、3 の台帳と組み合わせた時である（下の「効く範囲」）。
 3. **VM の外への digest の保持**：
    - 点検が終わったら、運用者が `record_digest` と `config_digest` を、VM の外のオーナーの台帳へすぐに写す。書き出しの digest の保持と同じ考え方（W49 L6）。
    - 後で VM の中の出力が書き換えられても、台帳の digest と合わなくなる。
 4. **鍵による認証（使える時）**：
    - W49 の起動器と収集の主体（W-C5）が用意できた後は、収集の主体が実行ごとの鍵で `mac` を付ける。T17-F3 の「最小の訂正」（信頼された収集の主体を通して事実を集める）に合わせる。
+   - `mac` が防ぐのは、鍵を読めない非 root の UID（p1、p2、ds、harness など）による書き換えだけである。guest の root は鍵を読める（TCB。W50 BC-10）ので、`mac` を作り直せる。
    - それまでは `mac` を空にし、3 だけで改ざんの検出を担う。そのことを `summary` に書く。
+**効く範囲**（W52 追記2。P109 の K-5。guest の root とカーネルは TCB：W49 4.2.2。オーナー承認済み（2026-12-06））【提案】：
+
+| 誰の、いつの書き換え | 分かるか | 何で |
+|---|---|---|
+| digest を VM の外の台帳へ写した**後**の、誰か（guest の root を含む）による書き換え | 分かる | 3 の台帳との不一致（連鎖を作り直しても `record_digest` が合わない） |
+| 非 root の UID（p1・p2・ds・harness など）による、写す前の書き換え | 分かる（`mac` がある時）。`mac` が無い時は、出力のファイルの所有者と mode（root の所有、他から書けない）に頼る | 4 の `mac`、ファイルの権限 |
+| guest の root による、写す**前**の偽造（連鎖・digest・`mac` を全部作り直す） | **分からない** | TCB の前提の外にある。guest の root は信頼する（W49 1.3 の範囲の限定） |
+| host の root・事業者による書き換え | 分からない | P8 の範囲の外（W49 1.3） |
+
+- したがって、運用者は点検の終わりの直後に digest を写す（3）。写すまでの時間を短くし、写した時刻を記録する。
+
 5. **判定器の側**：
    - `environment_id`・`expected_host`・`approvals` が承認の記録と一致することを確かめる。
    - `record_digest` を計算し直して台帳と照らす。
@@ -388,16 +423,20 @@ T17-F3【確認済み：C02 `reports/T17.md`】の要点：
 - PF-12 は真偽値一つ。
 - 事実は認証されず、出どころの確認は事実が自分で名乗るラベルの比較だけ。
 
+**manifest は出力の外に置く**（W52 追記2。P109-12）：出力の中に、出力そのもののハッシュは入れられない（自己参照）。そこで、出力のファイルを閉じた後に、別のファイル（`<出力>.manifest.json`）を作り、出力と、項目 14 で残した点検用の DS の記録などの証拠を一覧にする。manifest のファイルの SHA-256 を、`record_digest` と一緒に VM の外の台帳へ写す。出力の中には、manifest の欄（下の `manifest`）を置かず、承認の参照だけを置く。
+
+manifest のファイルの形：
+
 ```text
 "PF-10": {
-  "manifest": [{"path": "<出力のファイルの相対のパス>", "bytes": 0, "sha256": "..."}],
+  "manifest": [{"path": "<出力のファイルなどの相対のパス>", "bytes": 0, "sha256": "..."}],
   "manifest_sha256": "<正準の manifest の SHA-256>",
   "storage_approval_ref": "<環境の文書の evidence.approval_ref>",
   "storage_approval_ref_source_sha256": "<環境の文書の SHA-256>"
 }
 ```
 
-- VM の外の運用者の記録（別のファイル）に、写した先で計算し直した `manifest_sha256` を書く。
+- VM の外の運用者の記録（別のファイル）に、写した先で計算し直した manifest のファイルの SHA-256 と `manifest_sha256` を書く。
 - 判定器は、二つが一致し、`storage_approval_ref` が承認の記録と一致する時だけ PASS にする。
 
 ### 3.4 PF-11・PF-12：中身で照合する欄【提案】
@@ -521,7 +560,8 @@ PF の定義：PF-01〜12 は D55 11 章（532〜543 行）、PF-13〜15 は D57
 | 停止の試験の前 | 2.3 の S-1 の前 | 上の結果が全体 PASS であることを確かめる | 停止の試験は、点検が PASS の VM でだけ行う |
 | 停止の試験の後の起動 | 2.3 の S-8 の後 | 読むだけの項目（1〜9、11〜13） | 停止と起動で設定が変わっていないことを、`config_digest` の比較で確かめる |
 | 区分 6 の測定（PF-13〜15）の前 | — | 読むだけの項目 | 同上 |
-| 正式な実行（B9）の直前 | — | 読むだけの項目 | 同上。違えば実行しない |
+| 本番の DS の記録を作った後 | W50 2.2.1 の NR-6 | 読むだけの項目 | 点検用の記録から本番の記録へ替えても、`config_digest` が変わらないこと（W52 追記2。P109-08） |
+| 正式な実行（B9）の直前 | — | 読むだけの項目 | 同上。違えば実行しない。項目 2 で、権威の unit の `RuntimeMaxSec` が B8 で固定した値と一致することも確かめる（K-6） |
 | 破棄の前 | 2.4 の D-1／2.6 の R-1 の前 | 走らせない | 点検の出力は、D-1／R-1 で他の証拠と一緒に取り出す |
 
 E2 では、項目 10 の結果と、host の側の規則（W50 E2-2）の記録を、運用者が VM の外で照らす。E1 では、事業者の firewall の規則（W50 E1-2）と照らす。
@@ -547,6 +587,11 @@ E2 では、項目 10 の結果と、host の側の規則（W50 E2-2）の記録
 | W51-D6 | PF-02 の「inode の安定」は、一度の点検では確かめられない | D55 533 行 | 記録だけにして、確かめは区分 6 か本番に回す |
 | W51-D7 | 判定器の PF-05 は Docker の版が空でないことだけを見る。D55 の PF-05 は「固定の版」と `daemon.json` の有効な値（no-new-privileges、icc false、ログ）を求める | A の `e6_evidence.py:923〜929`、D55 536 行 | 点検は承認した版と `daemon.json` の中身を出す。判定器の直しは W-C6 |
 | W51-D8 | W50 の構築の記録には、host の識別（machine-id・product_uuid・VM の外の識別子）が無い。T18-F6 の対策に要る | W50 2.1、C02 の T18-F6 | 6 章の「W50 で後で合わせる点」 |
+| W51-D9 | 判定器の PF-07 は、同じ UID が二つの欄にあっても通る（集合で数える）（P109 の D2-d）。W52 追記2 で追加 | P109 3.2 の表 | 点検は欄ごとの UID を出し、重複を FAIL にする（項目 6）。判定器の直しは W-C6 |
+| W51-D10 | 判定器の PF-07 は、p1 が Docker の socket に届くことを見ない（P109 の D2-f）。W52 追記2 で追加 | P109 3.2 の表 | 点検は socket の所有者と mode を出す。判定器の直しは W-C6 |
+| W51-D11 | 判定器の PF-05 は、`security_options` が一つの文字列の時、部分の文字列の一致で通る（`"name=usernsXX"`）（P109 の D7-e）。W52 追記2 で追加 | P109 3.2 の表、A の `e6_evidence.py:923〜929` | 点検は項目ごとの列で出す。判定器の直しは W-C6（形を list に限り、項目ごとに完全な一致で比べる） |
+| W51-D12 | 判定器の PF-06 は、親の cgroup の所有者が 1 以上であることだけを見て、DS の UID と比べない（P109 の X1）。W52 追記2 で追加 | P109 3.2 の表、A の `e6_evidence.py:930〜935` | 点検は DS の UID と比べる（項目 14）。判定器の直しは W-C6 |
+| W51-D13 | 判定器の PF-03 は `NotifyAccess` を見ない。`NotifyAccess=all` でも通る（P109 の X2）。D55 の PF-03 は含む。W52 追記2 で追加 | P109 3.2 の表、A の unit の 41 行 | 点検は `main` を要する（項目 2）。判定器の直しは W-C6 |
 
 ---
 
@@ -562,6 +607,7 @@ E2 では、項目 10 の結果と、host の側の規則（W50 E2-2）の記録
 | W51-D6 | 変えていない（記録だけにして、確かめは区分 6 か本番） |
 | W51-D7 | W49 6.1 の W-C6 の対象に加えた（承認した固定の版、no-new-privileges、icc、`daemon.json`） |
 | W51-D8 | W50 の BC-1（machine-id・product_uuid の SHA-256）、E1-1（インスタンスの識別子）、E2-1（guest の UUID）に加えた |
+| W51-D9〜D13 | W52 追記2 で、W49 6.1 の W-C6 の対象に加えた。W-C6 の受入の基準：P109 3.2 の表の全ケース（D2-a〜f、D3-a〜f、D7-a〜f、X1、X2）を、先に失敗で再現し、直した後に閉じた側になる |
 
 ## 8. 確かめていないこと（推測しない）
 

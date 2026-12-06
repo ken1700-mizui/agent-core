@@ -30,6 +30,15 @@
 > - W51 の食い違い（W51-D2・D3・D4・D7）を反映した。
 > - 7 章を P108 の (a)／(b) の分類で作り直した。オーナーの判断（2026-12-06）を記録した。
 >
+> **W52 追記2（P109 の反映。agent-core-evidence `claude/p109-evidence` `d7fbb7f`、`reviews/p109-w50w51-check/`）**：
+>
+> - P109-16：判定器の弱点 W51-D9〜D13（重複した UID、Docker の socket、文字列の部分の一致、PF-06 の親の所有者、PF-03 の `NotifyAccess`）を W-C6 に加えた。W-C6 の受入の基準に「P109 の全ケースを、先に失敗で再現し、直した後に閉じた側になる」を加えた（6.1・6.3）。
+> - P109-15：OD-87-4（案 A）と OD-87-8（deserialize）の決定に合わせて、5.4 の項目 7・9 の期待を直した。
+> - P109-08・09・10・12・13：5.4 の項目 2・5・10・12・14 を W51 に合わせた。
+> - K-5：L6 に、VM の外の台帳が何に対して効くか（guest の root は TCB）を加えた。
+> - K-6・K-7：4.2.6 に、権威の unit の `RuntimeMaxSec` と `max_run_s` の関係を加えた。
+> - W50・W51 の P109 の反映（P109-01〜17、K-1〜K-8）の詳細は、それぞれの文書の冒頭にある。
+>
 > 変更の対応は、W52 の報告の表にもある。D78・D85 ほか、ほかの文書は変えていない（D78 の注記は後で①がする）。
 
 ## 0. 前提と、ラベルの意味
@@ -337,7 +346,7 @@ D78 6 章（DR-1）の要件：
 | L3 | checkout は V そのもの。追跡されていない・無視されたファイルが無い。bytecode を書かない。読み込んだモジュールが E の blob と一致する。後の import は拒否 | D67 2 章（D66-01 の訂正） |
 | L4 | 入力は、記述子で一度だけ、上限つきで読み、検証した `bytes` を渡す | W14、D87 5.3 E2 |
 | L5 | 収集の鍵は実行ごとに新しく作る。渡すのは収集の主体と検証者だけ。frame の上限、封印、中断は不完全として扱う | W15、R の計画 5 章 |
-| L6 | 書き出しの digest は、権威が一度だけ保持する。VM の外（オーナー）へ写す | D87 5.3 E6、R の計画 5 章 |
+| L6 | 書き出しの digest は、権威が一度だけ保持する。VM の外（オーナー）へ写す。写した**後**の書き換えは、guest の root によるものも台帳との不一致で分かる。写す**前**の guest の root による偽造は分からない（guest の root は TCB。4.2.2。W52 追記2。P109 の K-5）。そのため写すまでの時間を短くする | D87 5.3 E6、R の計画 5 章 |
 | L7 | 合成でない `OwnerAnchor` は、起動器の経路でだけ作れる。`formal_acceptance` は anchor の型を厳密に確かめる（似せた型や、旗を書き換えた anchor を拒否） | T17-F4（C02）、`e6_trust.py:91〜105`・`:1099〜1175` |
 | L8 | 許可の一回の使用：プロセスの中は原子的。再起動をまたぐものは、運用の手順で代える（許可の期限を短くする。VM の外のオーナーの台帳で launch id を使用済みにする。VM は 1 回の実行の後に破棄） | 0.1（C6-F を延期）、D95 9.1 |
 | L9 | どの失敗も閉じた側（FAIL か UNCONFIRMED）。部分の結果を受入にしない。外側の期限（systemd の unit の時間の上限、VM の外の緊急の停止）で止めた場合と、緊急の停止が応答しない場合は、結果は不明とする（W52。P108 の H-06） | D87 5.7、OD-87-11 |
@@ -456,6 +465,7 @@ D78 6 章（DR-1）の要件：
 - **外側の期限**（W52 で訂正。P108 の H-06）：
   - 元の W49 は「外側の期限は DS に頼る」と書いた。これは誤り。DS が見張るのは P1・P2 の負荷の cgroup で、権威のプロセスではない。D87 4.4 のとおり、プロセスの中の会計は一つの system call の中の待ちを止められない。
   - 決定：権威と起動器を systemd の unit で動かし、unit の時間の上限（例：`RuntimeMaxSec=`）を外側の期限にする。最後は VM の外の緊急の停止。
+  - **二つの期限の関係**（W52 追記2。P109 の K-6・K-7）【提案】：`emergency_stop.max_run_s`（1 回の実行の上限で、VM の外の緊急の停止を引く期限）≥ `RuntimeMaxSec` ＋ 権威の unit の停止の時間（`TimeoutStopSec`）＋ 余裕。先に systemd が権威を止め、VM の外の停止は最後の手段になる。unit を入れる段は W50 BC-10a、確かめは W51 の項目 2（関係は段階 3 の点検で、`RuntimeMaxSec` の値そのものは B8 で固定した後の B9 の前の読み直しで）。
   - 【推測】`RuntimeMaxSec=` が時間を超えた unit を止める振る舞いは、systemd の文書による。対象の VM の systemd の版では未確認。値は【オーナー記入】ではなく B8 で固定する（OD-87-10 の測定に依る）。
 - **止めた場合の結果**：不明とし、PASS にしない（L9）。書き出しの前に止まれば証拠は残らず、やり直しになる。
 - **後始末**：VM の破棄でよい。保持は VM の中だけで、flock はプロセスの終了で外れる（P108 の項目 3）。
@@ -596,19 +606,19 @@ D78 6 章（DR-1）の要件：
 | 順 | 点検 | 読むもの | 期待 | 関係する既知の問題 |
 |---|---|---|---|---|
 | 1 | OS とカーネル | `/etc/os-release`（シンボリックリンクを辿って読む）、`uname -r` | Ubuntu 24.04、カーネル 5.14 以上、版を記録 | T18-F5：今の能力の検出は、`/etc/os-release` と `/proc/self` がリンクであることで失敗する（C02、UNCONFIRMED）。点検の前に直す |
-| 2 | init と DS の unit | `/proc/1/comm`、`systemctl --version`、`systemctl show`（unit の設定と `InvocationID`） | `systemd`、版を記録。unit の設定が `REQUIRED_UNIT_SETTINGS` と一致 | PF-03（W52 で追加。W51-D5） |
+| 2 | init と DS の unit、権威の unit | `/proc/1/comm`、`systemctl --version`、`systemctl show`（DS の unit の設定、`NotifyAccess`、`InvocationID`。権威と起動器の unit の `User`・`RuntimeMaxUSec`） | `systemd`、版を記録。unit の設定が `REQUIRED_UNIT_SETTINGS` と一致し、`NotifyAccess=main`。権威の unit が authority で動き、`RuntimeMaxSec` が有限で `max_run_s` より短い（4.2.6） | PF-03（W52 で追加。W51-D5）。`NotifyAccess` と権威の unit は W52 追記2（P109-13、K-6）。判定器は `NotifyAccess` を見ない（W51-D13） |
 | 3 | cgroup | `/proc/self/mountinfo`、`/sys/fs/cgroup/cgroup.controllers`、`cgroup.kill` の存在 | v2 だけ。`cgroup.kill` があること | T18-F5：`cgroup.kill` は書き込み専用なので、読んで確かめない。存在と mode で確かめる |
 | 4 | MAC | `/sys/module/apparmor/parameters/enabled`、`/sys/kernel/security/apparmor/profiles` | enforcing、決めた profile | — |
-| 5 | Docker | `docker info` の JSON、`daemon.json` | 固定の版、`userns-remap`、`cgroupfs`、no-new-privileges、icc false、ログの設定 | — |
+| 5 | Docker | 先に `docker.service` の状態。動いている時だけ `docker info` の JSON。`daemon.json` | 固定の版、`userns-remap`、`cgroupfs`、no-new-privileges、icc false、ログの設定 | `docker info` は socket の起動で dockerd を起こしうる【推測】ので、動いていなければ呼ばずに UNCONFIRMED（W52 追記2。P109-10）。判定器は部分の文字列の一致で通る（W51-D11） |
 | 6 | 利用者と権限 | `getent`、`/proc/<pid>/status` の `CapEff`、Docker のソケットの mode | UID の分離（OD-87-2。harness を含む）、DS の capability なし、P1 からソケットに届かない | 判定器の PF-07 は UID を 3 つと決め打ち（W51-D2。W-C6 で直す） |
-| 7 | ptrace と dump | `/proc/sys/kernel/yama/ptrace_scope`、`core_pattern` | OD-87-4 の前提を記録 | D87 8 章の未確認を閉じる |
+| 7 | ptrace と dump | `/proc/sys/kernel/yama/ptrace_scope`、`core_pattern`、`suid_dumpable` | OD-87-4 の案 A（4.2.5。【決定（設計担当）】）：`ptrace_scope` が 1 以上、`suid_dumpable` が 0。`core_pattern` は記録（W52 追記2。P109-15） | D87 8 章の未確認を閉じる |
 | 8 | trace の能力 | `/sys/kernel/tracing/available_events`、各 tracepoint の `format` | 要る tracepoint があること。**`format` のファイルを証拠として保存**する | T18-F1・C5-N1・C5-N2：解析器は `format` の欄の位置に従う。既定の欄の名前は未確認（ENVIRONMENT_REQUIREMENTS 3 章） |
-| 9 | memfd と SQLite（OD-87-3 で B を選んだ時だけ）、`sqlite3` の版 | Python からの属性の確認だけ | 版の記録 | D87 3.5・8 章 |
-| 10 | 通信の遮断 | 試験用の宛先への接続の試み（公開のネットワークは使わない） | 拒否される | PF-08 |
+| 9 | memfd と SQLite、`sqlite3` の版 | Python からの属性の確認だけ | memfd は NOT_REQUIRED（OD-87-3 の案 A。4.2.4）。`deserialize` があること（OD-87-8 の決定。4.2.1）。SQLite の版の記録（W52 追記2。P109-15） | D87 3.5・8 章 |
+| 10 | 通信の遮断 | 試験用の宛先への接続の試み（公開のネットワークは使わない）。同じ時に、許された経路（VM の外の管理の側）から同じ受け手に届くこと（陽性の対照） | 拒否され、陽性の対照は届く。`EPERM`・`EACCES` は VM の外の規則の記録で確かめるまで不明 | PF-08。陽性の対照は W52 追記2（P109-09） |
 | 11 | 上限 | VM の設定、cgroup の上限 | 決めた値 | PF-09 |
-| 12 | 保管と破棄の手順 | 手順書の SHA-256 | 準備の文書の digest と一致 | PF-10・PF-11 |
+| 12 | 保管と破棄の手順 | 手順書の SHA-256 | 準備の文書の digest と一致 | PF-10・PF-11。出力の manifest は出力を閉じた後の別のファイル（W52 追記2。P109-12） |
 | 13 | NV-1 | 管理の場所の `/` からの各祖先と、場所そのものの `fstat` | `_safe_ancestor` の規則（所有者が root か実行の利用者、group・other が書けない。sticky を除く）と、場所そのものが private（W52 で訂正。D57 8.4、W51-D4） | PF-12 |
-| 14 | userns-remap と A1 の両立 | DS の予約 → container の作成 → cgroup の位置と所有者 | 親の下、所有者は DS | PF-06。container を作るが、故障の注入はしない。区分 5 に含める（D55 11 章の PF-06） |
+| 14 | userns-remap と A1 の両立 | **点検用の DS の記録**を使う DS の予約 → container の作成 → cgroup の位置と所有者 | 親の下、所有者は DS の UID（点検は DS の UID と比べる。判定器は 1 以上だけを見る：W51-D12） | PF-06。container を作るが、故障の注入はしない。区分 5 に含める（D55 11 章の PF-06）。DS の記録と Docker の状態に書く。本番の DS の記録は点検の後に新しく作る（W50 2.2.1。W52 追記2。P109-08・17） |
 
 PF-13〜15（時間の適格の確認）のうち、fork と負荷を伴う測定は区分 6（破壊的な試験）に入れる（D57 9 章）。この初回の点検には含めない。
 
@@ -649,7 +659,7 @@ D55 12.2 は、D53 9 章の表を置き換えた。D57 10.3 は、I-1・I-2・R-
 | W-C3 | 受入の経路（`e6_trust.formal_acceptance` → `_use_verified`）を W-C2 に付け替える。D85-B の `/proc/self/fd` の複製を置き換える。**使用の段でパスを開き直す 7 か所を、C1・C4・C5 の bytes の入口に置き換える（6.1.1）**。DR-1 の負の回帰 N1-1〜N1-12 | ① | M | W-C2。**W-C6 の後**（同じ受入の経路を変えるので、判定器の訂正を先に入れ、W-C3 をその上に積む。W52 で追加。H-11） | N1 の全件が、訂正の前に失敗し、後に合格。既存の D81・D83・D85・D87-A の回帰は合格のまま。**構造の基準：使用の段（`_accept` とその下）で、証拠のパスの `open` の事象が 0（`sys.addaudithook` で測る）**（W52 で追加。H-02）。DR-1 の解消を、独立の審査が認める |
 | W-C4 | DR-2 の残り（W-C0 で範囲を絞った。H-16）：診断の検証を C4（bytes）に移す。identity の構成（3.2 の 2）を今の `evidence_identity` と照らす。追跡の穴（T17-F6）の追記。回帰 N2-1〜N2-7。N2-8 は段階 3 | ① | S | W-C2、W-C3 と調整（同じ `VerifiedEvidence` を使う） | N2 の全件が期待どおり（N2-2 は PASS にならない。今は UNCONFIRMED）。独立の審査が DR-2 の解消を認める |
 | W-C5 | 最小の信頼できる起動器（L1〜L11）。合成でない anchor を作る唯一の経路。`formal_acceptance` の anchor の型の厳密な確認（T17-F4）。許可の一回の使用（プロセスの中）と、4.4 の運用の手順の文書。**W14・W15 の取り込みと再評価**（OD-87-14。W52 で追加。H-13） | ① | L | OD-87-2・4・13・14 の決定（4.2。済み） | **取り込みの範囲**：R の `tests/unit/test_w14_launcher.py`（W14）と `tests/unit/test_w15_separation.py`（W15）の各試験を、D95 の 13 段と訂正した寿命に照らして「そのまま／直して／捨てる」に分け、一覧を残す（W52 で追加。H-12）。新しい試験（許可の欠け・不正・期限切れ・取り消し・再使用・似せた anchor・旗の書き換え、harness の UID から anchor・鍵が読めない）。合成の範囲（UID 1000／0）で合格。実の UID は段階 3 |
-| W-C6 | E-6 判定器の訂正（A＋B の `tests/support`）：T17-F1（RES-PIDS を承認した 64 と比べる）、T17-F2（systemd の配置での J1 の cgroup の識別）、T17-F3（適格の確認の事実の認証、PF-10・11 の digest の中身の照合、PF-12 の詳細）。**W51 で見つけた弱点**（W52 で追加）：W51-D2（PF-07 が UID をちょうど 3 つと決め打ち。OD-87-2 の 7 つの配置に合わせる）、W51-D3（PF-01 がカーネルの版を 5.14 以上と比べず、tracepoint の `sched:sched_process_fork` が欠ける）、W51-D7（PF-05 が承認した固定の版、no-new-privileges、icc、`daemon.json` を確かめない）。W51 3 章の出力（`environment_id`・`expected_host`・`record_digest`・`config_digest` の照合） | ① | M | なし。A の D111 と調整 | 各指摘を、C02 の再現の script か新しい試験で、今の先端で先に再現（赤）。訂正の後は閉じた側（FAIL／UNCONFIRMED）。回帰の試験と変異 |
+| W-C6 | E-6 判定器の訂正（A＋B の `tests/support`）：T17-F1（RES-PIDS を承認した 64 と比べる）、T17-F2（systemd の配置での J1 の cgroup の識別）、T17-F3（適格の確認の事実の認証、PF-10・11 の digest の中身の照合、PF-12 の詳細）。**W51 で見つけた弱点**（W52 で追加）：W51-D2（PF-07 が UID をちょうど 3 つと決め打ち。OD-87-2 の 7 つの配置に合わせる）、W51-D3（PF-01 がカーネルの版を 5.14 以上と比べず、tracepoint の `sched:sched_process_fork` が欠ける）、W51-D7（PF-05 が承認した固定の版、no-new-privileges、icc、`daemon.json` を確かめない）。**P109 で見つけた弱点**（W52 追記2。P109-16）：W51-D9（PF-07 が重複した UID を集合で数えて通す。P109 の D2-d）、W51-D10（PF-07 が p1 から Docker の socket に届くことを見ない。D2-f）、W51-D11（PF-05 が `security_options` の文字列の部分の一致で通る。D7-e）、W51-D12（PF-06 が親の cgroup の所有者を DS の UID と比べず、1 以上だけを見る。X1）、W51-D13（PF-03 が `NotifyAccess` を見ず、`all` でも通る。X2）。W51 3 章の出力（`environment_id`・`expected_host`・`record_digest`・`config_digest` の照合） | ① | M | なし。A の D111 と調整 | 各指摘を、C02 の再現の script か新しい試験で、今の先端で先に再現（赤）。訂正の後は閉じた側（FAIL／UNCONFIRMED）。**P109 の全ケース**（agent-core-evidence `claude/p109-evidence` の `REPORT.md` 3.2 の表：D2-a〜f、D3-a〜f、D7-a〜f、X1、X2）**を、先に失敗で再現し、直した後に閉じた側になる**（期待が PASS の対照のケース D2-a・D3-a・D7-a は PASS のまま。D2-b・D2-c は OD-87-2 の配置で PASS になる）。回帰の試験と変異 |
 | W-C6b | B だけの訂正：T18-F1・C5-N1・C5-N2（tracefs の解析を、PF で保存した `format` に従う欄の位置の解析にし、comm の中の `key=value` に上書きされないようにする）、T18-F2（回復の時の `trace_source.stop` を予算の関門の外に出す）。**C02 で UNCONFIRMED の LOW の振り分け**：T18-F3（KeyboardInterrupt で報告が無く、封印と解放が呼ばれない）、T18-F4（緊急の停止と後始末の失敗の時に `cleanup_verified=True` と報告する）、T17-F5（tmpfs・pids の判定が不正な値で例外を投げる）（W52 で追加。H-13） | ① | M | なし（B の作業）。実行の対象の branch は W-C14 | 同上。comm に `a dst_id=7`・`a pid=1`・偽の sig を入れた入力で、判定が PASS にならない。T18-F3・F4・T17-F5 は、まず再現を試み、再現したら直し、再現しなければその記録を残す |
 | **W-C6c** | **DS・P2・許可の確認済みの残存 8 件の訂正**（W52 で追加。P108 の H-01）：T07-F1、T07-F2、T11-F1、C2-N1、T11-F5、T23-F1、T01-F1、T01-F2（6.3 の表）。どれも C02 の対象は A＋B の `src/` | ① | M〜L【推測】 | なし。A の D111 と調整。実行の対象の branch は W-C14 | 各指摘を、今の先端で先に赤で再現してから訂正する。訂正の後は閉じた側。回帰の試験と変異。**【オーナー承認済み（2026-12-06）】E-6 の前に 8 件を全部直す。W-C9（B5）の前提**（OD-W49-18） |
 | W-C7 | E-6 の環境の段階 1 の文書：E1 版と E2 版の準備の文書、手順書、費用の入力。**鍵の生成と配送の手順書**（W52 で追加。H-13） | ② | M | なし（文書だけ） | **文書は W50（`6046b24`、W52 で更新）**。鍵の手順は W50 2.1.4。オーナーが埋める欄だけが残っている。③ の点検で、5.2 の点検表の全行が手順書のどこかに対応する |
@@ -755,6 +765,11 @@ D55 12.2 は、D53 9 章の表を置き換えた。D57 10.3 は、I-1・I-2・R-
 | T18-F3 LOW（UNCONFIRMED） | B | KeyboardInterrupt で `run_e6` から報告が無く、封印と解放が呼ばれない | W-C6b（振り分け） |
 | T18-F4 LOW（UNCONFIRMED） | B | 緊急の停止と後始末の失敗の時に `cleanup_verified=True` と報告する（判定は FAIL のまま） | W-C6b（振り分け） |
 | T17-F5 LOW（UNCONFIRMED） | B | tmpfs・pids の判定が、不正な値で閉じた判定でなく例外を投げる | W-C6b（振り分け） |
+| W51-D9（P109 の D2-d） | A＋B `tests/support` | PF-07 が重複した UID を通す（W52 追記2） | W-C6 |
+| W51-D10（P109 の D2-f） | A＋B | PF-07 が p1 から Docker の socket に届くことを見ない（W52 追記2） | W-C6 |
+| W51-D11（P109 の D7-e） | A＋B | PF-05 が `security_options` の文字列の部分の一致で通る（W52 追記2） | W-C6 |
+| W51-D12（P109 の X1） | A＋B | PF-06 が親の cgroup の所有者を DS の UID と比べない（W52 追記2） | W-C6 |
+| W51-D13（P109 の X2） | A＋B | PF-03 が `NotifyAccess` を見ない（W52 追記2） | W-C6 |
 
 W52 の追記：T07-F1〜T01-F2 の 8 件は、C02 の `FINDINGS_INDEX.md` で CONFIRMED（C1〜C6 の段）、`STATUS.md` 17 行で残存（P108 の H-01 の表）。T18-F3・T18-F4・T17-F5 は同じ index で UNCONFIRMED（89・90・49 行）。中身の要約は index と P108 による。W52 では各 report の再現をしていない。
 
@@ -861,3 +876,4 @@ P108 で (a) に分類されたか、W51 でオーナーの判断とした項目
 - 証拠：agent-core-evidence の `claude/agent-core-overnight-audit-2tye3n` の C02 の archive（`audit/FINDINGS_INDEX.md`）。読むだけで、変えていない
 - W52 で追加：agent-core-evidence の `claude/p108-evidence`（`00985c5`）の `reviews/p108-w49-check/`（`REPORT.md`、`OD87_MAPPING.md`）。読むだけで、変えていない
 - W52 で追加：`docs/reviews/W50_E6_ENV_STAGE1.md`、`docs/reviews/W51_E6_PREFLIGHT_DESIGN.md`、A の `docs/reviews/D95_C5_CORRECTIONS_AND_C6_FOUNDATION.md`（7 章の S-C6 の表）
+- W52 追記2 で追加：agent-core-evidence の `claude/p109-evidence`（`d7fbb7f`）の `reviews/p109-w50w51-check/`（`REPORT.md`、`out/judge_*.jsonl`、`out/w50_fill_probe.jsonl`）。読むだけで、変えていない。A の `src/agent_core_supervisor/supervisor.py`・`__main__.py`・`record.py`（DS の記録の作成）、`deploy/deadline-supervisor/agentcore-deadline-supervisor.service`
