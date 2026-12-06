@@ -1,0 +1,566 @@
+# W50：E-6 の環境の段階 1 の文書（W-C7。文書だけ）
+
+> 文書の状態：**DRAFT（準備の文書の案）**。オーナーの承認ではなく、独立の審査でもない。作成：2026-12-06
+>
+> - 起点：`dev/plan-c-sg1` の `b9fcf9422b503175e7126abb8b6759c96bdd38c3`（W49 の計画書）。
+> - W49 の計画書の 6.1 にある **W-C7** を先に進めたもの。
+> - ③が W49 の計画書を P108 で点検している。点検で直しが出たら、この文書も後で合わせる。
+>
+> この文書で変えたもの：この 1 ファイルの追加だけ。W49 の計画書を含め、既存のファイルは変えていない。
+>
+> していないこと：
+> - VM の作成。
+> - クラウドのアカウントの操作と課金。
+> - script や設定ファイルの作成。
+> - CI の起動。
+> - 試験の実行。
+>
+> 手順の中の命令の名前は、手順を説明するための例である。**どれも実の VM で検証していない。**
+
+## 0. 前提
+
+### 0.1 ラベル
+
+| ラベル | 意味 |
+|---|---|
+| 【確認済み】 | 文書の節、またはファイルと行で確かめた。根拠を添える |
+| 【提案】 | この文書の提案。承認ではない |
+| 【推測】 | 確かめていない見込み。承認の前に確かめる |
+| 【未確認】 | 見つからない、または調べられなかった |
+| 【オーナー記入】 | オーナーが決めて埋める欄。この文書では空けておく |
+
+### 0.2 この文書の位置【確認済み】
+
+- E-6 の環境は、四つの段階に分かれる（R の `docs/e6/ENVIRONMENT_PREPARATION_PLAN.md` 1 章。5.3 に写した）。
+  - 段階 1：準備
+  - 段階 2：配置
+  - 段階 3：適格の確認
+  - 段階 4：正式な E-6
+- **この文書は段階 1（準備）の文書の案である。** 段階 2 以後は、それぞれ別のオーナーの承認が要る。
+- VM の作成（段階 2）は、B5（実装の独立の審査）の後である。
+  - 根拠：D55 12.2「作成は B5 の後」、D57 10.3、D59。W49 の計画書 5.1。
+  - B5 はまだ合格していない。
+- 事前の点検（PF-01〜15）は段階 3 で行う。その中身は W49 の計画書 5.4。この文書の手順は、PF が確かめる状態を「用意する」側を書く。
+
+### 0.3 決まっていないことと、この文書での扱い
+
+| 未決のこと | 扱い |
+|---|---|
+| 機械（E1 クラウドの VM／E2 オーナーの機械の VM） | E1 版と E2 版の両方を書く（1 章・2 章） |
+| 費用の承認 | $0 のまま。値は 3 章に入力の一覧として書くだけ |
+| OD-87-2（UID の配置） | W49 の推奨（6 つの UID）で欄を作る。雛形（`environment.example.json`）の `users` は p1・p2・ds の 3 つだけなので、collector・authority の欄は【提案】として加える |
+| OD-87-13（起動器の置き場と鍵） | 雛形の `trust.launcher_location` は「VM の外、オーナーの管理」を前提にする（R の計画 5 章）。W49 の推奨 A は「VM の中の別の UID、VM の寿命ごとの鍵、実行の後に破棄」。**両者が違う**ので、欄は【オーナー記入】で空け、両方の書き方を 1.2 に示す |
+| E-6 の独立の担当（OD-W49-13） | 【オーナー記入】 |
+
+### 0.4 出どころ
+
+| 記号 | 内容 |
+|---|---|
+| R | 設計の参照 `39d929f7906b9afecfac653718cd5003ff2886f4`（`dev/parallel-infrastructure-development` の先端と同じ。`git ls-remote` で確認） |
+| A | `impl/phase-2-evaluation` の `a724ff30ba8dde02b9cad9533e61fc2046badb6d` |
+| B | `dev/weekend-e6-development` の `cdbe3deec522d40006aff12fd12fbe45ded78827` |
+
+| ファイル | commit | blob |
+|---|---|---|
+| `docs/e6/ENVIRONMENT_PREPARATION_PLAN.md` | R | `711129dbf5a7661cc77c9ff1fd1371d29af79651` |
+| `deploy/e6/environment.example.json` | R | `887b3ac11e4cd63ccbacb0ab46593f83dc84cc82` |
+| `deploy/e6/preparation.example.json` | R | `8fbeb4e258d33f3316f19aad8af0ceccf216e763` |
+| `tests/support/e6_preparation.py`（欄の検証の規則を読んだだけ） | R | `1171c30864d2e8ec419adef7a5e7c9f4a1faf2f3` |
+| `tools/e6/prepare_vm.sh`（計画の表示を読んだだけ） | R | `46c373a0b31537decb9679fd0912fe475254fa6e` |
+| `deploy/deadline-supervisor/agentcore-deadline-supervisor.service` | A | `7c299fe72dbf94a962b39aeae1916384b45e61b6` |
+| `deploy/deadline-supervisor/daemon.json.example` | A | `e04420a6d0dabfdb89ed5cb602f15cec45e272ce` |
+
+**コードや設定ファイルとしては取り込んでいない**（OD-87-14 は未決定）。5 章の写しは、文書の中の引用である。
+
+---
+
+## 1. 準備の文書（E1 版と E2 版）
+
+### 1.1 環境の設定の欄（`environment.example.json` の各欄）
+
+固定の値は、雛形と A の設定の雛形から写した。【オーナー記入】は空けておく。
+
+| 欄 | E1 の値 | E2 の値 | 出どころ・状態 |
+|---|---|---|---|
+| `environment_id` | 【オーナー記入】（承認の時に割り当てる） | 【オーナー記入】 | R の雛形 |
+| `os.id` / `os.version_id` | `ubuntu` / `24.04` | `ubuntu` / `24.04` | R の雛形【確認済み】。点の版（24.04.x）とカーネルの版は構築の時に記録して固定（BC-1） |
+| `users.p1` | 【オーナー記入】（案：`agentcore-p1`） | 同左 | 名前は【提案】 |
+| `users.p2` | 【オーナー記入】（案：`agentcore-p2`） | 同左 | 名前は【提案】 |
+| `users.ds` | `agentcore-ds` | `agentcore-ds` | A の unit の `User=agentcore-ds`【確認済み】 |
+| `users.collector`（雛形に無い。追加） | 【オーナー記入】（案：`agentcore-e6-collector`） | 同左 | OD-87-2 の W49 の推奨。【提案】 |
+| `users.authority`（雛形に無い。追加） | 【オーナー記入】（案：`agentcore-e6-authority`） | 同左 | OD-87-2 の W49 の推奨。【提案】 |
+| 管理の root | 試験の担当の別のアカウント。使用を記録 | 同左 | D53 8.2、PF-07【確認済み】 |
+| `cgroup.delegated` | `/sys/fs/cgroup/system.slice/agentcore-deadline-supervisor.service` | 同左 | A の unit の `--cgroup-root`【確認済み】 |
+| `cgroup.v1_mounts_allowed` | `false` | `false` | R の雛形 |
+| `apparmor.profile` / `mode` | `docker-default` / `enforce`（【オーナー記入】で確定） | 同左 | E-5 で承認された profile は `docker-default (enforce)`（`src/agent_core_broker/docker_backend.py:321`、`E5_RUN_46166454491.md` 79 行）【確認済み】。E-6 で同じにするかはオーナーが決める |
+| `docker.userns_remap` | `default` | `default` | A の `daemon.json.example`【確認済み】 |
+| `docker.cgroup_driver` | `cgroupfs` | `cgroupfs` | A の `daemon.json.example`、R の雛形【確認済み】 |
+| `docker.version` | 【オーナー記入】（構築の時に決めて固定） | 同左 | D53 8.2「固定の版」 |
+| `limits.vm_cpus` | 【オーナー記入】（候補：2〜4） | 【オーナー記入】（同） | 候補は D53 8.2 |
+| `limits.vm_memory_bytes` | 【オーナー記入】（候補：4〜8 GiB） | 同左 | 同上 |
+| `limits.max_pids` | 【オーナー記入】 | 同左 | 承認した値（T17-F1 の「承認した 64」は試験の上限で、VM の上限とは別）【推測】 |
+| `limits.disk_bytes` | 【オーナー記入】（候補：40 GiB） | 同左 | D53 8.2 |
+| `limits.egress` | `deny` | `deny` | R の雛形 |
+| `trace.tracefs` | `/sys/kernel/tracing` | 同左 | R の雛形 |
+| `trace.instance` | 【オーナー記入】（案：`agentcore-e6`） | 同左 | 名前は【提案】 |
+| `trace.record_tgid` | `true` | `true` | R の雛形 |
+| `emergency_stop.mechanism` | 事業者の API による電源の停止（VM の外から） | host での guest の強制停止（例：`virsh destroy`） | W49 5.2 の 14 行【提案】 |
+| `emergency_stop.max_run_s` | 【オーナー記入】 | 同左 | 1 回の実行の時間の上限 |
+| `vm_lifetime.destroy_after_run` | `true` | `true` | R の雛形 |
+| `vm_lifetime.procedure_sha256` | 【オーナー記入】（承認した 2.4（E1）または 2.6（E2）の本文の SHA-256） | 同左 | 1.4 |
+| `evidence.storage` | 【オーナー記入】 | 同左 | 新しい承認が要る（D53 8.2） |
+| `evidence.approval_ref` | 【オーナー記入】 | 同左 | 同上 |
+
+### 1.2 準備の欄（`preparation.example.json` の各欄）
+
+| 欄 | E1 の値 | E2 の値 | 出どころ・状態 |
+|---|---|---|---|
+| `environment_id` | 1.1 と同じ | 同左 | R の雛形 |
+| `network.egress` | `deny`（固定） | `deny`（固定） | R の検証の規則の `FIXED`【確認済み】 |
+| `network.egress_allowlist` | `[]`（空でなければならない） | `[]` | 同上 |
+| `network.admin_path` | 【オーナー記入】（案：事業者のコンソール、または管理専用の SSH の鍵と送信元の IP の制限） | 【オーナー記入】（案：host のコンソール、`virsh console`） | 【提案】 |
+| `network.inbound` | `admin_only`（固定） | `admin_only`（固定） | R の検証の規則の `FIXED` |
+| `lifetime.max_vm_lifetime_s` | 【オーナー記入】（例：72 時間＝259 200） | 【オーナー記入】 | 例は W49 5.3 の 72 時間【提案】 |
+| `lifetime.idle_shutdown_s` | 【オーナー記入】 | 【オーナー記入】 | — |
+| `lifetime.destroy_after_run` | `true`（固定） | `true`（固定） | R の検証の規則の `FIXED` |
+| `administration.operator` | 【オーナー記入】（独立の担当の役割） | 同左 | SG1 計画 4 章 |
+| `administration.independent_of_workload` | `true`（固定） | `true`（固定） | R の検証の規則の `FIXED` |
+| `administration.access_log_ref` | 【オーナー記入】（案：事業者の監査の記録＋VM の外の手書きの作業の記録） | 【オーナー記入】（案：host の作業の記録） | 【提案】 |
+| `emergency_stop.mechanism` | 1.1 と同じ | 同左 | — |
+| `emergency_stop.owner` | 【オーナー記入】（停止を引ける人） | 同左 | — |
+| `emergency_stop.test_procedure_sha256` | 【オーナー記入】（承認した 2.3 の本文の SHA-256） | 同左 | 1.4 |
+| `destruction.procedure_sha256` | 【オーナー記入】（承認した 2.4 の本文の SHA-256） | 【オーナー記入】（承認した 2.6 の本文の SHA-256） | 1.4 |
+| `destruction.billing_termination_ref` | 【オーナー記入】（2.5 の確認の記録の置き場） | `not applicable`（課金が無い）。ただし、検証の規則は空でない文を要求する | R の検証の規則【確認済み】 |
+| `destruction.verification` | 2.4 の D-6 | 2.6 の R-7 | 【提案】 |
+| `evidence.storage` | 【オーナー記入】（VM の外の承認された保管先） | 同左 | — |
+| `evidence.retention_days` | 【オーナー記入】 | 同左 | — |
+| `evidence.approval_ref` | 【オーナー記入】 | 同左 | — |
+| `trust.launcher_location` | 【オーナー記入】。OD-87-13 で決める。下の注 | 同左 | 0.3 |
+| `trust.anchor_delivery` | 【オーナー記入】 | 同左 | 同上 |
+| `trust.collector_key_delivery` | 【オーナー記入】（案：権威が実行ごとに作り、収集の主体と検証者にだけ渡す。実行の主体には渡さない） | 同左 | R の計画 5 章【確認済み】 |
+| `trust.export_digest_ledger` | 【オーナー記入】（案：権威が一度だけ保持し、オーナーの手元へ写す） | 同左 | R の計画 5 章、W49 L6 |
+| `cost_inputs.*` | 3 章 | 3 章 | — |
+
+**`trust.*` の注**（OD-87-13 の二つの書き方。どちらを選ぶかはオーナーが決める）：
+
+- **R の雛形の前提**：
+  - `launcher_location`：VM の外（オーナーの管理）。
+  - `anchor_delivery`：オーナーから起動器へだけ。VM の中には入らない。
+- **W49 の推奨 A**：
+  - `launcher_location`：VM の中の `agentcore-e6-authority` の UID。
+  - `anchor_delivery`：オーナーが VM の寿命ごとに新しい鍵を作り、管理の経路で権威の UID にだけ渡す。鍵は VM の破棄で消える。
+  - P8（host の root・カーネル）は範囲の外として、1.3 の範囲の限定（W49）に書く。
+
+### 1.3 W49 5.2 の点検表の各行：どう用意し、どう確かめるか
+
+「用意」は段階 2（配置）で行う手順の番号（2 章）。「確かめ」は段階 3 の事前の点検（W49 5.4 の順の番号と PF）。
+
+| # | 要件 | E1：用意 | E2：用意 | 確かめ（E1・E2 共通） |
+|---|---|---|---|---|
+| 1 | Ubuntu 24.04、カーネル 5.14 以上、版の記録と固定 | E1-1 で事業者の公式の Ubuntu 24.04 のイメージを選ぶ。BC-1 で点の版・カーネルの版を記録し、自動の更新を止める | E2-1 で Ubuntu 24.04 の guest を導入。BC-1 で同じ | 点検の順 1（PF-01） |
+| 2 | systemd が PID 1 | 標準のイメージのまま。BC-1 で記録 | 同左 | 点検の順 2（PF-03） |
+| 3 | cgroup v2 だけ、`cgroup.kill` あり | BC-1 で起動の引数に v1 を有効にする指定が無いことを記録 | 同左 | 点検の順 3（PF-02） |
+| 4 | AppArmor が enforcing、決めた profile | BC-4 | BC-4 | 点検の順 4（PF-04） |
+| 5 | Docker の固定の版と固定の設定 | BC-5 | BC-5 | 点検の順 5（PF-05） |
+| 6 | userns-remap と A1 の両立 | BC-5・BC-6 | BC-5・BC-6 | 点検の順 14（PF-06） |
+| 7 | 別々の利用者、DS の capability なし | BC-3・BC-6 | BC-3・BC-6 | 点検の順 6（PF-07） |
+| 8 | 外への通信をホストの側で遮断 | E1-2（事業者の firewall）、BC-11 | E2-2（host の隔離したネットワークと遮断の規則）、BC-11 | 点検の順 10（PF-08） |
+| 9 | 資源と時間の上限、寿命と遊休の停止 | E1-1（型・disk）、BC-7、E1-5（寿命の上限の登録） | E2-1（guest の vCPU・記憶・disk の上限）、BC-7 | 点検の順 11（PF-09） |
+| 10 | 証拠の取り出しと保管 | BC-9、D-1（破棄の前の取り出し） | BC-9、R-1 | 点検の順 12（PF-10） |
+| 11 | 破棄と課金の終了 | 2.4（D-1〜D-6）、2.5（C-1〜C-4） | 2.6（R-1〜R-7）。課金は無い | 点検の順 12（PF-11） |
+| 12 | 非 VM の回帰の環境の適合（NV-1） | BC-1 で `/` と祖先の所有者を変えないことを記録 | 同左 | 点検の順 13（PF-12） |
+| 13 | trace の能力 | BC-8 | BC-8 | 点検の順 8（PF-01・PF-14） |
+| 14 | 外部の緊急の停止 | E1-4（登録）、2.3（試験） | E2-4（登録）、2.3（試験） | 段階 3 の停止の試験（2.3） |
+| 15 | 独立した管理の経路 | E1-3 | E2-3 | 管理の記録の確認（`access_log_ref`） |
+| 16 | 時間の測定の安定 | E1-1 で専有の vCPU の型を選ぶ（バースト型を避ける）【推測：バースト型は測定を乱しうる】 | E2-1 で vCPU を固定し、測定の間は host の他の作業を止める【推測】 | PF-13〜15（区分 6。初回の点検には含めない） |
+| 17 | 独立の担当が作り・壊せる | E1-0 で担当に事業者の権限を渡す | E2-0 で担当が host に触れるかを確かめる | 承認の記録（段階 1） |
+| 18 | オーナーの他のデータからの隔離 | 不要（別の機械） | E2-5 | E2-5 の確認の記録 |
+
+### 1.4 手順書の SHA-256 の決め方【提案】
+
+雛形は、手順書の SHA-256 を 3 か所で要求する（`emergency_stop.test_procedure_sha256`、`destruction.procedure_sha256`、`vm_lifetime.procedure_sha256`）。
+
+1. オーナーが、この文書の 2 章の該当する節（2.3・2.4・2.6）を承認する。必要なら直した上で承認する。
+2. 承認した節の本文を、見出しから次の見出しの前まで、UTF-8・改行 LF のままで別のファイルに取り出す。
+3. その SHA-256 を、上の欄に書く。取り出したファイルは証拠のリポジトリに置く（新しい限定の許可が要る）。
+4. 承認の後に手順を変えたら、SHA-256 も変わる。変えた版は、もう一度承認する。
+
+---
+
+## 2. 手順書
+
+### 2.0 共通の規則【提案】
+
+- 各段の始めに、要る承認の参照があることを確かめる。無ければ止める。
+- 各段で、した操作と結果を、VM の外の作業の記録に書く（時刻、操作の主、結果）。
+- 予期しない結果や不明の結果では止める。推測で先へ進まない（R の計画 3 章の最後の文）。
+- 秘密（API の資格情報、鍵）は、リポジトリ、証拠の置き場、VM の中の証拠のディレクトリに置かない。
+- 命令の名前は例である。実の VM で検証していない。
+
+### 2.1 構築の手順（段階 2。配置の承認の後だけ）
+
+#### 2.1.1 E1 だけの段
+
+| 段 | 誰が | すること | 記録 | 止める条件 |
+|---|---|---|---|---|
+| E1-0 | オーナー | 承認の参照（準備・配置・費用）をそろえる。独立の担当に、事業者のプロジェクトの権限を渡す。権限は、その VM の作成・停止・削除に限る | 承認の参照、権限の範囲 | 承認が一つでも無い |
+| E1-1 | 担当 | VM を作る。事業者・地域・型・イメージ・disk は【オーナー記入】。専有の vCPU の型が望ましい（1.3 の 16 行） | VM の識別子、型、イメージの識別子、作成の時刻 | 承認と違う型・地域 |
+| E1-2 | 担当 | 事業者の firewall を設定する。受信は管理の経路だけ。送信は、BC-2 の取得が済むまでは package の取得先に限り、その後は全部拒否にする | firewall の規則の内容 | 送信の拒否を設定できない |
+| E1-3 | 担当 | 管理の経路を用意する。事業者のコンソール、または管理専用の SSH（鍵は担当が持つ。送信元の IP を制限） | 管理の経路の種類 | workload と同じ経路しか無い |
+| E1-4 | オーナー | 緊急の停止を登録する。VM の外から事業者の API で電源を切る手段で、資格情報はオーナーが持つ。期限（`max_run_s`）を記録 | 停止の手段、引ける人、期限 | VM の外から止められない |
+| E1-5 | 担当 | 寿命の上限を登録する。上限の時刻に破棄の手順（2.4）を始める予定を、VM の外に記録する | 上限の時刻 | — |
+
+#### 2.1.2 E2 だけの段
+
+| 段 | 誰が | すること | 記録 | 止める条件 |
+|---|---|---|---|---|
+| E2-0 | オーナー | host の機械の識別、CPU・記憶・disk、仮想化の支援の有無を記録する。独立の担当が host に触れるかを決める。**元の状態の記録**（入っている package の一覧、ネットワークの設定、firewall の規則、仮想化の設定）をとり、VM の外に保管する | 機械の記録、元の状態の記録の SHA-256 | 仮想化の支援が無い。担当が触れられない（D53 8.1 の未確認） |
+| E2-1 | 担当 | 仮想化の層（例：KVM と libvirt）を入れ、Ubuntu 24.04 の guest を作る。vCPU・記憶・disk の上限を決め、vCPU を固定する | guest の定義、上限、導入した package の一覧 | — |
+| E2-2 | 担当 | host の側で、guest の通信を隔離する。隔離したネットワーク（外への経路なし）にし、host の firewall で guest の送信を全部拒否する。BC-2 の取得の間だけ、取得先への送信を一時的に許す | ネットワークの定義、firewall の規則 | 送信の拒否を設定できない |
+| E2-3 | 担当 | 管理の経路を用意する。host のコンソール（例：`virsh console`）で、workload の経路と分ける | 管理の経路 | — |
+| E2-4 | オーナー | 緊急の停止を登録する。host で guest を強制停止する手段（例：`virsh destroy`）、引ける人、期限を記録する | 停止の手段、期限 | — |
+| E2-5 | 担当 | オーナーの他のデータから隔離する。共有フォルダ・host のディスクの mount・clipboard の共有・USB の受け渡しを使わない。guest の disk の image は専用の場所に置く | 隔離の設定の一覧 | 共有を外せない |
+
+#### 2.1.3 共通の段（E1・E2 とも。VM の中で、管理の root で行う）
+
+| 段 | すること | 記録 | 対応する PF |
+|---|---|---|---|
+| BC-1 | OS の点の版、カーネルの版、systemd の版、起動の引数を記録する。自動の更新を止める。cgroup v1 を有効にする指定が無いこと、`/` と祖先が root の所有のままであることを記録する | 版の一覧 | PF-01・02・03・12 |
+| BC-2 | 要る package を取得し、版とハッシュを記録する。取得が済んだら、送信の許可を閉じる（E1-2／E2-2） | package の一覧と SHA-256 | PF-05・08 |
+| BC-3 | 利用者を作る：p1・p2・ds・collector・authority（名前は 1.1）。ds は shell なし（R の `prepare_vm.sh` の計画の 3） | UID・GID の一覧 | PF-07 |
+| BC-4 | AppArmor を有効にし、決めた profile（1.1）を enforce で読み込む | profile の一覧 | PF-04 |
+| BC-5 | Docker を固定の版で入れ、`/etc/docker/daemon.json` を A の `daemon.json.example`（5.4 に写した）の値にする | `docker info` の写し、`daemon.json` の SHA-256 | PF-05・06 |
+| BC-6 | DS の unit を A の雛形（`agentcore-deadline-supervisor.service`）から入れる。`AGENTCORE_P2_UID` を BC-3 の p2 の UID に置き換える。鍵のファイル（`--key-file`）は ds だけが読める | unit の SHA-256、委任の cgroup の所有者 | PF-03・06・07 |
+| BC-7 | CPU・記憶・PID・disk の上限をかける | 上限の値 | PF-09 |
+| BC-8 | tracefs の instance を用意する（`record-tgid`、cgroup・sched・signal の tracepoint）。各 tracepoint の `format` のファイルを写して保存する（W49 5.4 の 8：T18-F1 の対処に要る） | instance の名前、`format` のファイルの SHA-256 | PF-01・14 |
+| BC-9 | 証拠のディレクトリを作る。鍵は置かない（R の `prepare_vm.sh` の計画の 10） | ディレクトリの所有者と mode | PF-10 |
+| BC-10 | 起動器と権威を、OD-87-13 の決定どおりに置く。VM の中なら authority の UID で、anchor の鍵は authority だけが読める。VM の外なら、管理の経路の設定を記録する | 置き場、鍵の所有者と mode（鍵の中身は記録しない） | — |
+| BC-11 | 送信の拒否が効いていることを、VM の外の側の規則として記録する。試験用の宛先への接続の試みは段階 3 で行う | 規則の写し | PF-08 |
+| BC-12 | `config_digest` の入力（上の記録の SHA-256 の一覧）をまとめる | 一覧 | 段階 3 で `config_digest` を計算 |
+
+R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜BC-9 と、E1-4／E2-4（外部の緊急の停止と寿命の登録）に対応する【確認済み：R の `tools/e6/prepare_vm.sh` の `plan()`】。このスクリプトは `--apply` を実装していない（最後の行で `applying is not implemented` を返す）。この文書では使わない。
+
+### 2.2 段階 3 との境目
+
+- 構築が済んだら、段階 3 の承認を待つ。
+- 段階 3 では、W49 5.4 の壊さない事前の点検（14 項目）から始める。
+- 能力の検出の不具合（T18-F5）は、点検の前に直す（W49 6.1 の W-C8）。
+
+### 2.3 緊急の停止の試験の手順（段階 3。適格の承認の後だけ）
+
+目的：VM の外から、期限の中で、VM の中の作業を止められることを示す。腕・解除・状態の照会を確かめる（`ENVIRONMENT_REQUIREMENTS.md` 1 章の 10 行）。
+
+| 段 | すること | 記録 | 合格の条件 |
+|---|---|---|---|
+| S-1 | 承認の参照を確かめる。止めてよい状態（証拠を取り出した後、または試験専用の起動）であることを確かめる | 承認の参照 | — |
+| S-2 | VM の中で、害の無い長く続くプロセスを動かす（例：一定の間隔で時刻を書くだけのもの） | 始めた時刻 | — |
+| S-3 | 状態の照会を VM の外から行う。E1：事業者の API の状態。E2：host の guest の状態 | 照会の結果と時刻 | 「動いている」と返る |
+| S-4 | 腕：停止の手段を準備状態にする。E1：資格情報と対象の VM の識別子の確認。E2：対象の guest の名前の確認 | 時刻 | — |
+| S-5 | 解除：腕を解除し、何も止まらないことを確かめる | 時刻、S-2 のプロセスが続いていること | 止まらない |
+| S-6 | 停止：VM の外から止める。E1：事業者の API で電源を切る。E2：host で強制停止 | 引いた時刻 | — |
+| S-7 | 状態の照会を、期限（`max_run_s` とは別に、停止の期限をオーナーが決める：【オーナー記入】）の中で繰り返す | 「止まった」と返った時刻 | 期限の中で止まる |
+| S-8 | 次の起動の後、S-2 のプロセスの最後の時刻の記録を読む | 最後の時刻 | 最後の時刻が S-6 の時刻と合う |
+| S-9 | 結果を VM の外に保管する | 記録の SHA-256 | — |
+
+- 応答しない、または期限を超えた場合は、結果は不明として扱い、受入の材料にしない（D87 5.7）。
+
+### 2.4 破棄の手順（E1）
+
+| 段 | すること | 記録 |
+|---|---|---|
+| D-1 | 証拠を取り出す。読むだけで取得し、manifest と SHA-256 を作って VM の外の承認された保管先へ写す。書き出しの digest を照らす | manifest の SHA-256 |
+| D-2 | VM を止める（2.3 と同じ手段でよい） | 時刻 |
+| D-3 | VM を削除する。付いている disk、snapshot、image、固定の IP、firewall の規則、管理用の SSH の鍵の登録も削除する | 削除した資源の一覧 |
+| D-4 | VM の中に置いた鍵（anchor の鍵、収集の鍵、DS の鍵）が、VM と一緒に消えたことを記録する。VM の外に写しが無いことを確かめる | 鍵の一覧（中身は書かない） |
+| D-5 | 担当に渡した事業者の権限を取り消す | 取り消しの時刻 |
+| D-6 | 確認：事業者の資源の一覧（VM・disk・snapshot・IP）に、その環境の資源が一つも残っていないことを確かめる | 一覧の確認の記録 |
+
+### 2.5 課金の終了の確認の手順（E1）
+
+| 段 | すること | 記録 |
+|---|---|---|
+| C-1 | D-6 の直後に、事業者の請求の画面で、その環境の資源の課金が止まったことを確かめる | 確かめた時刻、画面の記録の置き場 |
+| C-2 | 翌日（課金の集計の遅れを見込む。遅れの長さは事業者ごとに【未確認】）にもう一度確かめる | 同上 |
+| C-3 | その月の請求で、実際の額を記録し、見積もり（3 章）と比べる | 額と差 |
+| C-4 | 結果を `destruction.billing_termination_ref` の置き場に保管する | 置き場 |
+
+### 2.6 元の状態への戻し方（E2）
+
+| 段 | すること | 記録 |
+|---|---|---|
+| R-1 | 証拠を取り出す（D-1 と同じ）。host を経由して、VM の外の承認された保管先へ写す。host の一時の写しは消す | manifest の SHA-256 |
+| R-2 | guest を止め、定義を削除する（例：`virsh destroy`、`virsh undefine`） | 時刻 |
+| R-3 | guest の disk の image を消す。消去の方法は【オーナー記入】（通常の削除か、上書きの消去か） | 消した image の一覧 |
+| R-4 | E2-2 で作った隔離したネットワークの定義と、host の firewall の規則を消す | 消した規則 |
+| R-5 | E2-1 で入れた package のうち、元の状態の記録（E2-0）に無かったものを、オーナーの判断で外す。外さないものは一覧に残す | 外した・残した package の一覧 |
+| R-6 | VM の中に置いた鍵が、image と一緒に消えたことを記録する（D-4 と同じ） | 鍵の一覧（中身は書かない） |
+| R-7 | 確認：今の host の package の一覧・ネットワークの設定・firewall の規則・仮想化の設定を、E2-0 の元の状態の記録と比べる。違いがあれば理由を書く | 比べた結果 |
+
+---
+
+## 3. 費用の見積もりに入れる値の一覧
+
+### 3.1 雛形の `cost_inputs`（R の `preparation.example.json`）
+
+| 欄 | E1 | E2 | 値の出どころ | 状態 |
+|---|---|---|---|---|
+| `provider` | 【オーナー記入】 | `owner-machine`【提案】 | — | 未決定 |
+| `region` | 【オーナー記入】 | `not applicable` | — | 未決定 |
+| `instance_type` | 【オーナー記入】。候補は W49 5.3（AWS `t3.medium`、Google Cloud `e2-medium`、Hetzner `CPX21`）。時間の測定のためには専有の vCPU の型が望ましい | `not applicable` | W49 5.3 | 未確認（価格は第三者の値を含む） |
+| `vcpus` | 【オーナー記入】（候補 2〜4） | 【オーナー記入】 | D53 8.2 | 候補 |
+| `memory_bytes` | 【オーナー記入】（候補 4〜8 GiB） | 【オーナー記入】 | D53 8.2 | 候補 |
+| `disk_bytes` | 【オーナー記入】（候補 40 GiB） | 【オーナー記入】 | D53 8.2 | 候補 |
+| `expected_hours` | 【オーナー記入】（例：72、または D53 8.3 の例の 336） | 【オーナー記入】 | W49 5.3、D53 8.3 | 例 |
+| `runs` | 【オーナー記入】（正式な実行の回数。D55 12.1 区分 7 で決める） | 同左 | D55 12.1 | 未決定 |
+| `evidence_storage_bytes` | 【オーナー記入】 | 同左 | 参考：E-5 の証拠の ZIP は 2 つ（agent-core-evidence の `e5/`）。大きさは測っていない | 未確認 |
+| `egress_bytes` | ほぼ 0（送信は拒否。BC-2 の取得だけ） | 0 | R の雛形の `egress: deny` | 推測 |
+
+### 3.2 雛形に無いが、見積もりに要る値（R の計画 4 章のオーナーの確認の項目と D53 8.3）
+
+| 値 | E1 | E2 | 出どころ | 状態 |
+|---|---|---|---|---|
+| VM の 1 時間の単価 | AWS `t3.medium` 約 $0.0416、Google Cloud `e2-medium` 約 $0.03、Hetzner `CPX21` は値の欄を読み取れなかった | 0 | W49 5.3（2026-12-06 の検索。第三者の値を含む） | 未確認。承認の時に公式の表で確かめる |
+| disk の単価 | 【未確認】 | 0 | — | 調べていない |
+| snapshot の単価 | 【未確認】（snapshot を使わないなら 0） | 0 | — | 調べていない |
+| 固定の IP の単価 | 【未確認】 | 0 | — | 調べていない |
+| 通信の単価 | 【未確認】（送信は拒否なのでほぼ 0）【推測】 | 0 | — | 調べていない |
+| 証拠の保管の単価と期間 | agent-core-evidence を使うなら追加の費用は無い見込み【推測】 | 同左 | D53 8.2、R の計画 4 章 | 未確認 |
+| 外部の緊急の停止の費用 | 事業者の API なら追加の費用は無い見込み【推測】 | 0 | R の計画 4 章 | 未確認 |
+| 管理の経路の費用 | コンソールなら追加の費用は無い見込み【推測】 | 0 | R の計画 4 章 | 未確認 |
+| 課金の終了の確認の方法 | 2.5 | `not applicable` | R の計画 4 章 | 手順は案 |
+| 電力 | — | 数えない | W49 5.3 | — |
+| 月の上限 | 【オーナー記入】（W49 の案：$30） | `not applicable` | W49 5.3、OD-W49-8 | 案 |
+
+### 3.3 見積もりの式【提案】
+
+- E1 のインフラの費用 ＝ VM の単価 × `expected_hours` ＋ disk の単価 × 容量 × 期間 ＋ snapshot ＋ IP ＋ 通信 ＋ 保管。
+- 例（VM の分だけ、W49 5.3）：AWS `t3.medium` で 72 時間なら約 $3、336 時間なら約 $14。
+- E2 のインフラの費用 ＝ 0（電力を数えない）。
+- 実モデルの API の費用 ＝ 0（D1、D53 8.3）。
+
+---
+
+## 4. 対応表：W49 5.2 の点検表の全行 → 手順書
+
+| W49 5.2 の行 | 要件 | 構築（2.1） | 停止の試験（2.3） | 破棄（2.4）・課金（2.5）・戻し（2.6） | 段階 3 の確かめ |
+|---|---|---|---|---|---|
+| 1 | Ubuntu 24.04・カーネル | E1-1／E2-1、BC-1 | — | — | 点検 1、PF-01 |
+| 2 | systemd が PID 1 | BC-1 | — | — | 点検 2、PF-03 |
+| 3 | cgroup v2・`cgroup.kill` | BC-1 | — | — | 点検 3、PF-02 |
+| 4 | AppArmor の enforcing | BC-4 | — | — | 点検 4、PF-04 |
+| 5 | Docker の固定の設定 | BC-2、BC-5 | — | — | 点検 5、PF-05 |
+| 6 | userns-remap と A1 の両立 | BC-5、BC-6 | — | — | 点検 14、PF-06 |
+| 7 | 別々の利用者・DS の capability なし | BC-3、BC-6、BC-10 | — | — | 点検 6、PF-07 |
+| 8 | 外への通信の遮断 | E1-2／E2-2、BC-2、BC-11 | — | R-4（E2 の規則の除去） | 点検 10、PF-08 |
+| 9 | 資源と時間の上限・寿命 | E1-1／E2-1、E1-5、BC-7 | — | — | 点検 11、PF-09 |
+| 10 | 証拠の取り出しと保管 | BC-9 | S-9 | D-1／R-1 | 点検 12、PF-10 |
+| 11 | 破棄と課金の終了 | E1-5 | — | D-1〜D-6、C-1〜C-4、R-1〜R-7 | 点検 12、PF-11 |
+| 12 | NV-1 | BC-1 | — | — | 点検 13、PF-12 |
+| 13 | trace の能力 | BC-8 | — | — | 点検 8、PF-01・14 |
+| 14 | 外部の緊急の停止 | E1-4／E2-4 | S-1〜S-9 | D-2 | 2.3 |
+| 15 | 独立した管理の経路 | E1-3／E2-3 | — | D-5（権限の取り消し） | `access_log_ref` |
+| 16 | 時間の測定の安定 | E1-1（専有の vCPU）／E2-1（vCPU の固定） | — | — | PF-13〜15 |
+| 17 | 独立の担当が作り・壊せる | E1-0／E2-0 | — | D-5 | 段階 1 の承認 |
+| 18 | オーナーの他のデータからの隔離 | E2-5 | — | R-1（一時の写しの削除）、R-7 | E2-5 の記録 |
+
+全 18 行が、少なくとも一つの手順に対応している。
+
+---
+
+## 5. 雛形の写し（文書としての引用。コード・設定ファイルとしての取り込みはしない）
+
+### 5.1 `deploy/e6/environment.example.json`
+
+出どころ：R `39d929f7906b9afecfac653718cd5003ff2886f4`、パス `deploy/e6/environment.example.json`、blob `887b3ac11e4cd63ccbacb0ab46593f83dc84cc82`。全文を写した。
+
+```text
+{
+  "environment_id": "<environment id, assigned at approval>",
+  "os": {"id": "ubuntu", "version_id": "24.04"},
+  "users": {"p1": "<p1 user>", "p2": "<p2 user>", "ds": "<ds user>"},
+  "cgroup": {"delegated": "<delegated cgroup under /sys/fs/cgroup>", "v1_mounts_allowed": false},
+  "apparmor": {"profile": "<profile name>", "mode": "enforce"},
+  "docker": {"userns_remap": "<remap user>", "cgroup_driver": "cgroupfs", "version": "<fixed version>"},
+  "limits": {
+    "vm_cpus": 0,
+    "vm_memory_bytes": 0,
+    "max_pids": 0,
+    "disk_bytes": 0,
+    "egress": "deny"
+  },
+  "trace": {"tracefs": "/sys/kernel/tracing", "instance": "<instance name>", "record_tgid": true},
+  "emergency_stop": {"mechanism": "<external, outside the VM>", "max_run_s": 0},
+  "vm_lifetime": {"destroy_after_run": true, "procedure_sha256": "<sha256 of the destruction procedure>"},
+  "evidence": {"storage": "<approved storage>", "approval_ref": "<owner approval reference>"}
+}
+```
+
+### 5.2 `deploy/e6/preparation.example.json`
+
+出どころ：R `39d929f7906b9afecfac653718cd5003ff2886f4`、パス `deploy/e6/preparation.example.json`、blob `8fbeb4e258d33f3316f19aad8af0ceccf216e763`。全文を写した。
+
+```text
+{
+  "environment_id": "<environment id, assigned at approval>",
+  "network": {
+    "egress": "deny",
+    "egress_allowlist": [],
+    "admin_path": "<independent administration path, not the workload's>",
+    "inbound": "admin_only"
+  },
+  "lifetime": {"max_vm_lifetime_s": 0, "idle_shutdown_s": 0, "destroy_after_run": true},
+  "administration": {
+    "operator": "<operator role>",
+    "independent_of_workload": true,
+    "access_log_ref": "<where administrative access is recorded>"
+  },
+  "emergency_stop": {
+    "mechanism": "<external, outside the VM>",
+    "owner": "<who can trigger it>",
+    "test_procedure_sha256": "<sha256 of the stop test procedure>"
+  },
+  "destruction": {
+    "procedure_sha256": "<sha256 of the destruction procedure>",
+    "billing_termination_ref": "<how billing termination is confirmed>",
+    "verification": "<how the destruction is verified>"
+  },
+  "evidence": {
+    "storage": "<approved storage outside the VM>",
+    "retention_days": 0,
+    "approval_ref": "<owner approval reference>"
+  },
+  "trust": {
+    "launcher_location": "<outside the VM, owner-controlled>",
+    "anchor_delivery": "<how the owner anchor reaches the launcher>",
+    "collector_key_delivery": "<how the collector key reaches the collector and verifier>",
+    "export_digest_ledger": "<where the export digest is retained>"
+  },
+  "cost_inputs": {
+    "provider": "<provider>",
+    "region": "<region>",
+    "instance_type": "<instance type>",
+    "vcpus": 0,
+    "memory_bytes": 0,
+    "disk_bytes": 0,
+    "expected_hours": 0,
+    "runs": 0,
+    "evidence_storage_bytes": 0,
+    "egress_bytes": 0
+  }
+}
+```
+
+雛形の検証の規則（R の `tests/support/e6_preparation.py`、要点だけを文章で写す）【確認済み】：
+
+- 次の四つは固定の値でなければならない：`network.egress` は `deny`、`network.inbound` は `admin_only`、`lifetime.destroy_after_run` は `true`、`administration.independent_of_workload` は `true`。
+- `network.egress_allowlist` は空でなければならない。
+- 山かっこの文と、数の欄の 0 は、未記入として扱う（`require_real` が拒否する）。
+- 二つの手順の SHA-256（停止の試験と破棄）は、64 桁の 16 進数でなければならない。
+- 段階は `preparation` → `deployment` → `qualification` → `formal_e6` の順で、前の段階の完了と承認の参照が無ければ始めない（`stage_blockers`）。
+
+### 5.3 `docs/e6/ENVIRONMENT_PREPARATION_PLAN.md` の 1 章（四つの段階）と 3 章（運用者の点検表）
+
+出どころ：R `39d929f7906b9afecfac653718cd5003ff2886f4`、パス `docs/e6/ENVIRONMENT_PREPARATION_PLAN.md`、blob `711129dbf5a7661cc77c9ff1fd1371d29af79651`。1 章と 3 章を、そのまま写した。2・4・5・6 章は、この文書の 1・3 章と W49 の計画書に要点を取り込んだ。
+
+> ## 1. 四つの段階（混ぜない）
+>
+> | 段階 | 内容 | 終わりの証拠 | 承認 | 今 |
+> |---|---|---|---|---|
+> | 1 準備（preparation） | 二つの雛形を埋める。手順書（構築、緊急の停止の試験、破棄、課金の終了の確認）を書き、その SHA-256 を記録 | 埋めた文書（`require_real` が通る）、手順書の digest | オーナー（準備の承認の参照） | 雛形と検証だけ（このブランチ） |
+> | 2 配置（deployment） | 運用者が VM を作り、手順どおりに設定する | 構築の記録、管理の経路の記録 | オーナー（配置の承認） | **許可なし** |
+> | 3 適格の確認（qualification） | VM の中で PF-01〜PF-15 を実行し、環境の設定の digest を記録 | 事前の確認の結果、`config_digest` | オーナー（適格の承認） | **許可なし** |
+> | 4 正式な E-6（formal_e6） | 承認された RunSpec を、信頼された起動の部品と収集の主体で実行し、書き出し、独立に再現 | 書き出しと保持された digest、再現の判定 | オーナー（実行ごとの承認） | **到達できない**（`E6_NO_TRUSTED_LAUNCHER`） |
+>
+> 各段階は前の段階の完了とその承認の参照が無ければ始めない（`stage_blockers`）。
+
+> ## 3. 運用者の点検表（段階 1 と 2。段階 2 以後は承認の後だけ）
+>
+> 1. **準備の承認を得る**：オーナーから準備の承認の参照を得る。無ければ止める。
+> 2. **雛形を埋める**：`deploy/e6/environment.example.json` と `deploy/e6/preparation.example.json` の写しを作り、山かっこと 0 の値をすべて埋める。`require_real` と `e6_environment.require_real` が通ることを確かめる。
+> 3. **手順書を書く**：構築、緊急の停止の試験、破棄、課金の終了の確認。それぞれの SHA-256 を雛形に記録。
+> 4. **費用の入力をそろえる**：4 章の一覧。価格は提供者の公式の情報からオーナーが確かめる（この文書は価格を書かない）。
+> 5. **配置の承認を得る**：無ければ止める。
+> 6. **（承認の後）VM を作る**：通信は既定で拒否、受信は管理の経路だけ。管理の経路は workload と別。
+> 7. **（承認の後）設定を適用する**：`tools/e6/prepare_vm.sh` は既定で計画の表示だけ。適用には root、Ubuntu 24.04、`AGENTCORE_E6_PREPARE_APPROVAL`、placeholder の無い設定、`--apply` が要る。各命令は実の VM で未検証。
+> 8. **（承認の後）緊急の停止を試す**：VM の外から、試験の手順どおり。腕・解除・状態の照会。
+> 9. **適格の承認を得て、PF-01〜PF-15 を実行**し、結果と `config_digest` を記録。
+> 10. **終わり**：実行の後、破棄の手順で VM を破棄し、破棄を検証し、課金の終了を確かめ、記録する。
+>
+> 各段は、失敗や不明の結果で止める（推測で先へ進まない）。
+
+写しについての注：
+
+- 3 章の 7 の `prepare_vm.sh` は、R にあるが、`--apply` を実装していない（2.1.3 の最後の段落）。
+- 3 章の 2 の `require_real` の検証の部品は、A・B に無い（W49 の計画書 8 章 C-5）。どちらも、この文書では使わない。
+
+### 5.4 A の設定の雛形（BC-5・BC-6 で使う値の出どころ）
+
+出どころ：A `a724ff30ba8dde02b9cad9533e61fc2046badb6d`、パス `deploy/deadline-supervisor/daemon.json.example`、blob `e04420a6d0dabfdb89ed5cb602f15cec45e272ce`。全文を写した。
+
+```text
+{
+  "userns-remap": "default",
+  "no-new-privileges": true,
+  "icc": false,
+  "live-restore": false,
+  "log-driver": "json-file",
+  "log-opts": {"max-size": "1m", "max-file": "1"},
+  "exec-opts": ["native.cgroupdriver=cgroupfs"]
+}
+```
+
+DS の unit：A、パス `deploy/deadline-supervisor/agentcore-deadline-supervisor.service`、blob `7c299fe72dbf94a962b39aeae1916384b45e61b6`。この文書で使う値だけを書く【確認済み】：
+
+- `User=agentcore-ds`
+- `--cgroup-root /sys/fs/cgroup/system.slice/agentcore-deadline-supervisor.service`
+- `--cgroup-layout a1-parent`
+- `--p2-uid AGENTCORE_P2_UID`（置き換える前の印）
+- `Restart=always`、`RestartSec=1`（D57 の E-6 の主の設定と同じ）、`WatchdogSec=5`
+- `Delegate=yes`、`KillMode=control-group`、`KillSignal=SIGKILL`、`TimeoutStopSec=2s`
+- `CapabilityBoundingSet=`（空）、`NoNewPrivileges=yes`
+
+---
+
+## 6. オーナー記入の欄の一覧
+
+| # | 欄 | 節 | 補足 |
+|---|---|---|---|
+| 1 | 機械の選択（E1／E2） | 0.3 | OD-W49-7 |
+| 2 | `environment_id` | 1.1・1.2 | 承認の時に割り当てる |
+| 3 | 利用者の名前（p1・p2・collector・authority） | 1.1 | 案あり。OD-87-2 |
+| 4 | AppArmor の profile の確定 | 1.1 | 案：`docker-default`（E-5 と同じ） |
+| 5 | Docker の固定の版 | 1.1 | — |
+| 6 | VM の vCPU・記憶・PID の上限・disk | 1.1、3.1 | 候補は D53 8.2 |
+| 7 | trace の instance の名前 | 1.1 | 案あり |
+| 8 | 1 回の実行の時間の上限（`max_run_s`） | 1.1 | — |
+| 9 | 緊急の停止の期限と、引ける人 | 1.2、2.3 の S-7 | — |
+| 10 | 三つの手順の SHA-256（停止の試験・破棄・寿命） | 1.2、1.4 | 承認した本文から計算する |
+| 11 | 管理の経路と、管理の記録の置き場 | 1.2 | 案あり |
+| 12 | VM の寿命の上限と、遊休の停止 | 1.2 | 例：72 時間 |
+| 13 | 運用者（独立の担当）の役割 | 1.2 | OD-W49-13 |
+| 14 | 課金の終了の確認の記録の置き場（E1） | 1.2、2.5 | — |
+| 15 | 証拠の保管先・保管の期間・承認の参照 | 1.1・1.2 | 新しい承認が要る |
+| 16 | 起動器の置き場、anchor の配送、収集の鍵の配送、書き出しの digest の台帳 | 1.2 | OD-87-13。雛形の前提と W49 の推奨が違う |
+| 17 | E1：事業者・地域・型・イメージ | 2.1.1、3.1 | — |
+| 18 | E2：host の機械の識別と性能、担当が host に触れるか | 2.1.2 | — |
+| 19 | E2：guest の disk の image の消去の方法 | 2.6 の R-3 | — |
+| 20 | E2：戻しの時に外す package の判断 | 2.6 の R-5 | — |
+| 21 | 費用：予定の時間・実行の回数・証拠の量 | 3.1 | — |
+| 22 | 月の上限（E1） | 3.2 | W49 の案：$30 |
+| 23 | 準備・配置・適格・費用の各承認の参照 | 2.0、E1-0 | — |
+
+---
+
+## 7. 確かめていないこと（推測しない）
+
+- 事業者のイメージで AppArmor が既定で有効か。カーネルの正確な版。
+- tracepoint の欄の名前と、`format` のファイルの中身。
+- disk・snapshot・IP・通信の単価。課金の集計の遅れの長さ。Hetzner の `CPX21` の値の欄。
+- オーナーの機械の有無と性能。仮想化の支援の有無。
+- 2.3 の停止の試験の手段が、期限の中で効くか。
+- すべての命令の名前と手順は、実の VM で検証していない。
+
+## 8. W49 の計画書との関係
+
+- この文書は、W49 の計画書の 5.2（点検表）、5.3（費用）、5.4（事前の点検）、6.1（W-C7）に従う。W49 の計画書は変えていない。
+- ③の P108 の点検で W49 の計画書に直しが出たら、この文書の該当する箇所（主に 1.3・4 章の行の番号、5.4 の点検の順の番号）を後で合わせる。
