@@ -97,6 +97,9 @@ CASES: dict[str, dict[str, Any]] = {
     "Runtime other": {"HostConfig": {"Runtime": "some-other-runtime"}},
     "Runtime not reported": {"HostConfig": {"Runtime": None}},
     "VolumesFrom": {"HostConfig": {"VolumesFrom": ["other:ro"]}},
+    # a Mounts answer that cannot be read is never taken for "no mount"
+    "Mounts not a list": {"Mounts": "/:/host:ro"},
+    "Mounts of strings": {"Mounts": ["/:/host:ro"]},
     # C02's two that were already refused
     "Privileged true": {"HostConfig": {"Privileged": True}},
     "rw volume mount": {
