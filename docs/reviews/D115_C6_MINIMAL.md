@@ -250,6 +250,7 @@ D114 の判断（設計担当）の扱い：
    - 期待の head は、C1 で照合した DS の記録の中の `p1_journal_head` の事象（`journal`・`tenant`・`head_hash`）から取る。journal ごとにちょうど一つで、無い・二つ・別の journal・別の tenant・形の不正は拒否する。
    - ただし、今の実の DS（`src/`）はこの事象を書かない。試験は合成の DS の記録にこの事象を書いている。
    - `src/` は変えていない（指示の範囲外）。実の DS にこの事象を書かせるか、別の出どころにするかの決定が要る。決まるまでは、実の記録に対して C6 は必ず `E6_C6_PROVENANCE` で拒否する（閉じる側に倒れる）。
+   - 【D116 で決定・実装】期待の head は DS の記録ではなく、起動器の操作の記録（L11）の `p1_journal_head` の確定の行から取る（11 章）。
 2. **E-6 の仕様の理由の一覧の置き場所**：
    - 正式な受入の判定の理由の一覧は、既存の文書には無かった。そのため `docs/design/phase-2/E5_E6_EXECUTION_PLAN.md` に 2.1 節（DRAFT）を新しく作り、`E6_ANCHOR_REFUSED`・`E6_NO_TRUSTED_LAUNCHER`・`E6_LAUNCHER_NOT_DEPLOYED`・`E6_NO_PERMIT` を載せた（D114 の判断 5）。
    - 置き場所と文言の確認を求める。
@@ -271,3 +272,26 @@ D114 の判断（設計担当）の扱い：
 - プロセスをまたぐ部分、memfd の封印（段 6）、別の UID の収集の主体（段階 3）。
 - 実の起動器の配置（`e6-authority`・`e6-harness` のアカウント）。この container では `E6_LAUNCHER_NOT_DEPLOYED` のまま。
 - 実装した agent 自身の確認は、独立の審査ではない。
+
+## 11. D116 での変更と決定（設計担当の決定。D116 追記）
+
+### 11.1 期待の head の出どころ（D115 の判断 1）
+
+D95 7.2 の段 4（「期待の head は DS の記録から取る」）と、この文書の 2.1 の段 4・段 8 を、次のとおり変えた。
+
+- **変えたこと**：期待の head は、DS の記録の `p1_journal_head` の事象ではなく、**起動器の操作の記録（L11 の HMAC の鎖）**の `p1_journal_head` の行から取る。
+  - 権威（起動器）は、実行を終えた時（P1・P2 が止まった後、照合より前）に、P1 の journal の head を自分で読み（`TrustedLauncher.confirm_journal_head`：read-only の URI から `VACUUM INTO` で像を作り、C5 で開いて `verify_tenant`）、`launch_id`・`journal`・`tenant`・`tenant_seq`・`head_hash` を操作の記録に書いて確定させる。同じ launch・journal の二度目の確定は拒否する。読みの失敗は `head_refused` の行を書いて拒否する。
+  - C6 の段 4 は、起動器の記録を照合して（`journal_head_rows`）、この launch の確定の行を取る。行が無い・別の launch の行だけ・二つある・形が不正・記録の検証に失敗する時は `E6_C6_PROVENANCE` で拒否する。段 8 は、C5 の head が確定の head と一致することを求める。
+- **理由**：実の DS は P1 の journal を見ない。DS に書かせても、値を渡すのは P1・P2 になり、照合される側が自分で申告することになる。起動器は P1・P2 の外の権威（L1）で、自分で読んだ値を自分の鍵の鎖に書く。
+- **変えていないこと**：DS の配置と記録の形（L10、E-5 の配置）。試験の支えは DS の記録に `p1_journal_head` の事象を書き続けるが、C6 はもう読まない（照合にも使わない。判断を仰ぐ点として D116 の文書に書いた）。
+- **試験**：確定の後に journal を差し替えると拒否（別の journal・後の状態）、行が無い・別の launch の行・別の journal の行・不一致で拒否、起動器の記録の改ざんで拒否（`tests/unit/test_d115_c6_minimal.py`、`tests/unit/test_d116_launcher_q01.py`）。凍結した `1924851` では、確定の後に差し替えた journal が受け入れられることを先に再現した（`w3_repro.py`、両 UID）。
+
+### 11.2 そのほかの決定
+
+| 項目 | 決定 |
+|---|---|
+| `E6_C6_*` の理由の符号 | `docs/design/phase-2/E5_E6_EXECUTION_PLAN.md` 2.1 節の一覧に加えた（9 章の 2） |
+| M-C2-8a（所有者を確かめない） | UID 0 でだけ確かめる（9 章の 3）。UID 1000 で殺せないのは限界として記録したまま |
+| M-C2-9c の形 | 今の形（止まった時計 −1）のままにする（9 章の 4） |
+| 合成の上限・寿命・鍵の長さの仮の値 | B8 で固定する（9 章の 5） |
+| W15 | 段階 3 に回す（9 章の 6） |

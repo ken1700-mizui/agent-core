@@ -58,10 +58,33 @@ D114 の判断 5（設計担当の決定）により、正式な受入（`e6_tru
 |---|---|---|---|
 | `E6_ANCHOR_REFUSED` | `FAIL` | anchor が、合成の `OwnerAnchor`（旗が `True`）でも、起動器が発行してまだ閉じていない `LauncherAnchor` でもない。ほかの何よりも先に判定する | D114（T17-F4） |
 | `E6_NO_TRUSTED_LAUNCHER` | `UNCONFIRMED` | anchor が合成。信頼された起動器が無い | D66-01・D67 |
-| `E6_LAUNCHER_NOT_DEPLOYED` | `UNCONFIRMED` | 起動器の anchor だが、配置の分離（アカウント `e6-authority`・`e6-harness`）が一致しない | D114 |
+| `E6_LAUNCHER_NOT_DEPLOYED` | `UNCONFIRMED` | 起動器の anchor だが、配置の分離（アカウント `agentcore-e6-authority`・`agentcore-e6-harness`。D116 で W50 1.1 の名前にそろえた）が一致しない | D114・D116 |
 | `E6_NO_PERMIT` | （起動器の拒否） | 起動の許可が無い、型が違う、MAC が合わない。判定ではなく `LaunchRefusedError` の理由 | D114 |
 
-C6 の最小の版（D115）の `E6_C6_*` は、受入の経路にまだつないでいない（W-C3 でつなぐ）ので、この一覧には入れない。一覧は `docs/reviews/D115_C6_MINIMAL.md` にある。
+C6 の最小の版（D115）の `E6_C6_*`（D116 で追加。D115 の判断：この一覧に加える）。C6 はまだ受入の経路につないでいない（W-C3 でつなぐ）。どれも `C6RefusedError` の理由で、pipeline の結果は拒否（`REJECTED`）になる。段の番号は `docs/reviews/D115_C6_MINIMAL.md` 2.1 の表のもの。
+
+| 理由の接頭辞 | 段 | いつ |
+|---|---|---|
+| `E6_C6_LAUNCH` | 1 | anchor が生きている起動器の `LauncherAnchor` でない、または launch がその起動器の受け付けたものでない |
+| `E6_C6_BUDGET` | 2・5・12・13 | 会計（C6-A の `Budget`）が承認しない（後始末の予約が無い、上限を超える） |
+| `E6_C6_DEADLINE` | 2・5・9・12 | 期限を過ぎた |
+| `E6_C6_SOURCE` | 3 | 源の directory の identity が目録と違う、源の claim が取れない、ロックが取れない・目録の lock と違う |
+| `E6_C6_PROVENANCE` | 4・6・8 | 来歴が確かめられない。D116 から：起動器の操作の記録（L11）に、この launch の `p1_journal_head` の確定の行が無い・二つある・形が不正・記録の検証に失敗する、または C5 の head が確定の head と違う。ほかに DS の記録・journal の像が目録に無い、付属ファイルがある、WAL の像 |
+| `E6_C6_ACQUIRE` | 5 | C2 `read_at` での取得の失敗 |
+| `E6_C6_DIGEST` | 6 | 取得した bytes の SHA-256・大きさが目録と違う |
+| `E6_C6_INVENTORY` | 7 | 目録と配置・directory の一覧が等しくない（欠け・余り） |
+| `E6_C6_VERIFY` | 8 | C1・C4・C5 の照合の失敗、または実行した照合の集合が必要な集合と違う |
+| `E6_C6_BUSY` | 10 | 並行の消費（門が取れない。待たない） |
+| `E6_C6_CONSUMED` | 10 | 二度目の消費 |
+| `E6_C6_NOT_ISSUED` | 10 | 発行されていない証拠の消費 |
+| `E6_C6_EVIDENCE` | 10 | 証拠の同一性・bytes・digest・MAC の不一致、別の pipeline の証拠 |
+| `E6_C6_USE` | 11 | 使用の関数の失敗 |
+| `E6_C6_LEASE_ENDED` | 11・12 | 終わった lease での読み |
+| `E6_C6_POST_DIGEST` | 12 | 使用の後の読み直しの digest の不一致、ロック・名前が保たれていない（検出の層） |
+| `E6_C6_CLEANUP_INCOMPLETE` | 13 | 処分のどこかが確かめられない（claim は残す。やり直さない） |
+| `E6_C6_ABANDONED` | 13 | 発行した証拠が消費されずに捨てられた |
+| `E6_C6_STATE` | 全段 | 状態の表に無い遷移、二度目の照合、成功した段 12 の無い `ACCEPTED` |
+| `E6_C6_ERROR` | 全段 | 段の中の想定しない例外（型と文を理由に入れる） |
 
 ## 3. 試験の成功と、安全の条件の達成の区別（D20）
 
