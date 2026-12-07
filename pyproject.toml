@@ -287,3 +287,32 @@ forbidden_modules = [
     "pty",
     "ctypes",
 ]
+
+[[tool.importlinter.contracts]]
+id = "spend-ledger-independent"
+name = "pre-3a G02: the Spend Ledger (agent_core.spend) is separate from the Journal ledger, storage and the outer packages"
+type = "forbidden"
+# E 34: the Spend Ledger is its own signed chain, not the Journal's budget ledger.
+# It uses only its own modules, pydantic and the standard library; its store is a
+# port (SpendLedgerStore), so no SQLite or OS lock is imported here.
+source_modules = ["agent_core.spend"]
+forbidden_modules = [
+    "agent_core.runtime",
+    "agent_core.adapters",
+    "agent_core.safety",
+    "agent_core.cost",
+    "agent_core.context",
+    "agent_core.planning",
+    "agent_core.catalog",
+    "agent_core.tool",
+    "agent_core.identity",
+    "agent_core.observability",
+    "agent_core.ports",
+    "agent_core.types",
+    "agent_core.stats",
+    "sqlite3",
+    "fcntl",
+    "agent_core_cli",
+    "agent_core_broker",
+    "agent_core_supervisor",
+]
