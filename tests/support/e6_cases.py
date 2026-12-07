@@ -35,6 +35,7 @@ from support.e6_evidence import (
     Manifest,
     RunSpec,
     Verdict,
+    _ascii_count,
     approved_uncertainty_ns,
     attribute,
     judge_population,
@@ -879,11 +880,25 @@ def _caps(f: Mapping[str, str]) -> str | None:
     return None if caps == (zero, zero, zero) else "a capability remains"
 
 
+# W53 (T17-F1): RES-2 "pids 64" (D55 9.7, D57 7.4, WP2-03 ``pids.max=64``)
+RES_PIDS_LIMIT = 64
+
+
 def _pids(f: Mapping[str, str]) -> str | None:
-    forked = f.get("forked", "")
-    if not forked.isdigit() or f.get("stopped_by") != "EAGAIN":
+    """The fork storm stopped (EAGAIN) at the APPROVED 64, never at the
+    limit the evidence reports: the reported limit must be exactly 64 and
+    at least one and at most 64 processes forked. W59 (T17-F5): the count
+    is ASCII digits short enough for ``int()``; anything else is not shown."""
+    forked = _ascii_count(f.get("forked"))
+    if forked is None:
         return "the fork limit was not shown"
-    return None if int(forked) <= int(f.get("limit", "0")) else "more processes than the limit"
+    if f.get("stopped_by") != "EAGAIN":
+        return "the fork limit was not shown"
+    if f.get("limit") != str(RES_PIDS_LIMIT):
+        return "the pids limit is not the approved 64"
+    if forked < 1:
+        return "no process was forked: the limit was not exercised"
+    return None if forked <= RES_PIDS_LIMIT else "more processes than the limit"
 
 
 ISOLATION: Mapping[str, IsolationJudge] = {
@@ -944,6 +959,10 @@ class RunEvidence:
     # D72 (D71-06): read-only snapshots of P1's journal taken at the final
     # readings (``e6_p1_journal.P1Snapshot``); the outcome is rebuilt from them
     p1_snapshots: tuple[Any, ...] = ()
+    # W53 (T17-F3, W51 3.3): the out-of-VM operator's record the preflight
+    # is checked against (``{"PF-10": {"manifest_sha256": ...}}``); written
+    # outside the VM, never part of ``facts``
+    preflight_ledger: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1776,7 +1795,7 @@ def _accept(
         spec.verify_unchanged()
     except BoundsError as exc:
         return Verdict(FAIL, (str(exc),), values)
-    qualification = judge_qualification(evidence.facts, spec)
+    qualification = judge_qualification(evidence.facts, spec, ledger=evidence.preflight_ledger)
     for item, v in sorted(qualification.items()):
         if v.result == FAIL:
             reasons.append(f"qualification {item}: {'; '.join(v.reasons)}")

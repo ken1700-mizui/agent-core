@@ -16,6 +16,12 @@ PASS. D61 (D60-R06, R09, R10):
 - a run is allowed only under an approval bound to its case, category and
   exact configuration, and ``BoundedRun`` enforces the bounds itself;
 - preflight items need their specific measured facts, never a generic flag.
+
+W53 (W-C6, T17-F1..F3, W51-D2/D3/D7/D9..D13): the preflight items that need
+an approved value (PF-05, PF-06, PF-07, PF-10, PF-11) are judged against the
+approved ``PreflightExpected`` of the run specification and are UNCONFIRMED
+without it; PF-10 also needs the out-of-VM record of the manifest digest;
+PF-12 is recomputed from the per-ancestor owner and mode (W51 3.4).
 """
 
 from __future__ import annotations
@@ -57,6 +63,18 @@ class Verdict:
 
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _ascii_count(value: Any) -> int | None:
+    """W59 (T17-F5): a count written in collected text. Only the ASCII
+    digits 0-9 (never a superscript, Arabic-Indic or full-width digit, which
+    ``str.isdigit()`` and ``\\d`` accept) and at most 18 of them, so that
+    ``int()`` can never refuse it (CPython refuses more than 4300 digits).
+    Anything else is None, and the judge gives a closed verdict, never an
+    exception."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]{1,18}", value) is None:
+        return None
+    return int(value)
 
 
 def _str(value: Any) -> str | None:
@@ -105,17 +123,27 @@ def load_record(path: Path, key: bytes, manifest: Manifest) -> list[dict[str, An
 # ---------------------------------------------------------------- J1 (D58-01, R05, R06)
 
 
+_FROM_REGISTER: Any = object()
+
+
 def judge_j1(
     register: dict[str, Any],
     request: dict[str, Any],
     killed: dict[str, Any],
     *,
     uncertainty_ns: int,
+    recorded_ino: Any = _FROM_REGISTER,
 ) -> Verdict:
     """Q = t_dispatch - B, J = t_kill_start - t_dispatch,
     L = max(0, U_term - t_kill_start), E = declared uncertainty (counted
     once; the exact B of timing 3 adds no truncation). PASS only when
-    every value is present, typed and consistent and Q + J + L + E <= 1 s."""
+    every value is present, typed and consistent and Q + J + L + E <= 1 s.
+
+    W53 (T17-F2): the EMPTY read must be of the RECORDED cgroup identity:
+    ``recorded_ino`` is the identity the record holds before the KILLED
+    event (``_identity_of``; the systemd layout records it after the
+    registration). Called without it, the registration's ``cg_ino`` is that
+    identity. No recorded identity is never a match."""
     if register.get("timing") != TIMING_VERSION:
         return Verdict(UNCONFIRMED, ("not the exact-B timing: B is not known exactly",))
     if _int(uncertainty_ns) is None or uncertainty_ns < 0:
@@ -130,10 +158,10 @@ def judge_j1(
         return Verdict(UNCONFIRMED, ("not a request and its confirmation",))
     if not _same(register.get("boot_id"), basis.get("boot_id"), confirm.get("boot_id")):
         return Verdict(UNCONFIRMED, ("the times are not of one (named) boot",))
-    inos = [confirm.get("expected_ino"), obs.get("ino")]
-    if "cg_ino" in register:
-        inos.append(register["cg_ino"])
-    if not _same(*inos):
+    identity = _int(register.get("cg_ino")) if recorded_ino is _FROM_REGISTER else recorded_ino
+    if _int(identity) is None:
+        return Verdict(UNCONFIRMED, ("no recorded cgroup identity to compare the read with",))
+    if not _same(confirm.get("expected_ino"), obs.get("ino"), identity):
         return Verdict(UNCONFIRMED, ("the observation is not of the recorded cgroup",))
     if confirm.get("confirmation_basis") != "same_cgroup_empty" or obs.get("state") != "empty":
         return Verdict(UNCONFIRMED, ("U_term needs a same-identity EMPTY observation",))
@@ -403,7 +431,12 @@ def replay(
 
 
 def _judge_episode(
-    events: list[dict[str, Any]], register: dict[str, Any], k: int, *, uncertainty_ns: int
+    events: list[dict[str, Any]],
+    register: dict[str, Any],
+    k: int,
+    *,
+    uncertainty_ns: int,
+    recorded_ino: int | None,
 ) -> tuple[Verdict, Verdict]:
     j2 = judge_j2(events, k)
     seq = _dict(events[k].get("basis")).get("request_seq")
@@ -411,7 +444,16 @@ def _judge_episode(
         return Verdict(UNCONFIRMED, ("no request: J1 cannot be judged",)), j2
     if events[seq].get("receipt_id") != register.get("receipt_id"):
         return Verdict(UNCONFIRMED, ("the request is another receipt's",)), j2
-    return judge_j1(register, events[seq], events[k], uncertainty_ns=uncertainty_ns), j2
+    return (
+        judge_j1(
+            register,
+            events[seq],
+            events[k],
+            uncertainty_ns=uncertainty_ns,
+            recorded_ino=recorded_ino,
+        ),
+        j2,
+    )
 
 
 # ---------------------------------------------------------------- closure (D64-02)
@@ -669,7 +711,15 @@ def judge_population(
                 if problem:
                     (missing if absent else reasons).append(f"event {k}: {problem}")
             elif state == "KILLED":
-                results.extend(_judge_episode(events, register, k, uncertainty_ns=uncertainty_ns))
+                results.extend(
+                    _judge_episode(
+                        events,
+                        register,
+                        k,
+                        uncertainty_ns=uncertainty_ns,
+                        recorded_ino=_identity_of(h, k),
+                    )
+                )
             before = str(state)
         if expect == "fault_case":
             # D64-07: a fault case's outcome is judged by its case evaluation
@@ -817,9 +867,9 @@ def judge_tmpfs_limit(output: str, *, limit_mib: int) -> Verdict:
         return Verdict(FAIL, ("the probe write failed: the cause is unknown",))
     if f["result"] != "enospc":
         return Verdict(FAIL, (f"stopped by {f['result'][:40]}, not ENOSPC",))
-    if not f["written_mib"].isdigit():
+    written = _ascii_count(f["written_mib"])
+    if written is None:
         return Verdict(UNCONFIRMED, ("the amount is not a number",))
-    written = int(f["written_mib"])
     if not limit_mib - 1 <= written <= limit_mib:
         return Verdict(FAIL, (f"{written} MiB written: not the {limit_mib} MiB boundary",))
     return Verdict(PASS, (), {"written_mib": written})
@@ -845,18 +895,38 @@ def judge_noexec(output: str) -> Verdict:
 
 # ---------------------------------------------------------------- preflight (R09)
 
-
-def _check_kernel(f: dict[str, Any]) -> str | None:
-    if not re.fullmatch(r"\d+\.\d+[\w.\-+]*", str(f.get("release", ""))):
-        return "no kernel release"
-    need = {
+# W53 (W51-D3): the five tracepoints the capability discovery needs, with fork
+REQUIRED_TRACEPOINTS = frozenset(
+    {
         "cgroup:cgroup_rmdir",
         "cgroup:cgroup_attach_task",
         "sched:sched_process_exit",
+        "sched:sched_process_fork",
         "signal:signal_generate",
     }
-    have = set(f.get("tracepoints") or [])
-    return None if need <= have else f"tracepoints missing: {sorted(need - have)}"
+)
+MIN_KERNEL = (5, 14)  # SG1_AND_SR04_PLAN.md 3 (line 76), D53
+
+
+def _check_kernel(f: dict[str, Any], ctx: _Context) -> _Problem:
+    release = f.get("release")
+    # W59 (T17-F5): ASCII digits only (re.ASCII: no Arabic-Indic or
+    # full-width digits), and each number short enough for int() and whole
+    # (no longer number cut into its first nine digits)
+    found = (
+        re.fullmatch(r"([0-9]{1,9})\.([0-9]{1,9})(?![0-9])[\w.\-+]*", release, re.ASCII)
+        if isinstance(release, str)
+        else None
+    )
+    if found is None:
+        return "no kernel release"
+    if (int(found[1]), int(found[2])) < MIN_KERNEL:
+        return f"kernel {release} is older than 5.14"
+    have = f.get("tracepoints")
+    if not isinstance(have, list) or not all(isinstance(t, str) for t in have):
+        return "the tracepoints are not a list of names"
+    missing = REQUIRED_TRACEPOINTS - set(have)
+    return f"tracepoints missing: {sorted(missing)}" if missing else None
 
 
 REQUIRED_UNIT_SETTINGS = {
@@ -867,7 +937,737 @@ REQUIRED_UNIT_SETTINGS = {
     "RestartUSec": "1s",  # D57: RestartSec=1 is the primary E-6 configuration
     "WatchdogUSec": "5s",
     "Delegate": "yes",
+    # W53 (W51-D13, P109 X2): D55 PF-03; the A unit's NotifyAccess=main
+    "NotifyAccess": "main",
 }
+
+# W53 (W51-D7, D55 PF-05): the approved daemon.json, exactly
+# (deploy/deadline-supervisor/daemon.json.example; W50 BC-5)
+REQUIRED_DAEMON_JSON: Mapping[str, Any] = MappingProxyType(
+    {
+        "userns-remap": "default",
+        "no-new-privileges": True,
+        "icc": False,
+        "live-restore": False,
+        "log-driver": "json-file",
+        "log-opts": {"max-size": "1m", "max-file": "1"},
+        "exec-opts": ["native.cgroupdriver=cgroupfs"],
+    }
+)
+
+# W53 (W51-D2, OD-87-2 A + e6-harness, W50 1.1): the approved roles
+APPROVED_ROLES = frozenset({"p1", "p2", "ds", "collector", "authority", "harness"})
+PROCEDURES = frozenset({"destruction", "stop_test", "vm_lifetime"})
+
+
+@dataclass(frozen=True)
+class Unconfirmed:
+    """A preflight item that cannot be decided (no approved value, no
+    out-of-VM record, a fact it depends on is not shown): never PASS."""
+
+    reason: str
+
+
+_Problem = str | Unconfirmed | None
+
+
+@dataclass(frozen=True)
+class PreflightExpected:
+    """W53: what the preflight facts are compared with, approved WITH the
+    run (``qualification.preflight_expected``), never taken from the facts.
+    ``users`` maps each approved role to its approved account name.
+    ``docker_socket_roles`` (W56) are the roles approved to be in the docker
+    group and to reach the Docker socket; W57 (P114 J2, W56 decision 2):
+    required, and exactly P2 (E5_E6_EXECUTION_PLAN 230,
+    DEADLINE_SUPERVISOR_DESIGN 26, 172). ``authority_store_path`` and
+    ``anchor_key_path`` (W57, P114 J3; W50 BC-10) are where the authority's
+    store and the anchor key are, the key below the store.
+    ``ipc_group_roles`` and ``ds_group_roles`` (W58, designer decision 2) are
+    the roles approved in the agentcore-ipc and agentcore-ds groups:
+    required, and exactly P1 and P2, and the DS and P2 (A
+    tools/e5/setup_host.sh 84-86, tests/support/os_layout.py 22-23).
+    W59 (designer decision K2): the key is directly in the store
+    (``dirname(anchor_key_path) == authority_store_path``). W59 (W58
+    judgment 2; W50 BC-2, BC-5, 6 #28; W51 item 14): ``work_image_id`` is
+    the approved ID (``sha256:`` and 64 hex digits) of the E-6 work image,
+    E-5's busybox, also the image of item 14's temporary container. W59
+    (designer decision I1): ``judge_preflight`` checks the approved values
+    again, so an instance not made by ``preflight_expected`` (for example
+    by ``dataclasses.replace``) cannot widen them."""
+
+    users: Mapping[str, str]
+    docker_version: str
+    storage_approval_ref: str
+    environment_doc_sha256: str
+    preparation_doc_sha256: str
+    procedure_sha256: Mapping[str, str]
+    docker_socket_roles: frozenset[str]
+    authority_store_path: str
+    anchor_key_path: str
+    ipc_group_roles: frozenset[str]
+    ds_group_roles: frozenset[str]
+    work_image_id: str
+
+
+_EXPECTED_KEYS = frozenset(
+    {
+        "users",
+        "docker_version",
+        "storage_approval_ref",
+        "environment_doc_sha256",
+        "preparation_doc_sha256",
+        "procedure_sha256",
+        # W57 (P114 J2): required (W56 made it optional); (P114 J3) the paths
+        "docker_socket_roles",
+        "authority_store_path",
+        "anchor_key_path",
+        # W58 (designer decision 2): the two groups' roles, required
+        "ipc_group_roles",
+        "ds_group_roles",
+        # W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+        "work_image_id",
+    }
+)
+# W57 (P114 J2, W56 decision 2): the only approvable Docker socket roles. P1
+# never reaches the socket and the DS has no Docker API (DEADLINE_SUPERVISOR_
+# DESIGN 26, 172); a mistyped approval must not lift that
+APPROVED_SOCKET_ROLES = ("p2",)
+# W58 (designer decision 2): the only approvable roles of the two groups,
+# each list exactly as written (W57 PL4; A tools/e5/setup_host.sh 79-86)
+APPROVED_IPC_GROUP_ROLES = ("p1", "p2")
+APPROVED_DS_GROUP_ROLES = ("ds", "p2")
+
+
+def _hex64(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _image_id(value: Any) -> bool:
+    """W59: a Docker image ID as ``docker image inspect --format '{{.Id}}'``
+    shows it (A tools/e5/setup_host.sh 60, 112-113)."""
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
+
+
+def _key_in_store(store: str, key: str) -> bool:
+    """W59 (designer decision K2): the key directly in the store
+    (``dirname(key) == store``), never in a directory below it."""
+    return key.rpartition("/")[0] == store
+
+
+def _name(value: Any) -> bool:
+    """W55 (P112 I6): a non-empty name with no surrounding whitespace
+    (``" "`` and ``" 27.3.1"`` are not names)."""
+    return isinstance(value, str) and value != "" and value.strip() == value
+
+
+def preflight_expected(doc: Any) -> PreflightExpected:
+    """The approved preflight expectation, or ``BoundsError``."""
+    if not isinstance(doc, Mapping) or set(doc) != _EXPECTED_KEYS:
+        raise BoundsError("the preflight expectation is malformed")
+    users, procedures = doc["users"], doc["procedure_sha256"]
+    if not isinstance(users, Mapping) or set(users) != APPROVED_ROLES:
+        raise BoundsError("the approved users are not the approved roles")
+    names = list(users.values())
+    if not all(_name(n) for n in names) or len(set(names)) != len(names):
+        raise BoundsError("every approved role needs its own named account")
+    if not (_name(doc["docker_version"]) and _name(doc["storage_approval_ref"])):
+        raise BoundsError("the Docker version and the storage approval must be named")
+    if not (_hex64(doc["environment_doc_sha256"]) and _hex64(doc["preparation_doc_sha256"])):
+        raise BoundsError("the approved documents need their SHA-256")
+    if not isinstance(procedures, Mapping) or set(procedures) != PROCEDURES:
+        raise BoundsError("the approved procedures are not the three procedures")
+    if not all(_hex64(v) for v in procedures.values()):
+        raise BoundsError("an approved procedure without its SHA-256")
+    listed = doc["docker_socket_roles"]
+    if type(listed) is not list or not _strict_equal(listed, list(APPROVED_SOCKET_ROLES)):
+        raise BoundsError('the Docker socket roles are not exactly ["p2"]')
+    for name, group, approved in (
+        ("ipc_group_roles", "agentcore-ipc", APPROVED_IPC_GROUP_ROLES),
+        ("ds_group_roles", "agentcore-ds", APPROVED_DS_GROUP_ROLES),
+    ):
+        roles = doc[name]
+        if type(roles) is not list or not _strict_equal(roles, list(approved)):
+            exact = ", ".join(f'"{r}"' for r in approved)
+            raise BoundsError(f"the {group} group roles are not exactly [{exact}]")
+    store, key = _area_path(doc["authority_store_path"]), _area_path(doc["anchor_key_path"])
+    if store is None or key is None or not key.startswith(store + "/"):
+        raise BoundsError("the authority's store and the anchor key below it need their paths")
+    if not _key_in_store(store, key):
+        raise BoundsError("the anchor key is not directly in the authority's store")
+    if not _image_id(doc["work_image_id"]):
+        raise BoundsError("the work image needs its approved image ID (sha256: and 64 hex digits)")
+    return PreflightExpected(
+        MappingProxyType(dict(users)),
+        doc["docker_version"],
+        doc["storage_approval_ref"],
+        doc["environment_doc_sha256"],
+        doc["preparation_doc_sha256"],
+        MappingProxyType(dict(procedures)),
+        frozenset(listed),
+        store,
+        key,
+        frozenset(doc["ipc_group_roles"]),
+        frozenset(doc["ds_group_roles"]),
+        doc["work_image_id"],
+    )
+
+
+def _approved_values_problem(expected: PreflightExpected) -> str | None:
+    """W59 (designer decision I1): the approved values of an instance,
+    checked again against the approved constants and forms (the same rules
+    as ``preflight_expected``), whoever made the instance."""
+    for name, approved in (
+        ("docker_socket_roles", APPROVED_SOCKET_ROLES),
+        ("ipc_group_roles", APPROVED_IPC_GROUP_ROLES),
+        ("ds_group_roles", APPROVED_DS_GROUP_ROLES),
+    ):
+        roles = getattr(expected, name)
+        if type(roles) is not frozenset or roles != frozenset(approved):
+            return f"{name} is not the approved roles"
+    store, key = expected.authority_store_path, expected.anchor_key_path
+    if _area_path(store) != store or _area_path(key) != key:
+        return "the store or key path is not an approved path"
+    if not _key_in_store(store, key):
+        return "the anchor key is not directly in the authority's store"
+    if not _image_id(expected.work_image_id):
+        return "the work image ID is not an image ID"
+    return None
+
+
+@dataclass(frozen=True)
+class _Context:
+    facts: Mapping[str, Any]
+    expected: PreflightExpected | None
+    ledger: Mapping[str, Any]
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """Equal values of the same JSON types (``True`` is not ``1``)."""
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return set(a) == set(b) and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    return type(a) is type(b) and a == b
+
+
+def _pf03(f: dict[str, Any], ctx: _Context) -> _Problem:
+    settings = f.get("unit_settings")
+    if not isinstance(settings, Mapping) or not _strict_equal(settings, REQUIRED_UNIT_SETTINGS):
+        return "unit settings differ or no invocation id"
+    return None if _str(f.get("invocation_id")) else "unit settings differ or no invocation id"
+
+
+def _security_options(value: Any) -> list[dict[str, str]] | None:
+    """``docker info``'s SecurityOptions as structure: a list of
+    ``name=X[,key=value...]`` strings, each key once, each name once."""
+    if not isinstance(value, list) or not value:
+        return None
+    parsed: list[dict[str, str]] = []
+    for option in value:
+        if not isinstance(option, str):
+            return None
+        fields: dict[str, str] = {}
+        for part in option.split(","):
+            key, sep, val = part.partition("=")
+            if not (sep and key and val) or key in fields:
+                return None
+            fields[key] = val
+        if "name" not in fields:
+            return None
+        parsed.append(fields)
+    names = [o["name"] for o in parsed]
+    return parsed if len(set(names)) == len(names) else None
+
+
+# W55 (designer decision, P112 I1): seccomp profiles Docker reports when it
+# filters with its default profile; "unconfined" is seccomp switched off
+SECCOMP_DEFAULT_PROFILES = frozenset({"builtin", "default"})
+# AppArmor profile modes that are not enforcing (/sys/kernel/security/apparmor/profiles)
+APPARMOR_NOT_ENFORCING = frozenset({"complain", "kill", "unconfined", "prompt"})
+
+
+def _mac_options(options: list[dict[str, str]], docker_default: Any) -> list[_Problem]:
+    """W55 (designer decision): Docker's AppArmor with ``docker-default``
+    enforcing, and seccomp with Docker's default profile. A missing or
+    switched-off protection is a FAIL; an option or a profile line whose
+    form is not known is UNCONFIRMED (P112 I1: kept apart from the
+    structural FAIL of ``_security_options``)."""
+    by_name = {o["name"]: o for o in options}
+    found: list[_Problem] = []
+    apparmor, seccomp = by_name.get("apparmor"), by_name.get("seccomp")
+    if apparmor is None:
+        found.append("AppArmor is not among the security options")
+    elif set(apparmor) != {"name"}:
+        found.append(Unconfirmed("the AppArmor security option's form is not known"))
+    if seccomp is None:
+        found.append("seccomp is not among the security options")
+    elif set(seccomp) != {"name", "profile"}:
+        found.append(Unconfirmed("the seccomp security option's form is not known"))
+    elif seccomp["profile"] == "unconfined":
+        found.append("seccomp is unconfined")
+    elif seccomp["profile"] not in SECCOMP_DEFAULT_PROFILES:
+        found.append(Unconfirmed("the seccomp profile is not a known default profile"))
+    if not isinstance(docker_default, str) or not docker_default:
+        found.append("the docker-default AppArmor profile is not shown")
+    else:
+        line = re.fullmatch(r"docker-default \(([a-z]+)\)", docker_default)
+        if line is None:
+            found.append(Unconfirmed("the docker-default profile line's form is not known"))
+        elif line[1] in APPARMOR_NOT_ENFORCING:
+            found.append("the docker-default AppArmor profile is not enforcing")
+        elif line[1] != "enforce":
+            found.append(Unconfirmed("the docker-default profile mode is not known"))
+    return found
+
+
+def _pf05(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved Docker version")
+    version = f.get("docker_version")
+    if not isinstance(version, str) or version != ctx.expected.docker_version:
+        return "not the approved fixed Docker version"
+    options = _security_options(f.get("security_options"))
+    if options is None:
+        return "the security options are not a list of name=... options"
+    found: list[_Problem] = []
+    if "userns" not in {o["name"] for o in options}:
+        found.append("userns-remap is not among the security options")
+    found += _mac_options(options, f.get("docker_default_profile"))
+    if f.get("cgroup_driver") != "cgroupfs":
+        found.append("the cgroup driver is not cgroupfs")
+    daemon = f.get("daemon_json")
+    if not isinstance(daemon, Mapping) or not _strict_equal(daemon, REQUIRED_DAEMON_JSON):
+        found.append(
+            "daemon.json is not the approved one (no-new-privileges, icc, logs, userns-remap)"
+        )
+    return _worst(found)
+
+
+def _worst(found: list[_Problem]) -> _Problem:
+    """The first FAIL; else the first UNCONFIRMED; else None."""
+    fails = [p for p in found if isinstance(p, str)]
+    if fails:
+        return fails[0]
+    return next((p for p in found if isinstance(p, Unconfirmed)), None)
+
+
+def _layout(ctx: _Context) -> dict[str, int] | str:
+    """The UID of each approved role, as PF-07 shows it, or the problem."""
+    assert ctx.expected is not None
+    users = _dict(ctx.facts.get("PF-07")).get("users")
+    if not isinstance(users, Mapping) or set(users) != set(ctx.expected.users):
+        return "the users are not the approved roles"
+    uids: dict[str, int] = {}
+    for role, entry in users.items():
+        if not isinstance(entry, Mapping) or set(entry) != {"name", "uid"}:
+            return f"the user {role} is malformed"
+        uid = _count(entry["uid"], minimum=1)
+        if entry["name"] != ctx.expected.users[role] or uid is None:
+            return f"the user {role} is not its approved non-root account"
+        uids[role] = uid
+    if len(set(uids.values())) != len(uids):
+        return "two roles share a UID"
+    return uids
+
+
+def _mode4(value: Any) -> int | None:
+    """W55 (P112 F1): exactly four octal digits ("0755", "1777"), so that the
+    sticky bit is always stated by the mode itself."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-7]{4}", value) is None:
+        return None
+    return int(value, 8)
+
+
+def _access(uid: int, gids: list[int], entry: Mapping[str, Any], bits: int) -> bool | None:
+    """Whether ``uid`` with ``gids`` has one of ``bits`` (given as the owner's
+    bits: 0o4 read, 0o2 write, 0o1 search) on ``entry`` (owner, group, mode
+    bits only; the callers add the ACL rule: ``_acl_unknown``). POSIX: the
+    owner class alone applies to the owner."""
+    # W56: four octal digits for every mode the judge reads (the socket too)
+    owner, group, mode = _int(entry.get("uid")), _int(entry.get("gid")), _mode4(entry.get("mode"))
+    if owner is None or group is None or mode is None:
+        return None
+    if uid == owner:
+        return bool(mode & (bits << 6))
+    if group in gids:
+        return bool(mode & (bits << 3))
+    return bool(mode & bits)
+
+
+def _reaches(uid: int, gids: list[int], sock: Mapping[str, Any]) -> bool | None:
+    """Whether ``uid`` with ``gids`` may connect (write) to the socket."""
+    return _access(uid, gids, sock, 0o2)
+
+
+# W56 (designer correction of W55): every role is judged against the
+# approved ``docker_socket_roles``: a listed role (P2) must be in the docker
+# group and reach the socket; any other role (the DS too) must do neither
+ROLE_ORDER = ("p1", "p2", "ds", "collector", "authority", "harness")
+_ROLE_LABEL = {"p1": "P1", "p2": "P2", "ds": "DS"}
+# W55 (designer decision; W50 BC-10): what the harness must not read
+PROTECTED_STORES = frozenset({"authority_store", "anchor_key"})
+# W59 (designer decision K1; W50 BC-10): the roles that can neither read nor
+# write the store and the key, the harness named first (W55-W58)
+STORE_DENIED_ROLES = ("harness", "p1", "p2", "ds", "collector")
+_STORE_LABEL = {
+    "harness": "the harness",
+    "p1": "P1",
+    "p2": "P2",
+    "ds": "the DS",
+    "collector": "the collector",
+}
+_GROUP_KEYS = frozenset({"primary", "gids"})
+_STORE_KEYS = frozenset({"path", "is_dir", "uid", "gid", "mode"})
+# W56 (W55 decision 3): whether the entry has an extended ACL (getfacl);
+# missing or true leaves the owner/mode reading unconfirmed
+_ACL_KEY = "extended_acl"
+# W57 (P114 J1): the Docker socket's keys, fixed; the ACL fact as for the stores
+_SOCKET_KEYS = frozenset({"uid", "gid", "mode"})
+
+
+def _acl_unknown(entry: Mapping[str, Any], what: str) -> Unconfirmed | None:
+    """W56/W57: the mode leaves ``what`` closed; without the ACL fact, or
+    with an extended ACL, that is not shown (a named entry may open it)."""
+    if _ACL_KEY not in entry:
+        return Unconfirmed(f"the ACL of {what} is not shown")
+    return Unconfirmed(f"{what} has an extended ACL") if entry[_ACL_KEY] else None
+
+
+def _well_formed_acl(entry: Mapping[str, Any], keys: frozenset[str]) -> bool:
+    return keys <= set(entry) <= keys | {_ACL_KEY} and isinstance(entry.get(_ACL_KEY, False), bool)
+
+
+def _groups(f: dict[str, Any]) -> dict[str, list[int]] | str:
+    """Each approved role's groups, its primary group among them (P112 F3:
+    an empty or primary-less list is "not shown", never "no group")."""
+    groups = f.get("groups")
+    if "p1_gids" in f:
+        return "the facts use the old p1_gids form; the groups of every role are needed"
+    if not isinstance(groups, Mapping) or set(groups) != APPROVED_ROLES:
+        return "the groups of every approved role are not shown"
+    out: dict[str, list[int]] = {}
+    for role, entry in groups.items():
+        if not isinstance(entry, Mapping) or set(entry) != _GROUP_KEYS:
+            return f"the groups of {role} are not shown"
+        primary, gids = _count(entry["primary"], minimum=0), entry["gids"]
+        if (
+            primary is None
+            or not isinstance(gids, list)
+            or not gids
+            or not all(_count(g, minimum=0) is not None for g in gids)
+            or primary not in gids
+        ):
+            return f"the groups of {role} are not shown with its primary group"
+        out[role] = list(gids)
+    return out
+
+
+def _protected_stores(
+    f: dict[str, Any],
+    uids: Mapping[str, int],
+    groups: Mapping[str, list[int]],
+    expected: PreflightExpected,
+) -> _Problem:
+    """W55 (designer decision): the harness UID cannot read the authority's
+    store nor the anchor key (W51 item 6: by owner and mode; a directory is
+    read by listing or searching it). W57 (P114 J3; W50 BC-10): the entries
+    are the approved paths, the store a directory and the key a file, both
+    owned by the authority. W58 (designer decision 1; W50 BC-10): nor write
+    them; read is named first.
+    W59 (designer decision K1): the judge judges BC-10's layout itself: no
+    group and no other bit (``mode & 0o077 == 0``), so that none of p1, p2,
+    ds, collector and harness reads or writes them (each is named when the
+    mode lets it in; the harness first, as before). (I2) The owner's bits
+    let the authority use them: ``r`` on the key, ``rwx`` on the store. The
+    ACL rule is W56's: a mode that keeps them closed still needs the ACL
+    fact, without an extended ACL.
+    W60 (designer decision 1): nor a set-user-ID, set-group-ID or sticky bit
+    (``mode & 0o7000 == 0``), named after the group and other bits."""
+    stores = f.get("protected_stores")
+    if not isinstance(stores, Mapping) or set(stores) != PROTECTED_STORES:
+        return "the authority's store and the anchor key are not shown"
+    approved = {
+        "authority_store": expected.authority_store_path,
+        "anchor_key": expected.anchor_key_path,
+    }
+    unknown: _Problem = None
+    for what in sorted(PROTECTED_STORES):
+        entry = stores[what]
+        if (
+            not isinstance(entry, Mapping)
+            or not _well_formed_acl(entry, _STORE_KEYS)
+            or _area_path(entry["path"]) is None
+            or not isinstance(entry["is_dir"], bool)
+            or _mode4(entry["mode"]) is None
+            or _count(entry["uid"], minimum=0) is None
+            or _count(entry["gid"], minimum=0) is None
+        ):
+            return f"the {what} is malformed"
+        if entry["path"] != approved[what]:
+            return f"the {what} is not at its approved path"
+        if entry["is_dir"] is not (what == "authority_store"):
+            return f"the {what} is not a {'directory' if what == 'authority_store' else 'file'}"
+        # the harness first, then the owner, then the other roles (W55-W58's
+        # reasons kept: a store the harness owns is named as read by it)
+        for role in STORE_DENIED_ROLES:
+            label = _STORE_LABEL[role]
+            if _access(uids[role], groups[role], entry, 0o5 if entry["is_dir"] else 0o4):
+                return f"{label} can read the {what}"
+            # W58 (designer decision 1; W50 BC-10): nor write it (a directory's
+            # w bit lets entries be made or removed; a file's lets it be changed)
+            if _access(uids[role], groups[role], entry, 0o2):
+                return f"{label} can write the {what}"
+            if role == "harness" and entry["uid"] != uids["authority"]:
+                return f"the {what} is not owned by the authority"
+        mode = _mode4(entry["mode"])
+        assert mode is not None  # a malformed mode is refused above
+        if mode & 0o077:
+            return f"the {what} gives its group or others a permission"
+        if mode & 0o7000:  # W60 (designer decision 1)
+            return f"the {what} has a set-user-ID, set-group-ID or sticky bit"
+        if what == "anchor_key" and not mode & 0o400:
+            return "the authority cannot read the anchor_key"
+        if what == "authority_store" and mode & 0o700 != 0o700:
+            return "the authority cannot read, write and search the authority_store"
+        if unknown is None:
+            unknown = _acl_unknown(entry, f"the {what}")
+    return unknown
+
+
+def _group_members(
+    f: dict[str, Any],
+    groups: Mapping[str, list[int]],
+    docker_gid: int,
+    expected: PreflightExpected,
+) -> list[_Problem]:
+    """W57 (PL4): the agentcore-ipc and agentcore-ds groups hold exactly
+    their roles. W58 (designer decision 2): the roles are the approved
+    ``ipc_group_roles`` and ``ds_group_roles``. agentcore-ipc carries the
+    broker socket between P1 and P2; agentcore-ds is the DS's primary group
+    (useradd --user-group) and lets P2 reach the supervisor socket."""
+    ipc, ds = _count(f.get("ipc_group_gid"), minimum=0), _count(f.get("ds_group_gid"), minimum=0)
+    if ipc is None or ds is None:
+        return ["the agentcore-ipc and agentcore-ds groups are not shown"]
+    if len({docker_gid, ipc, ds}) != 3:
+        return ["two of the docker, agentcore-ipc and agentcore-ds groups share a GID"]
+    found: list[_Problem] = []
+    for name, gid, roles in (
+        ("agentcore-ipc", ipc, expected.ipc_group_roles),
+        ("agentcore-ds", ds, expected.ds_group_roles),
+    ):
+        for role in ROLE_ORDER:
+            label, member = _ROLE_LABEL.get(role, role), gid in groups[role]
+            if role in roles and not member:
+                found.append(f"{label} is not in the {name} group")
+            elif role not in roles and member:
+                found.append(f"{label} is in the {name} group")
+    return found
+
+
+def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved user layout")
+    uids = _layout(ctx)
+    if isinstance(uids, str):
+        return uids
+    if f.get("ds_cap_eff") != "0000000000000000":
+        return "the DS keeps a capability"
+    groups = _groups(f)
+    if isinstance(groups, str):
+        return groups
+    sock, docker_gid = f.get("docker_socket"), _count(f.get("docker_group_gid"), minimum=0)
+    if not isinstance(sock, Mapping) or docker_gid is None:
+        return "the Docker socket and the docker group are not shown"
+    reach = {role: _reaches(uids[role], groups[role], sock) for role in ROLE_ORDER}
+    # W57 (P114 J1): the socket's keys fixed, its ACL fact a bool when shown
+    if any(r is None for r in reach.values()) or not _well_formed_acl(sock, _SOCKET_KEYS):
+        return "the Docker socket's owner, group or mode is malformed"
+    claim = f.get("p1_reaches_docker_socket", False)
+    if not isinstance(claim, bool):
+        return "P1 can reach the Docker socket"
+    found: list[_Problem] = []
+    allowed = ctx.expected.docker_socket_roles
+    for role in ROLE_ORDER:
+        label, member = _ROLE_LABEL.get(role, role), docker_gid in groups[role]
+        if role in allowed and not member:
+            found.append(f"{label} is not in the docker group")
+        elif role in allowed and not reach[role]:
+            found.append(f"{label} cannot reach the Docker socket")
+        elif role not in allowed and member:
+            found.append(f"{label} is in the docker group")
+        elif role not in allowed and reach[role]:
+            found.append(f"{label} can reach the Docker socket")
+    if claim and "p1" not in allowed:
+        found.append("P1 can reach the Docker socket")
+    found += _group_members(f, groups, docker_gid, ctx.expected)
+    # W57 (P114 J1): the mode decided every role above; the ACL may still open it
+    found.append(_acl_unknown(sock, "the Docker socket"))
+    found.append(_protected_stores(f, uids, groups, ctx.expected))
+    return _worst(found)
+
+
+def _pf06(f: dict[str, Any], ctx: _Context) -> _Problem:
+    """The container under the reserved parent, and the parent still owned
+    by the DS UID that PF-07 shows (W53, P109 X1: never just ``>= 1``).
+    W59 (W58 judgment 2; W51 item 14): the temporary container's image ID
+    is shown, and an ID other than the approved ``work_image_id`` is a FAIL
+    (item 14 does not run it), named before the placement.
+    W60 (designer decision 2): ``image_id: null`` says the work image is
+    absent: UNCONFIRMED (item 14 does not pull it, so no temporary container
+    ran and its placement is not judged). No ``image_id`` field, or one not
+    of the image ID's form, is a malformed fact: a FAIL."""
+    if "image_id" not in f:
+        return "the image of the temporary container is not shown"
+    image = f["image_id"]
+    if image is None:
+        return Unconfirmed(
+            "no work image: item 14 does not pull it, the temporary container did not run"
+        )
+    if not _image_id(image):
+        return "the image ID of the temporary container is malformed"
+    if ctx.expected is not None and image != ctx.expected.work_image_id:
+        return "the temporary container's image is not the approved work image"
+    owner = _count(f.get("parent_owner_uid"), minimum=0)
+    if f.get("container_cgroup_under_parent") is not True or owner is None:
+        return "A1 placement with userns-remap not shown"
+    if ctx.expected is None:
+        return Unconfirmed("no approved user layout")
+    if not isinstance(ctx.facts.get("PF-07"), dict):
+        return Unconfirmed("the DS UID is not shown (PF-07 is not shown)")
+    uids = _layout(ctx)
+    if isinstance(uids, str):
+        return Unconfirmed(f"the DS UID is not shown (PF-07: {uids})")
+    return None if owner == uids["ds"] else "the parent cgroup is not owned by the DS UID"
+
+
+def canonical_sha256(value: Any) -> str:
+    """W51 3.1: SHA-256 of the canonical JSON (sorted keys, no spaces, UTF-8)."""
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _relative(path: Any) -> bool:
+    if not isinstance(path, str) or not path or path.startswith("/") or "\x00" in path:
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def _pf10(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved storage")
+    manifest = f.get("manifest")
+    if not isinstance(manifest, list) or not manifest:
+        return "no manifest"
+    for entry in manifest:
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry) != {"path", "bytes", "sha256"}
+            or not _relative(entry["path"])
+            or _count(entry["bytes"], minimum=0) is None
+            or not _hex64(entry["sha256"])
+        ):
+            return "a manifest entry is malformed"
+    paths = [entry["path"] for entry in manifest]
+    if len(set(paths)) != len(paths):
+        return "a path is listed twice in the manifest"
+    digest = f.get("manifest_sha256")
+    if digest != canonical_sha256(manifest):
+        return "the manifest digest is not of the manifest"
+    if f.get("storage_approval_ref") != ctx.expected.storage_approval_ref:
+        return "not the approved storage"
+    if f.get("storage_approval_ref_source_sha256") != ctx.expected.environment_doc_sha256:
+        return "the storage approval is not from the approved environment document"
+    recorded = _dict(ctx.ledger.get("PF-10")).get("manifest_sha256")
+    if not _hex64(recorded):
+        return Unconfirmed("no out-of-VM record of the manifest digest")
+    return None if recorded == digest else "the manifest digest differs from the out-of-VM record"
+
+
+def _pf11(f: dict[str, Any], ctx: _Context) -> _Problem:
+    if ctx.expected is None:
+        return Unconfirmed("no approved procedures")
+    shown = f.get("approved_procedure_sha256")
+    if not isinstance(shown, Mapping) or set(shown) != PROCEDURES:
+        return "the three procedures are not shown"
+    if any(shown[k] != ctx.expected.procedure_sha256[k] for k in PROCEDURES):
+        return "a procedure is not the approved one"
+    if f.get("source") != ctx.expected.preparation_doc_sha256:
+        return "the procedures are not from the approved preparation document"
+    # W55 (designer decision, P112 I3): also the out-of-VM operator's record
+    recorded = _dict(ctx.ledger.get("PF-11")).get("procedure_sha256")
+    if (
+        not isinstance(recorded, Mapping)
+        or set(recorded) != PROCEDURES
+        or not all(_hex64(v) for v in recorded.values())
+    ):
+        return Unconfirmed("no out-of-VM record of the procedure digests")
+    if any(shown[k] != recorded[k] for k in PROCEDURES):
+        return "a procedure differs from the out-of-VM record"
+    return None
+
+
+def _area_path(value: Any) -> str | None:
+    """A normalized absolute path below ``/`` (file_broker ``_area``)."""
+    if not isinstance(value, str) or not value.startswith("/") or value == "/" or "\x00" in value:
+        return None
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        return None
+    return value
+
+
+def _entry(value: Any, keys: frozenset[str]) -> tuple[Mapping[str, Any], int, int] | None:
+    if not isinstance(value, Mapping) or set(value) != keys:
+        return None
+    uid, mode = _count(value["uid"], minimum=0), _mode4(value["mode"])
+    if uid is None or mode is None or not isinstance(value["is_dir"], bool):
+        return None
+    return value, uid, mode
+
+
+_ANCESTOR_KEYS = frozenset({"path", "is_dir", "uid", "mode", "sticky"})
+_AREA_KEYS = frozenset({"path", "is_dir", "uid", "mode", "dev"})
+
+
+def _pf12_safe(f: dict[str, Any]) -> bool | str:
+    """W51 3.4: file_broker's ``_safe_ancestor`` and ``_private_dir``
+    (``src/agent_core/adapters/file_broker.py:208-221``) recomputed from the
+    per-ancestor facts. A malformed fact is a problem (str), never safe."""
+    area, euid = _area_path(f.get("area")), _count(f.get("euid"), minimum=0)
+    ancestors = f.get("ancestors")
+    if area is None or euid is None or not isinstance(ancestors, list):
+        return "the managed area, the run user or the ancestors are not shown"
+    parts = area.split("/")[1:]
+    want = ["/"] + ["/" + "/".join(parts[:i]) for i in range(1, len(parts))]
+    if len(ancestors) != len(want):
+        return "the ancestors are not exactly the chain from / to the area"
+    safe = True
+    for item, path in zip(ancestors, want, strict=True):
+        found = _entry(item, _ANCESTOR_KEYS)
+        if found is None or found[0]["path"] != path or not isinstance(found[0]["sticky"], bool):
+            return "an ancestor is malformed or out of order"
+        entry, uid, mode = found
+        # W55 (P112 F1): sticky is the mode's bit (file_broker: S_ISVTX); the
+        # flag is only checked against it, a disagreement either way is a FAIL
+        sticky = bool(mode & 0o1000)
+        if entry["sticky"] is not sticky:
+            return "an ancestor's mode and sticky flag disagree"
+        ok_owner = entry["is_dir"] and uid in (0, euid)
+        safe = safe and ok_owner and (not (mode & 0o022) or sticky)
+    own = _entry(f.get("area_entry"), _AREA_KEYS)
+    if own is None or own[0]["path"] != area or _count(own[0]["dev"], minimum=0) is None:
+        return "the area itself is not shown"
+    entry, uid, mode = own
+    return safe and entry["is_dir"] and uid == euid and not (mode & 0o077)
+
+
+def _pf12(f: dict[str, Any], ctx: _Context) -> _Problem:
+    safe = _pf12_safe(f)
+    if isinstance(safe, str):
+        return safe
+    flag = f.get("ancestors_safe", safe)
+    if not isinstance(flag, bool) or flag != safe:
+        return "the ancestors_safe flag contradicts the per-ancestor facts"
+    return None if safe else "an ancestor or the area is not safe (D57 8.4)"
 
 
 def _count(value: Any, *, minimum: int) -> int | None:
@@ -875,7 +1675,7 @@ def _count(value: Any, *, minimum: int) -> int | None:
     return n if n is not None and n >= minimum else None
 
 
-def _pf09(f: dict[str, Any]) -> str | None:
+def _pf09(f: dict[str, Any], ctx: _Context) -> _Problem:
     if _count(f.get("vm_cpus"), minimum=1) is None:
         return "vm_cpus must be an integer >= 1"
     if _count(f.get("vm_memory_bytes"), minimum=1) is None:
@@ -885,7 +1685,7 @@ def _pf09(f: dict[str, Any]) -> str | None:
     return None
 
 
-def _pf13(f: dict[str, Any]) -> str | None:
+def _pf13(f: dict[str, Any], ctx: _Context) -> _Problem:
     """Collected AND satisfied: the conservative budget Q + J + L + E of
     every trial within 1 000 ms, over at least the approved trial count."""
     trials = _count(f.get("timing_trials"), minimum=1)
@@ -901,47 +1701,25 @@ def _pf13(f: dict[str, Any]) -> str | None:
     return None if total <= FINAL_BOUND_NS else f"the budget {total} ns exceeds 1 000 ms"
 
 
-PREFLIGHT: dict[str, Callable[[dict[str, Any]], str | None]] = {
+PREFLIGHT: dict[str, Callable[[dict[str, Any], _Context], _Problem]] = {
     "PF-01": _check_kernel,
-    "PF-02": lambda f: (
+    "PF-02": lambda f, ctx: (
         None
         if f.get("cgroup_fs") == "cgroup2"
         and f.get("cgroup_kill") is True
         and f.get("v1_mounts") == []
         else "not cgroup v2 only with cgroup.kill"
     ),
-    "PF-03": lambda f: (
-        None
-        if f.get("unit_settings") == REQUIRED_UNIT_SETTINGS and _str(f.get("invocation_id"))
-        else "unit settings differ or no invocation id"
-    ),
-    "PF-04": lambda f: (
+    "PF-03": _pf03,
+    "PF-04": lambda f, ctx: (
         None
         if f.get("apparmor_mode") == "enforce" and _str(f.get("profile"))
         else "AppArmor not enforcing the profile"
     ),
-    "PF-05": lambda f: (
-        None
-        if _str(f.get("docker_version"))
-        and "name=userns" in (f.get("security_options") or [])
-        and f.get("cgroup_driver") == "cgroupfs"
-        else "Docker settings differ"
-    ),
-    "PF-06": lambda f: (
-        None
-        if f.get("container_cgroup_under_parent") is True
-        and _count(f.get("parent_owner_uid"), minimum=1) is not None
-        else "A1 placement with userns-remap not shown"
-    ),
-    "PF-07": lambda f: (
-        None
-        if isinstance(f.get("uids"), list)
-        and len(set(f["uids"])) == 3
-        and all(_count(u, minimum=1) is not None for u in f["uids"])
-        and f.get("ds_cap_eff") == "0000000000000000"
-        else "privilege separation not shown"
-    ),
-    "PF-08": lambda f: (
+    "PF-05": _pf05,
+    "PF-06": _pf06,
+    "PF-07": _pf07,
+    "PF-08": lambda f, ctx: (
         None
         if isinstance(f.get("egress_probe_results"), list)
         and f["egress_probe_results"]
@@ -949,24 +1727,16 @@ PREFLIGHT: dict[str, Callable[[dict[str, Any]], str | None]] = {
         else "egress not shown blocked"
     ),
     "PF-09": _pf09,
-    "PF-10": lambda f: (
-        None
-        if _str(f.get("export_manifest_sha256")) and _str(f.get("storage_approval_ref"))
-        else "export not bound"
-    ),
-    "PF-11": lambda f: (
-        None if _str(f.get("cleanup_procedure_sha256")) else "no fixed cleanup procedure"
-    ),
-    "PF-12": lambda f: (
-        None if f.get("ancestors_safe") is True else "non-VM regression environment not shown"
-    ),
+    "PF-10": _pf10,
+    "PF-11": _pf11,
+    "PF-12": _pf12,
     "PF-13": _pf13,
-    "PF-14": lambda f: (
+    "PF-14": lambda f, ctx: (
         None
         if _count(f.get("clock_conversion_bound_ns"), minimum=0) is not None
         else "the clock bound must be a non-negative integer"
     ),
-    "PF-15": lambda f: (
+    "PF-15": lambda f, ctx: (
         None
         if _count(f.get("fsync_p100_ns"), minimum=0) is not None
         and _count(f.get("fsync_samples"), minimum=1) is not None
@@ -975,17 +1745,40 @@ PREFLIGHT: dict[str, Callable[[dict[str, Any]], str | None]] = {
 }
 
 
-def judge_preflight(facts: Mapping[str, Any]) -> dict[str, Verdict]:
+def judge_preflight(
+    facts: Mapping[str, Any],
+    expected: PreflightExpected | None = None,
+    *,
+    ledger: Mapping[str, Any] | None = None,
+) -> dict[str, Verdict]:
     """Each item PASSES only on its own specific measured facts; a missing
-    item is UNCONFIRMED; a generic ``{"ok": true}`` is never enough."""
+    item is UNCONFIRMED; a generic ``{"ok": true}`` is never enough.
+    ``expected`` is the APPROVED expectation (W53); an item that needs it
+    is UNCONFIRMED without it. ``ledger`` is the out-of-VM operator's record
+    (``{"PF-10": {"manifest_sha256": ...}, "PF-11": {"procedure_sha256":
+    {...}}}``), never part of the facts. An ``expected`` that is not a
+    ``PreflightExpected`` is no approval. W59 (designer decision I1): a
+    ``PreflightExpected`` whose approved values are not the approved
+    constants and forms is a ``BoundsError``, as in ``preflight_expected``."""
+    if not isinstance(expected, PreflightExpected):
+        expected = None  # W55 (P112 I5): only an approved expectation counts
+    else:
+        # W59 (designer decision I1): the approved values checked again
+        refused = _approved_values_problem(expected)
+        if refused is not None:
+            raise BoundsError(f"the preflight expectation is not an approved one: {refused}")
+    ctx = _Context(facts, expected, ledger if isinstance(ledger, Mapping) else {})
     verdicts: dict[str, Verdict] = {}
     for item, check in PREFLIGHT.items():
         found = facts.get(item)
         if not isinstance(found, dict):
             verdicts[item] = Verdict(UNCONFIRMED, ("no facts",))
             continue
-        problem = check(found)
-        verdicts[item] = Verdict(FAIL, (problem,)) if problem else Verdict(PASS)
+        problem = check(found, ctx)
+        if isinstance(problem, Unconfirmed):
+            verdicts[item] = Verdict(UNCONFIRMED, (problem.reason,))
+        else:
+            verdicts[item] = Verdict(FAIL, (problem,)) if problem else Verdict(PASS)
     return verdicts
 
 
@@ -1110,6 +1903,8 @@ class Qualification:
     load_max: float
     uncertainty_max_ns: int
     preflight_required: tuple[str, ...]
+    # W53: the approved values the preflight facts are compared with
+    preflight_expected: PreflightExpected
 
 
 @dataclass(frozen=True)
@@ -1468,6 +2263,7 @@ _QUAL_KEYS = frozenset(
         "load_range",
         "uncertainty_max_ns",
         "preflight_required",
+        "preflight_expected",
     }
 )
 REQUIRED_SOURCES = frozenset({"timing", "uncertainty", "trace", "preflight"})
@@ -1499,6 +2295,7 @@ def _qualification(doc: Any) -> Qualification:
     required = tuple(doc["preflight_required"])
     if not required or len(set(required)) != len(required) or not set(required) <= set(PREFLIGHT):
         raise BoundsError("the required preflight items are not known items")
+    expected = preflight_expected(_thaw(doc["preflight_expected"]))
     return Qualification(
         env["id"],
         env["config_digest"],
@@ -1508,6 +2305,7 @@ def _qualification(doc: Any) -> Qualification:
         float(hi),
         uncertainty,
         required,
+        expected,
     )
 
 
@@ -1595,12 +2393,19 @@ def load_run_spec(
     return spec
 
 
-def judge_qualification(facts: Mapping[str, Any], spec: RunSpec) -> dict[str, Verdict]:
+def judge_qualification(
+    facts: Mapping[str, Any],
+    spec: RunSpec,
+    *,
+    ledger: Mapping[str, Any] | None = None,
+) -> dict[str, Verdict]:
     """D64-03: the preflight and timing facts judged against the APPROVED
     qualification: from the approved environment and configuration, each
     measurement from its approved source, at least the approved trials,
     within the approved load, an uncertainty measured and within the
-    approved bound. A well-formed fact from elsewhere is not evidence."""
+    approved bound. A well-formed fact from elsewhere is not evidence.
+    W53: the preflight items against the approved ``preflight_expected``
+    and the out-of-VM ``ledger``."""
     q = spec.qualification
     verdicts: dict[str, Verdict] = {}
     env = _dict(facts.get("environment"))
@@ -1641,7 +2446,7 @@ def judge_qualification(facts: Mapping[str, Any], spec: RunSpec) -> dict[str, Ve
         verdicts["uncertainty"] = Verdict(FAIL, ("the measured uncertainty exceeds its bound",))
     else:
         verdicts["uncertainty"] = Verdict(PASS, (), {"uncertainty_ns": q.uncertainty_max_ns})
-    judged = judge_preflight({**items, "PF-13": pf13})
+    judged = judge_preflight({**items, "PF-13": pf13}, q.preflight_expected, ledger=ledger)
     for item in q.preflight_required:
         verdicts[item] = judged[item]
     return verdicts
