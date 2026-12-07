@@ -37,6 +37,7 @@
 
 - **外部の契約**：IPC の形、拒否の code、`SandboxBackend` は変えていない（6 章）。
 - **守るもの**：変えていない。守る class、C6-A の試作、②の判定器の 4 file。
+- **変えた既存の試験と支え**：`test_d113_retry_budget.py`（名前 3）、`test_wp2_02_broker.py`（入力 2）、`sandbox_world.py`・`docker_world.py`（既定の入力を「入力なし」に）。T11-F4 の後も、届けない入力で START まで進む前提を残さないため（3.2、8 章の 8）。基準は下げていない。
 - **範囲の外**：P118 の #11 (b)〜(d)、#13、#14 はそのまま（4 章）。
 
 ## 2. 作業 1：P118 の直し
@@ -126,6 +127,7 @@
 | 試験（`test_d120_inbox.py`、6） | ・inbox が無い時、bundle と digest の `workspace_ref` は準備されない<br>・対照：inbox がある時も同じ<br>・入力の無い program は、inbox があっても無くても準備される<br>・拒まれた PREPARE の後は、sandbox に何も届かない |
 | 変異 | F401（inbox が無ければ True、D120 の前の形）、F402（入力の無い program にも inbox を求める）。どちらも殺した。 |
 | 変えた既存の試験 | `test_wp2_02_broker.py` の 2 関数。<br>・`test_prepare_start_status_collect_reap`：inbox の無い broker で `b.digest("workspace")` を準備できることを前提にしていた。`EMPTY_INPUT_REF` に変えた（この試験の目的は lifecycle で、入力ではない）。<br>・`test_an_unknown_profile_is_not_prepared`：拒む理由を profile だけにするため、同じく変えた。<br>どちらも基準は下げていない。凍結の木でも通る（9.1）。 |
+| 変えた試験の支え | `tests/support/sandbox_world.py`・`docker_world.py` の既定の `workspace_ref` を `EMPTY_INPUT_REF` にした。<br>・前は届けない入力の digest（`b.digest("workspace")`）で、inbox の無い broker がそれを準備していた（C02 の見つけた fail-open）。<br>・この世界の program（exit0・hang など）は入力を読まない。入力を送る試験は、自分で `workspace_ref` を渡している。<br>・これが無いと、既存の 27 件が PREPARE の拒否（ABORTED_BEFORE_DISPATCH）で落ちる：`test_b1a_record_and_binding`・`test_wp2_02_sandbox_gate`・`test_d63_corrections_b`・`test_d65_corrections_b`・`test_d78_a_shared`。<br>・最初の回帰で見つけた。最初の targeted の確認（PREPARE を名で呼ぶ file）では見落とした。<br>・変えた支えで、この 2 つの世界を使う試験（293）は凍結の木でも D120 の木でも通る（`logs/frozen_worlds_uid0.txt`）。 |
 
 ## 4. #11 (a) 割り込まれた append（`e6_launcher.py` `confirm_journal_head`）
 
@@ -159,6 +161,7 @@ P118 の #11 (b)〜(d)・#13・#14 は、P118 の提案（そのままでよい�
   - `test_d113_retry_budget.py`：3 関数の名前と docstring（2.5）
   - `test_wp2_02_broker.py`：2 関数の `workspace_ref`（3.2）
   - どちらも基準は下げていない。
+- **変えた試験の支え（既存）**：`sandbox_world.py`・`docker_world.py` の既定の `workspace_ref`（3.2）。`docker_world` を使う `sandbox` の印の試験は、この container に Docker が無いので走らせていない（10 章）。
 - **試験の支え**：
   - `tests/support/slow_docker.py` に `create`・`start_created`・`pid_of` を足した（費用と `time_limit` の記録）。
   - `tests/support/fake_docker_api.py` を新しく足した（daemon の既定を返す偽の Docker API）。
@@ -175,7 +178,45 @@ P118 の #11 (b)〜(d)・#13・#14 は、P118 の提案（そのままでよい�
 
 ## 7. 回帰と静的な検査【実験】
 
-（回帰の後に書く）
+木は A `9018dd7` と B `66b1efa`（`9018dd7` の cherry-pick。code と試験は D120 の最後の形。後の commit は文書だけ）。走らせ方は D119 と同じ（`tools/scripts/reg.sh`。印 `not privileged and not sandbox and not simulation and not e5 and not e6`、`-W error::ResourceWarning`、`-p euidplug -s`）。記録は証拠の枝の `reglogs/`。
+
+| 集合 | A UID 1000 | A UID 0 | B UID 1000 | B UID 0 |
+|---|---|---|---|---|
+| 回帰の集合（set。D120 の 5 file、`test_wp2_02_broker.py`、`test_sr04_docker_io*.py` 2 を足した） | 2754 passed、4 deselected | 2754 passed、4 deselected | 3053 passed、4 deselected | 3053 passed、4 deselected |
+| C6-A の試作（c6a） | 1082 passed | 1082 passed | 1082 passed | 1082 passed |
+| 判定器の集合（judge） | 1087 passed、3 deselected | 1087 passed、3 deselected | 1712 passed、3 deselected | 1712 passed、3 deselected |
+| D80 の集合（d80） | — | — | 2 passed、34 deselected | 2 passed、34 deselected |
+| bp | 6 passed | 6 passed | 6 passed | 6 passed |
+| 全部（`tests/`） | 17 failed、6403 passed、141 deselected | 14 failed、6406 passed、141 deselected | 17 failed、7035 passed、141 deselected | 14 failed、7038 passed、141 deselected |
+
+- **全部の失敗**：どれも `tests/unit/test_secret_scan.py` だけ（UID 1000 で 17、UID 0 で 14）。D112〜D119 と同じ、走らせ方の問題（`-s` の下の `euidplug` の行が試験の捕まえた stdout に混ざる。UID 1000 では木の持ち主が違う）。同じ file を素で走らせると A・B とも UID 0 で 59 passed（`reglogs/secretscan_plain_wt-{a,b}_uid0.txt`）。`euidplug` なしの UID 0 の全体の確認では、A 6420 passed・B 7052 passed で失敗 0（`logs/whole_check_{A,B}.txt`）。
+- **数の照合**：A の全部の合計 6420 は Q03 の数（`c15d399` の既定の集合 6257）に D120 の新しい試験 163 を足した数。B の 7052 は D119 の 6889 に 163 を足した数。どちらも一致する。
+- **set の deselected 4**：足した `test_sr04_docker_io*.py` の中の `sandbox` の印の試験（Docker が要る）。
+- **最初の回帰の中止**：最初の回帰（`0585942` の木）は、A の set と judge で FC-08 の 3 件が落ちたので止めた。原因は試験の世界の既定の入力（3.2）。直した後に全部をやり直した（記録は `reglogs_aborted/`）。
+- **静的な検査**（`scripts/static.sh`。凍結の木は A `68d2f72`・B `1f80e3a`）：
+
+| 検査 | A | B |
+|---|---|---|
+| ruff check | All checks passed | All checks passed |
+| ruff format | 409 files already formatted | 467 files already formatted |
+| mypy | 409 source files、問題なし | 467 source files、問題なし |
+| lint-imports | 10 kept、0 broken | 10 kept、0 broken |
+| 守るもの（`ast_protected.py HEAD`、file と名前の組） | 11 SAME | 11 SAME |
+| 守るもの（P118 の `ast_protected.py`、定義ごと、凍結の木と比べて） | 13 SAME | 14 SAME |
+| 判定器の 4 file と C6-A の試作の差分（凍結の木に対して） | 空 | 空 |
+
+- **commit と patch-id**（`git patch-id --stable`）：
+
+| 内容 | A | B（`cherry-pick -x`） | patch-id |
+|---|---|---|---|
+| code と試験（作業 1・2） | `de34171` | `a566eb5` | 同じ `369d5af2…` |
+| 決定の記録（作業 3、文書だけ） | `c149fa9` | `7bd31ea` | 違う（A `3de257cb…`・B `49011b30…`。B の OWNER_DECISIONS・STATUS の前後の行が違う。衝突は無かった） |
+| 形の読めない `Mounts` の試験 | `0585942` | `2f5c4f5` | 同じ `e902c286…` |
+| D120 の文書と D118 の文書の数 | `8ca68b0` | `a7e339b` | 同じ `f418f953…` |
+| STATUS | `3794144` | `4601f4c`（B の STATUS。別に書いた） | — |
+| 試験の世界の既定の入力 | `9018dd7` | `66b1efa` | 同じ `4f9577b5…` |
+
+- **CI**：push の後に `check_ci.sh` で A・B の head の workflow run と check を数える（結果は報告と証拠の枝 `logs/check_ci_*.txt`）。
 
 ## 8. 判断を仰ぐ点
 
@@ -191,7 +232,8 @@ P118 の #11 (b)〜(d)・#13・#14 は、P118 の提案（そのままでよい�
 5. **#1 の「時刻」**：最後に試した「時刻」ではなく、試すたびに増える番号にした。並び方は同じで、仮想の時計が戻っても崩れない。
 6. **`_cut_short` と権限**：disposal の権限が拒まれた後の割り込みでは、lock を持ったままにした（C6-A の設計どおり。M37 の試験と同じ）。
 7. **bind の source の比べ方**：`str(input_dir)` と、inspect の `Source` を字のまま比べる。staging の path に symlink がある時に、daemon が解決した path を返すかは未確認（返すなら拒まれる：閉じた側）。
-8. **`Mounts` の名前の重なり（INFO）**：`HostConfig.Mounts` による bind では、理由が `Mounts,Mounts` と二度出る（inspect の `Mounts` と `HostConfig.Mounts`）。拒む振る舞いは正しい。名前を分けるかは決めていない。
+8. **試験の世界の既定の入力（3.2）**：二つの試験の世界の既定を、入力の無い program にした。既存の 27 件の試験の前提（届けない入力で START まで進む）は、T11-F4 の穴そのものだったため。入力を届ける形（inbox を作って bundle を置く）に変える案もあるが、試験の目的（gate・lifecycle）とは関係しないので採らなかった。
+9. **`Mounts` の名前の重なり（INFO）**：`HostConfig.Mounts` による bind では、理由が `Mounts,Mounts` と二度出る（inspect の `Mounts` と `HostConfig.Mounts`）。拒む振る舞いは正しい。名前を分けるかは決めていない。
 
 ## 9. 結果【実験】
 
@@ -203,23 +245,25 @@ P118 の #11 (b)〜(d)・#13・#14 は、P118 の提案（そのままでよい�
 |---|---|
 | `test_d120_p2_bounds.py`（18） | 13 failed（#1 の 4、#2 の 9）。5 passed（M22・M07・M18・M19 を殺す試験と、#1 の「成功した receipt は組から出る」。凍結のコードもそうなっている） |
 | `test_d120_c6.py`（凍結では 78） | 39 failed：<br>・全行の走査 30（`_dispose` 20・`_use` 6・`consume` 4）<br>・P118 の窓 6<br>・W-I1 1<br>・`_cut_short` の有無 1<br>・権限の拒否の後の割り込み 1<br>39 passed（M37・M43・M53 の試験を含む） |
-| `test_d120_container_check.py`（27） | 21 failed（C02 の 8 を含む）。6 passed（対照、既定より多い masked path、承認した入力だけの mount、前から拒んでいた `Privileged`・rw の volume・rw の入力） |
+| `test_d120_container_check.py`（最終 29、最初の赤の時は 27） | 最終の file で 23 failed（C02 の 8 と、後から足した形の読めない `Mounts` の 2 を含む。`logs/red_container_check_final_uid{1000,0}.txt`）。6 passed（対照、既定より多い masked path、承認した入力だけの mount、前から拒んでいた `Privileged`・rw の volume・rw の入力） |
 | `test_d120_inbox.py`（6） | 3 failed。3 passed |
 | `test_d120_docker_api.py`（5） | 5 passed（M27・M25 を殺す試験。凍結のコードは正しい） |
 | `test_d113_retry_budget.py`（44）・`test_wp2_02_broker.py`（33） | すべて passed（名前と入力の変更だけ） |
-| 合計 | 76 failed、135 passed |
+| 合計（最初の赤の走り） | 76 failed、135 passed |
 
 - `test_d120_c6.py` の数が凍結で違うのは、凍結の木に `_cut_short` が無く、その行の場合（18）が作られないため。
 - 後から足した形の読めない `Mounts` の 2 つの場合は、凍結の木で `AttributeError` で終わる（拒みの文ではない）。
 
 ### 9.2 変異の試験
 
-各変異は木の写しに一つずつ当てた（`mut/mutate.py`、`mut/muts_d120.py`）。最終の木（`0585942`）で、UID 0 と UID 1000 の両方で走らせた。
+各変異は木の写しに一つずつ当てた（`mut/mutate.py`、`mut/muts_d120.py`）。最終の木（`0585942`、code は今の head と同じ）で、UID 0 と UID 1000 の両方で走らせた（`mut_logs/mut_final_uid{0,1000}.log`）。最初の走り（`mut_logs/first/`）では F305 が両 UID で生き残り、試験を足した（3.1）。
 
 | 組 | 数 | UID 0 | UID 1000 |
 |---|---|---|---|
-| P118 の生き残り（M07・M18・M19・M22・M25・M27・M37・M43・M53） | 9 | （後に書く） | （後に書く） |
-| D120 の直し（R01〜R04・S01〜S05・F401・F402・F301〜F315・C01〜C04） | 30 | （後に書く） | （後に書く） |
+| P118 の生き残り（M07・M18・M19・M22・M25・M27・M37・M43・M53） | 9 | 9 殺した | 9 殺した |
+| D120 の直し（R01〜R04・S01〜S05・F401・F402・F301〜F315・C01〜C04） | 30 | 30 殺した | 30 殺した |
+
+- 当てられない変異（pattern の数が 1 でない）は 0。生き残りは 0。各 UID の記録の `KILLED` の数（39）が仕様の件数（`len(MUTS)` 39）と一致することを数えて確かめた。
 
 ### 9.3 P118・C02 の probe（凍結と D120）
 
