@@ -84,7 +84,16 @@ def test_the_setup_script_parses_and_is_guarded() -> None:
     text = SCRIPT.read_text()
     assert "set -euo pipefail" in text
     assert 'if [ "$APPLY" != "--apply" ]' in text  # a dry run by default
-    for guard in ("not root", "not Ubuntu 24.04", "no owner approval reference", "placeholders"):
+    # D117 (T18-F6): the ``grep '<'`` placeholder guard became prepare_check.py
+    # (require_real and the host record; test_d117_prepare_vm checks it)
+    for guard in (
+        "not root",
+        "not Ubuntu 24.04",
+        "no owner approval reference",
+        "no host record",
+        'prepare_check.py" config',
+        'prepare_check.py" host',
+    ):
         assert guard in text
     assert text.rstrip().endswith(
         'fail "applying is not implemented: every step needs the approved environment\'s facts"'
