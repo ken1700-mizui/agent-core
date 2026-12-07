@@ -5,6 +5,13 @@
   owner's MAC over its manifest; ``verify`` rebuilds the manifest from the
   definitions given and refuses any difference (a rewritten goal, criterion,
   grader version or file).
+- Hidden tests (U06, C02 T12-F1): a HIDDEN_TESTS task is fixed only with its
+  ``hidden_tests_ref``, the digest of the hidden tests' content. The reference
+  is in the grader reference, the task reference and the definition hash, so
+  in the manifest the owner MACs; ``freeze`` and ``verify`` check the content
+  given (``hidden_tests``, by task key) against it. A missing reference, a
+  missing content or another content is refused. Where the real hidden tests
+  are kept is the owner's decision (not here).
 - ``fingerprint`` / ``check_overlap`` / ``duplicates``: D 6.3 checks on hashes
   only (task reference, goal digest, repository, hashed word 3-grams), so the
   evaluation side can compare splits without sending task text.
@@ -23,6 +30,7 @@ from agent_core.types.catalog import (
     CatalogStatus,
     DevTask,
     FrozenCatalog,
+    GradingMethod,
     ManifestEntry,
     SyntheticRepo,
     WorktreeFile,
@@ -115,8 +123,58 @@ def _mac(key: bytes, manifest: CatalogManifest) -> str:
     return hmac.new(key, _MAC_DOMAIN + manifest.catalog_hash().encode(), hashlib.sha256).hexdigest()
 
 
-def freeze(manifest: CatalogManifest, key: bytes) -> FrozenCatalog:
-    """The owner's act of fixing a set (a separate approval; never the agent's)."""
+_HIDDEN_DOMAIN = b"agent-core/task-catalog-hidden-tests/v1\x00"
+
+
+def hidden_tests_digest(content: bytes) -> str:
+    """The digest a HIDDEN_TESTS task's ``hidden_tests_ref`` names (U06)."""
+    if type(content) is not bytes:
+        raise CatalogError("hidden tests are bytes")
+    return "sha256:" + hashlib.sha256(_HIDDEN_DOMAIN + content).hexdigest()
+
+
+def _check_hidden(
+    tasks: Sequence[DevTask], hidden_tests: Mapping[str, bytes] | None, error: type[CatalogError]
+) -> None:
+    """U06 (C02 T12-F1): every HIDDEN_TESTS task names its hidden tests, and the
+    content given is the one named; a task graded otherwise names none. Refused
+    (``error``) otherwise."""
+    given = {} if hidden_tests is None else hidden_tests
+    for t in tasks:
+        if t.grading.method is not GradingMethod.HIDDEN_TESTS:
+            if t.grading.hidden_tests_ref is not None:
+                raise error(f"task {t.task_key} names hidden tests it is not graded by")
+            continue
+        ref = t.grading.hidden_tests_ref
+        if ref is None:
+            raise error(f"task {t.task_key} is graded by hidden tests it does not name")
+        content = given.get(t.task_key)
+        if content is None:
+            raise error(f"the hidden tests of task {t.task_key} are not given")
+        if not hmac.compare_digest(hidden_tests_digest(content), ref):
+            raise CatalogTamperedError(
+                f"the hidden tests of task {t.task_key} are not the named ones"
+            )
+
+
+def freeze(
+    manifest: CatalogManifest,
+    key: bytes,
+    *,
+    tasks: Sequence[DevTask] | None = None,
+    hidden_tests: Mapping[str, bytes] | None = None,
+) -> FrozenCatalog:
+    """The owner's act of fixing a set (a separate approval; never the agent's).
+    U06: ``tasks`` are the definitions of the manifest (refused if missing or
+    different), and every HIDDEN_TESTS task needs its hidden tests."""
+    if tasks is None:
+        raise CatalogError("freeze needs the task definitions (their hidden tests)")
+    if len(tasks) != len(manifest.tasks) or any(
+        (e.task_key, e.definition_hash) != (t.task_key, t.definition_hash())
+        for e, t in zip(manifest.tasks, sorted(tasks, key=lambda t: t.task_key), strict=False)
+    ):
+        raise CatalogError("freeze names the manifest's task definitions")
+    _check_hidden(tasks, hidden_tests, CatalogError)
     fixed = manifest.model_copy(update={"status": CatalogStatus.FROZEN})
     return FrozenCatalog(manifest=fixed, owner_mac=_mac(key, fixed))
 
@@ -126,6 +184,8 @@ def verify(
     key: bytes,
     repos: Sequence[SyntheticRepo],
     tasks: Sequence[DevTask],
+    *,
+    hidden_tests: Mapping[str, bytes] | None = None,
 ) -> CatalogManifest:
     if frozen.manifest.status is not CatalogStatus.FROZEN:
         raise CatalogTamperedError("the manifest is not frozen")
@@ -136,14 +196,20 @@ def verify(
     )
     if rebuilt != frozen.manifest:
         raise CatalogTamperedError("the definitions differ from the frozen manifest")
+    _check_hidden(tasks, hidden_tests, CatalogTamperedError)  # U06 (C02 T12-F1)
     return rebuilt
 
 
-def experiment_task_refs(loaded: LoadedCatalog, *, key: bytes | None = None) -> tuple[str, ...]:
+def experiment_task_refs(
+    loaded: LoadedCatalog,
+    *,
+    key: bytes | None = None,
+    hidden_tests: Mapping[str, bytes] | None = None,
+) -> tuple[str, ...]:
     """The task references an ExperimentSpec may use: only from a frozen set."""
     if loaded.status is not CatalogStatus.FROZEN or loaded.frozen is None or key is None:
         raise CatalogNotFrozenError("only a frozen, verified set gives experiment tasks")
-    manifest = verify(loaded.frozen, key, loaded.repos, loaded.tasks)
+    manifest = verify(loaded.frozen, key, loaded.repos, loaded.tasks, hidden_tests=hidden_tests)
     return tuple(sorted(e.task_ref for e in manifest.tasks))
 
 

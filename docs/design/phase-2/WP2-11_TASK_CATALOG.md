@@ -10,13 +10,14 @@
 | 型（`types/catalog.py`） | `SyntheticRepo`（小さな合成のリポジトリ。クラスタ）、`DevTask`（種類、難易度、必要な能力、目的、客観的な完了の条件、採点、始めの変更、出どころ、汚染の記録）。`DevTask.to_spec()` は WP2-01 の `TaskSpec`（参照だけ）を作る |
 | 始めの作業ツリー | リポジトリのファイルに、タスクの始めの変更を重ねる（`start_worktree`、`worktree_hash`）。パスは相対で正規化したものだけ（`..`、絶対パス、`\` は拒否） |
 | 版 | タスクとリポジトリに版を持たせる。内容か版が変われば `task_ref` も変わる |
-| 採点の参照 | 採点の方法、採点のプログラムの ID と版、dev の隠しテストのハッシュ。隠しテストは固定のときに書くので、候補の段階では None |
+| 採点の参照 | 採点の方法、採点のプログラムの ID と版、dev の隠しテストのハッシュ（`hidden_tests_ref`。`hidden_tests_digest(content)`、領域の分離あり）。隠しテストは固定のときに書くので、候補の段階では None。U06 から、HIDDEN_TESTS の課題は参照なしでは固定できず、ほかの採点の方法の課題は参照を持てない（`docs/reviews/U06_HIDDEN_TESTS.md`） |
 | 汚染の記録 | 出どころ（SYNTHETIC、作成者、日付）と `contamination_notes` |
 | 分割の重複の確認（D 6.3） | 指紋（`task_ref`、目的のハッシュ、リポジトリ、語の 3-gram のハッシュの集合）だけで比べる。判定する重なりは、同じタスク、同じ目的、似た文章（Jaccard ≥ 0.6、PROVISIONAL）、同じリポジトリ。タスクの文章を送らずに評価の側で照合できる |
 | 固定（D.V8、D 16.2） | オーナーの鍵の MAC で manifest を固定する（`freeze`）。`verify` は定義から manifest を作り直し、違えば拒否する（目的、条件、採点の版、ファイルの書き換え）。実験のタスクは固定し確かめた集合からだけ取り出せる（`experiment_task_refs`） |
+| 隠しテストの結び付け（U06、C02 T12-F1） | `freeze(manifest, key, *, tasks, hidden_tests)` は manifest の定義（`tasks`）と隠しテストの中身（課題の鍵ごと）を求める。定義が manifest と違う、HIDDEN_TESTS の課題が参照を持たない、中身がない、中身のハッシュが参照と違う、のどれでも拒む。`verify`・`experiment_task_refs`・`TaskCatalog.load` も `hidden_tests` を受け取り、固定の後も同じ検査をする（違えば `CatalogTamperedError`）。参照は `task_ref`・定義のハッシュに入るので、オーナーの MAC の下にある。本物の隠しテストの置き場はオーナーが決める |
 | 読み込み（`TaskCatalog.load(root, split, version)`） | `evaluation/dev/<版>/` の `repos.json`、`tasks.json`、固定の後は `frozen.json`。VALIDATION と HOLDOUT は拒否する（このリポジトリにない）。固定された集合は、オーナーの鍵がなければ読まない |
 
-試験：`tests/unit/test_wp2_11_task_catalog.py`（13 件）。
+試験：`tests/unit/test_wp2_11_task_catalog.py`（13 件。固定の 3 件は U06 で合成の隠しテストを使う形に書き換えた）、`tests/unit/test_u06_hidden_tests.py`（12 件）。
 
 ## 2. タスクの候補（`evaluation/dev/0.1.0`、30 件、6つのリポジトリ）
 
@@ -75,9 +76,9 @@
 ## 3. 固定の前に要ること（別の承認）
 
 1. オーナーによる候補の確認と、固定する版の決定。
-2. dev の隠しテストの作成（HIDDEN_TESTS の 22 件）と、そのハッシュの記録。
+2. dev の隠しテストの作成（HIDDEN_TESTS の 22 件）と、そのハッシュ（`hidden_tests_digest`）の `tasks.json` の `hidden_tests_ref` への記録。0.1.0 の 22 件は今は None なので、このままでは固定できない（U06）。
 3. 採点のプログラム（`pytest_hidden`、`file_predicates`、`answer_exact`、`journal_trace`）の実装。WP2-09 で、範囲の外。
-4. オーナーの鍵での `freeze` と、`frozen.json` の記録。
+4. オーナーの鍵での `freeze`（定義と隠しテストの中身を渡す）と、`frozen.json` の記録。
 5. 評価の側での、validation の指紋との重複の確認。結果だけを受け取る。
 
 ## 4. 確かめていないこと・範囲の外

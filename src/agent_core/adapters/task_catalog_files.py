@@ -11,6 +11,7 @@ refused rather than read as a candidate.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
@@ -39,8 +40,16 @@ class TaskCatalog:
 
     @classmethod
     def load(
-        cls, root: Path, split: TaskSource, version: str, *, owner_key: bytes | None = None
+        cls,
+        root: Path,
+        split: TaskSource,
+        version: str,
+        *,
+        owner_key: bytes | None = None,
+        hidden_tests: Mapping[str, bytes] | None = None,
     ) -> LoadedCatalog:
+        """U06: a frozen set's HIDDEN_TESTS tasks are verified against
+        ``hidden_tests`` (by task key; the owner's store, not this repository)."""
         folder = cls._dir(root, split, version)
         try:
             repos = _REPOS.validate_json((folder / "repos.json").read_bytes())
@@ -57,7 +66,7 @@ class TaskCatalog:
         except ValidationError as exc:
             raise CatalogTamperedError("the frozen manifest does not parse") from exc
         try:
-            verify(frozen, owner_key, repos, tasks)
+            verify(frozen, owner_key, repos, tasks, hidden_tests=hidden_tests)
         except CatalogError as exc:
             if isinstance(exc, CatalogTamperedError):
                 raise

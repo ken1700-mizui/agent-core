@@ -23,6 +23,7 @@ from agent_core.types.catalog import (
     WorktreeFile,
 )
 from agent_core.types.evaluation import TaskSource
+from support.catalog_world import with_hidden_tests
 
 ROOT = Path(__file__).resolve().parents[2] / "evaluation"
 KEY = b"wp2-11 synthetic owner key, test only"
@@ -138,32 +139,39 @@ def test_fingerprints_carry_no_task_text(loaded: cat.LoadedCatalog) -> None:
 
 
 def test_a_frozen_set_refuses_any_rewrite(loaded: cat.LoadedCatalog) -> None:
-    manifest = cat.build_manifest(loaded.repos, loaded.tasks, version="0.1.0")
-    frozen = cat.freeze(manifest, KEY)
+    # U06 (C02 T25-F4): a set is frozen only with its hidden tests named (T12-F1).
+    tasks, hidden = with_hidden_tests(loaded.tasks)
+    manifest = cat.build_manifest(loaded.repos, tasks, version="0.1.0")
+    frozen = cat.freeze(manifest, KEY, tasks=tasks, hidden_tests=hidden)
     assert frozen.manifest.status is CatalogStatus.FROZEN
-    cat.verify(frozen, KEY, loaded.repos, loaded.tasks)
-    t = loaded.tasks[3]
+    cat.verify(frozen, KEY, loaded.repos, tasks, hidden_tests=hidden)
+    t = tasks[3]
     for update in (
         {"goal": t.goal + "!"},
         {"done_criteria": (*t.done_criteria, "Also pass a new check.")},
         {"grading": t.grading.model_copy(update={"grader_version": "9.9.9"})},
     ):
-        rewritten = tuple(x.model_copy(update=update) if x is t else x for x in loaded.tasks)
+        rewritten = tuple(x.model_copy(update=update) if x is t else x for x in tasks)
         with pytest.raises(cat.CatalogTamperedError):
-            cat.verify(frozen, KEY, loaded.repos, rewritten)
+            cat.verify(frozen, KEY, loaded.repos, rewritten, hidden_tests=hidden)
     with pytest.raises(cat.CatalogTamperedError):
-        cat.verify(frozen, b"another key that is long enough", loaded.repos, loaded.tasks)
+        cat.verify(
+            frozen, b"another key that is long enough", loaded.repos, tasks, hidden_tests=hidden
+        )
 
 
 def test_a_candidate_set_gives_no_experiment_task_refs(loaded: cat.LoadedCatalog) -> None:
     with pytest.raises(cat.CatalogNotFrozenError):
         cat.experiment_task_refs(loaded)
-    manifest = cat.build_manifest(loaded.repos, loaded.tasks, version="0.1.0")
-    frozen = cat.freeze(manifest, KEY)
+    tasks, hidden = with_hidden_tests(loaded.tasks)  # U06 (T25-F4)
+    manifest = cat.build_manifest(loaded.repos, tasks, version="0.1.0")
+    frozen = cat.freeze(manifest, KEY, tasks=tasks, hidden_tests=hidden)
     refs = cat.experiment_task_refs(
-        cat.LoadedCatalog(CatalogStatus.FROZEN, loaded.repos, loaded.tasks, frozen), key=KEY
+        cat.LoadedCatalog(CatalogStatus.FROZEN, loaded.repos, tasks, frozen),
+        key=KEY,
+        hidden_tests=hidden,
     )
-    assert refs == tuple(sorted(t.to_spec().task_ref() for t in loaded.tasks))
+    assert refs == tuple(sorted(t.to_spec().task_ref() for t in tasks))
 
 
 def test_a_frozen_catalog_on_disk_is_verified_when_loaded(
@@ -171,12 +179,21 @@ def test_a_frozen_catalog_on_disk_is_verified_when_loaded(
 ) -> None:
     import shutil
 
+    from agent_core.adapters.task_catalog_files import dump_definitions
+
     shutil.copytree(ROOT, tmp_path / "evaluation")
     root = tmp_path / "evaluation"
-    frozen = cat.freeze(cat.build_manifest(loaded.repos, loaded.tasks, version="0.1.0"), KEY)
+    named, hidden = with_hidden_tests(loaded.tasks)  # U06 (T25-F4)
+    (root / "dev" / "0.1.0" / "tasks.json").write_text(dump_definitions(loaded.repos, named)[1])
+    frozen = cat.freeze(
+        cat.build_manifest(loaded.repos, named, version="0.1.0"),
+        KEY,
+        tasks=named,
+        hidden_tests=hidden,
+    )
     TaskCatalog.write_frozen(root, frozen)
     assert (
-        TaskCatalog.load(root, TaskSource.DEV, "0.1.0", owner_key=KEY).status
+        TaskCatalog.load(root, TaskSource.DEV, "0.1.0", owner_key=KEY, hidden_tests=hidden).status
         is CatalogStatus.FROZEN
     )
     with pytest.raises(cat.CatalogTamperedError):
@@ -184,4 +201,4 @@ def test_a_frozen_catalog_on_disk_is_verified_when_loaded(
     tasks = root / "dev" / "0.1.0" / "tasks.json"
     tasks.write_text(tasks.read_text().replace("Fix", "Fixx", 1))
     with pytest.raises(cat.CatalogTamperedError):
-        TaskCatalog.load(root, TaskSource.DEV, "0.1.0", owner_key=KEY)
+        TaskCatalog.load(root, TaskSource.DEV, "0.1.0", owner_key=KEY, hidden_tests=hidden)
