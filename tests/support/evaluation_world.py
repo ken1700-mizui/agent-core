@@ -57,6 +57,7 @@ def spec(**overrides: Any) -> e.ExperimentSpec:
 
 
 def trial(**overrides: Any) -> e.TrialRecord:
+    run_id = b.new_id(RunId)
     values: dict[str, Any] = {
         "trial_id": b.new_id(TrialId),
         "experiment_id": EXP,
@@ -65,8 +66,11 @@ def trial(**overrides: Any) -> e.TrialRecord:
         "repeat_index": 0,
         "order_index": 0,
         "seed": 1,
-        "run_id": b.new_id(RunId),
-        "journal_ref": e.JournalRef(home_id=HOME, tenant_seq=10, head_hash=b.digest("head")),
+        "run_id": run_id,
+        # U05 (C02 T13-F5): each trial's own run and journal position.
+        "journal_ref": e.JournalRef(
+            home_id=HOME, tenant_seq=10, head_hash=b.digest(f"head-{run_id}")
+        ),
         "started_at_ms": b.TS,
         "ended_at_ms": b.TS + 1_000,
         "wall_ms": 1_000,

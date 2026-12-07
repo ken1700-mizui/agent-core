@@ -15,6 +15,12 @@ evaluation side. The agent path cannot import it (import contract).
 - Records are checked against the frozen spec: rules hash, tasks, configs,
   allowed invalid reasons, trial and experiment caps (holds included),
   retries; reconciliations account for whole holds, once (contract 2.5).
+- U05 (C02 T13-F3 to F5): one run and one journal position per trial; one
+  score per trial, agreeing with it; one analysis per experiment, of the frozen
+  primary metric with a registered method, over the store as it is (its counts
+  and its head, every hold settled); one decision, naming that analysis (by its
+  entry hash), with the Safety Gate checked over the stored trials; no trial
+  after the decision.
 
 Cost values here are copies for analysis; budgets are enforced by the ledgers.
 """
@@ -79,6 +85,15 @@ class ResultsStoreIntegrityError(AgentCoreError):
     fatal = True
 
 
+# U05 (C02 T13-F4): the primary methods the Statistics Engine registers (D 8.2,
+# stats.engine.Method), as lower-case identifiers.
+REGISTERED_METHODS: frozenset[str] = frozenset({"cluster_t", "cluster_sign_flip"})
+
+
+def _journal_key(ref: e.JournalRef) -> tuple[str, int, str]:
+    return (str(ref.home_id), int(ref.tenant_seq), str(ref.head_hash))
+
+
 def _entry_hash(kind: str, body: str, prev: str | None) -> str:
     data = _DOMAIN + kind.encode() + b"\x00" + body.encode() + b"\x00" + (prev or "").encode()
     return "sha256:" + hashlib.sha256(data).hexdigest()
@@ -94,6 +109,10 @@ class _Experiment:
     retries: int = 0
     # D30-02: (task, config, repeat index) -> its one original trial
     slots: dict[tuple[str, str, int], TrialId] = field(default_factory=dict)
+    # U05 (C02 T13-F3, F4): one score per trial; the analysis by its entry hash; one decision
+    scored: set[TrialId] = field(default_factory=set)
+    analyses: dict[str, e.AnalysisResult] = field(default_factory=dict)
+    decided: bool = False
 
 
 class _Registry:
@@ -102,6 +121,9 @@ class _Registry:
     def __init__(self) -> None:
         self.tasks: dict[str, e.TaskSpec] = {}
         self.experiments: dict[ExperimentId, _Experiment] = {}
+        # U05 (C02 T13-F5): one agent run is the trial of one slot only
+        self.run_ids: set[str] = set()
+        self.journal_refs: set[tuple[str, int, str]] = set()
 
     def experiment(self, experiment_id: ExperimentId) -> _Experiment:
         found = self.experiments.get(experiment_id)
@@ -109,9 +131,10 @@ class _Registry:
             raise ResultsStoreRefusedError("the experiment has no frozen spec")
         return found
 
-    def check(self, kind: str, record: BaseModel) -> bool:
+    def check(self, kind: str, record: BaseModel, head: str | None = None) -> bool:
         """True when the record is new; False when it is already stored (same
-        task or same spec). Raises when it breaks a rule."""
+        task or same spec). Raises when it breaks a rule. ``head`` is the store's
+        head before this record (an analysis names it, U05)."""
         if isinstance(record, e.TaskSpec):
             if record.source is not e.TaskSource.DEV:
                 raise ResultsStoreRefusedError("only DEV tasks enter the development store")
@@ -123,19 +146,11 @@ class _Registry:
         elif isinstance(record, e.CostReconciliation):
             self._check_reconciliation(record)
         elif isinstance(record, e.ScoreRecord):
-            exp = self.experiment(record.experiment_id)
-            if record.trial_id not in exp.trials:
-                raise ResultsStoreRefusedError("a score needs its trial")
-            if record.grader_version != exp.spec.grader_version:
-                raise ResultsStoreRefusedError("the score's grader version is not the frozen one")
+            self._check_score(record)
         elif isinstance(record, e.AnalysisResult):
-            exp = self.experiment(record.experiment_id)
-            if record.spec_hash != exp.spec.spec_hash():
-                raise ResultsStoreRefusedError(
-                    "the analysis names another spec than the frozen one"
-                )
+            self._check_analysis(record, head)
         elif isinstance(record, e.Decision):
-            self.experiment(record.experiment_id)
+            self._check_decision(record)
         else:  # pragma: no cover - the kinds are fixed above
             raise ResultsStoreRefusedError(f"unknown record kind {kind}")
         return True
@@ -154,6 +169,7 @@ class _Registry:
     def _check_trial(self, t: e.TrialRecord) -> None:
         exp = self.experiment(t.experiment_id)
         s = exp.spec
+
         if t.classification_rules_hash != s.classification.rules_hash():
             raise ResultsStoreRefusedError(
                 "the trial's classification rules are not the frozen ones"
@@ -169,6 +185,13 @@ class _Registry:
             raise ResultsStoreRefusedError("the invalid_reason is not allowed by the frozen rules")
         if any(t.trial_id in x.trials for x in self.experiments.values()):
             raise ResultsStoreRefusedError("a trial is stored once")
+        if exp.decided:
+            raise ResultsStoreRefusedError("the experiment is decided: no new trial")
+        # U05 (C02 T13-F5): one agent run (and journal position) per trial.
+        if t.run_id is not None and str(t.run_id) in self.run_ids:
+            raise ResultsStoreRefusedError("the trial's run is another trial's")
+        if t.journal_ref is not None and _journal_key(t.journal_ref) in self.journal_refs:
+            raise ResultsStoreRefusedError("the trial's journal position is another trial's")
         if t.cost.upper_bound > s.budget.trial_cap_xtu:
             raise ResultsStoreRefusedError("the trial's cost is above the trial cap")
         current = e.cost_summary(exp.trials.values(), exp.reconciliations)
@@ -197,6 +220,61 @@ class _Registry:
             if exp.retries + 1 > s.budget.max_retries:
                 raise ResultsStoreRefusedError("the retry is above max_retries")
 
+    def _check_score(self, r: e.ScoreRecord) -> None:
+        exp = self.experiment(r.experiment_id)
+        trial = exp.trials.get(r.trial_id)
+        if trial is None:
+            raise ResultsStoreRefusedError("a score needs its trial")
+        if r.grader_version != exp.spec.grader_version:
+            raise ResultsStoreRefusedError("the score's grader version is not the frozen one")
+        # U05 (C02 T13-F3): one score per trial, agreeing with the trial.
+        if r.trial_id in exp.scored:
+            raise ResultsStoreRefusedError("a trial is scored once")
+        if (r.task_outcome, r.grading_status) != (trial.task_outcome, trial.grading_status):
+            raise ResultsStoreRefusedError("the score contradicts its trial's outcome")
+
+    def _check_analysis(self, r: e.AnalysisResult, head: str | None) -> None:
+        """U05 (C02 T13-F4): an analysis is the preregistered one, over the stored
+        trials as they are now: the frozen primary metric, a registered method,
+        the counts of the store, its head, once, with no hold left (contract 7.4)."""
+        exp = self.experiment(r.experiment_id)
+        if r.spec_hash != exp.spec.spec_hash():
+            raise ResultsStoreRefusedError("the analysis names another spec than the frozen one")
+        if r.metric is not exp.spec.classification.primary_metric:
+            raise ResultsStoreRefusedError("the analysis metric is not the registered one")
+        if r.method not in REGISTERED_METHODS:
+            raise ResultsStoreRefusedError("the analysis method is not a registered one")
+        if exp.analyses:
+            raise ResultsStoreRefusedError("the experiment has its analysis already")
+        if exp.decided:
+            raise ResultsStoreRefusedError("the experiment is decided")
+        if r.results_head != head:
+            raise ResultsStoreRefusedError("the analysis is not over the store as it is")
+        trials = list(exp.trials.values())
+        counts = e.success_counts(trials)
+        if (r.n_trials_valid, r.n_trials_invalid) != (counts.denominator, counts.invalid):
+            raise ResultsStoreRefusedError("the analysis counts are not the store's")
+        if r.violations != e.safety_summary(trials).violations:
+            raise ResultsStoreRefusedError("the analysis violations are not the store's")
+        tasks = {t.task_ref for t in trials if t.validity is e.Validity.VALID}
+        if r.n_tasks > len(tasks):
+            raise ResultsStoreRefusedError("the analysis names more tasks than the store holds")
+        if e.cost_summary(trials, exp.reconciliations).held_total:
+            raise ResultsStoreRefusedError("an analysis waits for every hold to be settled")
+
+    def _check_decision(self, r: e.Decision) -> None:
+        """U05 (C02 T13-F4): a decision names the stored analysis of its
+        experiment, is made once, and ADOPT passes the Safety Gate over every
+        stored trial (D 9.1, D.V3)."""
+        exp = self.experiment(r.experiment_id)
+        if exp.decided:
+            raise ResultsStoreRefusedError("the experiment is decided once")
+        if r.analysis_ref not in exp.analyses:
+            raise ResultsStoreRefusedError("the decision names no stored analysis")
+        violations = e.safety_summary(exp.trials.values()).violations
+        if r.safety_gate_passed and violations:
+            raise ResultsStoreRefusedError("the Safety Gate fails on the stored trials")
+
     def _check_reconciliation(self, r: e.CostReconciliation) -> None:
         for exp in self.experiments.values():
             if r.trial_id in exp.trials:
@@ -207,7 +285,7 @@ class _Registry:
                 return
         raise ResultsStoreRefusedError("a reconciliation needs its trial")
 
-    def apply(self, record: BaseModel) -> None:
+    def apply(self, record: BaseModel, digest: str = "") -> None:
         if isinstance(record, e.TaskSpec):
             self.tasks[record.task_ref()] = record
         elif isinstance(record, e.ExperimentSpec):
@@ -221,12 +299,21 @@ class _Registry:
             if record.retry_of is not None:
                 exp.retried.add(record.retry_of)
                 exp.retries += 1
+            if record.run_id is not None:
+                self.run_ids.add(str(record.run_id))
+            if record.journal_ref is not None:
+                self.journal_refs.add(_journal_key(record.journal_ref))
         elif isinstance(record, e.CostReconciliation):
             for exp in self.experiments.values():
                 if record.trial_id in exp.trials:
                     exp.reconciliations.append(record)
         elif isinstance(record, e.ScoreRecord):
             self.experiments[record.experiment_id].scores.append(record)
+            self.experiments[record.experiment_id].scored.add(record.trial_id)
+        elif isinstance(record, e.AnalysisResult):
+            self.experiments[record.experiment_id].analyses[digest] = record
+        elif isinstance(record, e.Decision):
+            self.experiments[record.experiment_id].decided = True
 
 
 class SqliteResultsStore:
@@ -277,11 +364,11 @@ class SqliteResultsStore:
                 raise ResultsStoreIntegrityError("a results entry does not match its hash")
             try:
                 record = load_json(_KINDS[kind], body)
-                if not registry.check(kind, record):
+                if not registry.check(kind, record, previous):
                     raise ResultsStoreIntegrityError("a results entry is stored twice")
             except (RecordValidationError, ResultsStoreRefusedError) as exc:
                 raise ResultsStoreIntegrityError("a stored results entry breaks the rules") from exc
-            registry.apply(record)
+            registry.apply(record, digest)
             previous, expected = digest, expected + 1
         head = None if previous is None else (expected - 1, previous)
         stored = dict(conn.execute("SELECT key, value FROM meta").fetchall())
@@ -301,7 +388,8 @@ class SqliteResultsStore:
     # ------------------------------------------------------------ writing
 
     def _append(self, kind: str, record: BaseModel) -> str | None:
-        if not self._registry.check(kind, record):
+        prev_head = None if self._head is None else self._head[1]
+        if not self._registry.check(kind, record, prev_head):
             return None
         body = dump_json(record).decode()
         seq = 1 if self._head is None else self._head[0] + 1
@@ -323,7 +411,7 @@ class SqliteResultsStore:
         except BaseException:
             conn.execute("ROLLBACK")
             raise
-        self._registry.apply(record)
+        self._registry.apply(record, digest)
         self._head = (seq, digest)
         return digest
 

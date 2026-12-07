@@ -102,7 +102,14 @@ def test_the_actual_cost_summary() -> None:
 
 @pytest.mark.parametrize(
     ("costs", "p90"),
-    [([5], 5), ([1, 2], 2), ([1, 2, 3, 4, 5, 6, 7, 8, 9], 9), (list(range(1, 21)), 18)],
+    [
+        ([5], 5),
+        ([1, 2], 2),
+        ([1, 2, 3, 4, 5, 6, 7, 8, 9], 9),
+        (list(range(1, 11)), 9),  # 10: the 9th
+        (list(range(1, 12)), 10),  # 11 (U05, the design lead's request): ceil(9.9) = the 10th
+        (list(range(1, 21)), 18),
+    ],
 )
 def test_p90_is_the_nearest_rank(costs: list[int], p90: int) -> None:
     assert cq.spend_summary(costs).p90_micro == p90

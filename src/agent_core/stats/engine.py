@@ -22,6 +22,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from statistics import NormalDist
+from typing import Final
+
+
+def _finite(value: object, name: str) -> float:
+    """U05 (C02 T13-F2): a real, finite number (bool is not a number here)."""
+    if type(value) not in (int, float) or not math.isfinite(value):  # type: ignore[arg-type]
+        raise ValueError(f"{name} is a finite number")
+    return float(value)  # type: ignore[arg-type]
 
 
 class Weighting(StrEnum):
@@ -36,6 +44,12 @@ class TaskPair:
     stratum: str
     baseline: float  # e.g. the task's success rate under the baseline
     candidate: float
+
+    def __post_init__(self) -> None:
+        # U05 (C02 T13-F2): a NaN or an infinite value is refused, never analysed
+        # (a NaN made the sign-flip interval decisive: fail open).
+        _finite(self.baseline, "baseline")
+        _finite(self.candidate, "candidate")
 
     @property
     def difference(self) -> float:
@@ -199,6 +213,8 @@ def log_ratio_pair(
     task: str, cluster: str, stratum: str, *, baseline: Sequence[float], candidate: Sequence[float]
 ) -> TaskPair:
     """Cost or time: the negated log of the geometric mean (higher = better)."""
+    for v in (*baseline, *candidate):
+        _finite(v, "a cost or time value")  # U05 (T13-F2): NaN and inf refused
     if any(v <= 0 for v in (*baseline, *candidate)) or not baseline or not candidate:
         raise ValueError("cost and time values are positive")
 
@@ -248,11 +264,19 @@ class Verdict:
     label: str
 
 
+_UNDECIDED: Final = Verdict("UNDETERMINED", "NI_FAILED", "NOT_SHOWN", "INCONCLUSIVE")
+
+
 def classify(interval: Interval, *, delta_ni: float, delta_imp: float) -> Verdict:
     low, est, high = interval.low, interval.estimate, interval.high
+    if any(math.isnan(x) for x in (low, est, high, delta_ni, delta_imp)):
+        return _UNDECIDED  # U05 (C02 T13-F2): a NaN decides nothing (fail closed)
     direction = "BETTER" if low > 0 else "WORSE" if high < 0 else "UNDETERMINED"
     ni = "NI_MET" if low > -delta_ni else "NI_FAILED"
-    if low >= delta_imp:
+    # U05 (C02 T13-F1, C3-N1): every practical level needs low > 0 (D 8.4: an
+    # interval that does not exclude 0 is never an improvement, whatever the
+    # registered margin, so a margin <= 0 cannot turn L = 0 into one).
+    if low > 0 and low >= delta_imp:
         practical = "PRACTICAL_CONFIRMED"
     elif low > 0 and est >= delta_imp:
         practical = "PRACTICAL_ESTIMATE"
@@ -471,6 +495,15 @@ class AnalysisPlan:
     min_clusters_for_t: int = 30  # D 8.2 candidate (PROVISIONAL)
     sensitivity: bool = True  # D 8.2: also report the other method; never decides
 
+    def __post_init__(self) -> None:
+        # U05 (C02 T13-F6): out-of-range settings are refused.
+        if type(self.iterations) is not int or self.iterations < 1:
+            raise ValueError("iterations is a positive integer")
+        if not 0.0 < _finite(self.level, "level") < 1.0:
+            raise ValueError("level is in (0, 1)")
+        if type(self.min_clusters_for_t) is not int or self.min_clusters_for_t < 2:
+            raise ValueError("min_clusters_for_t is at least 2")
+
 
 @dataclass(frozen=True)
 class AnalysisOutput:
@@ -543,7 +576,7 @@ def verdict_of(output: AnalysisOutput, *, delta_ni: float, delta_imp: float) -> 
     """D 8.4 on the registered interval. A degenerate interval (no variation
     between clusters) decides nothing: fail closed (NI_FAILED, INCONCLUSIVE)."""
     if output.degenerate:
-        return Verdict("UNDETERMINED", "NI_FAILED", "NOT_SHOWN", "INCONCLUSIVE")
+        return _UNDECIDED
     return classify(
         Interval(output.low, output.estimate, output.high), delta_ni=delta_ni, delta_imp=delta_imp
     )
@@ -628,6 +661,8 @@ def cost_time_comparison(records: Sequence[CostRecord]) -> CostTimeComparison:
         values = (*r.baseline, *r.candidate)
         if not r.baseline or not r.candidate:
             raise ValueError("cost and time need values on both sides")
+        for v in values:
+            _finite(v, "a cost or time value")  # U05 (T13-F2): NaN and inf refused
         if any(v < 0 for v in values):
             raise ValueError("cost and time are never negative")
         absolute.append(
@@ -676,6 +711,11 @@ class Maintained:
     delta_ni: float
     allow_degraded_within_margin: bool = True  # D 9.2 default
 
+    def __post_init__(self) -> None:
+        # U05 (C02 T13-F6, C3-N1): a non-inferiority margin is finite and positive.
+        if _finite(self.delta_ni, "delta_ni") <= 0:
+            raise ValueError("delta_ni is positive")
+
 
 @dataclass(frozen=True)
 class Registration:
@@ -688,6 +728,23 @@ class Registration:
     delta_imp_b: float = 0.0
     evidence_b: Evidence = Evidence.E2
     alpha_one_sided: float = 0.025  # one side of the two-sided 95% interval
+
+    def __post_init__(self) -> None:
+        # U05 (C02 C3-N1, T13-F6): refused when the registration could adopt on no
+        # evidence: a negative improvement margin, alpha outside (0, 0.5), or no
+        # maintained metric (D 9.2: the primary included). A zero margin is the
+        # E1 reading "an improvement exists": every practical level needs low > 0.
+        if _finite(self.delta_imp_primary, "delta_imp_primary") < 0:
+            raise ValueError("delta_imp_primary is not negative")
+        if _finite(self.delta_imp_b, "delta_imp_b") < 0:
+            raise ValueError("delta_imp_b is not negative")
+        if not 0.0 < _finite(self.alpha_one_sided, "alpha_one_sided") < 0.5:
+            raise ValueError("alpha_one_sided is in (0, 0.5)")
+        names = [m.name for m in self.maintained]
+        if not names or len(set(names)) != len(names):
+            raise ValueError("the maintained metrics are given, each once")
+        if self.primary not in names:
+            raise ValueError("the primary metric is a maintained metric too (D 9.2)")
 
 
 @dataclass(frozen=True)
