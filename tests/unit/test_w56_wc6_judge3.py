@@ -79,6 +79,10 @@ def _approval() -> Any:
         # W57 (P114 J3): the approved paths of the authority's store and key
         doc["authority_store_path"] = "/var/lib/agentcore-e6-authority"
         doc["anchor_key_path"] = "/var/lib/agentcore-e6-authority/anchor.key"
+    if "ipc_group_roles" in getattr(e6.PreflightExpected, "__dataclass_fields__", {}):
+        # W58 (designer decision 2): the two groups' roles, approved values
+        doc["ipc_group_roles"] = ["p1", "p2"]
+        doc["ds_group_roles"] = ["ds", "p2"]
     return e6.preflight_expected(doc)
 
 
@@ -86,6 +90,8 @@ def _no_roles_doc() -> dict[str, Any]:
     doc = {**copy.deepcopy(BASE_DOC), "docker_socket_roles": ["p2"]}
     doc["authority_store_path"] = "/var/lib/agentcore-e6-authority"
     doc["anchor_key_path"] = "/var/lib/agentcore-e6-authority/anchor.key"
+    doc["ipc_group_roles"] = ["p1", "p2"]
+    doc["ds_group_roles"] = ["ds", "p2"]
     del doc["docker_socket_roles"]
     return doc
 

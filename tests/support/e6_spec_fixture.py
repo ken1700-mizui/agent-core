@@ -50,6 +50,9 @@ def expected_doc() -> dict[str, Any]:
         # W57 (P114 J3; W50 BC-10): where the authority's store and the key are
         "authority_store_path": "/var/lib/agentcore-e6-authority",
         "anchor_key_path": "/var/lib/agentcore-e6-authority/anchor.key",
+        # W58 (designer decision 2): the two groups' roles, approved values
+        "ipc_group_roles": ["p1", "p2"],
+        "ds_group_roles": ["ds", "p2"],
     }
 
 

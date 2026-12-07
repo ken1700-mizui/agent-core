@@ -87,6 +87,9 @@ def _doc(**change: Any) -> dict[str, Any]:
     doc = {**copy.deepcopy(BASE_DOC), **copy.deepcopy(NEW_DOC)}
     if "authority_store_path" not in _fields():
         del doc["authority_store_path"], doc["anchor_key_path"]
+    if "ipc_group_roles" in _fields():
+        # W58 (designer decision 2): the two groups' roles, approved values
+        doc["ipc_group_roles"], doc["ds_group_roles"] = ["p1", "p2"], ["ds", "p2"]
     doc.update(change)
     return {k: v for k, v in doc.items() if v is not _DROP}
 

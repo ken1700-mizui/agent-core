@@ -962,7 +962,11 @@ class PreflightExpected:
     required, and exactly P2 (E5_E6_EXECUTION_PLAN 230,
     DEADLINE_SUPERVISOR_DESIGN 26, 172). ``authority_store_path`` and
     ``anchor_key_path`` (W57, P114 J3; W50 BC-10) are where the authority's
-    store and the anchor key are, the key below the store."""
+    store and the anchor key are, the key below the store.
+    ``ipc_group_roles`` and ``ds_group_roles`` (W58, designer decision 2) are
+    the roles approved in the agentcore-ipc and agentcore-ds groups:
+    required, and exactly P1 and P2, and the DS and P2 (A
+    tools/e5/setup_host.sh 84-86, tests/support/os_layout.py 22-23)."""
 
     users: Mapping[str, str]
     docker_version: str
@@ -973,6 +977,8 @@ class PreflightExpected:
     docker_socket_roles: frozenset[str]
     authority_store_path: str
     anchor_key_path: str
+    ipc_group_roles: frozenset[str]
+    ds_group_roles: frozenset[str]
 
 
 _EXPECTED_KEYS = frozenset(
@@ -987,12 +993,19 @@ _EXPECTED_KEYS = frozenset(
         "docker_socket_roles",
         "authority_store_path",
         "anchor_key_path",
+        # W58 (designer decision 2): the two groups' roles, required
+        "ipc_group_roles",
+        "ds_group_roles",
     }
 )
 # W57 (P114 J2, W56 decision 2): the only approvable Docker socket roles. P1
 # never reaches the socket and the DS has no Docker API (DEADLINE_SUPERVISOR_
 # DESIGN 26, 172); a mistyped approval must not lift that
 APPROVED_SOCKET_ROLES = ("p2",)
+# W58 (designer decision 2): the only approvable roles of the two groups,
+# each list exactly as written (W57 PL4; A tools/e5/setup_host.sh 79-86)
+APPROVED_IPC_GROUP_ROLES = ("p1", "p2")
+APPROVED_DS_GROUP_ROLES = ("ds", "p2")
 
 
 def _hex64(value: Any) -> bool:
@@ -1026,6 +1039,14 @@ def preflight_expected(doc: Any) -> PreflightExpected:
     listed = doc["docker_socket_roles"]
     if type(listed) is not list or not _strict_equal(listed, list(APPROVED_SOCKET_ROLES)):
         raise BoundsError('the Docker socket roles are not exactly ["p2"]')
+    for name, group, approved in (
+        ("ipc_group_roles", "agentcore-ipc", APPROVED_IPC_GROUP_ROLES),
+        ("ds_group_roles", "agentcore-ds", APPROVED_DS_GROUP_ROLES),
+    ):
+        roles = doc[name]
+        if type(roles) is not list or not _strict_equal(roles, list(approved)):
+            exact = ", ".join(f'"{r}"' for r in approved)
+            raise BoundsError(f"the {group} group roles are not exactly [{exact}]")
     store, key = _area_path(doc["authority_store_path"]), _area_path(doc["anchor_key_path"])
     if store is None or key is None or not key.startswith(store + "/"):
         raise BoundsError("the authority's store and the anchor key below it need their paths")
@@ -1039,6 +1060,8 @@ def preflight_expected(doc: Any) -> PreflightExpected:
         frozenset(listed),
         store,
         key,
+        frozenset(doc["ipc_group_roles"]),
+        frozenset(doc["ds_group_roles"]),
     )
 
 
@@ -1221,11 +1244,6 @@ _STORE_KEYS = frozenset({"path", "is_dir", "uid", "gid", "mode"})
 _ACL_KEY = "extended_acl"
 # W57 (P114 J1): the Docker socket's keys, fixed; the ACL fact as for the stores
 _SOCKET_KEYS = frozenset({"uid", "gid", "mode"})
-# W57 (PL4; A tools/e5/setup_host.sh 79-86): agentcore-ipc holds P1 and P2
-# only (the broker socket between them); agentcore-ds holds the DS (its
-# primary group, useradd --user-group) and P2 only (the supervisor socket)
-IPC_GROUP_ROLES = frozenset({"p1", "p2"})
-DS_GROUP_ROLES = frozenset({"ds", "p2"})
 
 
 def _acl_unknown(entry: Mapping[str, Any], what: str) -> Unconfirmed | None:
@@ -1272,7 +1290,8 @@ def _harness_reads(
     store nor the anchor key (W51 item 6: by owner and mode; a directory is
     read by listing or searching it). W57 (P114 J3; W50 BC-10): the entries
     are the approved paths, the store a directory and the key a file, both
-    owned by the authority."""
+    owned by the authority. W58 (designer decision 1; W50 BC-10): nor write
+    them; read is named first."""
     stores = f.get("protected_stores")
     if not isinstance(stores, Mapping) or set(stores) != PROTECTED_STORES:
         return "the authority's store and the anchor key are not shown"
@@ -1299,6 +1318,10 @@ def _harness_reads(
             return f"the {what} is not a {'directory' if what == 'authority_store' else 'file'}"
         if _access(uids["harness"], gids, entry, 0o5 if entry["is_dir"] else 0o4):
             return f"the harness can read the {what}"
+        # W58 (designer decision 1; W50 BC-10): nor write it (a directory's
+        # w bit lets entries be made or removed; a file's lets it be changed)
+        if _access(uids["harness"], gids, entry, 0o2):
+            return f"the harness can write the {what}"
         if entry["uid"] != uids["authority"]:
             return f"the {what} is not owned by the authority"
         if unknown is None:
@@ -1307,10 +1330,16 @@ def _harness_reads(
 
 
 def _group_members(
-    f: dict[str, Any], groups: Mapping[str, list[int]], docker_gid: int
+    f: dict[str, Any],
+    groups: Mapping[str, list[int]],
+    docker_gid: int,
+    expected: PreflightExpected,
 ) -> list[_Problem]:
     """W57 (PL4): the agentcore-ipc and agentcore-ds groups hold exactly
-    their roles (``IPC_GROUP_ROLES``, ``DS_GROUP_ROLES``)."""
+    their roles. W58 (designer decision 2): the roles are the approved
+    ``ipc_group_roles`` and ``ds_group_roles``. agentcore-ipc carries the
+    broker socket between P1 and P2; agentcore-ds is the DS's primary group
+    (useradd --user-group) and lets P2 reach the supervisor socket."""
     ipc, ds = _count(f.get("ipc_group_gid"), minimum=0), _count(f.get("ds_group_gid"), minimum=0)
     if ipc is None or ds is None:
         return ["the agentcore-ipc and agentcore-ds groups are not shown"]
@@ -1318,8 +1347,8 @@ def _group_members(
         return ["two of the docker, agentcore-ipc and agentcore-ds groups share a GID"]
     found: list[_Problem] = []
     for name, gid, roles in (
-        ("agentcore-ipc", ipc, IPC_GROUP_ROLES),
-        ("agentcore-ds", ds, DS_GROUP_ROLES),
+        ("agentcore-ipc", ipc, expected.ipc_group_roles),
+        ("agentcore-ds", ds, expected.ds_group_roles),
     ):
         for role in ROLE_ORDER:
             label, member = _ROLE_LABEL.get(role, role), gid in groups[role]
@@ -1365,7 +1394,7 @@ def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
             found.append(f"{label} can reach the Docker socket")
     if claim and "p1" not in allowed:
         found.append("P1 can reach the Docker socket")
-    found += _group_members(f, groups, docker_gid)
+    found += _group_members(f, groups, docker_gid, ctx.expected)
     # W57 (P114 J1): the mode decided every role above; the ACL may still open it
     found.append(_acl_unknown(sock, "the Docker socket"))
     found.append(_harness_reads(f, uids, groups["harness"], ctx.expected))
