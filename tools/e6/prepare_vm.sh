@@ -13,7 +13,8 @@
 # Applying needs ALL of that and, the host check first after root
 # (prepare_check.py host; W51 3.2 item 1):
 #   - this host's machine-id and product_uuid hash to the recorded values,
-#   - systemd-detect-virt names a virtual machine (not "none"),
+#   - systemd-detect-virt --vm names a virtual machine (not "none"; a
+#     container is never one: D119, P117 F3),
 #   - AGENTCORE_E6_PREPARE_APPROVAL equals the configuration's
 #     evidence.approval_ref,
 #   - root, Ubuntu 24.04 (from /etc/os-release), systemd as PID 1, --apply.
@@ -59,7 +60,7 @@ fi
 
 [ "$(id -u)" = "0" ] || fail "not root"
 # the host is the recorded VM, virtualized, under the configuration's approval
-VIRT="$(systemd-detect-virt 2>/dev/null || true)"
+VIRT="$(systemd-detect-virt --vm 2>/dev/null || true)"
 "$PYTHON" -I "$CHECK/prepare_check.py" host "$CONFIG" "$HOST_RECORD" "$VIRT"
 # shellcheck disable=SC1091
 . /etc/os-release

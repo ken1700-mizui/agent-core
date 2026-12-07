@@ -195,6 +195,10 @@ class _Tracked:
     # D76 (D75C-06): the protection times on the COLLECTOR's clock (the
     # lifecycle intervals they must lie within are on that clock)
     ns: Callable[[], int] | None = None
+    # D119 (P117 F2): the tokens whose disarm ``bounded_run`` reached and the
+    # adapter confirmed -- ``bounded_run`` disarms only after it verified the
+    # clean-up in time, so a release here IS its verified clean-up
+    released: list[str] = field(default_factory=list)
 
     def _ns(self) -> int | None:
         if self.ns is not None:
@@ -228,6 +232,8 @@ class _Tracked:
 
     def disarm_emergency_stop(self, token: str) -> Any:
         result = self.inner.disarm_emergency_stop(token)
+        if result is True:  # recorded first: nothing below can lose it
+            self.released.append(str(token))
         if str(token) in self.protection:
             self.protection[str(token)]["disarmed_ns"] = self._ns()
         return result
@@ -418,6 +424,7 @@ def _protected(
     ``collector``, the lifecycle and its disposition are observed as
     original evidence for the whole-run verdict."""
     before = len(tracked.tokens)
+    releases = len(tracked.released)
     # D76 (D75C-06): the lifecycle's own start, recorded retrospectively
     # when it ends, on the collector's clock (the stream's chronology is
     # the collector's recording order, checked on completion)
@@ -449,8 +456,13 @@ def _protected(
             if disposition == CLEAN:
                 disposition = ORDINARY
     if interruption is not None:
+        # D119 (P117 F2): the clean-up of an interrupted lifecycle is verified
+        # only when ``bounded_run`` released its protection (it disarms only
+        # after a clean-up verified in time); an interruption inside the
+        # clean-up, the disarm or the arm leaves it unverified (the default)
+        released = token is not None and token in tracked.released[releases:]
         interruption.e6_lifecycle = _Interrupted(  # type: ignore[attr-defined]
-            disposition, tuple(reasons), token, not isinstance(failure, CleanupIncompleteError)
+            disposition, tuple(reasons), token, released
         )
         raise interruption
     return result, disposition, reasons, token, failure
@@ -589,7 +601,124 @@ def run_e6(
     the start (start + ``total_s``); every phase is derived from it with
     the finalization reserved; nothing re-arms beyond it. ``finish`` ends
     the run (the supervisor releases its record, collections are sealed)
-    inside the approved finalization bound, before any evidence is judged."""
+    inside the approved finalization bound, before any evidence is judged.
+
+    D119 (P117 F1): wherever the run is interrupted (or fails: any
+    ``BaseException``), from its start to its acceptance, the SAME exception
+    is raised again with a report attached (``e6_report``) and ``finish`` has
+    been called exactly once (``_ended``); an interruption of the cases keeps
+    its D117 report (the interrupted case, the halted finalization)."""
+    once = _Once(finish)
+    progress = _Progress()
+    try:
+        return _run_e6(
+            spec, plan, adapters=adapters, record_path=record_path, key=key, facts=facts,
+            clock=clock, finish=once, judged=judged, trust=trust, progress=progress,
+        )  # fmt: skip
+    except BaseException as failure:
+        _ended(failure, spec, plan, judged, progress, once)
+        raise
+
+
+@dataclass
+class _Once:
+    """D119 (P117 F1): the run's ``finish``, called at most once; ``entered``
+    from its first call (also when it failed: a release is never repeated)."""
+
+    finish: Callable[[], None]
+    entered: bool = False
+
+    def __call__(self) -> None:
+        if self.entered:
+            return
+        self.entered = True
+        self.finish()
+
+
+@dataclass
+class _Progress:
+    """D119 (P117 F1): how far the run got, for the report of a failure
+    outside the cases (before them, in the finalization, the seal or the
+    acceptance)."""
+
+    rows: list[CaseOutcome] | None = None  # the run's rows, once reconciled
+    planned: list[tuple[str, str]] = field(default_factory=list)
+    initial: int = 0
+    collector: TrustedCollector | None = None
+    where: str = "the preparation"
+
+
+def _ended(
+    failure: BaseException,
+    spec: RunSpec,
+    plan: Sequence[PlannedCase],
+    judged: Sequence[PlannedJudgment],
+    progress: _Progress,
+    once: _Once,
+) -> None:
+    """D119 (P117 F1): a failure escaping the run carries a report (FAIL,
+    unsafe) and the run's ``finish`` has been called once; a report already
+    attached (the D117 interruption of a case) is kept. The report is
+    attached first; then the collection is sealed (when it is not) and
+    ``finish`` is called (when it was not). A failure of ``finish`` is raised
+    instead, with the report, its context being the first."""
+    report = getattr(failure, "e6_report", None)
+    if report is None:
+        why = f"the run was interrupted: {_describe(failure)}"
+        reasons = [why]
+        lifecycle = getattr(failure, "e6_lifecycle", None)
+        if isinstance(lifecycle, _Interrupted):  # the finalization's own lifecycle
+            reasons.extend(lifecycle.reasons)
+        if progress.rows is None:  # not reconciled yet: every planned entry
+            rows = [
+                CaseOutcome(
+                    p.request.case_id, p.request.receipt, "unexecuted", (f"not started: {why}",)
+                )
+                for p in plan
+            ] + [
+                CaseOutcome(j.instance_id, "-", "unexecuted", (f"not started: {why}",))
+                for j in judged
+            ]
+        else:
+            rows = list(progress.rows)
+            for case_id, receipt in progress.planned[len(rows) - progress.initial :]:
+                rows.append(CaseOutcome(case_id, receipt, "unexecuted", (f"not started: {why}",)))
+        report = _report(spec, rows, Verdict(FAIL, tuple(reasons)), UNSAFE, progress.where)
+        failure.e6_report = report  # type: ignore[attr-defined]
+        collector = progress.collector
+        if collector is not None and not collector.sealed:
+            try:
+                collector.seal()
+            except Exception as exc:  # noqa: BLE001 -- recorded in the report
+                report = replace(
+                    report,
+                    reasons=(*report.reasons, f"the collection was not sealed: {_describe(exc)}"),
+                )
+                failure.e6_report = report  # type: ignore[attr-defined]
+    if not once.entered:
+        try:
+            once()
+        except BaseException as second:
+            second.e6_report = replace(  # type: ignore[attr-defined]
+                report, reasons=(*report.reasons, f"the run's finish failed: {_describe(second)}")
+            )
+            raise
+
+
+def _run_e6(
+    spec: RunSpec,
+    plan: Sequence[PlannedCase],
+    *,
+    adapters: AdapterSet,
+    record_path: Path,
+    key: bytes,
+    facts: Mapping[str, Any],
+    clock: Callable[[], float],
+    finish: Callable[[], None],
+    judged: Sequence[PlannedJudgment],
+    trust: CollectorTrust | None,
+    progress: _Progress,
+) -> RunReport:
     start = clock()
     try:
         spec.verify_unchanged()
@@ -608,6 +737,10 @@ def run_e6(
     run_end = start + bounds_of_run.total_s  # D69-07: immutable, absolute
     work_limit = run_end - finalize.max_duration_s  # the finalization is reserved
     runnable, runnable_judged, outcomes = _reconcile(spec, plan, judged)
+    progress.rows, progress.initial = outcomes, len(outcomes)
+    progress.planned = [(p.request.case_id, p.request.receipt) for p in runnable] + [
+        (spec.population.instances[j.instance_id].case_id, "-") for j in runnable_judged
+    ]
     by_id = {c.case_id: c for c in CASES}
     needed: set[str] = {"run_adapter"}
     for p in runnable:
@@ -636,6 +769,7 @@ def run_e6(
             spec.run_id, spec.digest, FAIL, ("the run's preparation exceeded its budget",), ()
         )
     collector = TrustedCollector(trust, binding_of(spec), lambda: int(clock() * 1e9))
+    progress.collector = collector
     # D72 (D71-05): the approved bounds and the clock relation, observed
     observe_run(
         collector, start_s=start, now_s=clock(), total_s=bounds_of_run.total_s,
@@ -726,7 +860,9 @@ def run_e6(
         )  # fmt: skip
         raise
     # D72 (D71-04): the final reading of P1's journal is part of the
-    # protected, reserved finalization (never outside it)
+    # protected, reserved finalization (never outside it). D119 (P117 F1): a
+    # failure from here to the acceptance is reported by ``_ended``
+    progress.where = "the finalization"
     final, final_disposition, snapshots = _finalize(
         finish, finalize, tracked, clock, run_end,
         collector=collector,

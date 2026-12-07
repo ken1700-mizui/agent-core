@@ -157,6 +157,8 @@ def _os_release(root: Path) -> tuple[str | None, dict[str, str | None] | None]:
         link = None
         if st is not None and stat.S_ISLNK(st.st_mode):
             link = os.readlink("os-release", dir_fd=etc)
+    except OSError:
+        return None, None  # D119 (P117 F4): refused (EACCES), unknown: no fact
     finally:
         os.close(etc)
     if st is None:
@@ -247,12 +249,15 @@ def pf01(root: Path) -> dict[str, Any] | None:
     return {"release": release, "tracepoints": sorted(t for t in TRACEPOINTS if t in have)}
 
 
-def _kill_file(root: Path, delegated: str) -> tuple[bool, int | None]:
+def _kill_file(root: Path, delegated: str) -> tuple[bool | None, int | None]:
     """D117 (T18-F5; W51 4.2 item 3): (``cgroup.kill`` is a regular file with
     the owner-write bit, the delegated directory's owner). The file is never
     opened (kernfs refuses a read-only open of the write-only file): it is
     examined with ``stat(follow_symlinks=False)`` from the directory's
-    descriptor, reached without following any link."""
+    descriptor, reached without following any link. D119 (P117 F4): a
+    missing file is False; a file that cannot be examined (``EACCES`` -- a
+    directory without search permission --, any other ``OSError``) is None:
+    unknown, never taken for present or absent."""
     fd = _open_beneath(root, f"sys/fs/cgroup/{delegated}", directory=True)
     if fd is None:
         return False, None
@@ -262,6 +267,8 @@ def _kill_file(root: Path, delegated: str) -> tuple[bool, int | None]:
             st = os.stat("cgroup.kill", dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             return False, owner
+        except OSError:
+            return None, owner
     finally:
         os.close(fd)
     return stat.S_ISREG(st.st_mode) and bool(st.st_mode & stat.S_IWUSR), owner
@@ -277,6 +284,8 @@ def pf02(root: Path, delegated: str, *, pid: int | None = None) -> dict[str, Any
         return None
     at_cgroup = [fs for point, fs in found if point == "/sys/fs/cgroup"]
     kill, owner = _kill_file(root, delegated)
+    if kill is None:
+        return None  # D119 (P117 F4): cgroup.kill cannot be examined: UNCONFIRMED
     return {
         "cgroup_fs": at_cgroup[0] if len(at_cgroup) == 1 else "unknown",
         "cgroup_kill": kill,

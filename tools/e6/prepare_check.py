@@ -15,11 +15,17 @@ prints them (of the files' exact bytes), and where it was recorded.
 
 ``host`` (``--apply`` only, the first guard after root): the SHA-256 of the
 two files on this host equal the record's, ``VIRTUALIZATION`` (the output of
-``systemd-detect-virt``) names a virtual machine, and
+``systemd-detect-virt --vm``) names a virtual machine, and
 ``AGENTCORE_E6_PREPARE_APPROVAL`` equals the configuration's
 ``evidence.approval_ref``. Every mismatch is reported; any refuses the whole
 preparation. A file that is missing, a link, not regular or oversized is
 refused (never guessed).
+
+D119 (P117 F3, F6): the script asks ``systemd-detect-virt --vm`` (without
+``--vm``, inside a container it names the container, e.g. ``docker``), and a
+container's name is refused here as well (``CONTAINERS``, systemd-detect-virt(1)):
+never taken for a virtual machine. An identity file is opened non-blocking
+(a FIFO never blocks the check) and read only when it is regular.
 
 The values themselves never leave the host: only their SHA-256 are compared.
 """
@@ -51,6 +57,13 @@ MAX_IDENTITY_BYTES = 4096
 HOST_RECORD_KEYS = frozenset({"environment_id", "machine_id", "product_uuid", "source"})
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _VIRT = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+# D119 (P117 F3): the container names systemd-detect-virt(1) prints; never a VM
+CONTAINERS = frozenset(
+    {
+        "openvz", "lxc", "lxc-libvirt", "systemd-nspawn", "docker", "podman", "rkt",
+        "wsl", "proot", "pouch", "container-other",
+    }
+)  # fmt: skip
 
 
 class PrepareRefusedError(Exception):
@@ -92,7 +105,10 @@ def _digest(root: Path, relative: str) -> str:
         parts = relative.split("/")
         for i, part in enumerate(parts):
             last = i == len(parts) - 1
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | (0 if last else os.O_DIRECTORY)
+            # D119 (P117 F6): the file non-blocking (a FIFO never blocks the
+            # open); it is read only once ``fstat`` shows it regular (below)
+            kind = os.O_NONBLOCK if last else os.O_DIRECTORY
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | kind
             try:
                 nxt = os.open(part, flags, dir_fd=fd)
             except OSError as exc:
@@ -136,8 +152,8 @@ def check_host(
         if observed.get(key) != record[key]
     ]
     virt = observed.get("virtualization", "")
-    if not _VIRT.fullmatch(virt) or virt == "none":
-        reasons.append(f"not a virtual machine (systemd-detect-virt: {virt!r})")
+    if not _VIRT.fullmatch(virt) or virt == "none" or virt in CONTAINERS:
+        reasons.append(f"not a virtual machine (systemd-detect-virt --vm: {virt!r})")
     if approval != loaded["evidence"]["approval_ref"]:
         reasons.append("the approval reference is not the configuration's evidence.approval_ref")
     return reasons
