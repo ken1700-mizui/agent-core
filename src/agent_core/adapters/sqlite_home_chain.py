@@ -4,7 +4,9 @@ A SQLite file, private to the owner (0600), holding the owner-MAC'd opening,
 closing and resolution records. What the MAC gives and what it does not:
 
 - the MAC detects a changed or forged record (``ChainIntegrityError`` on every
-  read; nothing is trusted that fails it);
+  read; nothing is trusted that fails it). The key columns are not in the MAC:
+  every read checks that they equal the values derived from the MAC'd body, so a
+  genuine record copied under other key columns is refused too (U01, T08-F2);
 - uniqueness is NOT from the MAC: it is the database's UNIQUE constraints (one
   opening per home, per index and per closing; one closing per home and per
   successor; one resolution per (origin home, reservation)), inside one
@@ -244,23 +246,57 @@ class HomeChainStore:
             body,
         )
 
+    @staticmethod
+    def _same_columns(kind: str, stored: tuple[object, ...], derived: tuple[object, ...]) -> None:
+        """U01 (C02 T08-F2): the key columns are not in the MAC, so a row's stored
+        columns must equal the values derived from its MAC'd body. A genuine
+        record copied under other key columns is refused like a changed one."""
+        if stored != derived:
+            raise ChainIntegrityError(f"a {kind} record's key columns differ from its body")
+
     def openings(self, experiment_id: ExperimentId) -> tuple[OpeningStatement, ...]:
         rows = self._db.execute(
-            "SELECT body, mac FROM openings WHERE experiment_id = ? ORDER BY idx",
+            "SELECT home_id, experiment_id, idx, prev_closing_hash, body, mac FROM openings "
+            "WHERE experiment_id = ? ORDER BY idx",
             (str(experiment_id),),
         ).fetchall()
-        return tuple(self._checked("opening", b, m, OpeningStatement) for b, m in rows)
+        found = []
+        for *columns, body, mac in rows:
+            o = self._checked("opening", body, mac, OpeningStatement)
+            derived = (str(o.home_id), str(o.experiment_id), o.index, o.prev_closing_hash)
+            self._same_columns("opening", tuple(columns), derived)
+            found.append(o)
+        return tuple(found)
 
     def closings(self, experiment_id: ExperimentId) -> tuple[ClosingStatement, ...]:
         rows = self._db.execute(
-            "SELECT body, mac FROM closings WHERE experiment_id = ? ORDER BY rowid",
+            "SELECT home_id, experiment_id, closing_hash, successor_home_id, body, mac "
+            "FROM closings WHERE experiment_id = ? ORDER BY rowid",
             (str(experiment_id),),
         ).fetchall()
-        return tuple(self._checked("closing", b, m, ClosingStatement) for b, m in rows)
+        found = []
+        for *columns, body, mac in rows:
+            c = self._checked("closing", body, mac, ClosingStatement)
+            derived = (
+                str(c.home_id),
+                str(c.experiment_id),
+                c.closing_hash(),
+                str(c.successor_home_id),
+            )
+            self._same_columns("closing", tuple(columns), derived)
+            found.append(c)
+        return tuple(found)
 
     def resolutions(self, experiment_id: ExperimentId) -> tuple[CarriedHoldResolved, ...]:
         rows = self._db.execute(
-            "SELECT body, mac FROM resolutions WHERE experiment_id = ? ORDER BY seq",
+            "SELECT experiment_id, origin_home_id, reservation_id, body, mac FROM resolutions "
+            "WHERE experiment_id = ? ORDER BY seq",
             (str(experiment_id),),
         ).fetchall()
-        return tuple(self._checked("resolution", b, m, CarriedHoldResolved) for b, m in rows)
+        found = []
+        for *columns, body, mac in rows:
+            r = self._checked("resolution", body, mac, CarriedHoldResolved)
+            derived = (str(r.experiment_id), str(r.origin_home_id), str(r.reservation_id))
+            self._same_columns("resolution", tuple(columns), derived)
+            found.append(r)
+        return tuple(found)

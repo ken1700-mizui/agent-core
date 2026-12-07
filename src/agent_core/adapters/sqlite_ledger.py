@@ -792,7 +792,8 @@ def _report_usage(
     reservation, its used receipt and the live owner. The cost is derived from the
     recorded cost basis (synthetic billing); a stated cost that differs is refused.
     The hold is released only when the report is final and the billing scheme says
-    a final report is complete; otherwise it stays (UNKNOWN)."""
+    a final report is complete; otherwise it stays (UNKNOWN), never below a known
+    lower bound (a lower bound above the reservation is an OVERRUN)."""
     keys = _keys(ctx)
     assert ctx is not None  # noqa: S101 (checked by _keys)
     row = _bound_row(cur, op.reservation_id, op.attempt_id)
@@ -839,10 +840,17 @@ def _report_usage(
             row,
             R.UNKNOWN,
             now_ms,
-            hold_micro=row["reserved_micro"],
+            hold_micro=max(row["reserved_micro"], lower),
             spent_lower_micro=lower,
             spent_known=0,
         )
+        if lower > row["reserved_micro"]:
+            # U01 (C02 T03-F1): a lower bound above the reservation already proves
+            # an overrun. The hold covers it, so every scope counts it, and new
+            # reservations stop as on the final path (E 4.1, WP-09 4.2 and 4.6).
+            _entry(cur, row, "OVERRUN", now_ms, delta=lower - row["reserved_micro"])
+            _block(cur, row, _OVERRUN_SCOPES, "OVERRUN")
+            _check_overrun(cur, row, now_ms)
     _entry(cur, row, "USAGE", now_ms, usage_event_id=op.usage_event_id)
     _record_result(cur, str(op.attempt_id), report.result_digest)
 
