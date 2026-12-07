@@ -11,9 +11,9 @@ Properties (D95 7.4, D99): S-C6-1, 3 (the 2.3 form), 4 (in-process), 5-12,
 14, 15, and S-C6-16..20 inherited from C6-A; plus the stage-1 launcher gate,
 the stage-3 lock identity (C3) and the C2 refusals (N1-9).
 
-Everything is synthetic. The ``p1_journal_head`` DS event is still written by
-the fixture (the DS layout and record form are unchanged), but since D116 (W3,
-the D115 decision 1) C6 does not read it: the expected head comes from the
+Everything is synthetic. The fixture's DS record holds no ``p1_journal_head``
+event (D117, the D116 decision 2: the real DS writes none); since D116 (W3,
+the D115 decision 1) C6 does not read one: the expected head comes from the
 trusted launcher's operation record, where the authority confirmed the P1
 journal head it read itself after the run (``confirm_journal_head``; the
 fixture's producer journal stands for P1's). Injection uses
@@ -142,30 +142,36 @@ def _write(path: Path, data: bytes, mode: int = 0o600) -> None:
     os.chmod(path, mode)
 
 
+def forged_head_event(image: bytes) -> dict[str, Any]:
+    """A DS event declaring ``image``'s head: the real DS does not write it
+    (D116 decision 2); a test adds it as what the judged side could write."""
+    seq, digest = _head(image)
+    return {"kind": "p1_journal_head", "journal": JOURNAL, "tenant": TENANT,
+            "tenant_seq": seq, "head_hash": digest}  # fmt: skip
+
+
 def build_source(
     root: Path,
     *,
     events: int = 3,
     image: bytes | None = None,
-    head: tuple[int, str] | None = None,
     head_events: list[dict[str, Any]] | None = None,
     diag_target: str = "r-0",
 ) -> Path:
     """The retained evidence directory: the DS record, its head and lock, the
-    diagnostic and its head, and the P1 journal image (synthetic)."""
+    diagnostic and its head, and the P1 journal image (synthetic). The DS
+    record holds no ``p1_journal_head`` event unless ``head_events`` gives one
+    (D117)."""
     d = root / "retained"
     d.mkdir(mode=0o700, parents=True)
     data = image if image is not None else _image(root / "producer", events)
-    seq, digest = head if head is not None else _head(data)
     _write(d / JOURNAL, data)
     record = SupervisorRecord.create(d / RECORD, RKEY)
     try:
-        if head_events is None:
-            head_events = [
-                {"kind": "p1_journal_head", "journal": JOURNAL, "tenant": TENANT,
-                 "tenant_seq": seq, "head_hash": digest}
-            ]  # fmt: skip
-        for event in head_events:
+        # D117 (D116 decision 2): the real DS writes no ``p1_journal_head``
+        # event, so neither does the fixture; a test that wants one (what the
+        # judged side could write) passes it as ``head_events``
+        for event in head_events if head_events is not None else ():
             record.append(event)
     finally:
         record.close()
@@ -431,7 +437,7 @@ def test_s1_the_happy_path_runs_stages_1_to_13_in_order(c6: ModuleType, s: Any) 
     result = outcome.result
     for name in FILES:
         assert result[name] == (s.d / name).read_bytes()
-    assert result["events"][0]["kind"] == "p1_journal_head"
+    assert result["events"] == []  # the DS writes no head event (D117)
     assert result["rows"]
     assert result["journal_head"].tenant_seq == 3
     assert _fds() == before + 1  # only the test's own directory descriptor
@@ -1113,13 +1119,12 @@ def _source_with(
 
 
 def test_s11_a_wal_image_is_refused(c6: ModuleType, s: Any) -> None:
-    # The same image with only the header changed to WAL: its head equals the DS
-    # head, so only the WAL check can refuse it (D115: M-C2-11a survived when the
+    # The same image with only the header changed to WAL: its head equals the
+    # confirmed head, so only the WAL check can refuse it (D115: M-C2-11a survived when the
     # WAL image came from another journal and the head mismatch refused it).
     clean = _image(s.tmp / "w", 3)
     image = clean[:18] + b"\x02\x02" + clean[20:]
-    d, inv = _source_with(c6, s, "wal", image=image, head=_head(clean),
-                          producer=s.tmp / "w" / "journal.db")  # fmt: skip
+    d, inv = _source_with(c6, s, "wal", image=image, producer=s.tmp / "w" / "journal.db")
     p = pipeline(c6, s, d=d, inventory=inv)
     with pytest.raises(c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .* is not a WAL-free image"):
         p.verify()
@@ -1128,8 +1133,8 @@ def test_s11_a_wal_image_is_refused(c6: ModuleType, s: Any) -> None:
 
 
 def test_s11_an_older_image_than_the_confirmed_head_is_refused(c6: ModuleType, s: Any) -> None:
+    _image(s.tmp / "o3", 3)
     d, inv = _source_with(c6, s, "old", image=_image(s.tmp / "o", 2),
-                          head=_head(_image(s.tmp / "o3", 3)),
                           producer=s.tmp / "o3" / "journal.db")  # fmt: skip
     p = pipeline(c6, s, d=d, inventory=inv)
     with pytest.raises(c6.C6RefusedError, match="E6_C6_PROVENANCE"):
@@ -1142,10 +1147,13 @@ def test_s11_the_expected_head_comes_only_from_the_launchers_confirmation(
 ) -> None:
     """D116 (W3): stage 4 takes the expected head from the launcher's record
     (the ``p1_journal_head`` row of THIS launch). The DS record of every case
-    holds a head event equal to the retained image (``build_source``): before
-    D116 that was the expected head, and these cases were accepted."""
+    holds a head event equal to the retained image (what the judged side could
+    write; the real DS writes none, D117): before D116 that was the expected
+    head, and these cases were accepted."""
     root = s.tmp / f"head-{case}"
-    d = build_source(root)
+    root.mkdir(mode=0o700)
+    image = _image(root / "producer", 3)
+    d = build_source(root, image=image, head_events=[forged_head_event(image)])
     launch = s.again(f"launch-head-{case}")
     if case == "other-launch":
         confirm(s, s.again(f"launch-other-{case}"), _producer(root))
@@ -1181,7 +1189,7 @@ def test_w3_a_journal_replaced_after_the_confirmation_is_refused(
         image = _image(s.tmp / f"other-p1-{how}", 3)
     else:
         image = _image(root / "producer", 1)  # one more event after the confirmation
-    d = build_source(root, image=image)  # the DS head event is the replacement's head
+    d = build_source(root, image=image, head_events=[forged_head_event(image)])
     p = pipeline(c6, s, d=d, inventory=inventory(c6, d), launch=launch)
     with pytest.raises(c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .*confirmed head"):
         p.verify()
