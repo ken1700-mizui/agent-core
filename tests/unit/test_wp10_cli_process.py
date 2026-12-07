@@ -70,26 +70,41 @@ def _send(process: subprocess.Popen[str], line: str) -> None:
     process.stdin.flush()
 
 
+_PENDING: dict[int, bytearray] = {}  # the bytes read past the last full line, per child
+
+
 def _until(process: subprocess.Popen[str], kind: str) -> list[dict[str, Any]]:
-    """Read JSON events until one of ``kind`` arrives."""
+    """Read JSON events until one of ``kind`` arrives.
+
+    D118 (Q02-F8): the raw bytes of the descriptor are read and split into
+    lines here; the text buffer of ``process.stdout`` is never used, so no
+    line waits in a buffer the poll does not see. D116 (F9): poll, not
+    ``select.select`` (bounded to descriptors below 1024)."""
     assert process.stdout is not None
+    fd = process.stdout.fileno()
+    pending = _PENDING.setdefault(process.pid, bytearray())
     seen: list[dict[str, Any]] = []
     deadline = time.monotonic() + TIMEOUT
-    # D116 (F9): poll, not select.select (bounded to descriptors below 1024)
     with selectors.PollSelector() as waiting:
-        waiting.register(process.stdout, selectors.EVENT_READ)
-        while time.monotonic() < deadline:
-            if not waiting.select(0.5):
+        waiting.register(fd, selectors.EVENT_READ)
+        while True:
+            while (end := pending.find(b"\n")) >= 0:
+                line = bytes(pending[:end])
+                del pending[: end + 1]
+                event = json.loads(line.decode("utf-8"))
+                seen.append(event)
+                if event["kind"] == kind:
+                    return seen
+            left = deadline - time.monotonic()
+            if left <= 0:
+                pytest.fail(f"no {kind} event in time")
+            if not waiting.select(min(left, 0.5)):
                 continue
-            line = process.stdout.readline()
-            if not line:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
                 err = process.stderr.read() if process.stderr else ""
                 pytest.fail(f"the CLI ended early: {err[-2000:]}")
-            event = json.loads(line)
-            seen.append(event)
-            if event["kind"] == kind:
-                return seen
-    pytest.fail(f"no {kind} event in time")
+            pending += chunk
 
 
 def _init(tmp_path: Path) -> Path:
@@ -228,3 +243,56 @@ def test_no_key_is_printed_by_a_child_process(tmp_path: Path) -> None:
     result = _run("shell", "--home", str(home), "--json", stdin="start report\nstatus\nquit\n")
     for value in keys.values():
         assert value not in result.stdout + result.stderr
+
+
+@contextmanager
+def _writer(script: str) -> Iterator[subprocess.Popen[str]]:
+    """A child that writes ``script``'s output and then stays alive."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        yield process
+    finally:
+        process.kill()
+        process.wait(timeout=TIMEOUT)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+
+def test_d118_f8_lines_that_arrive_together_are_all_seen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D118 (Q02-F8): two events in one write. A reader that waits on the
+    descriptor and reads a line through the text buffer leaves the second
+    line in that buffer and waits for the descriptor until the time runs
+    out (seen under load); the reader splits the raw bytes itself."""
+    monkeypatch.setattr(sys.modules[__name__], "TIMEOUT", 3.0)
+    script = (
+        "import sys, time\n"
+        'sys.stdout.write(\'{"kind": "a"}\\n{"kind": "b"}\\n\')\n'
+        "sys.stdout.flush()\n"
+        "time.sleep(30)\n"
+    )
+    with _writer(script) as child:
+        assert [e["kind"] for e in _until(child, "a")] == ["a"]
+        assert [e["kind"] for e in _until(child, "b")] == ["b"]
+
+
+def test_d118_f8_a_line_split_across_writes_is_one_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "TIMEOUT", 3.0)
+    script = (
+        "import sys, time\n"
+        "sys.stdout.write('{\"kind\": '); sys.stdout.flush(); time.sleep(0.3)\n"
+        "sys.stdout.write('\"a\"}\\n'); sys.stdout.flush()\n"
+        "time.sleep(30)\n"
+    )
+    with _writer(script) as child:
+        assert [e["kind"] for e in _until(child, "a")] == ["a"]
