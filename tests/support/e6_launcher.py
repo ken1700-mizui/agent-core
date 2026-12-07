@@ -139,6 +139,13 @@ _HKDF_SALT = b"agent-core/e6-launcher-keys/v1"
 _INFO_PERMIT = b"agent-core/e6/permit-key/v1"
 _INFO_RECORD = b"agent-core/e6/record-key/v1"
 _INFO_BUNDLE = b"agent-core/e6/bundle-key/v1"
+# D118 addendum: the MAC of a confirmed head row, a key domain of its own
+_INFO_HEAD = b"agent-core/e6/journal-head-key/v1"
+_HEAD_DOMAIN = b"agent-core/e6-journal-head/v1\n"
+HEAD_FIELDS = (
+    "launch_id", "journal", "image_sha256", "image_bytes", "tenant", "owner_epoch",
+    "tenant_seq", "head_hash",
+)  # fmt: skip
 _PERMIT_STR_FIELDS = (
     "anchor_id", "launch_id", "approval_commit", "execution_sha", "spec_digest",
     "collector_id", "provenance", "mac",
@@ -185,6 +192,7 @@ class DerivedKeys:
     permit: bytes
     record: bytes
     bundle: bytes
+    head: bytes  # D118 addendum: the confirmed head rows' MAC
 
 
 def derive_keys(owner_key: bytes) -> DerivedKeys:
@@ -192,7 +200,17 @@ def derive_keys(owner_key: bytes) -> DerivedKeys:
         _hkdf(owner_key, salt=_HKDF_SALT, info=_INFO_PERMIT),
         _hkdf(owner_key, salt=_HKDF_SALT, info=_INFO_RECORD),
         _hkdf(owner_key, salt=_HKDF_SALT, info=_INFO_BUNDLE),
+        _hkdf(owner_key, salt=_HKDF_SALT, info=_INFO_HEAD),
     )
+
+
+def journal_head_mac(key: bytes, row: Mapping[str, Any]) -> str:
+    """D118 addendum: the MAC binding a confirmed head (``HEAD_FIELDS``: the
+    launch, the journal and the image it was computed on, the tenant, the
+    owner epoch, the sequence and the head hash) under the head key, in its
+    own domain (a field missing is bound as ``null``)."""
+    body = {name: row.get(name) for name in HEAD_FIELDS}
+    return hmac.new(key, _HEAD_DOMAIN + _canonical(body), hashlib.sha256).hexdigest()
 
 
 # ---------------------------------------------------------------- the owner side (outside the VM)
@@ -459,10 +477,37 @@ def journal_head_rows(anchor: LauncherAnchor, launch: object) -> tuple[dict[str,
         row for row in rows
         if row.get("op") == JOURNAL_HEAD_OP and row.get("launch_id") == launch.launch_id
     )  # fmt: skip
-    for row in heads:  # D118 (Q02-F2): only what the authority confirmed itself
-        if (launch.launch_id, row.get("journal")) not in launcher._heads:
-            raise RecordError("a p1_journal_head row not confirmed by the authority")
+    # D118 addendum: one confirmation per launch; none or more is refused
+    if len(heads) != 1:
+        raise RecordError(f"not exactly one p1_journal_head row of the launch ({len(heads)})")
+    (row,) = heads
+    confirmed = launcher._heads.get(launch.launch_id)
+    if confirmed is None:  # D118 (Q02-F2): only what the authority confirmed itself
+        raise RecordError("a p1_journal_head row not confirmed by the authority")
+    mac = row.get("head_mac")
+    if not (
+        type(mac) is str and hmac.compare_digest(mac, journal_head_mac(launcher._head_key, row))
+    ):
+        raise RecordError("the head MAC of the p1_journal_head row does not verify")
+    if row.get("journal") != confirmed[0]:
+        raise RecordError("a p1_journal_head row not confirmed by the authority")
     return heads
+
+
+def journal_head_image(anchor: LauncherAnchor, launch: object) -> bytes:
+    """D118 addendum: the very image the authority computed the confirmed head
+    on (kept by the launcher, never read again from P1's files), checked
+    against the launch's one verified head row (its size and SHA-256). C6
+    compares the evidence journal with it and verifies it."""
+    (row,) = journal_head_rows(anchor, launch)
+    assert type(launch) is Launch
+    _journal, image = anchor._launcher._heads[launch.launch_id]
+    if not (
+        len(image) == row.get("image_bytes")
+        and hmac.compare_digest(hashlib.sha256(image).hexdigest(), str(row.get("image_sha256")))
+    ):
+        raise RecordError("the kept image is not the image of the confirmed head row")
+    return image
 
 
 def qualification(
@@ -739,14 +784,53 @@ def _read_at(dir_fd: int, name: str, *, missing_ok: bool = False) -> bytes | Non
     return b"".join(chunks)
 
 
-def _read_journal_head(root: Path, launch_id: str, journal: str, tenant: str) -> tuple[int, str]:
-    """W3: the head of ``tenant`` in the P1 journal, read by the authority
+@dataclass(frozen=True, repr=False)
+class _ConfirmedHead:
+    """D118 addendum: a head the authority computed, with the image it was
+    computed on (the image is kept; the row carries its digest and size)."""
+
+    image: bytes
+    owner_epoch: int
+    tenant_seq: int
+    head_hash: str
+
+
+def _checkpointed_image(data: bytes, wal: bytes | None) -> bytes:
+    """The authority's own WAL-free image of P1's journal: the copied main
+    file (and its WAL, if P1 left one) in a private directory, checkpointed
+    by ``VACUUM INTO`` and read back without following a link."""
+    with tempfile.TemporaryDirectory(prefix="e6-head-") as private:
+        copy = Path(private) / "journal.db"
+        copy.write_bytes(data)
+        if wal is not None:
+            Path(f"{copy}-wal").write_bytes(wal)
+        image = Path(private) / "image.db"
+        src = sqlite3.connect(f"{copy.as_uri()}?mode=rw", uri=True, isolation_level=None)
+        try:
+            src.execute("VACUUM INTO ?", (str(image),))
+        finally:
+            src.close()
+        fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if os.fstat(fd).st_size > MAX_JOURNAL_IMAGE:
+                raise LaunchRefusedError("the P1 journal image is larger than the launcher reads")
+            chunks: list[bytes] = []
+            while chunk := os.read(fd, 1 << 20):
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+    return b"".join(chunks)
+
+
+def _read_journal_head(root: Path, launch_id: str, journal: str, tenant: str) -> _ConfirmedHead:
+    """W3: the head of ``tenant`` in the P1 journal, computed by the authority
     itself. D118 (Q02-F3): from its layout ``<root>/<launch id>/<journal>``,
     each step opened without following a link; the journal (and its WAL, if
-    P1 left one) is copied through those descriptors into a private
-    directory; a hot rollback journal is refused. Then a checkpointed image
-    (``VACUUM INTO``) and the same check C6 applies
-    (``SqliteJournal.open_verified_bytes`` and ``verify_tenant``)."""
+    P1 left one) is copied through those descriptors; a hot rollback journal
+    is refused. D118 addendum: the head is computed only from the
+    authority's own WAL-free image (``_checkpointed_image``; C5 refuses an
+    image in WAL mode), and that very image is returned with it to be kept;
+    no value from P1 or the caller is used."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         root_fd = os.open(root, flags)
@@ -769,34 +853,16 @@ def _read_journal_head(root: Path, launch_id: str, journal: str, tenant: str) ->
     finally:
         os.close(root_fd)
     assert data is not None
-    with tempfile.TemporaryDirectory(prefix="e6-head-") as private:
-        copy = Path(private) / "journal.db"
-        copy.write_bytes(data)
-        if wal is not None:
-            Path(f"{copy}-wal").write_bytes(wal)
-        image = Path(private) / "image.db"
-        src = sqlite3.connect(f"{copy.as_uri()}?mode=rw", uri=True, isolation_level=None)
-        try:
-            src.execute("VACUUM INTO ?", (str(image),))
-        finally:
-            src.close()
-        fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            if os.fstat(fd).st_size > MAX_JOURNAL_IMAGE:
-                raise LaunchRefusedError("the P1 journal image is larger than the launcher reads")
-            chunks: list[bytes] = []
-            while chunk := os.read(fd, 1 << 20):
-                chunks.append(chunk)
-        finally:
-            os.close(fd)
-    snap = SqliteJournal.open_verified_bytes(b"".join(chunks), max_bytes=MAX_JOURNAL_IMAGE)
+    image = _checkpointed_image(data, wal)
+    snap = SqliteJournal.open_verified_bytes(image, max_bytes=MAX_JOURNAL_IMAGE)
     try:
         head = snap.verify_tenant(TenantId(tenant))
+        epoch = snap.owner_epoch
     finally:
         snap.close()
     if head is None:
         raise LaunchRefusedError("the P1 journal has no head for the tenant")
-    return head.tenant_seq, str(head.head_hash)
+    return _ConfirmedHead(image, epoch, head.tenant_seq, str(head.head_hash))
 
 
 def _reason(exc: BaseException) -> str:
@@ -837,12 +903,14 @@ class TrustedLauncher:
         self._launches: dict[str, Launch] = {}
         self._by_grant: dict[str, Launch] = {}
         self._retained: set[str] = set()
-        self._heads: set[tuple[str, str]] = set()  # (launch id, journal) confirmed
+        # D118 addendum: launch id -> (journal, the image its head was computed on)
+        self._heads: dict[str, tuple[str, bytes]] = {}
         self._p1_root = None if p1_root is None else Path(p1_root)
         self._run_units = run_units
         keys = derive_keys(key)  # Q01-F7: the owner key itself is not kept
         self._permit_key = keys.permit
         self._record_key = keys.record
+        self._head_key = keys.head
         self._record = OperationRecord(keys.record, clock_ns)
         self._anchor = LauncherAnchor(_MINT, anchor_id, keys.bundle, self)
         _ISSUED.add(self._anchor)
@@ -1183,8 +1251,12 @@ class TrustedLauncher:
         the authority reads the P1 journal head ITSELF and records it, bound to
         the launch id (``p1_journal_head``). C6's expected head comes only from
         this row: the DS never sees the P1 journal, and a head written by P1 or
-        P2 would be the judged side declaring its own result. One confirmation
-        per journal and launch.
+        P2 would be the judged side declaring its own result.
+
+        D118 addendum: one confirmation per launch (a second one, of any
+        journal, is refused); the head is computed by the authority from its
+        own WAL-free image, which it keeps (``journal_head_image``); the row
+        binds ``HEAD_FIELDS`` under the head key (``head_mac``).
 
         D118 (Q02-F3): the authority checks that the launch's P1 and P2 units
         have stopped (``inactive`` or ``failed``) and writes their states in
@@ -1199,13 +1271,13 @@ class TrustedLauncher:
             given: object = tenant
             if type(given) is not str:
                 raise LaunchRefusedError("the tenant is not a str")
-            if (own.launch_id, journal) in self._heads:
-                raise LaunchRefusedError(f"the head of {journal} is already confirmed")
+            if own.launch_id in self._heads:  # D118 addendum: one per launch
+                raise LaunchRefusedError("the head of the launch is already confirmed")
             p1_state, p2_state = self._stopped(own.launch_id)
             if self._p1_root is None:
                 raise LaunchRefusedError("the launcher has no layout of the P1 homes")
             try:
-                seq, digest = _read_journal_head(self._p1_root, own.launch_id, journal, tenant)
+                head = _read_journal_head(self._p1_root, own.launch_id, journal, tenant)
             except LaunchRefusedError:
                 raise
             except Exception as exc:  # L9: refused as the launcher's own refusal
@@ -1216,12 +1288,18 @@ class TrustedLauncher:
             op = "head_refused" if isinstance(exc, Exception) else "interrupted"
             self._note(op, reason=_reason(exc))
             raise
-        self._heads.add((own.launch_id, journal))
+        fields: dict[str, Any] = {
+            "launch_id": own.launch_id, "journal": journal,
+            "image_sha256": hashlib.sha256(head.image).hexdigest(),
+            "image_bytes": len(head.image), "tenant": tenant, "owner_epoch": head.owner_epoch,
+            "tenant_seq": head.tenant_seq, "head_hash": head.head_hash,
+        }  # fmt: skip
+        self._heads[own.launch_id] = (journal, head.image)
         self._record.append(
-            _MINT, JOURNAL_HEAD_OP, launch_id=own.launch_id, journal=journal, tenant=tenant,
-            tenant_seq=seq, head_hash=digest, p1_state=p1_state, p2_state=p2_state,
+            _MINT, JOURNAL_HEAD_OP, **fields, head_mac=journal_head_mac(self._head_key, fields),
+            p1_state=p1_state, p2_state=p2_state,
         )  # fmt: skip
-        return seq, digest
+        return head.tenant_seq, head.head_hash
 
     def _stopped(self, launch_id: str) -> tuple[str, str]:
         """D118 (Q02-F3): the states of the launch's P1 and P2 units, both

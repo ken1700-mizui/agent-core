@@ -472,8 +472,9 @@ class Pipeline:
 
     __slots__ = (
         "_anchor", "_budget", "_checks", "_claim_committed", "_config", "_consumed", "_copy",
-        "_digests", "_dir_fd", "_events", "_evidence", "_expected", "_failure", "_gate", "_heads",
-        "_history", "_identities", "_inventory", "_launch", "_layout", "_lease", "_lock",
+        "_digests", "_dir_fd", "_events", "_evidence", "_expected", "_failure", "_gate",
+        "_head_image", "_heads", "_history", "_identities", "_inventory", "_launch", "_layout",
+        "_lease", "_lock",
         "_outcome", "_post_ok", "_provisional", "_record_id", "_result", "_rows", "_state",
         "_token", "_trace",
     )  # fmt: skip
@@ -513,6 +514,7 @@ class Pipeline:
         self._rows = "[]"
         self._heads: dict[str, tuple[str, int, str]] = {}
         self._expected: dict[str, tuple[str, int, str]] = {}  # stage 4 (W3)
+        self._head_image = b""  # stage 4 (D118 addendum): the image the head was computed on
         self._evidence: VerifiedEvidence | None = None
         self._lease: Lease | None = None
         self._consumed = False
@@ -696,7 +698,9 @@ class Pipeline:
     def _stage4(self) -> None:
         """Provenance (OD-87-8): the images are inventoried, no WAL sidecar
         is, and the expected heads are the launcher's confirmed heads of this
-        launch (D116, W3)."""
+        launch (D116, W3). D118 addendum: exactly one confirmed head (a launch
+        has one), and the image the authority computed it on (kept by the
+        launcher) is taken with it; stage 8 compares and verifies that image."""
         entries = self._inventory.entries
         if self._layout.record not in entries:
             raise C6RefusedError("E6_C6_PROVENANCE", "the DS record is not in the inventory")
@@ -715,6 +719,10 @@ class Pipeline:
         except launchers.RecordError as exc:
             raise C6RefusedError("E6_C6_PROVENANCE", f"the launcher's record: {exc}") from exc
         self._expected = self._expected_heads(rows)
+        try:
+            self._head_image = launchers.journal_head_image(anchor, self._launch)
+        except launchers.RecordError as exc:
+            raise C6RefusedError("E6_C6_PROVENANCE", f"the launcher's image: {exc}") from exc
         self._trace.append("provenance")
         self._move(State.PROVENANCE_BOUND)
 
@@ -809,6 +817,11 @@ class Pipeline:
                 "E6_C6_PROVENANCE",
                 f"the launcher's confirmed heads {sorted(found)} are not {sorted(names)}",
             )
+        if len(found) != 1:  # D118 addendum: one confirmed head per launch
+            raise C6RefusedError(
+                "E6_C6_PROVENANCE",
+                f"not exactly one confirmed head of the launch: {sorted(found)}",
+            )
         return found
 
     def _stage8(self) -> None:
@@ -843,10 +856,17 @@ class Pipeline:
         self._trace.append("C4")
         heads = self._expected  # stage 4: the launcher's confirmed heads (W3)
         for journal in self._layout.journals:
+            # D118 addendum: the evidence journal is the very image the
+            # authority computed the head on, and C5 runs on that image
+            if not hmac.compare_digest(provisional.data(journal.name), self._head_image):
+                raise C6RefusedError(
+                    "E6_C6_PROVENANCE",
+                    f"{journal.name}: not the image of the confirmed head",
+                )
             self._approve(Resource.SQLITE_UNITS, 1)
             try:
                 snap = SqliteJournal.open_verified_bytes(
-                    provisional.data(journal.name), max_bytes=limits.max_journal_bytes
+                    self._head_image, max_bytes=limits.max_journal_bytes
                 )
                 try:
                     got = snap.verify_tenant(TenantId(journal.tenant))
