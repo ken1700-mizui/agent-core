@@ -28,6 +28,8 @@ from agent_core.spend.types import (
     Charge,
     EnvelopeClose,
     EnvelopeOpen,
+    HoldNextMonth,
+    HoldSettle,
     Release,
     SignedEntry,
     idempotency_key,
@@ -108,6 +110,18 @@ class SpendLedger:
         return self._write(
             Release(alloc_id=alloc_id, release_id=release_id, release_amount=release_amount)
         )
+
+    def hold_next_month(
+        self, *, hold_id: str, alloc_id: str, month: str, amount: int
+    ) -> SignedEntry:
+        """G04 decision 3: hold ``amount`` in the later ``month`` for a call of
+        ``alloc_id`` that may be billed there."""
+        return self._write(
+            HoldNextMonth(hold_id=hold_id, alloc_id=alloc_id, month=month, amount=amount)
+        )
+
+    def settle_hold(self, *, hold_id: str, settle_id: str, kept: int) -> SignedEntry:
+        return self._write(HoldSettle(hold_id=hold_id, settle_id=settle_id, kept=kept))
 
     def move_envelope(
         self,

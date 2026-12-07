@@ -27,6 +27,14 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
 - Overrun (E 4.1): an allocation whose ``actual_confirmed + pending_unknown`` is
   above ``amount_max`` stops its month: no new ``ALLOCATE`` or ``ENVELOPE_OPEN``.
   Equal is not an overrun (the same boundary as the Journal ledger's U01 fix).
+- ``HOLD_NEXT_MONTH`` (G04 decision 3): the allocation exists; the hold's month is
+  later than the allocation's; the amount is at most ``amount_max``; one hold per
+  allocation and month. No cap and no stopped month refuses it: it records a call
+  that has happened and may be billed to that month. ``HOLD_SETTLE``: once per hold;
+  what it keeps (``kept``) stays counted in full. A hold counts toward its month's
+  usage (its amount until settled, then ``kept``), so toward the monthly cap of
+  every later ``ALLOCATE`` and every ``ENVELOPE_OPEN`` of that month. It uses no
+  envelope's room.
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
@@ -49,9 +57,12 @@ from agent_core.spend.signer import Signer
 from agent_core.spend.types import (
     MAX_AMOUNT,
     Allocate,
+    AnyBody,
     Charge,
     EnvelopeClose,
     EnvelopeOpen,
+    HoldNextMonth,
+    HoldSettle,
     Release,
     SignedEntry,
 )
@@ -91,6 +102,20 @@ class _Envelope:
     open: bool = True
 
 
+@dataclass
+class _Hold:
+    hold_id: str
+    alloc_id: str
+    month: str
+    amount: int
+    settled: bool = False
+    kept: int = 0
+
+
+def _hold_usage(h: _Hold) -> int:
+    return h.kept if h.settled else h.amount
+
+
 def _usage(a: _Alloc) -> int:
     used = _add(a.actual, a.pending)
     return max(a.amount_max - a.released, used)
@@ -117,6 +142,17 @@ class AllocationView:
     overrun: bool
 
 
+@dataclass(frozen=True)
+class HoldView:
+    hold_id: str
+    alloc_id: str
+    month: str
+    amount: int
+    settled: bool
+    kept: int
+    usage: int
+
+
 class SpendLedgerState:
     """The folded state. Build it with ``fold``; it is read-only for callers."""
 
@@ -128,6 +164,7 @@ class SpendLedgerState:
         self._by_key: dict[str, SignedEntry] = {}
         self._plans: set[str] = set()
         self._runs: set[str] = set()
+        self._holds: dict[str, _Hold] = {}
 
     # ---------------------------------------------------------------- reads
 
@@ -141,8 +178,19 @@ class SpendLedgerState:
     def allocations(self) -> tuple[AllocationView, ...]:
         return tuple(self._view(self._allocs[k]) for k in sorted(self._allocs))
 
+    def hold(self, hold_id: str) -> HoldView | None:
+        h = self._holds.get(hold_id)
+        return None if h is None else _hold_view(h)
+
+    def holds(self) -> tuple[HoldView, ...]:
+        return tuple(_hold_view(self._holds[k]) for k in sorted(self._holds))
+
     def month_usage(self, month: str) -> int:
-        return _add(*(_usage(a) for a in self._allocs.values() if a.month == month))
+        allocated = _add(*(_usage(a) for a in self._allocs.values() if a.month == month))
+        return _add(allocated, self._holds_usage(month))
+
+    def _holds_usage(self, month: str) -> int:
+        return _add(*(_hold_usage(h) for h in self._holds.values() if h.month == month))
 
     def month_cap(self, month: str) -> int | None:
         caps = [e.monthly_cap for e in self._envelopes.values() if e.month == month]
@@ -192,7 +240,7 @@ class SpendLedgerState:
 
     # ---------------------------------------------------------------- rules
 
-    def check(self, body: EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release) -> None:
+    def check(self, body: AnyBody) -> None:
         """Raise ``SpendRefusedError`` unless ``body`` may be appended now."""
         if isinstance(body, EnvelopeOpen):
             self._check_open(body)
@@ -202,6 +250,10 @@ class SpendLedgerState:
             self._check_allocate(body)
         elif isinstance(body, Charge):
             self._check_charge(body)
+        elif isinstance(body, HoldNextMonth):
+            self._check_hold(body)
+        elif isinstance(body, HoldSettle):
+            self._check_settle(body)
         else:
             self._check_release(body)
 
@@ -214,7 +266,7 @@ class SpendLedgerState:
             raise SpendRefusedError("ENVELOPE_ALREADY_OPEN")
         others = [e for e in self._envelopes.values() if e.month == b.month]
         cap = _lowest([e.monthly_cap for e in others] + [b.monthly_cap])
-        held = _add(*(self._held_by(e) for e in others))
+        held = _add(*(self._held_by(e) for e in others), self._holds_usage(b.month))
         if _add(held, b.amount) > cap:
             raise SpendRefusedError("OVER_MONTH_CAP")
 
@@ -265,6 +317,27 @@ class SpendLedgerState:
         if b.release_amount > unused:
             raise SpendRefusedError("RELEASE_TOO_LARGE")
 
+    def _check_hold(self, b: HoldNextMonth) -> None:
+        a = self._allocs.get(b.alloc_id)
+        if a is None:
+            raise SpendRefusedError("UNKNOWN_ALLOCATION")
+        if not b.month > a.month:
+            raise SpendRefusedError("HOLD_MONTH_NOT_LATER")
+        if b.amount > a.amount_max:
+            raise SpendRefusedError("HOLD_ABOVE_ALLOCATION")
+        for h in self._holds.values():
+            if h.alloc_id == b.alloc_id and h.month == b.month:
+                raise SpendRefusedError("HOLD_EXISTS")
+        _add(self.month_usage(b.month), b.amount)
+
+    def _check_settle(self, b: HoldSettle) -> None:
+        h = self._holds.get(b.hold_id)
+        if h is None:
+            raise SpendRefusedError("UNKNOWN_HOLD")
+        if h.settled:
+            raise SpendRefusedError("HOLD_SETTLED")
+        _add(self.month_usage(h.month) - _hold_usage(h), b.kept)
+
     # ---------------------------------------------------------------- apply
 
     def _apply(self, entry: SignedEntry) -> None:
@@ -297,6 +370,14 @@ class SpendLedgerState:
             a = self._allocs[b.alloc_id]
             a.actual = b.actual_confirmed
             a.pending = b.pending_unknown
+        elif isinstance(b, HoldNextMonth):
+            self._holds[b.hold_id] = _Hold(
+                hold_id=b.hold_id, alloc_id=b.alloc_id, month=b.month, amount=b.amount
+            )
+        elif isinstance(b, HoldSettle):
+            h = self._holds[b.hold_id]
+            h.settled = True
+            h.kept = b.kept
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount
@@ -304,6 +385,18 @@ class SpendLedgerState:
         self._by_key[entry.idempotency_key] = entry
         self.head_seq = entry.seq
         self.head_hash = entry_hash(entry)
+
+
+def _hold_view(h: _Hold) -> HoldView:
+    return HoldView(
+        hold_id=h.hold_id,
+        alloc_id=h.alloc_id,
+        month=h.month,
+        amount=h.amount,
+        settled=h.settled,
+        kept=h.kept,
+        usage=_hold_usage(h),
+    )
 
 
 def _lowest(caps: list[int]) -> int:

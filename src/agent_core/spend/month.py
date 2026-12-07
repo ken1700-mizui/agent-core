@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent_core.spend.errors import SpendRefusedError
-from agent_core.spend.types import MAX_AMOUNT, Allocate
+from agent_core.spend.types import MAX_AMOUNT, Allocate, HoldNextMonth
 
 
 class Clock(Protocol):
@@ -244,3 +244,19 @@ def check_continuation(
         raise SpendRefusedError("NOT_A_LATER_MONTH")
     if task_used + following.amount_max > task_cap:
         raise SpendRefusedError("OVER_TASK_CAP")
+
+
+def next_month_holds(
+    alloc: Allocate, *, call_id: str, months: tuple[str, ...], max_cost: int
+) -> tuple[HoldNextMonth, ...]:
+    """G04 decision 3: one ``HOLD_NEXT_MONTH`` body for each candidate billing month
+    of the call (``CallExposure.months_of``) that is later than the allocation's
+    month. The hold id follows from the call and the month, so writing them again
+    is idempotent."""
+    return tuple(
+        HoldNextMonth(
+            hold_id=f"hold-{call_id}-{month}", alloc_id=alloc.alloc_id, month=month, amount=max_cost
+        )
+        for month in months
+        if month > alloc.month
+    )

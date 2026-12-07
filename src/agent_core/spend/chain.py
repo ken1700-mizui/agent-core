@@ -11,15 +11,7 @@ import hashlib
 import json
 
 from agent_core.spend.signer import Signer
-from agent_core.spend.types import (
-    Allocate,
-    Charge,
-    EnvelopeClose,
-    EnvelopeOpen,
-    Release,
-    SignedEntry,
-    idempotency_key,
-)
+from agent_core.spend.types import AnyBody, SignedEntry, idempotency_key
 
 GENESIS_HASH = "sha256:" + "0" * 64
 _DOMAIN = b"agent-core/v1/spend-ledger/entry\x00"
@@ -30,7 +22,7 @@ def message_bytes(
     seq: int,
     prev_hash: str,
     key: str,
-    body: EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release,
+    body: AnyBody,
 ) -> bytes:
     document = {
         "v": 1,
@@ -53,7 +45,7 @@ def seal(
     *,
     seq: int,
     prev_hash: str,
-    body: EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release,
+    body: AnyBody,
     signer: Signer,
 ) -> SignedEntry:
     key = idempotency_key(body)

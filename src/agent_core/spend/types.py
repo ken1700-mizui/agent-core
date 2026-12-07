@@ -84,12 +84,35 @@ class Release(_Frozen):
     release_amount: Amount
 
 
+class HoldNextMonth(_Frozen):
+    """A call of ``alloc_id`` may be billed to the later ``month``: hold ``amount`` there
+    (G04 decision 3). A record of what has happened: no cap refuses it."""
+
+    kind: Literal["HOLD_NEXT_MONTH"] = "HOLD_NEXT_MONTH"
+    hold_id: Ident
+    alloc_id: Ident
+    month: Month
+    amount: Amount
+
+
+class HoldSettle(_Frozen):
+    """The one reconciliation of a hold: ``kept`` stays counted in the hold's month."""
+
+    kind: Literal["HOLD_SETTLE"] = "HOLD_SETTLE"
+    hold_id: Ident
+    settle_id: Ident
+    kept: Amount
+
+
+AnyBody = EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release | HoldNextMonth | HoldSettle
+
 Body = Annotated[
-    EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release, Field(discriminator="kind")
+    EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release | HoldNextMonth | HoldSettle,
+    Field(discriminator="kind"),
 ]
 
 
-def idempotency_key(body: EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release) -> str:
+def idempotency_key(body: AnyBody) -> str:
     """The key that makes a record unique in the ledger (E 34.1)."""
     if isinstance(body, EnvelopeOpen):
         return f"envelope:{body.envelope_id}"
@@ -99,6 +122,10 @@ def idempotency_key(body: EnvelopeOpen | EnvelopeClose | Allocate | Charge | Rel
         return f"alloc:{body.alloc_id}"
     if isinstance(body, Charge):
         return f"charge:{body.charge_id}"
+    if isinstance(body, HoldNextMonth):
+        return f"hold:{body.hold_id}"
+    if isinstance(body, HoldSettle):
+        return f"hold_settle:{body.settle_id}"
     return f"release:{body.release_id}"
 
 
