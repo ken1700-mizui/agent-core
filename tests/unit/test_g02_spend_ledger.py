@@ -769,6 +769,7 @@ def test_the_spend_package_imports_only_itself_the_stdlib_and_pydantic() -> None
                         "__future__",
                         "collections",
                         "dataclasses",
+                        "datetime",
                         "enum",
                         "hashlib",
                         "hmac",
