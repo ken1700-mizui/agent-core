@@ -20,6 +20,26 @@
 | 禁止事項（変わらない） | Batch 3 以後の実装（WP2-09・10・12〜15）、資産・Template・Workflow の製品の実装、dev タスクの正式な固定、SG-1 の合格の宣言、統計の合格の基準の緩和とシードの選別、不合格の記録の削除、E-5・E-6、CI の実行と設定の変更、信頼しないコードの実行、Deadline Supervisor の無断の実装と新しい OS の権限の追加、P1 から Docker を操作すること、承認されていない依存関係、有料 API と有料のサービス、実モデルと実データ、validation と holdout への接続、サブエージェント、`OWNER_DECISIONS.md` を無断で変えること、`main` への直接の Push、Force Push、マージ（全文は `AGENTS.md`） |
 | 参照する資料 | `AGENTS.md`、`docs/decisions/OWNER_DECISIONS.md`、`docs/decisions/PHASE_1_APPROVAL.md`、`ROADMAP.md`、`E_INTEGRATION.md`、`RESOLUTION_MATRIX.md`、`PHASE_1_IMPLEMENTATION_PLAN.md`、`docs/adr/`、`docs/reviews/PHASE_0_REVIEW.md`、`docs/reviews/FINAL_AUDIT_CHECKLIST.md`、`docs/reviews/CODEX_PHASE_0_AUDIT.md` |
 
+### 1.1 C02 の MEDIUM 13 本の直す期限（D120、オーナーの決定 2026-12-07）
+
+C02（`claude/agent-core-overnight-audit-2tye3n` のアーカイブ、`audit/reports/`）の MEDIUM のうち、次の 13 本は、それぞれの期限までに直す。期限の前にその作業を始めない（期限は、その作業の開始の条件）。どれも、D120 の時点で未修正。
+
+| 期限（この前に直す） | 所見（C02 の見出しの要約） |
+|---|---|
+| dev のタスクの固定の前 | T12-F1：固定した catalog が hidden test を縛らない（HIDDEN_TESTS の task が `hidden_tests_ref=None` で固定できる） |
+| WP2-12・WP2-14 の前 | T13-F1：既定の `delta_imp_b = 0.0`（または `delta_imp <= 0`）で、有意でない区間（L == 0）が CONFIRMED と付けられ、`decide()` が採る |
+| WP2-12・WP2-14 の前 | T13-F2：sign-flip の道で一つの NaN が決定的な判定を出す（開いた側）。`cost_time_comparison`・`log_ratio_pair` が NaN を受ける |
+| WP2-12・WP2-14 の前 | T13-F3：結果の保存が、1 つの trial に矛盾する複数の ScoreRecord（trial の `task_outcome` と矛盾する score を含む）を受ける |
+| WP2-12・WP2-14 の前 | T13-F4：AnalysisResult と Decision が、事前登録・保存した trial・互いに束ねられずに保存される（D.V1、Safety Gate） |
+| WP2-12・WP2-14 の前 | C3-N1：登録が負の δ_imp を受け、規則 A が統計的に悪い構成を採る |
+| WP2-12 の前 | T03-F1：予約を超える既知の費用の下限が予算に数えられず、OVERRUN も止めも無く、後の予約が上限を越えて通る |
+| WP2-12 の前 | T04-F1：実験の単位の OVERRUN／UNEXPLAINED の止めが home ごと。home を替えると消え、持ち越しの照合の間に元の home に記録した止めが先端に届かない |
+| WP2-12 の前 | T04-F2：T03-F1 の実験の単位への波及。予約を超える既知の下限が後継に hold の額だけ持ち越され、後継の上限が高すぎ、実験の確定の合計が `experiment_cap_xtu` を超える |
+| WP2-12 の前 | T08-F2：home の chain の MAC が鍵の欄を覆わず、本物の解決の記録が鍵なしに再生できる。`state()` が重複を受け、`repair()` が実験の上限を chain の本当の値より上げる |
+| 圧縮を Agent のループに入れる前 | T14-F1：圧縮の選択が、今の tool 呼び出しの組と保留の呼び出し（守る項目）を記録なしに落とす |
+| 圧縮を Agent のループに入れる前 | T14-F2：ST5 の `reconstruct` が、要約が引かない利用者の message（I3）と project の規則を落とし、tool の組の片方だけを運ぶことがある |
+| Phase 3A の前 | T08-F1：`sqlite_*` という名前の余分な trigger や index が journal の schema の確認を素通りし、journal の書き込みの transaction の中で毎回走る |
+
 ## 2. 作業単位の進捗
 
 > この章の各行は、記録した時点の状態を残している（「CI が未実行」「レビュー待ち」などは当時の記述）。現在の状態は1章と `docs/reviews/PHASE_1_ACCEPTANCE.md`（1章、8章、11章）を正とする。
