@@ -10,8 +10,13 @@ checked against the daemon's supported range before use.
 
 D113: ``time_limit`` shortens every timeout inside its block to what is left of
 it (and refuses a call once nothing is left), so P2 can bound the time of its
-retries. Like the timeout itself, the bound applies to each blocking socket
-operation of a call.
+retries.
+
+D118 (P115-N2): a call's timeout (cut to what is left of an active
+``time_limit``) is the deadline of the whole call, not of each socket
+operation: before every send and receive what is left is measured again and
+set as the socket timeout, and the call ends (``DockerError``) once nothing is
+left. A daemon that answers one byte at a time cannot hold a call longer.
 """
 
 from __future__ import annotations
@@ -40,20 +45,55 @@ class DockerError(Exception):
         self.status = status
 
 
+class _DeadlineSocket(socket.socket):
+    """D118: a stream socket whose every send and receive runs within what is
+    left of one deadline (``time.monotonic`` seconds)."""
+
+    deadline: float = 0.0
+
+    def _arm(self) -> None:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the deadline of the call is spent")
+        self.settimeout(left)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self._arm()
+        return super().recv_into(buffer, nbytes, flags)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._arm()
+        return super().recv(bufsize, flags)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._arm()
+        return super().send(data, flags)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        self._arm()  # the socket timeout bounds the whole sendall
+        super().sendall(data, flags)
+
+
+def _connect_unix(path: Path, deadline: float) -> socket.socket:
+    sock = _DeadlineSocket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.deadline = deadline
+        sock._arm()
+        sock.connect(str(path))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 class _UnixConnection(http.client.HTTPConnection):
     def __init__(self, path: Path, timeout: float) -> None:
         super().__init__("docker", timeout=timeout)
         self._path = path
+        self._deadline = time.monotonic() + timeout  # D118: of the whole call
 
     def connect(self) -> None:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(self.timeout)
-            sock.connect(str(self._path))
-        except BaseException:
-            sock.close()
-            raise
-        self.sock = sock
+        self.sock = _connect_unix(self._path, self._deadline)
 
 
 class DockerAPI:
@@ -68,9 +108,10 @@ class DockerAPI:
 
     @contextlib.contextmanager
     def time_limit(self, seconds: float) -> Iterator[None]:
-        """D113: every call in the block ends within ``seconds`` (each timeout is
-        cut to what is left; none starts once nothing is left). Nested limits
-        keep the earlier end. Per thread."""
+        """D113: every call in the block ends within ``seconds`` (each call's
+        deadline is cut to what is left; none starts once nothing is left).
+        D118: the deadline bounds the whole call (every send and receive), not
+        each socket operation. Nested limits keep the earlier end. Per thread."""
         outer: float | None = getattr(self._limit, "end", None)
         end = time.monotonic() + max(0.0, seconds)
         self._limit.end = end if outer is None else min(outer, end)

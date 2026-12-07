@@ -17,6 +17,12 @@ deadlines waited. D113:
 The Docker double here takes broker-clock time for a failing call (a Docker
 timeout), cut short by an active ``time_limit`` (what the Docker client does
 with its socket timeout). One test uses real time.
+
+D118 (P115-N1, N3): in a request every try, the first too, now runs within
+what is left of the request (``REQUEST_BUDGET_MS``), and the enforcement of
+other deadlines runs under its own time limit (``DUE_TRY_MS``), each receipt
+once per request. The three request-path tests below check those bounds; the
+watchdog tick keeps the D113 form (an unbounded first try, bounded retries).
 """
 
 from __future__ import annotations
@@ -157,6 +163,23 @@ def _due(broker: Broker, receipt: ReceiptId) -> int:
     return int(entry["started_ms"]) + int(entry["deadline_ms"])
 
 
+CYCLE_MS = 1_000  # the watchdog's cycle
+
+
+def _tick_until_stopped(broker: Broker, sandbox: Any, clock: Any, receipt: ReceiptId) -> int:
+    """D118: one watchdog tick; a deadline it could not reach within its own
+    time (TICK_BUDGET_MS) is enforced first by the next tick, at its very
+    start. Returns the delay of the stop after the deadline."""
+    broker.tick()
+    if broker.record_state(receipt) is not SandboxState.STOPPED:
+        clock.now += CYCLE_MS
+        started = clock.now
+        broker.tick()
+        assert broker.record_state(receipt) is SandboxState.STOPPED
+        assert sandbox.stop_times(receipt)[0] == started  # first, at the next tick's start
+    return int(sandbox.stop_times(receipt)[0]) - _due(broker, receipt)
+
+
 # ------------------------------------------------------------------ the budget
 
 
@@ -178,18 +201,13 @@ def test_the_retries_of_one_request_operation_end_within_the_budget(
     before = clock.now
     assert _refusal(lambda: bw.make_client(broker).status(_status(hang))) == "SANDBOX_FAILURE"
     elapsed = clock.now - before
-    # A request first runs a tick (its observe of the live execution is one
-    # operation), then its own observe: two operations, each bounded alone.
-    operations = _operations(sandbox, "observe", since)
-    assert len(operations) == 2, operations
-    for tries in operations:
-        assert tries[0][1] is None  # the first try: Docker's own timeout
-        assert all(limit is not None and 0 < limit <= BUDGET_MS for _at, limit in tries[1:])
-        assert _retry_time(tries, cost_ms) <= BUDGET_MS
-    # the first try is bounded by Docker's own timeout; the retries by the budget
-    assert elapsed <= len(operations) * (cost_ms + BUDGET_MS), elapsed
-    if cost_ms >= BUDGET_MS:
-        assert any("budget" in text for text in broker.backend_errors), broker.backend_errors
+    # A request first runs a tick (its observe of the live execution), then its
+    # own observe. D118: every try, the first too, runs within what is left of
+    # the request; the request ends within REQUEST_BUDGET_MS.
+    tries = [(at, limit) for name, _r, at, limit in sandbox.log[since:] if name == "observe"]
+    assert tries
+    assert all(limit is not None and 0 < limit <= BUDGET_MS for _at, limit in tries), tries
+    assert elapsed <= getattr(broker_server, "REQUEST_BUDGET_MS", 3_000), elapsed
     assert broker.backend_errors  # every failed try is recorded
     broker.close()
 
@@ -210,17 +228,24 @@ def test_the_retries_in_a_tick_end_within_the_budget(
     broker.close()
 
 
-def test_a_retry_never_starts_once_the_budget_is_spent(tmp_path: Path) -> None:
+def test_a_retry_never_starts_once_the_budget_is_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D118: shown on a watchdog tick whose own time (TICK_BUDGET_MS, which
+    bounds every try since D118) is made longer than the first try and the
+    budget, so that the retry budget is what ends the retries."""
+    monkeypatch.setattr(broker_server, "TICK_BUDGET_MS", 60_000, raising=False)
     broker, sandbox, _clock = _broker(tmp_path)
-    hang = _start(broker, deadline_ms=600_000)
+    _start(broker, deadline_ms=600_000)
     sandbox.costs[("observe", None)] = 10_000
     since = len(sandbox.log)
-    _refusal(lambda: bw.make_client(broker).status(_status(hang)))
+    broker.tick()
     operations = _operations(sandbox, "observe", since)
-    assert len(operations) == 2  # the request's tick, then its own observe
+    assert len(operations) == 1  # the tick's observe of the live execution
     for tries in operations:
-        # one unbounded first try, then retries only within what is left of the budget
-        assert tries[0][1] is None
+        # a first try within the tick's time, then retries only within what is
+        # left of the budget
+        assert tries[0][1] is None or tries[0][1] > BUDGET_MS
         assert _retry_time(tries, 10_000) <= BUDGET_MS
         assert all(limit is not None and limit > 0 for _at, limit in tries[1:])
         assert len(tries) == 2  # the first retry spends the budget: no third try
@@ -275,9 +300,7 @@ def test_a_deadline_reached_during_another_executions_retries_is_enforced_before
     due = _start(broker, deadline_ms=1_000)
     clock.now = _due(broker, due.receipt_id) - 1_500  # it falls due during the retries
     sandbox.costs[("observe", slow.receipt_id)] = 1_000
-    broker.tick()
-    assert broker.record_state(due.receipt_id) is SandboxState.STOPPED
-    delay = sandbox.stop_times(due.receipt_id)[0] - _due(broker, due.receipt_id)
+    delay = _tick_until_stopped(broker, sandbox, clock, due.receipt_id)
     assert 0 <= delay <= 1_000, delay  # at most one try of the other operation
     broker.close()
 
@@ -320,7 +343,9 @@ def test_the_delay_of_another_deadline_is_bounded_by_one_try(
 
 
 def test_the_other_executions_are_tried_once_before_a_retry_not_retried(tmp_path: Path) -> None:
-    """Enforcing other deadlines before a retry never nests retries."""
+    """Enforcing other deadlines before a retry never nests retries. D118: in
+    a request each other execution is visited once (its immediate failures
+    retried back to back), under the enforcement's own time limit."""
     broker, sandbox, clock = _broker(tmp_path)
     slow = _start(broker, deadline_ms=600_000)
     due = _start(broker, deadline_ms=1_000)
@@ -331,25 +356,15 @@ def test_the_other_executions_are_tried_once_before_a_retry_not_retried(tmp_path
     _refusal(lambda: bw.make_client(broker).status(_status(slow)))
     from agent_core_broker.server import BACKEND_ATTEMPTS
 
-    # The request's own observe of ``slow`` is its last operation; before each
-    # of its retries the other (expired) execution gets one stop try, no more.
-    own = [
-        i
-        for i, (m, r, _at, limit) in enumerate(sandbox.log)
-        if i >= since and m == "observe" and r == slow.receipt_id and limit is None
-    ][-1]
-    tries = [
-        i
-        for i in range(own, len(sandbox.log))
-        if sandbox.log[i][:2] == ("observe", slow.receipt_id)
-    ]
+    due_try_ms = getattr(broker_server, "DUE_TRY_MS", 1_000)
+
     stops = [
-        i for i in range(own, len(sandbox.log)) if sandbox.log[i][:2] == ("stop", due.receipt_id)
+        i for i in range(since, len(sandbox.log)) if sandbox.log[i][:2] == ("stop", due.receipt_id)
     ]
     assert 1 <= len(stops) <= BACKEND_ATTEMPTS - 1, stops
-    for before, after in zip(tries, [*tries[1:], len(sandbox.log)], strict=True):
-        assert len([i for i in stops if before < i < after]) <= 1  # never retried
-    assert all(sandbox.log[i][3] is None for i in stops)  # not under slow's time limit
+    assert stops == list(range(stops[0], stops[0] + len(stops)))  # one visit
+    limits = [sandbox.log[i][3] for i in stops]
+    assert all(limit is not None and limit <= due_try_ms for limit in limits), limits
     assert any("stop" in text for text in broker.backend_errors)
     broker.close()
 
@@ -378,15 +393,15 @@ def test_a_deadline_that_falls_due_during_the_last_retry_is_enforced_in_the_same
     tmp_path: Path,
 ) -> None:
     """After the last retry no further retry runs: the tick enforces what fell
-    due during it once more at its end (it does not wait for the next tick)."""
+    due during it once more at its end (it does not wait for the next tick).
+    D118: a watchdog tick now ends within TICK_BUDGET_MS, before this deadline;
+    the next tick enforces it first, at its very start."""
     broker, sandbox, clock = _broker(tmp_path)
     slow = _start(broker, deadline_ms=600_000)
     due = _start(broker, deadline_ms=1_000)
     clock.now = _due(broker, due.receipt_id) - 2_500  # due during the third try
     sandbox.costs[("observe", slow.receipt_id)] = 1_000
-    broker.tick()
-    assert broker.record_state(due.receipt_id) is SandboxState.STOPPED
-    delay = sandbox.stop_times(due.receipt_id)[0] - _due(broker, due.receipt_id)
+    delay = _tick_until_stopped(broker, sandbox, clock, due.receipt_id)
     assert 0 <= delay <= 1_000, delay
     broker.close()
 
@@ -404,10 +419,8 @@ def test_a_deadline_reached_while_the_tick_works_is_judged_when_its_turn_comes(
     clock.now = _due(broker, due.receipt_id) - 2_500  # ``first`` is long expired
     sandbox.costs[("observe", first.receipt_id)] = 1_000  # 3 tries: 3 s
     sandbox.costs[("observe", last.receipt_id)] = 1_000
-    broker.tick()
+    delay = _tick_until_stopped(broker, sandbox, clock, due.receipt_id)
     assert broker.record_state(first.receipt_id) is SandboxState.STOPPED
-    assert broker.record_state(due.receipt_id) is SandboxState.STOPPED
-    delay = sandbox.stop_times(due.receipt_id)[0] - _due(broker, due.receipt_id)
     assert 0 <= delay <= 1_000, delay  # at most one try of another operation
     broker.close()
 

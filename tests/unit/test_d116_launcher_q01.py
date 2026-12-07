@@ -56,7 +56,7 @@ from support import e6_trust as trust
 from support import safety_world as sw
 from support import supervisor_world as dsw
 from support.e6_identity import IdentityError, TrustAnchor
-from support.e6_observations import encode
+from support.e6_observations import ObservationError, encode
 
 V_SHA = "f" * 40
 NOW = 1_000_000_000_000
@@ -97,7 +97,8 @@ def _open(s: SimpleNamespace, **kw: Any) -> Any:
     args: dict[str, Any] = {
         "anchor_id": ANCHOR_ID, "harness_uid": HARNESS, "identity": s.identity,
         "is_revoked": s.owner.is_revoked, "clock_ns": lambda: s.now[0],
-        "record_key": dsw.DS_KEY, "evidence_root": root,
+        "record_key": dsw.DS_KEY, "evidence_root": root, "p1_root": s.p1_root,
+        "run_units": lambda launch_id: dict(s.units),
     }  # fmt: skip
     args.update(kw)
     return lm.TrustedLauncher.open(s.key_path, **args)
@@ -115,8 +116,10 @@ def w(tmp_path: Path) -> Iterator[SimpleNamespace]:
     s = SimpleNamespace(
         tmp=tmp_path, spec=spec, inputs=inputs, files=files, now=[NOW],
         owner=lm.OwnerAuthority(ANCHOR_ID, OWNER_KEY), identity=_Identity(),
-        key_path=_store(tmp_path / "authority"),
+        key_path=_store(tmp_path / "authority"), p1_root=tmp_path / "p1-homes",
+        units={"p1": "inactive", "p2": "inactive"},
     )  # fmt: skip
+    s.p1_root.mkdir(mode=0o700)
     s.launcher = _open(s)
     s.permit = _permit(s)
     yield s
@@ -671,12 +674,21 @@ def _tenant() -> str:
     return str(b.TENANT)
 
 
+def _place(w: Any, launch_id: str, path: Path, journal: str = "p1-journal.db") -> Path:
+    """D118 (Q02-F3): the P1 journal at the authority's layout
+    (``p1_root/<launch id>/<journal>``): a copy of ``path`` (and its WAL)."""
+    home = w.p1_root / launch_id
+    home.mkdir(mode=0o700, exist_ok=True)
+    for suffix in ("", "-wal"):
+        if Path(f"{path}{suffix}").exists():
+            (home / f"{journal}{suffix}").write_bytes(Path(f"{path}{suffix}").read_bytes())
+    return Path(home / journal)
+
+
 def test_w3_the_authority_reads_and_records_the_p1_head_for_the_launch(w: Any) -> None:
     launch = w.launcher.launch(w.permit, w.inputs)
-    path = _p1_journal(w.tmp / "p1")
-    seq, digest = w.launcher.confirm_journal_head(
-        launch, journal="p1-journal.db", tenant=_tenant(), path=path
-    )
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    seq, digest = w.launcher.confirm_journal_head(launch, journal="p1-journal.db", tenant=_tenant())
     row = _rows(w)[-1]
     assert row["op"] == lm.JOURNAL_HEAD_OP == "p1_journal_head"
     assert (row["launch_id"], row["journal"], row["tenant"]) == (
@@ -691,8 +703,8 @@ def test_w3_the_authority_reads_and_records_the_p1_head_for_the_launch(w: Any) -
 
 def test_w3_a_second_confirmation_of_the_same_journal_is_refused(w: Any) -> None:
     launch = w.launcher.launch(w.permit, w.inputs)
-    path = _p1_journal(w.tmp / "p1")
-    kw = {"journal": "p1-journal.db", "tenant": _tenant(), "path": path}
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    kw = {"journal": "p1-journal.db", "tenant": _tenant()}
     w.launcher.confirm_journal_head(launch, **kw)
     with pytest.raises(lm.LaunchRefusedError, match="already confirmed"):
         w.launcher.confirm_journal_head(launch, **kw)
@@ -703,13 +715,13 @@ def test_w3_a_second_confirmation_of_the_same_journal_is_refused(w: Any) -> None
 @pytest.mark.parametrize("case", ["foreign-launch", "missing", "no-tenant", "bad-name", "closed"])
 def test_w3_a_confirmation_that_cannot_be_made_is_refused_and_recorded(w: Any, case: str) -> None:
     launch = w.launcher.launch(w.permit, w.inputs)
-    path = _p1_journal(w.tmp / "p1")
-    kw: dict[str, Any] = {"journal": "p1-journal.db", "tenant": _tenant(), "path": path}
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    kw: dict[str, Any] = {"journal": "p1-journal.db", "tenant": _tenant()}
     target: Any = launch
     if case == "foreign-launch":
         target = dataclasses.replace(launch)
     elif case == "missing":
-        kw["path"] = w.tmp / "absent" / "journal.db"
+        kw["journal"] = "absent.db"
     elif case == "no-tenant":
         kw["tenant"] = "tnt_" + "0" * 26
     elif case == "bad-name":
@@ -724,9 +736,8 @@ def test_w3_a_confirmation_that_cannot_be_made_is_refused_and_recorded(w: Any, c
 def test_w3_the_rows_of_another_launch_are_not_this_launchs(w: Any) -> None:
     first = w.launcher.launch(w.permit, w.inputs)
     second = w.launcher.launch(_permit(w, launch_id="launch-2"), w.inputs)
-    w.launcher.confirm_journal_head(
-        first, journal="p1-journal.db", tenant=_tenant(), path=_p1_journal(w.tmp / "p1")
-    )
+    _place(w, first.launch_id, _p1_journal(w.tmp / "p1"))
+    w.launcher.confirm_journal_head(first, journal="p1-journal.db", tenant=_tenant())
     assert lm.journal_head_rows(w.launcher.anchor, second) == ()
     assert len(lm.journal_head_rows(w.launcher.anchor, first)) == 1
 
@@ -738,3 +749,307 @@ def test_w3_rows_are_given_only_for_an_issued_live_anchor_and_its_launch(w: Any)
     w.launcher.close()
     with pytest.raises(lm.RecordError, match="closed"):
         lm.journal_head_rows(w.launcher.anchor, launch)
+
+
+# ---------------------------------------------------------------- D118 (Q02-F1..F3, F5, F6)
+
+
+class _SwappingInputs(Mapping[str, Any]):
+    """An inventory whose reading runs ``act`` first (user code inside the
+    launcher's one read of it)."""
+
+    def __init__(self, data: dict[str, Any], act: Any) -> None:
+        self.data, self.act = data, act
+
+    def __getitem__(self, key: str) -> Any:
+        self.act()
+        return self.data[key]
+
+    def __iter__(self) -> Any:
+        self.act()
+        return iter(self.data)
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+
+class _Str(str):
+    __slots__ = ()
+
+
+def test_d118_f1_a_field_swapped_while_the_inventory_is_read_is_not_used(w: Any) -> None:
+    """Q02-F1: the permit's ``mac`` swapped for a ``str`` subclass inside the
+    one read of the inventory. Before D118 the field was read again after:
+    admitted and prepared, then the ``launched`` row failed (a launch with no
+    row, ACCEPTED by C6). Now each field is read once, before."""
+    permit = _permit(w)
+    mac = permit.mac
+
+    def swap() -> None:
+        object.__setattr__(permit, "mac", _Str(mac))
+
+    object.__setattr__(
+        permit, "inputs", MappingProxyType(_SwappingInputs(dict(permit.inputs), swap))
+    )
+    launch = w.launcher.launch(permit, w.inputs)
+    launched = [r for r in _rows(w) if r["op"] == "launched"]
+    assert [(r["launch_id"], r["permit_mac"]) for r in launched] == [(launch.launch_id, mac)]
+    assert lm.launch_problem(w.launcher.anchor, launch) == ""
+
+
+def test_d118_f1_a_launch_is_registered_only_after_its_launched_row(
+    w: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = lm.OperationRecord.append
+
+    def append(self: Any, *args: Any, **fields: Any) -> None:
+        if "launched" in args:
+            raise ObservationError("the launched row cannot be encoded")
+        real(self, *args, **fields)
+
+    monkeypatch.setattr(lm.OperationRecord, "append", append)
+    with pytest.raises(lm.LaunchRefusedError, match="launched row"):
+        w.launcher.launch(w.permit, w.inputs)
+    monkeypatch.undo()
+    last = _rows(w)[-1]
+    assert (last["op"], last["launch_id"]) == ("refused", "launch-1")
+    assert w.launcher._launches == {}
+    with pytest.raises(lm.LaunchRefusedError, match="already used"):
+        w.launcher.launch(w.permit, w.inputs)  # the launch id stays consumed
+
+
+def test_d118_f2_the_record_is_read_only_outside_the_launcher(w: Any) -> None:
+    """Q02-F2: the public ``record`` is a read-only window; the record itself
+    takes rows only with the launcher's private token."""
+    view = w.launcher.record
+    assert not hasattr(view, "append")
+    assert view.session == _rows(w)[0]["session"]
+    before = view.export()
+    with pytest.raises(lm.RecordError, match="only the launcher"):
+        lm.OperationRecord.append(w.launcher._record, "token", lm.JOURNAL_HEAD_OP, journal="x")
+    with pytest.raises(TypeError):  # the old form (no token) does not write either
+        lm.OperationRecord.append(w.launcher._record, lm.JOURNAL_HEAD_OP, journal="x")  # type: ignore[call-arg]
+    with pytest.raises(lm.RecordError, match="only the launcher"):
+        w.launcher._record.append(object(), "launched", launch_id="launch-1")
+    assert view.export() == before
+
+
+def test_d118_f2_a_head_row_the_authority_did_not_confirm_is_refused(w: Any) -> None:
+    """Defence in depth: a ``p1_journal_head`` row of the launch that the
+    authority did not confirm itself (``_heads``) is not given to C6."""
+    launch = w.launcher.launch(w.permit, w.inputs)
+    w.launcher._record.append(
+        lm._MINT, lm.JOURNAL_HEAD_OP, launch_id=launch.launch_id, journal="p1-journal.db",
+        tenant=_tenant(), tenant_seq=1, head_hash="sha256:" + "0" * 64,
+    )  # fmt: skip
+    with pytest.raises(lm.RecordError, match="not confirmed by the authority"):
+        lm.journal_head_rows(w.launcher.anchor, launch)
+
+
+def test_d118_f1_rows_are_given_only_for_a_launch_with_its_launched_row(w: Any) -> None:
+    """C6 stage 4 asks for the ``launched`` row of the launch too (its
+    collector session and key digest): a launch registered without it (the
+    Q02-F1 state) gives no rows."""
+    launch = w.launcher.launch(w.permit, w.inputs)
+    ghost = dataclasses.replace(launch, launch_id="launch-ghost")
+    w.launcher._launches[ghost.launch_id] = ghost
+    with pytest.raises(lm.RecordError, match="no launched row"):
+        lm.journal_head_rows(w.launcher.anchor, ghost)
+    other = dataclasses.replace(
+        launch, collector=dataclasses.replace(launch.collector, session_id="launch-" + "0" * 32)
+    )
+    w.launcher._launches[launch.launch_id] = other
+    with pytest.raises(lm.RecordError, match="no launched row"):
+        lm.journal_head_rows(w.launcher.anchor, other)
+    rekeyed = dataclasses.replace(
+        launch, collector=dataclasses.replace(launch.collector, key=b"\x01" * 32)
+    )
+    w.launcher._launches[launch.launch_id] = rekeyed
+    with pytest.raises(lm.RecordError, match="no launched row"):
+        lm.journal_head_rows(w.launcher.anchor, rekeyed)
+
+
+def _confirm(w: Any, launch: Any, journal: str = "p1-journal.db") -> Any:
+    return w.launcher.confirm_journal_head(launch, journal=journal, tenant=_tenant())
+
+
+def test_d118_f3_the_confirmation_takes_no_path_from_its_caller() -> None:
+    import inspect
+
+    params = inspect.signature(lm.TrustedLauncher.confirm_journal_head).parameters
+    assert "path" not in params
+
+
+def test_d118_f3_the_confirmation_records_that_p1_and_p2_have_stopped(w: Any) -> None:
+    launch = w.launcher.launch(w.permit, w.inputs)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    _confirm(w, launch)
+    row = _rows(w)[-1]
+    assert row["op"] == lm.JOURNAL_HEAD_OP
+    assert (row["p1_state"], row["p2_state"]) == ("inactive", "inactive")
+
+
+@pytest.mark.parametrize(
+    "units",
+    [{"p1": "active", "p2": "inactive"}, {"p1": "inactive", "p2": "deactivating"},
+     {"p1": "inactive"}, {"p1": "inactive", "p2": 0}, "raises", "absent"],
+    ids=["p1-running", "p2-stopping", "p2-unknown", "not-a-state", "raises", "no-probe"],
+)  # fmt: skip
+def test_d118_f3_f6_no_confirmation_while_p1_or_p2_may_run(w: Any, units: Any) -> None:
+    """Q02-F3/F6: the authority confirms only once both units are stopped
+    (inactive or failed); otherwise refused and recorded (before: confirmed
+    while P1 still ran)."""
+    if units == "absent":
+        w.launcher.close()
+        w.launcher = _open(w, run_units=None)
+    launch = w.launcher.launch(w.permit, w.inputs)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    if units == "raises":
+        w.units = None  # dict(None) raises inside the probe
+    elif units != "absent":
+        w.units = units
+    with pytest.raises(lm.LaunchRefusedError, match="stopped"):
+        _confirm(w, launch)
+    assert _rows(w)[-1]["op"] == "head_refused"
+    assert lm.JOURNAL_HEAD_OP not in [r["op"] for r in _rows(w)]
+
+
+@pytest.mark.parametrize("where", ["journal", "home", "wal"])
+def test_d118_f3_f6_a_symlink_in_the_layout_is_refused(w: Any, where: str) -> None:
+    """The journal is opened from the authority's layout without following a
+    link (before: ``path.resolve()`` followed it)."""
+    launch = w.launcher.launch(w.permit, w.inputs)
+    real = _p1_journal(w.tmp / "p1")
+    home = w.p1_root / launch.launch_id
+    if where == "home":
+        other = w.tmp / "elsewhere"
+        other.mkdir(mode=0o700)
+        _place(w, "elsewhere", real)
+        os.symlink(w.p1_root / "elsewhere", home)
+    else:
+        home.mkdir(mode=0o700)
+        if where == "journal":
+            os.symlink(real, home / "p1-journal.db")
+        else:
+            _place(w, launch.launch_id, real)
+            (home / "p1-journal.db-wal").unlink(missing_ok=True)
+            os.symlink(real, home / "p1-journal.db-wal")
+    with pytest.raises(lm.LaunchRefusedError):
+        _confirm(w, launch)
+    assert lm.JOURNAL_HEAD_OP not in [r["op"] for r in _rows(w)]
+
+
+def test_d118_f3_a_hot_rollback_journal_is_refused(w: Any) -> None:
+    """A ``-journal`` file beside the journal: P1 stopped in a write that is
+    not rolled back yet, so the head read would not be P1's last state."""
+    launch = w.launcher.launch(w.permit, w.inputs)
+    placed = _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    Path(f"{placed}-journal").write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + b"\0" * 504)
+    with pytest.raises(lm.LaunchRefusedError, match="hot rollback journal"):
+        _confirm(w, launch)
+    assert _rows(w)[-1]["op"] == "head_refused"
+
+
+def test_d118_w04_a_journal_name_with_a_plain_prefix_is_refused(w: Any) -> None:
+    launch = w.launcher.launch(w.permit, w.inputs)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"), journal="p1 journal.db")
+    with pytest.raises(lm.LaunchRefusedError, match="plain name"):
+        _confirm(w, launch, journal="p1 journal.db")
+
+
+# ---------------------------------------------------------------- Q02-F5: the launcher's gaps
+
+
+def _record(session: str | None = None) -> Any:
+    """A record under the launcher's record key (what a holder of that key
+    could write)."""
+    record = lm.OperationRecord(lm.derive_keys(OWNER_KEY).record, lambda: NOW)
+    if session is not None:
+        record._session = session
+    record.append(lm._MINT, "open", anchor_id=ANCHOR_ID)
+    record.append(lm._MINT, "note", n=1)
+    return record
+
+
+@pytest.mark.parametrize("digits", [16, 31, 33])
+def test_d118_l10_a_session_id_of_another_length_is_refused(digits: int) -> None:
+    data = _record("a" * digits).export()
+    with pytest.raises(lm.RecordError, match="session"):
+        lm.verify_record(data, OWNER_KEY, sealed=False)
+
+
+def test_d118_l16_a_session_with_the_same_prefix_is_not_the_session() -> None:
+    record = _record()
+    other = record.session[:8] + ("0" if record.session[8] != "0" else "1") + record.session[9:]
+    with pytest.raises(lm.RecordError, match="session"):
+        lm.verify_record(record.export(), OWNER_KEY, sealed=False, session=other)
+    assert lm.verify_record(record.export(), OWNER_KEY, sealed=False, session=record.session)
+
+
+def test_d118_l17_a_later_row_naming_a_session_is_refused() -> None:
+    record = _record()
+    record.append(lm._MINT, "note", session="b" * 32)
+    with pytest.raises(lm.RecordError, match="session"):
+        lm.verify_record(record.export(), OWNER_KEY, sealed=False)
+
+
+@pytest.mark.parametrize("line", [0, 1, -1])
+def test_d118_l11_every_line_must_be_canonical(line: int) -> None:
+    """The first, a middle and the LAST line re-encoded with white space (its
+    MAC still verifies: it is over the content)."""
+    record = _record()
+    record.append(lm._MINT, "note", n=2)
+    lines = record.export().splitlines(keepends=True)
+    lines[line] = json.dumps(json.loads(lines[line])).encode() + b"\n"
+    with pytest.raises(lm.RecordError, match="canonical"):
+        lm.verify_record(b"".join(lines), OWNER_KEY, sealed=False)
+
+
+def test_d118_l15_the_launchers_own_check_binds_its_session(w: Any) -> None:
+    """Another record under the same key (another session) in place of the
+    launcher's: its own check refuses it, so C6 gets no rows."""
+    launch = w.launcher.launch(w.permit, w.inputs)
+    w.launcher._record._lines[:] = _record().export().splitlines(keepends=True)
+    with pytest.raises(lm.RecordError, match="session"):
+        w.launcher.verified_record()
+    with pytest.raises(lm.RecordError):
+        lm.journal_head_rows(w.launcher.anchor, launch)
+
+
+def _inputs_dir(w: Any, n: int) -> tuple[Path, dict[str, bytes]]:
+    root = w.tmp / f"inputs-{n}"
+    root.mkdir()
+    files = {lm.RUNSPEC_INPUT: w.files[lm.RUNSPEC_INPUT]}
+    files.update({f"extra-{i:02d}.json": b"{}" for i in range(n - 1)})
+    for name, content in files.items():
+        (root / name).write_bytes(content)
+        os.chmod(root / name, 0o444)
+    return root, files
+
+
+def test_d118_l04_exactly_max_inputs_are_admitted(w: Any) -> None:
+    root, files = _inputs_dir(w, lm.MAX_INPUTS)
+    launch = w.launcher.launch(_permit(w, inputs=files), root)
+    assert len(launch.inputs) == lm.MAX_INPUTS
+    root2, files2 = _inputs_dir(w, lm.MAX_INPUTS + 1)
+    with pytest.raises(lm.LaunchRefusedError, match="too large"):
+        w.launcher.launch(_permit(w, launch_id="launch-2", inputs=files2), root2)
+
+
+@pytest.mark.parametrize("case", ["lifetime", "not-after", "issued"])
+def test_d118_l05_l07_the_permit_bounds_are_inclusive(w: Any, case: str) -> None:
+    if case == "lifetime":
+        permit = _permit(w, issued_ns=NOW - 10, not_after_ns=NOW - 10 + lm.MAX_PERMIT_LIFETIME_NS)
+    elif case == "not-after":
+        permit = _permit(w, issued_ns=NOW - 10, not_after_ns=NOW)
+    else:
+        permit = _permit(w, issued_ns=NOW, not_after_ns=NOW + HOUR)
+    assert w.launcher.launch(permit, w.inputs).launch_id == "launch-1"
+    over = {
+        "lifetime": {"not_after_ns": NOW - 9 + lm.MAX_PERMIT_LIFETIME_NS},
+        "not-after": {"not_after_ns": NOW - 1},
+        "issued": {"issued_ns": NOW + 1},
+    }[case]
+    with pytest.raises(lm.LaunchRefusedError):
+        w.launcher.launch(_permit(w, launch_id="launch-2", **{**{"issued_ns": NOW - 10}, **over}),
+                          w.inputs)  # fmt: skip

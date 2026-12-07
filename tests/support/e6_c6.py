@@ -908,9 +908,8 @@ class Pipeline:
             raise C6RefusedError("E6_C6_EVIDENCE", "not the evidence this pipeline issued")
         anchor = self._anchor
         assert type(anchor) is launchers.LauncherAnchor
-        problem = launchers.anchor_problem(anchor)
-        if problem:
-            raise C6RefusedError("E6_C6_EVIDENCE", problem)
+        # the anchor is live: consume checked it just before, under the gate
+        # (D118, P115-I1)
         for name, data in evidence._items.items():
             if hashlib.sha256(data).hexdigest() != evidence._digests.get(name):
                 raise C6RefusedError("E6_C6_EVIDENCE", f"{name} does not match its digest")
@@ -930,6 +929,20 @@ class Pipeline:
                 raise C6RefusedError("E6_C6_CONSUMED", "the evidence was already consumed")
             if self._state is not State.ISSUED:
                 raise C6RefusedError("E6_C6_NOT_ISSUED", f"nothing is issued (state {self._state})")
+            if type(evidence) is not VerifiedEvidence or evidence is not self._evidence:
+                raise C6RefusedError("E6_C6_EVIDENCE", "not the evidence this pipeline issued")
+            anchor = self._anchor
+            assert type(anchor) is launchers.LauncherAnchor
+            ended = launchers.anchor_problem(anchor)
+            if ended:
+                # D118 (P115-I1): the launcher behind this pipeline's own
+                # evidence ended: it can never be consumed. Disposed now, not
+                # left to the caller's abandon().
+                refused = C6RefusedError("E6_C6_EVIDENCE", ended)
+                self._consumed = True
+                self._fail(refused)
+                self._dispose()
+                raise C6RefusedError(refused.code, refused.detail, self._outcome)
             checked = self._check_evidence(evidence)
             # one atomic step under the gate: consumed, and the lease started
             self._consumed = True
@@ -958,8 +971,7 @@ class Pipeline:
             assert self._outcome is not None
             return self._outcome
         self._result = result
-        self._end_lease()
-        self._dispose()
+        self._dispose()  # D118 (P115-C1): the lease ends inside stage 13
         assert self._outcome is not None
         return self._outcome
 
@@ -1050,40 +1062,58 @@ class Pipeline:
     def _dispose(self) -> None:
         """Stage 13: end the lease, take the disposal authority, release the
         lock; release the claim only when the cleanup is confirmed. Never
-        retried: an unconfirmed step is CLEANUP_INCOMPLETE and a refusal."""
+        retried: an unconfirmed step is CLEANUP_INCOMPLETE and a refusal.
+
+        D118 (P115-C1, C2): every step is tried on every exit, whatever an
+        earlier one did; each failure (an error or an interruption) is a
+        problem of the disposal (CLEANUP_INCOMPLETE, an Outcome), never a raw
+        error that skips the rest. An interruption leaves after the disposal.
+        The claim's release is confirmed by its status (RELEASED)."""
         self._move(State.DISPOSING)
         problems: list[str] = []
-        try:
-            problems.extend(self._end_lease())
-            budget, copy = self._budget, self._copy
-            if budget is not None and copy is not None:
-                budget.abandon(copy)  # an assembly that never began is released
-            if self._claim_held() or self._lock is not None:
-                token = self._token
-                authority = False
-                try:
-                    self._approve(Resource.SCANS, 1, Purpose.CLEANUP)
-                    if token is not None and self._claim_committed:
-                        self._config.registry.begin_disposal(token, self)
-                    authority = True
-                    self._trace.append("disposal_authority")
-                except Exception as exc:  # noqa: BLE001 -- recorded as a cleanup problem (CLEANUP_INCOMPLETE), never swallowed
-                    problems.append(f"the disposal is not authorized: {_reason(exc)}")
-                if authority and self._lock is not None:
-                    try:
-                        self._unlock()
-                    except Exception as exc:  # noqa: BLE001 -- recorded as a cleanup problem (CLEANUP_INCOMPLETE), never swallowed
-                        problems.append(f"the lock: {_reason(exc)}")
-                if authority and not problems and token is not None and self._claim_committed:
-                    self._config.registry.release(token, self)
-                    self._trace.append("claim_released")
-        except BaseException as exc:
-            problems.append(_reason(exc))
-            self._move(State.CLEANUP_INCOMPLETE)
-            self._finish(problems)
-            raise
+        interrupted: list[BaseException] = []
+
+        def step(what: str, call: Callable[[], Any]) -> tuple[bool, Any]:
+            try:
+                return True, call()
+            except BaseException as exc:  # noqa: BLE001 -- recorded as a cleanup problem (CLEANUP_INCOMPLETE); an interruption is raised after the disposal
+                problems.append(f"{what}: {_reason(exc)}")
+                if not isinstance(exc, Exception):
+                    interrupted.append(exc)
+                return False, None
+
+        ended, lease_problems = step("the lease end", self._end_lease)
+        if ended:
+            problems.extend(lease_problems)
+        budget, copy = self._budget, self._copy
+        if budget is not None and copy is not None:
+            step("the budget", lambda: budget.abandon(copy))  # an unbegun assembly is released
+        _, held = step("the claim status", self._claim_held)
+        if held or self._lock is not None:
+            token = self._token
+            authority, _ = step("the disposal is not authorized", self._authorize)
+            if authority and self._lock is not None:
+                step("the lock", self._unlock)
+            if authority and not problems and token is not None and self._claim_committed:
+                step("the claim", lambda: self._release_claim(token))
         self._move(State.CLEANUP_INCOMPLETE if problems else State.DISPOSED)
         self._finish(problems)
+        if interrupted:
+            raise interrupted[0]
+
+    def _authorize(self) -> None:
+        self._approve(Resource.SCANS, 1, Purpose.CLEANUP)
+        token = self._token
+        if token is not None and self._claim_committed:
+            self._config.registry.begin_disposal(token, self)
+        self._trace.append("disposal_authority")
+
+    def _release_claim(self, token: Any) -> None:
+        registry = self._config.registry
+        registry.release(token, self)
+        if registry.status(token, self) is not ClaimStatus.RELEASED:
+            raise C6RefusedError("E6_C6_CLEANUP_INCOMPLETE", "the claim is not released")
+        self._trace.append("claim_released")
 
     def _finish(self, problems: list[str]) -> None:
         accepted = self._state is State.DISPOSED and self._post_ok and self._failure is None

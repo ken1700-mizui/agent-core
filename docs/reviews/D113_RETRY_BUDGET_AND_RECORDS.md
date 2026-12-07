@@ -40,12 +40,43 @@
 
 `src/agent_core_broker/docker_api.py`：`time_limit(seconds)`（thread ごと、入れ子は短い方、抜けると外の上限に戻る）、`_timeout_for`（残りが 0 以下なら接続せずに DockerError）。`docker_backend.py`・`fake.py`：`time_limit` を足した（偽物は何もしない）。
 
-### 2.2 時間の上限の意味（主張の範囲）
+### 2.2 時間の上限の意味（主張の範囲）（D118 で測った値に合わせて直した）
 
-- 一つの操作の最悪の時間は「最初の試み＋3 s（やり直しの合計）」。予算の外は、やり直しの間の強制の試み（ほかの期限の切れた受領ごとに observe 1 回と stop 1 回）。
-- 一つの要求は、tick の各操作（生きている受領ごと）と要求自身の操作からなる。要求の最悪の時間は（操作の数）×（最初の試み＋3 s）＋強制の試み。**生きている受領の数に比例する残り**で、T07-F2 の残り（判断 3）と同じく STATUS で追跡する。
-- 迫った期限の待ちは、ほかの操作の試みの 1 回分まで（偽の時計で、試みの費用 200／1000／2500／9000 ms と期限のずれ 0／300／1700／2900／4000 ms の組で測った。`test_the_delay_of_another_deadline_is_bounded_by_one_try`）。
-- `time_limit` は socket の各操作（接続・送信・受信）の timeout を切り詰める。実の Docker で合計が厳密に 3 s に収まるかは確かめていない（未確認の項目、9 章）。
+**直す前の主張と、測った値（P115）。** D113 の版はここに「迫った期限の待ちは、ほかの操作の試みの 1 回分まで」「強制の試みは予算の外」と書いた。P115 の `d113_delay.py`（偽の時計。Docker の呼び出しは Docker 自身の timeout まで掛かる）で測ると、D113〜D117 の木（369f182）では次のとおりで、この主張は成り立っていなかった：
+
+| 場合 | 最初の tick／要求 | victim の停止まで |
+|---|---|---|
+| C2 1 つ詰まる（期限切れ、grace 0） | tick 31 s | 10 s |
+| C3 1 つ詰まる（期限切れ、grace 60 s） | tick 91 s | 10 s |
+| C5 5 つ詰まる（期限切れ、grace 60 s） | tick 431 s | 350 s |
+| C6 STATUS、1 つ詰まる | 要求 26 s | 0 s |
+| C7 STATUS、5 つ詰まる（期限切れ） | 要求 1294 s | 350 s |
+| C8 STATUS、3 つ詰まる | 要求 52 s | 0 s |
+
+原因は、期限の強制（`_enforce_due`・`_stop_if_due`）が予算の外で、各呼び出しが Docker 自身の timeout（observe 10 s、stop は grace＋15 s）まで掛かったこと（P115-N1）、要求の経路の全体に上限がなかったこと（P115-N3）、`time_limit` が socket の操作ごとの timeout でしかなかったこと（P115-N2。1 byte ずつ答える daemon で `time_limit(1.0)` の呼び出しが 28.42 s）。
+
+**D118 の後の主張（仮の値。`D118_TIME_BOUNDS_AND_CLEANUP.md`）。**
+
+- 期限の強制は、tick（または要求）ごとに合計 `DUE_BUDGET_MS`（3 s）まで、受領ごとに `DUE_TRY_MS`（1 s）まで。observe と stop は `time_limit` の下で行う。予算を使い切った後は強制せず、次の tick に回す（その間は START を拒否する）。同じ tick（要求）で一度試した受領は飛ばす。
+- 要求の経路（`handle` の `_tick`＋`_answering`）の全体は `REQUEST_BUDGET_MS`（3 s）まで。P1 の client の timeout（5 s）より短いので、P1 は理由（SANDBOX_FAILURE など）を 5 s の内に受け取る。要求の前の tick は `REQUEST_TICK_MS`（1 s）で打ち切り、残りは裏の watchdog の tick（1 s ごと）に回す。
+- `time_limit`（と Docker 自身の timeout）は呼び出し全体の締め切り。送受信の前ごとに残りの時間を測り直し、0 以下なら打ち切る（P115-N2）。
+- 裏の watchdog の tick も、lock を持つ間の全体を `TICK_BUDGET_MS`（1.5 s）までにした（収まらない仕事は次の tick。observe に失敗した受領は次の tick でほかの後に回す）。要求は lock を最大 1.5 s 待ち、自分は 3 s までなので、合わせて 4.5 s で P1 の 5 s に収まる。
+- 期限の強制の observe は受領の時間の半分までにした。observe が詰まっても、閉じた側の stop に時間が残る。
+- 新しい木で測った値（同じ `d113_delay.py` と、victim が止まるまで tick を続ける版 `d118_delay.py`。仮想の秒で、1 s 未満は切り上げて表示）：
+
+| 場合 | 最初の tick／要求 | victim の停止まで |
+|---|---|---|
+| C1 1 つ詰まる（期限内） | tick 1.5 s | 0 s |
+| C2 | tick 1 s | 1 s |
+| C3 | tick 1 s | 1 s |
+| C4 5 つ詰まる（期限内） | tick 1.5 s | 0 s |
+| C5 | tick 1.5 s | 6 s（tick 3） |
+| C6 | 要求 3 s | 0 s |
+| C7 | 要求 3 s | 9 s（tick 4） |
+| C8 | 要求 3 s | 0 s |
+
+- 期限の切れた受領が詰まるとき、victim の停止は、ほかの詰まった受領の数に比例して遅れる（C5・C7。1 tick に 1〜2 受領）。上限は（詰まった受領の数＋1）×（`TICK_BUDGET_MS`＋周期 1 s）程度。仮の値（OD-87-10）として STATUS で追跡する。
+- 実の Docker で合計が上限に収まるかは、socket の対（daemon の代わり）でしか確かめていない（未確認の項目、9 章）。
 
 ### 2.3 試験（先に失敗で再現）
 

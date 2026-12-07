@@ -146,6 +146,7 @@ _PERMIT_STR_FIELDS = (
 _PERMIT_INT_FIELDS = ("issued_ns", "not_after_ns")
 _SESSION = re.compile(r"[0-9a-f]{32}")
 JOURNAL_HEAD_OP = "p1_journal_head"
+_STOPPED = frozenset({"inactive", "failed"})  # systemd ActiveState of a stopped unit
 MAX_JOURNAL_IMAGE = 1 << 30
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -439,11 +440,29 @@ def journal_head_rows(anchor: LauncherAnchor, launch: object) -> tuple[dict[str,
     if problem:
         raise RecordError(problem)
     assert type(launch) is Launch
-    rows = anchor._launcher.verified_record()
-    return tuple(
+    launcher = anchor._launcher
+    rows = launcher.verified_record()
+    # D118 (Q02-F1): the launch's own ``launched`` row (its collector session
+    # and key) must be in the record: a launch without it is not given rows
+    launched = [
+        row for row in rows
+        if row.get("op") == "launched" and row.get("launch_id") == launch.launch_id
+    ]  # fmt: skip
+    key_digest = hashlib.sha256(launch.collector.key).hexdigest()
+    if not (
+        len(launched) == 1
+        and launched[0].get("collector_session") == launch.collector.session_id
+        and launched[0].get("collector_key_sha256") == key_digest
+    ):
+        raise RecordError("no launched row of the launch in the launcher's record")
+    heads = tuple(
         row for row in rows
         if row.get("op") == JOURNAL_HEAD_OP and row.get("launch_id") == launch.launch_id
     )  # fmt: skip
+    for row in heads:  # D118 (Q02-F2): only what the authority confirmed itself
+        if (launch.launch_id, row.get("journal")) not in launcher._heads:
+            raise RecordError("a p1_journal_head row not confirmed by the authority")
+    return heads
 
 
 def qualification(
@@ -497,7 +516,11 @@ class OperationRecord:
         """The id the owner notes outside the VM and checks the record against."""
         return self._session
 
-    def append(self, op: str, **fields: str | int | bool) -> None:
+    def append(self, token: object, op: str, /, **fields: str | int | bool) -> None:
+        """D118 (Q02-F2): only the launcher writes its record (its private
+        token); a row written otherwise is refused, not recorded."""
+        if token is not _MINT:
+            raise RecordError("only the launcher writes its record")
         with self._lock:
             if self._sealed:
                 raise RecordError("the record is sealed")
@@ -520,6 +543,27 @@ class OperationRecord:
     def export(self) -> bytes:
         with self._lock:
             return b"".join(self._lines)
+
+
+class RecordView:
+    """D118 (Q02-F2): the read-only window on the launcher's record that its
+    callers get: the session, whether it is sealed, and the export."""
+
+    __slots__ = ("_record",)
+
+    def __init__(self, record: OperationRecord) -> None:
+        self._record = record
+
+    @property
+    def session(self) -> str:
+        return self._record.session
+
+    @property
+    def sealed(self) -> bool:
+        return self._record.sealed
+
+    def export(self) -> bytes:
+        return self._record.export()
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -667,16 +711,71 @@ def _read_input(root: Path, name: str, entry: InputEntry) -> bytes:
     return data
 
 
-def _read_journal_head(path: Path, tenant: str) -> tuple[int, str]:
-    """W3: the head of ``tenant`` in the P1 journal at ``path``, read by the
-    authority itself: a checkpointed image (``VACUUM INTO`` through a
-    read-only connection, into a private directory), then the same check C6
-    applies (``SqliteJournal.open_verified_bytes`` and ``verify_tenant``)."""
-    if not path.is_file():
-        raise LaunchRefusedError("the P1 journal is not a file")
+def _read_at(dir_fd: int, name: str, *, missing_ok: bool = False) -> bytes | None:
+    """One file of the P1 home, opened through ``dir_fd`` without following a
+    link, regular, within ``MAX_JOURNAL_IMAGE``, read through that descriptor."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=dir_fd)  # fmt: skip
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise LaunchRefusedError(f"the P1 journal {name} is missing") from None
+    except OSError as exc:
+        raise LaunchRefusedError(f"{name}: cannot be opened safely ({exc.strerror})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LaunchRefusedError(f"{name}: not a regular file")
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := os.read(fd, 1 << 20):
+            size += len(chunk)
+            if size > MAX_JOURNAL_IMAGE:
+                raise LaunchRefusedError(f"{name}: larger than the launcher reads")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
+def _read_journal_head(root: Path, launch_id: str, journal: str, tenant: str) -> tuple[int, str]:
+    """W3: the head of ``tenant`` in the P1 journal, read by the authority
+    itself. D118 (Q02-F3): from its layout ``<root>/<launch id>/<journal>``,
+    each step opened without following a link; the journal (and its WAL, if
+    P1 left one) is copied through those descriptors into a private
+    directory; a hot rollback journal is refused. Then a checkpointed image
+    (``VACUUM INTO``) and the same check C6 applies
+    (``SqliteJournal.open_verified_bytes`` and ``verify_tenant``)."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(root, flags)
+    except OSError as exc:
+        raise LaunchRefusedError(f"the P1 homes cannot be opened safely ({exc.strerror})") from exc
+    try:
+        try:
+            home_fd = os.open(launch_id, flags, dir_fd=root_fd)
+        except OSError as exc:
+            raise LaunchRefusedError(
+                f"the P1 home of the launch cannot be opened safely ({exc.strerror})"
+            ) from exc
+        try:
+            data = _read_at(home_fd, journal)
+            wal = _read_at(home_fd, journal + "-wal", missing_ok=True)
+            if _read_at(home_fd, journal + "-journal", missing_ok=True) is not None:
+                raise LaunchRefusedError("the P1 journal has a hot rollback journal")
+        finally:
+            os.close(home_fd)
+    finally:
+        os.close(root_fd)
+    assert data is not None
     with tempfile.TemporaryDirectory(prefix="e6-head-") as private:
+        copy = Path(private) / "journal.db"
+        copy.write_bytes(data)
+        if wal is not None:
+            Path(f"{copy}-wal").write_bytes(wal)
         image = Path(private) / "image.db"
-        src = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        src = sqlite3.connect(f"{copy.as_uri()}?mode=rw", uri=True, isolation_level=None)
         try:
             src.execute("VACUUM INTO ?", (str(image),))
         finally:
@@ -722,6 +821,8 @@ class TrustedLauncher:
         clock_ns: Callable[[], int],
         record_key: bytes | None,
         evidence_root: Path | None,
+        p1_root: Path | None = None,
+        run_units: Callable[[str], Mapping[str, str]] | None = None,
     ) -> None:
         if token is not _MINT:
             raise LaunchRefusedError("a launcher is made only by TrustedLauncher.open")
@@ -737,6 +838,8 @@ class TrustedLauncher:
         self._by_grant: dict[str, Launch] = {}
         self._retained: set[str] = set()
         self._heads: set[tuple[str, str]] = set()  # (launch id, journal) confirmed
+        self._p1_root = None if p1_root is None else Path(p1_root)
+        self._run_units = run_units
         keys = derive_keys(key)  # Q01-F7: the owner key itself is not kept
         self._permit_key = keys.permit
         self._record_key = keys.record
@@ -747,7 +850,7 @@ class TrustedLauncher:
             self._anchor, record_key=record_key, evidence_root=evidence_root
         )
         self._record.append(
-            "open", anchor_id=anchor_id, euid=os.geteuid(), harness_uid=harness_uid,
+            _MINT, "open", anchor_id=anchor_id, euid=os.geteuid(), harness_uid=harness_uid,
             deployed=deployed,
         )  # fmt: skip
 
@@ -763,7 +866,14 @@ class TrustedLauncher:
         clock_ns: Callable[[], int] = time.time_ns,
         record_key: bytes | None = None,
         evidence_root: Path | None = None,
+        p1_root: Path | None = None,
+        run_units: Callable[[str], Mapping[str, str]] | None = None,
     ) -> TrustedLauncher:
+        """D118 (Q02-F3): ``p1_root`` is the authority's layout of the P1
+        homes (``<p1_root>/<launch id>/<journal>``); ``run_units`` gives the
+        state of the launch's P1 and P2 units (``{"p1": ..., "p2": ...}``, the
+        systemd ``ActiveState`` in deployment). Without them no journal head
+        can be confirmed."""
         given: object = anchor_id
         if not (isinstance(given, str) and _ID.fullmatch(given)):
             raise LaunchRefusedError("the anchor id is malformed")
@@ -772,7 +882,7 @@ class TrustedLauncher:
             _MINT, key, anchor_id=anchor_id, harness_uid=harness_uid,
             deployed=deployment_matches(os.geteuid(), harness_uid), identity=identity,
             is_revoked=is_revoked, clock_ns=clock_ns, record_key=record_key,
-            evidence_root=evidence_root,
+            evidence_root=evidence_root, p1_root=p1_root, run_units=run_units,
         )  # fmt: skip
 
     @property
@@ -789,8 +899,9 @@ class TrustedLauncher:
         return self._authority.ledger
 
     @property
-    def record(self) -> OperationRecord:
-        return self._record
+    def record(self) -> RecordView:
+        """D118 (Q02-F2): a read-only window (session, sealed, export)."""
+        return RecordView(self._record)
 
     def verified_record(self) -> tuple[dict[str, Any], ...]:
         """The launcher's own check of its record so far (its record key; no
@@ -804,15 +915,21 @@ class TrustedLauncher:
     @staticmethod
     def _exact_copy(permit: Permit) -> Permit:
         """Q01-F1: every field by exact type; the inventory read ONCE into a
-        dict of rebuilt entries. Only the returned permit is used after."""
+        dict of rebuilt entries. Only the returned permit is used after.
+
+        D118 (Q02-F1): every field is read ONCE, before the inventory is read
+        (user code may run inside that read), and the copy is made from what
+        was read and checked, never from the permit again."""
+        got: dict[str, Any] = {name: getattr(permit, name, None)
+               for name in (*_PERMIT_STR_FIELDS, *_PERMIT_INT_FIELDS, "inputs")}  # fmt: skip
         for name in _PERMIT_STR_FIELDS:
-            if type(getattr(permit, name, None)) is not str:
+            if type(got[name]) is not str:
                 owner = "the permit is not the owner's: " if name == "mac" else ""
                 raise LaunchRefusedError(f"{owner}the permit's {name} is not a str")
         for name in _PERMIT_INT_FIELDS:
-            if type(getattr(permit, name, None)) is not int:
+            if type(got[name]) is not int:
                 raise LaunchRefusedError(f"the permit's {name} is not an int")
-        given: object = permit.inputs
+        given: object = got["inputs"]
         if type(given) not in (dict, MappingProxyType):
             raise LaunchRefusedError("the input inventory is not a dict or a mapping proxy")
         assert isinstance(given, Mapping)
@@ -834,9 +951,9 @@ class TrustedLauncher:
                 raise LaunchRefusedError(f"the input inventory: {name[:128]!r} is malformed")
             entries[name] = InputEntry(entry.sha256, entry.max_bytes)
         return Permit(
-            permit.anchor_id, permit.launch_id, permit.issued_ns, permit.not_after_ns,
-            permit.approval_commit, permit.execution_sha, permit.spec_digest,
-            permit.collector_id, permit.provenance, MappingProxyType(entries), permit.mac,
+            got["anchor_id"], got["launch_id"], got["issued_ns"], got["not_after_ns"],
+            got["approval_commit"], got["execution_sha"], got["spec_digest"],
+            got["collector_id"], got["provenance"], MappingProxyType(entries), got["mac"],
         )  # fmt: skip
 
     def _authenticate(self, permit: object) -> Permit:
@@ -960,7 +1077,7 @@ class TrustedLauncher:
 
     def _note(self, op: str, **fields: str | int | bool) -> None:
         if not self._record.sealed:
-            self._record.append(op, **fields)
+            self._record.append(_MINT, op, **fields)
 
     @staticmethod
     def _named(permit: Permit) -> dict[str, str | int | bool]:
@@ -983,20 +1100,31 @@ class TrustedLauncher:
             raise
         finally:
             self._active = None
+        # D118 (Q02-F1): registered only once its ``launched`` row is written;
+        # a row that cannot be written is a refusal (the launch id stays used)
+        try:
+            self._record.append(
+                _MINT, "launched", launch_id=launch.launch_id, permit_mac=checked.mac,
+                approval_commit=identity.approval_commit, execution_sha=identity.execution_sha,
+                spec_digest=identity.spec_digest, collector_id=launch.collector.collector_id,
+                collector_key_sha256=hashlib.sha256(launch.collector.key).hexdigest(),
+                collector_session=launch.collector.session_id,
+                provenance=launch.collector.provenance, not_after_ns=checked.not_after_ns,
+                inputs=json.dumps(
+                    {name: e.sha256 for name, e in checked.inputs.items()},
+                    sort_keys=True, separators=(",", ":"),
+                ),
+            )  # fmt: skip
+        except BaseException as exc:
+            op = "refused" if isinstance(exc, Exception) else "interrupted"
+            self._note(op, reason=_reason(exc), **self._named(checked))
+            if isinstance(exc, Exception):
+                raise LaunchRefusedError(
+                    f"the launched row cannot be written: {type(exc).__name__}: {exc}"
+                ) from exc
+            raise
         self._launches[launch.launch_id] = launch
         self._by_grant[launch.grant.mac] = launch
-        self._record.append(
-            "launched", launch_id=launch.launch_id, permit_mac=checked.mac,
-            approval_commit=identity.approval_commit, execution_sha=identity.execution_sha,
-            spec_digest=identity.spec_digest, collector_id=launch.collector.collector_id,
-            collector_key_sha256=hashlib.sha256(launch.collector.key).hexdigest(),
-            collector_session=launch.collector.session_id,
-            provenance=launch.collector.provenance, not_after_ns=checked.not_after_ns,
-            inputs=json.dumps(
-                {name: e.sha256 for name, e in checked.inputs.items()},
-                sort_keys=True, separators=(",", ":"),
-            ),
-        )  # fmt: skip
         return launch
 
     # ------------------------------------------------------------ after the run
@@ -1026,7 +1154,11 @@ class TrustedLauncher:
             raise
         self._retained.add(own.launch_id)
         self._record.append(
-            "retained", launch_id=own.launch_id, run_id=own.spec.run_id, export_digest=export_digest
+            _MINT,
+            "retained",
+            launch_id=own.launch_id,
+            run_id=own.spec.run_id,
+            export_digest=export_digest,
         )
 
     def verify(self, launch: Launch, export_dir: Path) -> trust.VerifiedRun:
@@ -1041,20 +1173,24 @@ class TrustedLauncher:
             self._note("verify_refused", reason=_reason(exc))
             raise
         self._record.append(
-            "verified", launch_id=own.launch_id, run_id=own.spec.run_id,
+            _MINT, "verified", launch_id=own.launch_id, run_id=own.spec.run_id,
             export_digest=bundle.export_digest, bundle_mac=bundle.mac,
         )  # fmt: skip
         return bundle
 
-    def confirm_journal_head(
-        self, launch: Launch, *, journal: str, tenant: str, path: Path
-    ) -> tuple[int, str]:
+    def confirm_journal_head(self, launch: Launch, *, journal: str, tenant: str) -> tuple[int, str]:
         """D116 (W3): when the run has ended (P1 and P2 stopped, before C6),
         the authority reads the P1 journal head ITSELF and records it, bound to
         the launch id (``p1_journal_head``). C6's expected head comes only from
         this row: the DS never sees the P1 journal, and a head written by P1 or
         P2 would be the judged side declaring its own result. One confirmation
-        per journal and launch."""
+        per journal and launch.
+
+        D118 (Q02-F3): the authority checks that the launch's P1 and P2 units
+        have stopped (``inactive`` or ``failed``) and writes their states in
+        the row; the journal is taken from its own layout
+        (``<p1_root>/<launch id>/<journal>``, no path from the caller), every
+        step opened without following a link."""
         try:
             own = self._own(launch)
             name: object = journal
@@ -1065,8 +1201,11 @@ class TrustedLauncher:
                 raise LaunchRefusedError("the tenant is not a str")
             if (own.launch_id, journal) in self._heads:
                 raise LaunchRefusedError(f"the head of {journal} is already confirmed")
+            p1_state, p2_state = self._stopped(own.launch_id)
+            if self._p1_root is None:
+                raise LaunchRefusedError("the launcher has no layout of the P1 homes")
             try:
-                seq, digest = _read_journal_head(Path(path), tenant)
+                seq, digest = _read_journal_head(self._p1_root, own.launch_id, journal, tenant)
             except LaunchRefusedError:
                 raise
             except Exception as exc:  # L9: refused as the launcher's own refusal
@@ -1079,10 +1218,29 @@ class TrustedLauncher:
             raise
         self._heads.add((own.launch_id, journal))
         self._record.append(
-            JOURNAL_HEAD_OP, launch_id=own.launch_id, journal=journal, tenant=tenant,
-            tenant_seq=seq, head_hash=digest,
+            _MINT, JOURNAL_HEAD_OP, launch_id=own.launch_id, journal=journal, tenant=tenant,
+            tenant_seq=seq, head_hash=digest, p1_state=p1_state, p2_state=p2_state,
         )  # fmt: skip
         return seq, digest
+
+    def _stopped(self, launch_id: str) -> tuple[str, str]:
+        """D118 (Q02-F3): the states of the launch's P1 and P2 units, both
+        stopped; otherwise refused (closed side: no probe, a probe that fails,
+        or a state that is not a stopped one)."""
+        probe = self._run_units
+        if probe is None:
+            raise LaunchRefusedError("no probe of the run's units: P1 and P2 not shown stopped")
+        try:
+            got = dict(probe(launch_id))
+        except Exception as exc:
+            raise LaunchRefusedError(
+                f"the run's units cannot be read ({type(exc).__name__}): "
+                "P1 and P2 not shown stopped"
+            ) from exc
+        states = (got.get("p1"), got.get("p2"))
+        if not all(type(s) is str and s in _STOPPED for s in states):
+            raise LaunchRefusedError(f"P1 and P2 have not stopped: {states!r}"[:MAX_REASON])
+        return str(states[0]), str(states[1])
 
     def close(self) -> None:
         """Ends the launcher: its anchor is no longer stood behind, its
@@ -1093,6 +1251,6 @@ class TrustedLauncher:
         try:
             self._authority.close()
         except Exception as exc:
-            self._record.append("close", complete=False, reason=_reason(exc))
+            self._record.append(_MINT, "close", complete=False, reason=_reason(exc))
             raise
-        self._record.append("close", complete=True)
+        self._record.append(_MINT, "close", complete=True)
