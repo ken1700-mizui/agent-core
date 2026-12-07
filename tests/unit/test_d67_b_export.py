@@ -35,6 +35,7 @@ def _finished(tmp_path: Path, **kw: Any) -> tuple[fk.CoordinatedRun, RunReport]:
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source

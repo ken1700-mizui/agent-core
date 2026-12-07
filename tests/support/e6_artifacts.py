@@ -61,6 +61,7 @@ from support.e6_export import (
     canonical,
     verify_manifest,
 )
+from support.e6_trust import preflight_fingerprint
 
 REPORT = "report.json"
 FACTS = "facts.json"
@@ -324,6 +325,13 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _preflight_ledger(report: RunReport) -> Mapping[str, Any]:
+    """The out-of-VM record the run's evidence was judged with (none: an
+    empty one)."""
+    ledger = getattr(report.evidence, "preflight_ledger", None)
+    return ledger if isinstance(ledger, Mapping) else {}
+
+
 def _linkage(
     spec: RunSpec, report: RunReport, facts: Mapping[str, Any], execution_sha: str, approval: str
 ) -> dict[str, Any]:
@@ -338,6 +346,10 @@ def _linkage(
         "primary_record_id": spec.manifest.record_id,
         "diagnostic_scope": spec.diag_scope,
         "qualification_facts_sha256": hashlib.sha256(canonical(dict(facts))).hexdigest(),
+        # D121 (W62 D-13): ONLY the fingerprint of the out-of-VM preflight
+        # record the run was judged with; the record itself is handed to the
+        # replay by the authority
+        "preflight_ledger_sha256": preflight_fingerprint(_preflight_ledger(report)),
         # D68: the approved population and run bounds, as approved (the
         # spec's own source), for re-validation
         "population": _approved(spec, "population"),

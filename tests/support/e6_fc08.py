@@ -234,6 +234,9 @@ class FC08Run:
     run_adapter: Any
     closure: str
     probe_slot: str
+    # D121 (W62 D-13): the out-of-VM operator's preflight record (W53),
+    # handed to the run and to the authority apart from ``facts``
+    ledger: dict[str, Any] = field(default_factory=dict)
     _finished: bool = field(default=False, init=False, repr=False)
     _released: bool = field(default=False, init=False, repr=False)
 
@@ -308,7 +311,7 @@ def fc08_run(
     from support.e6_collect import CaseRequest
     from support.e6_coordinator import PlannedCase
     from support.e6_fakes import FakeClock, FakeRun
-    from support.e6_spec_fixture import good_facts, spec_doc
+    from support.e6_spec_fixture import good_facts, good_ledger, spec_doc
 
     w = fc08_world(where)
     path = where / "ds" / "deadline-supervisor.log"
@@ -487,5 +490,6 @@ def fc08_run(
         dispatch_monitor=w.monitor,
     )
     return FC08Run(
-        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, str(closure), probe_slot
-    )
+        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, str(closure), probe_slot,
+        good_ledger(),
+    )  # fmt: skip

@@ -42,7 +42,7 @@ from support.e6_cases import (
     TraceWindow,
 )
 from support.e6_evidence import Identity
-from support.e6_tracefs import parse_raw
+from support.e6_tracefs import DEFAULT_FORMATS, parse_raw
 
 
 def describe_failure(exc: BaseException, limit: int = 300) -> str:
@@ -165,7 +165,10 @@ def collect_case_execution(
     drive: Callable[[Callable[[], None]], None],
     diagnostic: DiagnosticSource | None = None,
     resolve_receipt: Callable[[str], str | None] | None = None,
+    formats: Mapping[str, str] | None = None,
 ) -> CollectionResult:
+    """D121 (D117 9 judgment 2): ``formats`` are the print formats PF-01
+    saved (``e6_tracefs.formats_of``); none given: ``DEFAULT_FORMATS``."""
     blocked = sorted(required_adapters(case) & set(adapters.missing()))
     if blocked:
         return CollectionResult(
@@ -225,6 +228,7 @@ def collect_case_execution(
                 expected_cpus=request.expected_cpus,
                 max_events=request.max_events,
                 signal_results=request.signal_results,
+                formats=DEFAULT_FORMATS if formats is None else formats,
             )
             problems.extend(f"trace: {p}" for p in report.problems)
             windows.append(

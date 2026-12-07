@@ -47,6 +47,7 @@ PASS.
 
 from __future__ import annotations
 
+import copy
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -100,6 +101,7 @@ from support.e6_observations import (
 )
 from support.e6_p1_journal import P1EvidenceError, reading_of, reconstruct
 from support.e6_probes import AllocationProber
+from support.e6_tracefs import formats_of
 
 BLOCKED = "BLOCKED"
 CLEAN = "clean"
@@ -591,6 +593,7 @@ def run_e6(
     finish: Callable[[], None],
     judged: Sequence[PlannedJudgment] = (),
     trust: CollectorTrust | None = None,
+    preflight_ledger: Mapping[str, Any] | None = None,
 ) -> RunReport:
     """One synthetic run, start to report. D68: the run's deadline, its
     preparation budget and its finalization bound come ONLY from the
@@ -607,13 +610,21 @@ def run_e6(
     ``BaseException``), from its start to its acceptance, the SAME exception
     is raised again with a report attached (``e6_report``) and ``finish`` has
     been called exactly once (``_ended``); an interruption of the cases keeps
-    its D117 report (the interrupted case, the halted finalization)."""
+    its D117 report (the interrupted case, the halted finalization).
+
+    D121 (W62 D-13): ``preflight_ledger`` is the out-of-VM operator's record
+    (W53: PF-10's manifest digest, PF-11's procedure digests), handed in
+    apart from ``facts`` and judged with them; without it PF-10 and PF-11
+    are UNCONFIRMED. The export carries only its fingerprint. D121 (D117 9
+    judgment 2): every trace window is read with the print formats PF-01
+    saved (``e6_tracefs.formats_of``)."""
     once = _Once(finish)
     progress = _Progress()
     try:
         return _run_e6(
             spec, plan, adapters=adapters, record_path=record_path, key=key, facts=facts,
             clock=clock, finish=once, judged=judged, trust=trust, progress=progress,
+            preflight_ledger=preflight_ledger,
         )  # fmt: skip
     except BaseException as failure:
         _ended(failure, spec, plan, judged, progress, once)
@@ -718,6 +729,7 @@ def _run_e6(
     judged: Sequence[PlannedJudgment],
     trust: CollectorTrust | None,
     progress: _Progress,
+    preflight_ledger: Mapping[str, Any] | None,
 ) -> RunReport:
     start = clock()
     try:
@@ -808,7 +820,7 @@ def _run_e6(
             current[:] = [(r.case_id, r.receipt)]
             outcome = _run_one(
                 spec, p, by_id, guarded, tracked, clock, collector, used_slots, work_limit,
-                diagnostic if p.diagnostic else None, cost_attempts,
+                diagnostic if p.diagnostic else None, cost_attempts, formats_of(facts),
             )  # fmt: skip
             current.clear()
             outcomes.append(outcome)
@@ -888,6 +900,7 @@ def _run_e6(
         independents=tuple(independents),
         observations=tuple(collector.stream),
         p1_snapshots=snapshots,
+        preflight_ledger=copy.deepcopy(dict(preflight_ledger or {})),
     )
     if final is not None:
         return _report(spec, outcomes, final, disposition, halted_after, evidence)
@@ -1164,6 +1177,7 @@ def _run_one(
     work_limit: float,
     diagnostic: DiagnosticSource | None,
     cost_attempts: list[str],
+    formats: Mapping[str, str],
 ) -> CaseOutcome:
     """One receipt case in its protected lifecycle: preparation, the
     approved operation (a DYNAMIC one observed by the trusted collector
@@ -1282,6 +1296,7 @@ def _run_one(
                 drive=drive,
                 diagnostic=diagnostic,
                 resolve_receipt=p.resolve,
+                formats=formats,
             )
         except BaseException as exc:
             # D76 (D75C-03): the authorization is closed and its invocation

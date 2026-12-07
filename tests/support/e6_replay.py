@@ -25,6 +25,7 @@ covered the original path -- was corrected by D71-07.)
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -47,6 +48,7 @@ from support.e6_artifacts import (
     EXECUTIONS,
     FACTS,
     INDEPENDENTS,
+    LINKAGE,
     OBSERVATIONS,
     P1_SNAPSHOT,
     REPORT,
@@ -58,7 +60,8 @@ from support.e6_artifacts import (
 from support.e6_export import ExportError
 from support.e6_observations import CollectorTrust, Observation, verify_stream
 from support.e6_p1_journal import P1EvidenceError, from_dump
-from support.e6_tracefs import parse_raw
+from support.e6_tracefs import formats_of, parse_raw
+from support.e6_trust import preflight_fingerprint
 
 _TYPES: dict[str, Any] = {
     "Probe": cases.Probe,
@@ -160,7 +163,7 @@ def _json(directory: Path, name: str, limit: int = 8 << 20) -> Any:
         raise ReplayError(f"{name}: {exc}") from exc
 
 
-def _window(directory: Path, window_id: str) -> cases.TraceWindow:
+def _window(directory: Path, window_id: str, formats: Mapping[str, str]) -> cases.TraceWindow:
     meta = _json(directory, f"trace/{window_id}.json")
     text = read_source(directory / f"trace/{window_id}.txt", 64 << 20).decode()
     raw = RawTrace(
@@ -175,6 +178,7 @@ def _window(directory: Path, window_id: str) -> cases.TraceWindow:
         expected_cpus=frozenset(meta["expected_cpus"]),
         max_events=int(meta["max_events"]),
         signal_results={int(k): v for k, v in meta["signal_results"].items()},
+        formats=formats,
     )
     return cases.TraceWindow(
         window_id,
@@ -234,6 +238,7 @@ def replay_export(
     key: bytes,
     trust: CollectorTrust,
     workdir: Path | None = None,
+    preflight_ledger: Mapping[str, Any] | None = None,
 ) -> Replay:
     """Replay ``directory`` (see the module). ``approved_spec_digest``,
     ``expected_digest``, ``key`` and ``trust`` come from the AUTHORITY.
@@ -243,7 +248,15 @@ def replay_export(
     owner-only directory the CALLER owns and later removes) they are kept
     there and the evidence is returned; without one they are removed when
     the replay ends, and NO evidence is returned -- never a reference to
-    deleted files."""
+    deleted files.
+
+    D121 (W62 D-13): ``preflight_ledger`` is the out-of-VM operator's record
+    (W53), handed in by the AUTHORITY from its own store, never read from
+    the export; the export carries only its fingerprint (``linkage.json``),
+    and a record whose fingerprint is not that one is not replayed. None
+    given: an empty record (PF-10 and PF-11 UNCONFIRMED). D121 (D117 9
+    judgment 2): the trace windows are read with the print formats the
+    exported PF-01 saved (``formats_of``), as the collection read them."""
     problems: list[str] = []
     runspec: Any = None
     try:
@@ -266,6 +279,24 @@ def replay_export(
             assessment, None, assessment.execution_verdict,
             ("not replayed: the export is not intact, complete and authentic",),
         )  # fmt: skip
+    given_ledger: object = {} if preflight_ledger is None else preflight_ledger
+    if not isinstance(given_ledger, Mapping):
+        return Replay(
+            assessment, None, assessment.execution_verdict,
+            ("not replayed: the out-of-VM preflight record is not a mapping",),
+        )  # fmt: skip
+    ledger = copy.deepcopy(dict(given_ledger))
+    try:
+        linkage = _json(directory, LINKAGE)
+        named = linkage.get("preflight_ledger_sha256") if isinstance(linkage, Mapping) else None
+        given = preflight_fingerprint(ledger)
+    except (ReplayError, TypeError, ValueError) as exc:
+        return Replay(assessment, None, assessment.execution_verdict, (f"not replayed: {exc}",))
+    if named != given:
+        return Replay(
+            assessment, None, assessment.execution_verdict,
+            ("not replayed: the out-of-VM preflight record is not the one the run named",),
+        )  # fmt: skip
     owned = workdir is None
     if workdir is not None:
         _check_workdir(workdir)
@@ -278,10 +309,12 @@ def replay_export(
             Observation(**{**d, "payload": MappingProxyType(d["payload"])})
             for d in _json(directory, OBSERVATIONS)
         )
+        facts = _json(directory, FACTS)
+        formats = formats_of(facts)
         windows: dict[str, cases.TraceWindow] = {}
         executions: list[cases.CaseExecution] = []
         for d in _json(directory, EXECUTIONS):
-            own = tuple(windows.setdefault(w, _window(directory, w)) for w in d["windows"])
+            own = tuple(windows.setdefault(w, _window(directory, w, formats)) for w in d["windows"])
             executions.append(
                 cases.CaseExecution(
                     d["run_id"],
@@ -306,7 +339,6 @@ def replay_export(
             )
             for d in _json(directory, INDEPENDENTS)
         )
-        facts = _json(directory, FACTS)
         clocks = _json(directory, CLOCKS)
         snapshots = _snapshots(directory, work, observations)
         evidence = cases.RunEvidence(
@@ -318,6 +350,7 @@ def replay_export(
             independents=independents,
             observations=observations,
             p1_snapshots=snapshots,
+            preflight_ledger=ledger,
         )
         case_verdict = cases.accept_e6(spec, evidence, trust=trust)
         # D72 (D71-05): the WHOLE-RUN verdict from the original evidence --

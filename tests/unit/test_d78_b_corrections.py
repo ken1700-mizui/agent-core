@@ -44,7 +44,8 @@ from support.sqlite_tracking import ConnectionTracker, tracked_connections
 def _run(run: f08.FC08Run, **kw: Any) -> RunReport:
     return run_e6(
         run.spec, run.plan, adapters=kw.pop("adapters", run.adapters),
-        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts, clock=run.clock,
+        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts,
+        preflight_ledger=run.ledger, clock=run.clock,
         finish=kw.pop("finish", run.finish), trust=SYNTHETIC_TRUST, **kw,
     )  # fmt: skip
 
@@ -319,7 +320,8 @@ def test_d77_03_a_failing_operation_finalization_keeps_its_original_failure(
     calls: list[str] = []
     report = run_e6(
         run.spec, _failing_resolve(run, calls), adapters=run.adapters,
-        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts, clock=run.clock,
+        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts,
+        preflight_ledger=run.ledger, clock=run.clock,
         finish=run.finish, trust=SYNTHETIC_TRUST,
     )  # fmt: skip
     row = next(o for o in report.outcomes if o.case_id == "FC-08")
@@ -345,7 +347,8 @@ def test_d77_03_a_failing_drive_and_finalization_keep_both_reasons(
     plan = [dataclasses.replace(p, drive=failing_drive) if p.resolve else p for p in plan]
     report = run_e6(
         run.spec, plan, adapters=run.adapters,
-        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts, clock=run.clock,
+        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts,
+        preflight_ledger=run.ledger, clock=run.clock,
         finish=run.finish, trust=SYNTHETIC_TRUST,
     )  # fmt: skip
     row = next(o for o in report.outcomes if o.case_id == "FC-08")

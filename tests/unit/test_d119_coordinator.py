@@ -69,7 +69,7 @@ def collectors(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 def _go(c: Any, *, clock: Any = None, plan: list[Any] | None = None) -> Any:
     return run_e6(
         c.spec, c.plan if plan is None else plan, adapters=c.adapters,
-        record_path=c.world.path, key=dsw.DS_KEY, facts=c.facts,
+        record_path=c.world.path, key=dsw.DS_KEY, facts=c.facts, preflight_ledger=c.ledger,
         clock=c.clock if clock is None else clock, finish=c.finish, trust=SYNTHETIC_TRUST,
     )  # fmt: skip
 

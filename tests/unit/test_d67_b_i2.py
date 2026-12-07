@@ -163,6 +163,7 @@ def _judged_run(tmp_path: Path, judged: list[PlannedJudgment], **kw: Any) -> Any
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
@@ -209,6 +210,7 @@ def test_d66_10_c_an_unapproved_judged_case_is_never_run(tmp_path: Path) -> None
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source

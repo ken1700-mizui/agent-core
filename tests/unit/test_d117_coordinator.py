@@ -40,7 +40,8 @@ from support.e6_harness import SYNTHETIC_TRUST
 def _go(c: Any, plan: list[Any] | None = None) -> Any:
     return run_e6(
         c.spec, c.plan if plan is None else plan, adapters=c.adapters,
-        record_path=c.world.path, key=dsw.DS_KEY, facts=c.facts, clock=c.clock,
+        record_path=c.world.path, key=dsw.DS_KEY, facts=c.facts,
+        preflight_ledger=c.ledger, clock=c.clock,
         finish=c.finish, trust=SYNTHETIC_TRUST,
     )  # fmt: skip
 

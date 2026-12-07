@@ -48,6 +48,7 @@ def _coord(c: fk.CoordinatedRun, plan: Any = None, **kw: Any) -> RunReport:
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=kw.pop("finish", c.finish),
         trust=SYNTHETIC_TRUST,

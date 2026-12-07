@@ -57,6 +57,7 @@ def unverified(tmp_path: Path, passed: Any) -> dict[str, Any]:
         {trust.RUNSPEC_INPUT: data},
     )  # fmt: skip
     launcher.ledger.retain(run.spec.run_id, digest)
+    launcher.preflight.record(run.spec.run_id, run.ledger)  # D121 (D-13): out of the VM
     return {"run": run, "launcher": launcher, "grant": grant, "inputs": inputs,
             "export": tmp_path / "export", "root": root}  # fmt: skip
 

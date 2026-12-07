@@ -63,7 +63,8 @@ ANCHOR = trust.OwnerAnchor("anchor-synthetic", b"synthetic-owner-anchor-key-d76-
 def _run(run: f08.FC08Run, **kw: Any) -> RunReport:
     return run_e6(
         run.spec, run.plan, adapters=kw.pop("adapters", run.adapters),
-        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts, clock=run.clock,
+        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts,
+        preflight_ledger=kw.pop("preflight_ledger", run.ledger), clock=run.clock,
         finish=run.finish, trust=SYNTHETIC_TRUST, **kw,
     )  # fmt: skip
 
@@ -363,7 +364,8 @@ def test_d75c_01d_a_coordinated_fake_world_has_its_boundary(tmp_path: Path) -> N
     bare = dataclasses.replace(c.adapters, dispatch_monitor=UnavailableDispatchMonitor())
     report = run_e6(
         c.spec, c.plan, adapters=bare, record_path=c.world.path, key=dsw.DS_KEY,
-        facts=c.facts, clock=c.clock, finish=c.finish, trust=SYNTHETIC_TRUST,
+        facts=c.facts,
+        preflight_ledger=c.ledger, clock=c.clock, finish=c.finish, trust=SYNTHETIC_TRUST,
     )  # fmt: skip
     assert report.verdict == BLOCKED
     assert "E6_ADAPTER_MISSING: dispatch_monitor" in report.reasons
@@ -397,7 +399,7 @@ def test_d75c_02_a_replay_without_a_work_directory_returns_no_dangling_evidence(
 def _replay_kw(run: f08.FC08Run, digest: str) -> dict[str, Any]:
     return {"approved_spec_digest": run.spec.digest, "execution_sha": run.spec.execution_sha,
             "approval_commit": V_SHA, "expected_digest": digest, "key": dsw.DS_KEY,
-            "trust": SYNTHETIC_TRUST}  # fmt: skip
+            "trust": SYNTHETIC_TRUST, "preflight_ledger": run.ledger}  # fmt: skip
 
 
 def _export(run: f08.FC08Run, report: RunReport, out: Path) -> str:
@@ -428,6 +430,7 @@ def verified(tmp_path: Path, passed: Any) -> dict[str, Any]:
         {trust.RUNSPEC_INPUT: data},
     )  # fmt: skip
     launcher.ledger.retain(run.spec.run_id, digest)
+    launcher.preflight.record(run.spec.run_id, run.ledger)  # D121 (D-13): out of the VM
     bundle = launcher.verify_run(grant, run_id=run.spec.run_id, input_root=inputs,
                                  export_dir=tmp_path / "export")  # fmt: skip
     return {"run": run, "launcher": launcher, "bundle": bundle, "root": root}
@@ -493,6 +496,7 @@ def test_d75c_02_exceptional_completion_cleans_up(
     grant = launcher.grant(TrustAnchor(V_SHA, run.spec.execution_sha, run.spec.digest),
                            SYNTHETIC_TRUST, {trust.RUNSPEC_INPUT: data})  # fmt: skip
     launcher.ledger.retain(run.spec.run_id, digest)
+    launcher.preflight.record(run.spec.run_id, run.ledger)  # D121 (D-13): out of the VM
 
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise replay.ReplayError("synthetic failure part-way")

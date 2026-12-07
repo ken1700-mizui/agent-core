@@ -37,6 +37,7 @@ def _run(run: f08.FC08Run, **kw: Any) -> RunReport:
         record_path=run.record_path,
         key=dsw.DS_KEY,
         facts=run.facts,
+        preflight_ledger=run.ledger,
         clock=run.clock,
         finish=kw.pop("finish", run.finish),
         trust=SYNTHETIC_TRUST,
@@ -70,6 +71,7 @@ def _export(run: f08.FC08Run, report: RunReport, out: Path) -> Any:
         expected_digest=digest,
         key=dsw.DS_KEY,
         trust=SYNTHETIC_TRUST,
+        preflight_ledger=run.ledger,  # D121 (D-13): the authority's out-of-VM record
     )
 
 

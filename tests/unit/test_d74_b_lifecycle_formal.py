@@ -37,7 +37,7 @@ ANCHOR = trust.OwnerAnchor("anchor-synthetic", b"synthetic-owner-anchor-key-d74-
 def _run(run: f08.FC08Run, **kw: Any) -> RunReport:
     return run_e6(
         run.spec, run.plan, adapters=run.adapters, record_path=run.record_path,
-        key=dsw.DS_KEY, facts=run.facts, clock=run.clock,
+        key=dsw.DS_KEY, facts=run.facts, preflight_ledger=run.ledger, clock=run.clock,
         finish=kw.pop("finish", run.finish), trust=SYNTHETIC_TRUST, **kw,
     )  # fmt: skip
 
@@ -227,6 +227,7 @@ def authority(tmp_path: Path, passed: Any) -> dict[str, Any]:
         {trust.RUNSPEC_INPUT: data},
     )  # fmt: skip
     launcher.ledger.retain(run.spec.run_id, digest)
+    launcher.preflight.record(run.spec.run_id, run.ledger)  # D121 (D-13): out of the VM
     return {"run": run, "report": report, "launcher": launcher, "grant": grant,
             "ledger": launcher.ledger, "inputs": inputs, "export": tmp_path / "export",
             "data": data}  # fmt: skip

@@ -69,6 +69,7 @@ def pipeline(
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source
@@ -158,6 +159,7 @@ def test_altered_run_spec(tmp_path: Path) -> None:
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=SYNTHETIC_TRUST,  # D70: the launcher's trust source

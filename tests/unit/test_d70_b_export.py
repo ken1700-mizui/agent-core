@@ -47,6 +47,7 @@ def _finished(tmp_path: Path) -> tuple[fk.CoordinatedRun, RunReport]:
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=SYNTHETIC_TRUST,
@@ -91,6 +92,7 @@ def _replay(c: fk.CoordinatedRun, out: Path, ledger: trust.ExportLedger, **kw: A
         expected_digest=kw.pop("expected_digest", digest),
         key=kw.pop("key", dsw.DS_KEY),
         trust=kw.pop("trust", SYNTHETIC_TRUST),
+        preflight_ledger=kw.pop("preflight_ledger", c.ledger),  # D121 (D-13): the authority's
     )
 
 
@@ -228,6 +230,7 @@ def test_d69_08_a_run_without_evidence_exports_incomplete(tmp_path: Path) -> Non
         record_path=c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=None,  # refused before anything ran: no evidence

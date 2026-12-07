@@ -113,7 +113,8 @@ def _run(
 
     return run_e6(
         run.spec, [plan_with(p) for p in run.plan], adapters=adapters,
-        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts, clock=run.clock,
+        record_path=run.record_path, key=dsw.DS_KEY, facts=run.facts,
+        preflight_ledger=run.ledger, clock=run.clock,
         finish=finish, trust=SYNTHETIC_TRUST,
     )  # fmt: skip
 

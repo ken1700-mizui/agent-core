@@ -57,7 +57,8 @@ def lm() -> ModuleType:
 def _export(tmp: Path, run: f08.FC08Run, collector: CollectorTrust) -> tuple[Any, str]:
     report = run_e6(
         run.spec, run.plan, adapters=run.adapters, record_path=run.record_path,
-        key=dsw.DS_KEY, facts=run.facts, clock=run.clock, finish=run.finish, trust=collector,
+        key=dsw.DS_KEY, facts=run.facts,
+        preflight_ledger=run.ledger, clock=run.clock, finish=run.finish, trust=collector,
     )  # fmt: skip
     assert report.verdict == e6.PASS, report.as_dict()
     result = art.export_run(
@@ -93,6 +94,7 @@ def labelled(tmp_path: Path) -> Iterator[SimpleNamespace]:
     identity = TrustAnchor(V_SHA, run.spec.execution_sha, run.spec.digest)
     grant = authority.grant(identity, REAL, {trust.RUNSPEC_INPUT: trust.runspec_input(run.spec)})
     authority.ledger.retain(run.spec.run_id, digest)
+    authority.preflight.record(run.spec.run_id, run.ledger)  # D121 (D-13): out of the VM
     bundle = authority.verify_run(
         grant, run_id=run.spec.run_id, input_root=inputs, export_dir=tmp_path / "export"
     )
@@ -164,6 +166,7 @@ def _launched(tmp: Path, mod: ModuleType) -> SimpleNamespace:
     launch = launcher.launch(permit, inputs)
     _, digest = _export(tmp, run, launch.collector)  # the collector the launcher issued
     launcher.retain_export(launch, digest)
+    launcher.record_preflight(launch, run.ledger)  # D121 (D-13): out of the VM
     bundle = launcher.verify(launch, tmp / "export")
     assert bundle.replay.result == e6.PASS
     return SimpleNamespace(run=run, launcher=launcher, launch=launch, bundle=bundle)
@@ -206,7 +209,8 @@ def test_in_its_deployed_separation_the_whole_path_qualifies(
         ops = [
             e["op"] for e in lm.verify_record(s.launcher.record.export(), OWNER_KEY, sealed=False)
         ]
-        assert ops == ["open", "launched", "retained", "verified"]
+        # D121 (D-13): the out-of-VM preflight record is kept by the launcher too
+        assert ops == ["open", "launched", "retained", "preflight_recorded", "verified"]
     finally:
         s.launcher.close()
 

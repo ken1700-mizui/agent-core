@@ -40,6 +40,7 @@ def _coord(c: Any, plan: Any = None, record_path: Path | None = None, **kw: Any)
         record_path=record_path if record_path is not None else c.world.path,
         key=dsw.DS_KEY,
         facts=c.facts,
+        preflight_ledger=c.ledger,
         clock=c.clock,
         finish=c.finish,
         trust=SYNTHETIC_TRUST,
@@ -48,7 +49,7 @@ def _coord(c: Any, plan: Any = None, record_path: Path | None = None, **kw: Any)
 
 
 def _export_and_replay(
-    spec: e6.RunSpec, report: RunReport, record: Path, facts: Any, out: Path
+    spec: e6.RunSpec, report: RunReport, record: Path, facts: Any, out: Path, preflight: Any
 ) -> Any:
     result = art.export_run(
         spec,
@@ -72,6 +73,7 @@ def _export_and_replay(
         expected_digest=str(result.manifest["manifest_sha256"]),
         key=dsw.DS_KEY,
         trust=SYNTHETIC_TRUST,
+        preflight_ledger=preflight,  # D121 (D-13): the authority's out-of-VM record
     )
 
 
@@ -93,7 +95,7 @@ def test_15a_a_legitimately_admitted_probe_passes_end_to_end(tmp_path: Path) -> 
         ("cleanup", "completed"),
     ]
     assert admitted[1].payload["cleanup"] == "reservation_end"
-    replay = _export_and_replay(c.spec, report, c.world.path, c.facts, tmp_path / "out")
+    replay = _export_and_replay(c.spec, report, c.world.path, c.facts, tmp_path / "out", c.ledger)
     assert replay.verdict is not None
     assert replay.verdict.result == e6.PASS, replay.verdict.reasons
 
@@ -174,6 +176,7 @@ def _fc08(run: f08.FC08Run, **kw: Any) -> RunReport:
         record_path=run.record_path,
         key=dsw.DS_KEY,
         facts=run.facts,
+        preflight_ledger=run.ledger,
         clock=run.clock,
         finish=run.finish,
         trust=SYNTHETIC_TRUST,
@@ -196,7 +199,9 @@ def test_15c_fc08_alone_passes_with_an_approved_empty_inventory(tmp_path: Path) 
     assert readings[0].payload["attempt_head"] > 0
     assert readings[0].payload["journal_seq"] != readings[0].payload["attempt_head"]
     assert len(report.evidence.p1_snapshots) == 1
-    replay = _export_and_replay(run.spec, report, run.record_path, run.facts, tmp_path / "out")
+    replay = _export_and_replay(
+        run.spec, report, run.record_path, run.facts, tmp_path / "out", run.ledger
+    )
     assert replay.verdict is not None
     assert replay.verdict.result == e6.PASS, replay.verdict.reasons
 

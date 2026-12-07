@@ -500,6 +500,9 @@ class CoordinatedRun:
     run_adapter: FakeRun
     receipts: dict[str, str]
     writer: Any
+    # D121 (W62 D-13): the out-of-VM operator's preflight record (W53),
+    # handed to the run and to the authority apart from ``facts``
+    ledger: dict[str, Any] = field(default_factory=dict)
     _finished: bool = field(default=False, init=False, repr=False)
 
     def finish(self) -> None:
@@ -540,7 +543,7 @@ def coordinated_run(
     from support import e6_evidence as e6
     from support.e6_collect import CaseRequest
     from support.e6_coordinator import PlannedCase
-    from support.e6_spec_fixture import good_facts, spec_doc
+    from support.e6_spec_fixture import good_facts, good_ledger, spec_doc
 
     w = FakeE6World(where)
     writer = DiagnosticWriter(w.path, dsw.DS_KEY, str(w.ds.record_id), start_thread=False)
@@ -768,5 +771,6 @@ def coordinated_run(
     # D76 (D75-C 01d): the coordinated run dispatches through the boundary
     adapters = fake_adapters(w, fault, run_adapter=run_adapter, dispatch_monitor=w.boundary())
     return CoordinatedRun(
-        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer
-    )
+        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer,
+        good_ledger(),
+    )  # fmt: skip

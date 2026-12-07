@@ -41,6 +41,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from support.e5_signal_trace import _stats_block, cpu_list
 from support.e6_adapters import RawTrace
@@ -187,6 +188,27 @@ def _compile(fmt: str, wanted: Mapping[str, str]) -> _Format | str:
         re.compile("".join(greedy) + tail, re.DOTALL),
         tuple(labels),
     )
+
+
+def formats_of(facts: Mapping[str, Any]) -> dict[str, str]:
+    """D121 (D117 9 judgment 2): the print formats PF-01 saved
+    (``facts["items"]["PF-01"]["formats"]``: event -> its print format, as
+    ``e6_capabilities.pf01`` reads them from the approved kernel). The
+    collection and the replay both read a window with them. A run whose
+    PF-01 saved no formats reads with ``DEFAULT_FORMATS`` (unverified on the
+    E-6 kernel, D117 8). Saved formats that are not a mapping of names to
+    strings give no format at all: every window is then unusable
+    (UNCONFIRMED), never read with a guessed format."""
+    items = facts.get("items")
+    pf01 = items.get("PF-01") if isinstance(items, Mapping) else None
+    if not isinstance(pf01, Mapping) or "formats" not in pf01:
+        return dict(DEFAULT_FORMATS)
+    saved = pf01["formats"]
+    if not isinstance(saved, Mapping) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in saved.items()
+    ):
+        return {}
+    return dict(saved)
 
 
 def parse_raw(
