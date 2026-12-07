@@ -395,3 +395,37 @@ def test_the_connect_keeps_to_the_end_of_the_call(
     assert len(timeouts) == 1
     assert timeouts[0] is not None
     assert expected - 0.2 < timeouts[0] <= expected, timeouts
+
+
+def test_a_send_that_cannot_go_ends_within_the_call(tmp_path: Path) -> None:
+    """The supervisor reads nothing and the socket's buffer is full: the
+    send of the call ends within what is left of the call, not within the
+    socket's own timeout (5 s, as ``unix_connector`` sets it)."""
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        ours.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            while True:  # fill the buffer: nothing is read on the other side
+                ours.send(b"x" * 65_536)
+        ours.settimeout(5.0)
+        bounded = ds_client._Bounded(ours, time.monotonic() + 0.3)
+        out: list[str] = []
+
+        def send() -> None:
+            try:
+                bounded.sendall(b"y" * 65_536)
+                out.append("sent")
+            except TimeoutError:
+                out.append("timed out")
+
+        began = time.monotonic()
+        thread = threading.Thread(target=send, daemon=True)
+        thread.start()
+        thread.join(3.0)
+        took = time.monotonic() - began
+        assert not thread.is_alive(), "the send did not end"
+        assert out == ["timed out"], out
+        assert took < 0.3 + SLACK_S, took
+    finally:
+        ours.close()
+        theirs.close()
