@@ -305,6 +305,17 @@ def test_a_hold_settled_above_its_amount_stops_the_tip_even_after_the_origin_res
     sp = ew.spec()
     chain, h1, h2, held = _carried(tmp_path, sp)
     ew.reconcile(h1, held, 1_500)
+    # U08 (Q06-1, decision A): the closed origin's cap is its use (1,000), so 1,500
+    # is above its cap and a resume alone keeps the block. The owner raises the
+    # origin's cap first, then resumes (WP2-08 3.1, step 4).
+    h1.home.apply_owner(
+        SetBudgetCap(
+            op="set_budget_cap",
+            scope_type=EXPERIMENT,
+            scope_id=str(sp.experiment_id),
+            cap=lw.xtu(2_000),
+        )
+    )
     h1.home.apply_owner(_op(str(sp.experiment_id), stopped=False, kind=EXPERIMENT))
     assert not ew.usage(h1, sp).blocked  # the owner resumed the origin only
     eb.resolve(chain, h2.home, h1.home, eb.state(chain, sp.experiment_id).unresolved[0], sp)
@@ -392,6 +403,16 @@ def test_nothing_but_the_owners_resume_lifts_the_stop(tmp_path: Path) -> None:
     eb.resolve(chain, h2.home, h1.home, hold, sp)  # the re-run
     assert eb.sync_stops(chain, homes, sp) is True
     _assert_stopped(chain, h2, sp)
+    # U08 (Q06-1, decision A): h1's cap is its use after the closing (1,000) and
+    # 1,500 is above it, so the owner raises h1's cap before the resume.
+    h1.home.apply_owner(
+        SetBudgetCap(
+            op="set_budget_cap",
+            scope_type=EXPERIMENT,
+            scope_id=str(sp.experiment_id),
+            cap=lw.xtu(2_000),
+        )
+    )
     eb.resume(chain, homes, sp, evidence_ref=EVIDENCE)
     assert not ew.usage(h1, sp).blocked
     assert not ew.usage(h2, sp).blocked

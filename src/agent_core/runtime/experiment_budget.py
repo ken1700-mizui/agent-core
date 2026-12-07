@@ -68,9 +68,14 @@ _SETTLED = frozenset(
 
 
 class ExperimentBudgetError(AgentCoreError):
-    """The experiment budget cannot be kept with certainty: refused (fail closed)."""
+    """The experiment budget cannot be kept with certainty: refused (fail closed).
+    ``scopes``: for ``LEDGER_BLOCKED``, the blocked scopes (type, id) (U08)."""
 
     code = "EXPERIMENT_BUDGET_REFUSED"
+
+    def __init__(self, reason: str, *, scopes: tuple[tuple[str, str], ...] = ()) -> None:
+        super().__init__(reason)
+        self.scopes = scopes
 
 
 def _refuse(reason: str) -> ExperimentBudgetError:
@@ -296,8 +301,15 @@ def admit_trial(chain: HomeChainPort, home: ExperimentHomePort, spec: Experiment
     cap = _expected_cap(st, spec)
     usage = home.scope_usage(EXPERIMENT, str(spec.experiment_id))
     counter = home.counter(EXPERIMENT, str(spec.experiment_id), CounterKind.WORK_UNITS)
-    if usage.blocked:  # U02: first, so a stopped tip's lowered caps read as the stop
-        raise _refuse("LEDGER_BLOCKED")
+    # U02: first, so a stopped tip's lowered caps read as the stop. U08 (Q06-1):
+    # every scope the ledger checks for the next trial and that the trials share
+    # (tenant, user, period, experiment), so the ledger never refuses what passes.
+    blocked = home.shared_blocks(spec.experiment_id)
+    if blocked or usage.blocked:
+        found = tuple((k.value, i) for k, i in blocked) or (
+            (EXPERIMENT.value, str(spec.experiment_id)),
+        )
+        raise ExperimentBudgetError("LEDGER_BLOCKED", scopes=found)
     if usage.cap_micro != cap:
         raise _refuse("LEDGER_CAP_MISMATCH")
     if counter is None or counter.cap != tip.work_units_cap:
@@ -545,13 +557,24 @@ def resume(
     evidence_ref: str,
 ) -> None:
     """U02: the owner's resume after the investigation: ``SetBudgetStop`` with
-    ``stopped=False`` in every blocked home of the chain (each lifts that home's
-    blocks), then the open tip's caps are the chain's values again."""
+    ``stopped=False`` in every blocked home of the chain, then the open tip's caps
+    are the chain's values again. U08 (Q06-1): in each home, every blocked scope
+    the trials share (tenant, user, period, experiment); the ledger keeps the
+    blocks of a scope whose total is above its cap (raise the cap first). Old Run
+    and Task blocks stay: a new trial has its own Run and Task."""
     st = state(chain, spec.experiment_id)
     _check_spec(st, spec)
     for home in _chain_homes(st, homes):
-        if _blocked(home, spec.experiment_id):
-            home.apply_owner(_stop_op(spec.experiment_id, stopped=False, evidence_ref=evidence_ref))
+        for kind, scope_id in home.shared_blocks(spec.experiment_id):
+            home.apply_owner(
+                SetBudgetStop(
+                    op="set_budget_stop",
+                    scope_type=kind,
+                    scope_id=scope_id,
+                    stopped=False,
+                    evidence_ref=evidence_ref,
+                )
+            )
     tip = st.tip
     if tip is not None and st.tip_closing is None:
         repair(chain, homes[tip.home_id], spec)

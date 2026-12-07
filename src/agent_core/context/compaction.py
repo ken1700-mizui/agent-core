@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Annotated
 
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, model_validator
 
 from agent_core.context.estimator import estimate_text
 from agent_core.types.base import FrozenModel
@@ -75,6 +76,14 @@ class CompactionPolicy(FrozenModel):
     keep_recent_results: Annotated[int, Field(strict=True, ge=0, le=1_000)]
     truncate_over_chars: Annotated[int, Field(strict=True, ge=64, le=10_000_000)]
     truncate_keep_chars: Annotated[int, Field(strict=True, ge=16, le=10_000)]
+
+    @model_validator(mode="after")
+    def _shortens(self) -> CompactionPolicy:
+        # U08 (C02 T14-F5): ST2 keeps a head and a tail; they must be shorter
+        # than what is truncated, or the text would grow.
+        if self.truncate_over_chars <= 2 * self.truncate_keep_chars:
+            raise ValueError("truncate_over_chars is above twice truncate_keep_chars")
+        return self
 
 
 class CompactionRecord(FrozenModel):
@@ -121,6 +130,36 @@ def _compactable(item: ContextInput) -> bool:
     )
 
 
+# U08 (C02 T14-F5): an ST1 stub is recognised by its whole form, not by a
+# leading "[" (a JSON array is a tool result like any other).
+_STUB = re.compile(
+    r"\[tool result cleared: pair [^,\n]*, [0-9]+ chars, first line: .*, handle h:[0-9a-f]{32}\]"
+)
+
+
+def _is_stub(text: str) -> bool:
+    return _STUB.fullmatch(text) is not None
+
+
+def _protected_pairs(items: Iterable[ContextInput]) -> set[str]:
+    """U08 (C02 T14-F1): WP14-R05 as the builder applies it. The current pair (the
+    latest call) and every call still waiting for its result are protected: never
+    cleared, never dropped by selection, always carried by a handoff."""
+    calls: dict[str, ContextInput] = {}
+    answered: set[str] = set()
+    for item in items:
+        if item.pair_id is None:
+            continue
+        if item.pair_role == "CALL":
+            calls[item.pair_id] = item
+        elif item.pair_role == "RESULT":
+            answered.add(item.pair_id)
+    protected = {pair_id for pair_id in calls if pair_id not in answered}
+    if calls:
+        protected.add(max(calls, key=lambda pair_id: (calls[pair_id].seq, pair_id)))
+    return protected
+
+
 def _with_text(item: ContextInput, text: str) -> ContextInput:
     return item.model_copy(update={"text": text})
 
@@ -128,12 +167,12 @@ def _with_text(item: ContextInput, text: str) -> ContextInput:
 def _st1(
     items: list[ContextInput], policy: CompactionPolicy, store: HandleStore
 ) -> CompactionRecord | None:
+    protected = _protected_pairs(items)
     results = [
-        i
-        for i in items
-        if i.pair_role == "RESULT" and _compactable(i) and not i.text.startswith("[")
+        i for i in items if i.pair_role == "RESULT" and _compactable(i) and not _is_stub(i.text)
     ]
     old = sorted(results, key=lambda i: i.seq)[: max(0, len(results) - policy.keep_recent_results)]
+    old = [i for i in old if i.pair_id not in protected]  # U08 (T14-F1): never the current pair
     if not old:
         return None
     ids, handles = [], []
@@ -162,12 +201,12 @@ def _st2(
     for item in list(items):
         if not _compactable(item) or len(item.text) <= policy.truncate_over_chars:
             continue
-        if item.text.startswith("[tool result cleared"):
+        if _is_stub(item.text):
             continue
         handle = store.put(item.text)
         keep = policy.truncate_keep_chars
         errors = [
-            line
+            line[:keep]  # U08 (T14-F5): an error line is cut like the head and tail
             for line in item.text.splitlines()
             if any(w in line.lower() for w in ("error", "exception", "traceback", "fail"))
         ][:10]
@@ -178,7 +217,10 @@ def _st2(
             f"[{omitted} chars omitted, handle {handle}]",
             item.text[-keep:],
         ]
-        items[items.index(item)] = _with_text(item, "\n".join(parts))
+        shorter = "\n".join(parts)
+        if omitted <= 0 or len(shorter) >= len(item.text):
+            continue  # U08 (T14-F5): ST2 only ever shortens; else the text stays
+        items[items.index(item)] = _with_text(item, shorter)
         ids.append(item.item_id)
         handles.append(handle)
     if not ids:
@@ -192,8 +234,10 @@ def _st2(
 
 
 def _select(items: list[ContextInput], budget: int) -> list[ContextInput]:
-    """Kept always: everything that is not compactable data. Then by priority and
-    recency within the budget. A tool call and its result are one unit."""
+    """Kept always: everything that is not compactable data, and the protected
+    pairs (U08, T14-F1). Then by priority and recency within the budget. A tool
+    call and its result are one unit."""
+    protected = _protected_pairs(items)
     units: dict[str, list[ContextInput]] = {}
     for item in items:
         units.setdefault(item.pair_id or f"item:{item.item_id}", []).append(item)
@@ -205,7 +249,7 @@ def _select(items: list[ContextInput], budget: int) -> list[ContextInput]:
         unit = units[key]
         # Instructions, user messages, MUST items and the latest input are never
         # dropped: a context that cannot hold them fails in the builder instead.
-        must = any(not _compactable(i) for i in unit)
+        must = key in protected or any(not _compactable(i) for i in unit)
         return (0 if must else 1 + min(rank[i.priority] for i in unit), -max(i.seq for i in unit))
 
     for key in sorted(units, key=order):
@@ -233,7 +277,19 @@ def compact(
         if found is not None:
             records.append(found)
     if _tokens(working) > budget_tokens:
+        before = working
         working = _select(working, budget_tokens)
+        kept = {i.item_id for i in working}
+        dropped = tuple(i.item_id for i in before if i.item_id not in kept)
+        if dropped:  # U08 (C02 T14-F1): a selection drop is recorded (B1.C3, WP-14 7)
+            records.append(
+                CompactionRecord(
+                    strategy="SELECT",
+                    policy=f"{policy.policy_id}@{policy.version}",
+                    item_ids=dropped,
+                    handles=(),
+                )
+            )
     body = json.dumps(
         {
             "policy": policy.model_dump(mode="json"),
@@ -352,6 +408,16 @@ def make_handoff(
     fact_list = tuple(facts)
     verify_summary(summary, pool, fact_list)
     needed = set(summary.sources())
+    # U08 (C02 T14-F2, B1 5.2): instructions, project rules, user messages and MUST
+    # items are carried in full, never only through the summary; a pair is carried
+    # whole, and the protected pairs always. The latest input is the next one's.
+    pairs = {i.pair_id for i in pool if i.item_id in needed and i.pair_id is not None}
+    pairs |= _protected_pairs(pool)
+    for item in pool:
+        if item.kind is InputKind.LATEST:
+            continue
+        if not _compactable(item) or item.pair_id in pairs:
+            needed.add(item.item_id)
     return Handoff(
         authoritative=tuple(sorted(f.fact_id for f in fact_list)),
         summary=summary,
@@ -360,6 +426,8 @@ def make_handoff(
 
 
 def reconstruct(handoff: Handoff, *, latest: ContextInput, seq: int) -> tuple[ContextInput, ...]:
-    """The next context: the summary's sources, the summary (D4), the latest input.
+    """The next context: the carried items (the summary's sources, every
+    instruction, rule, user message and MUST item, whole pairs; U08), the summary
+    (D4), the latest input.
     The ProtectedFacts are added by the builder from the Journal, as always."""
     return (*handoff.sources, summary_item(handoff.summary, seq=seq), latest)

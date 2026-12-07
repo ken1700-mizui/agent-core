@@ -633,6 +633,11 @@ class SqliteJournal:
         with self._read_transaction(self._require_open()) as cur:
             return sqlite_ledger.scope_usage(cur, BudgetScopeType(scope_type), str(scope_id))
 
+    def shared_blocks(self, experiment_id: str) -> tuple[tuple[BudgetScopeType, str], ...]:
+        """U08 (Q06-1): the blocked scopes the experiment's next trial shares."""
+        with self._read_transaction(self._require_open()) as cur:
+            return sqlite_ledger.shared_blocks(cur, str(experiment_id))
+
     def held_reservations(
         self, scope_type: BudgetScopeType, scope_id: str
     ) -> tuple[tuple[str, int], ...]:

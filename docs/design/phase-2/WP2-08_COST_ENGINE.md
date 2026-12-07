@@ -70,21 +70,21 @@
 | `open_successor` | 前のホームが止まっていれば拒否（`PREVIOUS_BLOCKED`） |
 | `resolve` | 元のホームが止まっている、または保留が運んだ額より上で確定した（元のホームの OVERRUN）とき、**記録の前に**先端へオーナーの `SetBudgetStop` を当て、それから記録する（記録の前の異常終了でも止まっている） |
 | `sync_stops`（U02 で足した） | 連鎖のどのホーム（閉じたホームも）が止まっていても、開いている先端へ `SetBudgetStop` を当てる。**WP2-12 の Runner は `admit_trial` の前に必ず呼ぶ**（6 章の 10） |
-| `admit_trial` | 先端が止まっていれば、上限の比べより先に拒否（`LEDGER_BLOCKED`） |
+| `admit_trial` | 次の試行が共有する範囲（TENANT・USER・PERIOD・EXPERIMENT）のどれかが止まっていれば、上限の比べより先に拒否（`LEDGER_BLOCKED`）。止めている範囲は例外の `scopes` で返す。TENANT・USER・PERIOD の id は、実験を名指す直近の Run の grant のもの。grant がまだ無い時は、止まっている TENANT・USER・PERIOD はどれも拒みに数える（閉じた側）。台帳が次の試行で拒むのに `admit_trial` が通ることは無い（U08、Q06-1） |
 | `repair` | 先端が止まっていれば、上限を「使った分」（XTU は確定＋保留、作業単位は使った数）に下げ、連鎖の値には戻さない |
 | `check_chain` | どれかのホームが止まっていれば `EXPERIMENT_STOPPED`、確定＋保留が実験の上限を超えれば `OVER_EXPERIMENT_CAP`。どちらも完了にしない（T04-F3） |
 
 **原則の例外：** 「上限は常に連鎖からの絶対の値」（2 章）の例外は、止まった先端の上限だけ。止まっている間は `repair` が使った分まで下げ、上げない。台帳の止め自体も新しい予約を拒むので、二重の守り。再開の後は、`repair` が連鎖からの絶対の値を書く。
 
-**再開はオーナーの操作だけ：** `resume`（`SetBudgetStop` の `stopped=False` を、止まっているすべてのホームに当てる）だけが停止を解く。`repair`・`resolve`・`open_successor`・`sync_stops` は解かない。先端だけを再開しても、別のホームの止めが残っていれば、次の `sync_stops` でまた止まる。
+**再開はオーナーの操作だけ：** `resume`（`SetBudgetStop` の `stopped=False` を、すべてのホームの止まっている共有の範囲（TENANT・USER・PERIOD・EXPERIMENT）に当てる。U08）だけが停止を解く。古い Run・Task の止めはそのまま残す（次の試行は新しい Run・Task なので関係しない）。`repair`・`resolve`・`open_successor`・`sync_stops` は解かない。先端だけを再開しても、別のホームの止めが残っていれば、次の `sync_stops` でまた止まる。
 
-**再開は scope の止めをすべて消す（U04、設計担当の決定）：** 再開の op は、その scope の止めを理由によらず（OVERRUN・UNEXPLAINED・オーナーの停止）すべて消す。理由ごとには再開しない。オーナーが調べた上で意図して行う操作であり、台帳の監査（`BUDGET_RESUME`、証拠の digest 付き）に残るため。止めの元になった OVERRUN・UNEXPLAINED の台帳の記録は消えない。CLI の容量の制限（P-2）では、再開は新しい仕事として `LIMITED` で拒み、停止は拒まない。
+**再開は scope の止めを消す。ただし上限の超過は残す（U04 の決定を U08 で置き換えた。Q06-1、設計担当の決定 A）：** 再開の op は、その scope の止め（オーナーの停止の旗、予約の超過の OVERRUN、UNEXPLAINED）を消す。ただし、再開の時に台帳が scope の今の合計（確定＋保留）と上限を計算し直し、**合計が上限を超えている scope では、オーナーの停止の旗だけを消し、ほかの止めは残す**（上限を超えたという事実は、再開では解けない）。記録の上では、予約の超過の OVERRUN と上限の超過の OVERRUN は同じ理由の文字なので、区別はこの計算し直しで行う（記録の形式は変えていない）。上限の op（`SetBudgetCap`）は止めを消さない。上限の超過から戻るのは、オーナーが上限を上げてから再開するか、期間が変わる時だけ。閉じたホームの上限は、閉じた時に使った分に下げてあるので、そこで運んだ額より上に精算された保留は、上限の超過になる（再開の前に、そのホームの上限を上げる）。オーナーが調べた上で意図して行う操作であり、台帳の監査（`BUDGET_RESUME`、証拠の digest 付き）に残るため。止めの元になった OVERRUN・UNEXPLAINED の台帳の記録は消えない。CLI の容量の制限（P-2）では、再開は新しい仕事として `LIMITED` で拒み、停止は拒まない。
 
 **調べ終わった後の手順（オーナー）：**
 1. `check_chain` で `EXPERIMENT_STOPPED`・`OVER_EXPERIMENT_CAP` と、各ホームの止めの理由（台帳の `OVERRUN`・`UNEXPLAINED` の記録、`BUDGET_STOP` の監査の記録）を確かめる。
 2. 原因を調べる。説明できる差額は `Correct`、説明のつかない差額は `Unexplained` で記録する（止めは増えるだけで、解けない）。未解決の保留は、元のホームで照合して `resolve` する。
 3. 続けてよいと決めたら、調べた結果の記録の digest を `evidence_ref` にして `resume` を呼ぶ。続けないなら、再開せずに実験を終える（完了にはならない）。
-4. 再開の後、`sync_stops` が `False`、`admit_trial` が通ることを確かめる。先端の上限は連鎖の値に戻る。
+4. 再開の後に `admit_trial` を確かめる。止めが残れば、例外の `scopes` でその範囲を見て、解き方を選ぶ：上限を超えた範囲なら、上限を上げる op を当ててからもう一度 `resume` する。期間の上限なら、期間の切り替えを待ってもよい。`sync_stops` が `False` になり、`admit_trial` が通れば、先端の上限は連鎖の値に戻っている（U08、Q06-1）。
 
 ## 4. 試験（`tests/unit/test_wp2_08_experiment_budget.py`、27 件）
 

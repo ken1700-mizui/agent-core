@@ -22,7 +22,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Final, Self
 
-from pydantic import Field, StringConstraints, field_validator, model_validator
+from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from agent_core.context.facts import facts_from_journal
 from agent_core.ports.context import RuntimeView
@@ -187,6 +187,13 @@ def assemble_context_inputs(
     seqs = [t.seq for t in turns]
     if len(set(seqs)) != len(seqs):
         raise ContextInputError("TURN_ORDER_INVALID")
+    try:  # U08 (C02 T14-F4): a rule path the item id or source cannot hold is typed
+        rule_items = tuple(_rule_input(r) for r in rules.rules)
+    except ValidationError:
+        raise ContextInputError("CONTEXT_INPUT_INVALID") from None
+    rule_ids = [i.item_id for i in rule_items]
+    if len(set(rule_ids)) != len(rule_ids):  # paths that differ only in case (or : and /)
+        raise ContextInputError("ITEM_ID_DUPLICATE")
     return ContextInputs(
         policy=policy,
         approved_rules=tuple(
@@ -195,7 +202,7 @@ def assemble_context_inputs(
         ),
         tools=specs,
         journal_facts=facts_from_journal(view, task_id=task_id, run_id=run_id, texts=texts),
-        items=tuple(_rule_input(r) for r in rules.rules) + tuple(_turn_input(t) for t in turns),
+        items=rule_items + tuple(_turn_input(t) for t in turns),
     )
 
 

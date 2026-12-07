@@ -14,15 +14,19 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from agent_core.catalog import CatalogError, CatalogTamperedError, LoadedCatalog, verify
 from agent_core.types.catalog import CatalogStatus, DevTask, FrozenCatalog, SyntheticRepo
 from agent_core.types.evaluation import TaskSource
 from agent_core.types.serialization import dump_json
+from agent_core.types.values import SemVer
 
-_REPOS = TypeAdapter(tuple[SyntheticRepo, ...])
-_TASKS = TypeAdapter(tuple[DevTask, ...])
+# U08 (C02 T12-F4): a parse error never echoes the file's content.
+_HIDDEN = ConfigDict(hide_input_in_errors=True)
+_REPOS = TypeAdapter(tuple[SyntheticRepo, ...], config=_HIDDEN)
+_TASKS = TypeAdapter(tuple[DevTask, ...], config=_HIDDEN)
+_VERSION = TypeAdapter(SemVer, config=_HIDDEN)
 
 
 class CatalogSplitError(CatalogError):
@@ -36,6 +40,10 @@ class TaskCatalog:
     def _dir(root: Path, split: TaskSource, version: str) -> Path:
         if split is not TaskSource.DEV:
             raise CatalogSplitError("validation and holdout tasks are not in this repository")
+        try:  # U08 (C02 T12-F3): a version, never a path (no "..", "/" or absolute path)
+            _VERSION.validate_python(version)
+        except ValidationError:
+            raise CatalogError("the catalog version is a semantic version") from None
         return root / "dev" / version
 
     @classmethod
@@ -54,8 +62,15 @@ class TaskCatalog:
         try:
             repos = _REPOS.validate_json((folder / "repos.json").read_bytes())
             tasks = _TASKS.validate_json((folder / "tasks.json").read_bytes())
-        except (OSError, ValidationError) as exc:
+        except OSError as exc:
             raise CatalogError(f"the catalog {version} cannot be read") from exc
+        except ValidationError:
+            raise CatalogError(f"the catalog {version} cannot be read") from None
+        # U08 (C02 T12-F4): the definitions are sets keyed by repository and task.
+        if len({r.repo_key for r in repos}) != len(repos):
+            raise CatalogError(f"the catalog {version} names a repository twice")
+        if len({t.task_key for t in tasks}) != len(tasks):
+            raise CatalogError(f"the catalog {version} names a task twice")
         frozen_path = folder / "frozen.json"
         if not frozen_path.exists():
             return LoadedCatalog(CatalogStatus.CANDIDATE, repos, tasks)
@@ -63,14 +78,21 @@ class TaskCatalog:
             raise CatalogTamperedError("a frozen set is read only with the owner's key")
         try:
             frozen = FrozenCatalog.model_validate_json(frozen_path.read_bytes())
-        except ValidationError as exc:
-            raise CatalogTamperedError("the frozen manifest does not parse") from exc
+        except ValidationError:
+            raise CatalogTamperedError("the frozen manifest does not parse") from None
+        # U08 (C02 T12-F5): the set frozen is the version asked for.
+        if frozen.manifest.version != version:
+            raise CatalogTamperedError(f"the frozen manifest is of another version than {version}")
         try:
             verify(frozen, owner_key, repos, tasks, hidden_tests=hidden_tests)
+        except CatalogTamperedError:
+            raise
         except CatalogError as exc:
-            if isinstance(exc, CatalogTamperedError):
-                raise
             raise CatalogTamperedError(str(exc)) from exc
+        except ValidationError:  # U08 (T12-F4): typed, without the input values
+            raise CatalogTamperedError("the definitions do not make a manifest") from None
+        except ValueError as exc:  # U08 (T12-F4): an owner key shorter than 16 bytes
+            raise CatalogError("the owner key is refused") from exc
         return LoadedCatalog(CatalogStatus.FROZEN, repos, tasks, frozen)
 
     @classmethod

@@ -1147,7 +1147,13 @@ def _budget_stop(cur: sqlite3.Cursor, op: SetBudgetStop, now_ms: int) -> None:
     """U02 (C02 T04-F1): the owner's stop or resume of one budget scope. A stop
     adds a block (as an OVERRUN or an UNEXPLAINED does) and revokes the scope's
     outstanding permits and receipts; a resume lifts every block of the scope and
-    is refused when there is none. Both are audited."""
+    is refused when there is none. Both are audited.
+
+    U08 (Q06-1, the design lead's decision A): a resume lifts the owner's flag and
+    the blocks of an overrun of a reservation, but not the blocks of a scope whose
+    total is above its cap now (recomputed here; the stored reason does not tell
+    the two apart): there it lifts only the owner's flag. The owner raises the cap
+    first, then resumes; or the period changes."""
     scope = (op.scope_type.value, op.scope_id)
     if op.stopped:
         cur.execute(
@@ -1162,7 +1168,14 @@ def _budget_stop(cur: sqlite3.Cursor, op: SetBudgetStop, now_ms: int) -> None:
         ).fetchone()
         if found is None:
             raise ReservationStateError("SCOPE_NOT_STOPPED")
-        cur.execute("DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ?", scope)
+        cap = _effective_cap(cur, op.scope_type, op.scope_id)
+        if cap is not None and checked_sum(_totals(cur, op.scope_type, op.scope_id)) > cap:
+            cur.execute(
+                "DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ? AND reason = ?",
+                (*scope, _OWNER_STOP),
+            )
+        else:
+            cur.execute("DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ?", scope)
     _audit(
         cur,
         now_ms,
@@ -1320,6 +1333,47 @@ def read_reservation(cur: sqlite3.Cursor, reservation_id: str) -> ReservationVie
         permit_id=row["permit_id"],
         receipt_id=row["receipt_id"],
     )
+
+
+_SHARED_SCOPES: Final = (
+    BudgetScopeType.TENANT,
+    BudgetScopeType.USER,
+    BudgetScopeType.PERIOD,
+    BudgetScopeType.EXPERIMENT,
+)
+
+
+def shared_blocks(
+    cur: sqlite3.Cursor, experiment_id: str
+) -> tuple[tuple[BudgetScopeType, str], ...]:
+    """U08 (Q06-1): the blocked scopes that the next trial of the experiment shares
+    with the earlier ones (a new trial has a new Run, Task and Step): the tenant,
+    user and period of the latest Run grant naming the experiment, and the
+    experiment. Without such a grant, every blocked tenant, user and period counts
+    (fail closed)."""
+    latest: RunGrant | None = None
+    for (body,) in cur.execute("SELECT body FROM run_grants ORDER BY rowid DESC"):
+        grant = _stored_grant(body)
+        if grant.experiment_id is not None and str(grant.experiment_id) == experiment_id:
+            latest = grant
+            break
+    rows = cur.execute("SELECT DISTINCT scope_type, scope_id FROM budget_blocks").fetchall()
+    blocked = {(BudgetScopeType(t), str(i)) for t, i in rows}
+    if latest is not None:
+        shared = {
+            (BudgetScopeType.TENANT, str(latest.tenant_id)),
+            (BudgetScopeType.USER, str(latest.user_id)),
+            (BudgetScopeType.PERIOD, str(latest.period_id)),
+        }
+    else:
+        shared = {
+            (k, i)
+            for k, i in blocked
+            if k is not BudgetScopeType.EXPERIMENT and k in _SHARED_SCOPES
+        }
+    shared.add((BudgetScopeType.EXPERIMENT, experiment_id))
+    found = blocked & shared
+    return tuple(sorted(found, key=lambda s: (_SHARED_SCOPES.index(s[0]), s[1])))
 
 
 def scope_usage(cur: sqlite3.Cursor, kind: BudgetScopeType, scope_id: str) -> ScopeUsage:
