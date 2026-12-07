@@ -316,3 +316,14 @@ forbidden_modules = [
     "agent_core_broker",
     "agent_core_supervisor",
 ]
+
+[[tool.importlinter.contracts]]
+id = "core-does-not-import-egress"
+name = "pre-3a G05: no agent_core, CLI, broker or supervisor module imports the Egress Gateway (agent_core_egress)"
+type = "forbidden"
+# G01 designer decision 2: the egress package sits on the outer layer and the core
+# parts cannot import it. agent_core_egress is not a root package here, so it is
+# checked as an external module; its own imports are checked in
+# tests/unit/test_g05_egress_request.py until it joins root_packages at integration.
+source_modules = ["agent_core.**", "agent_core_cli", "agent_core_broker", "agent_core_supervisor"]
+forbidden_modules = ["agent_core_egress"]
