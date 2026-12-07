@@ -318,3 +318,25 @@ def test_a_tick_tries_no_discard_once_its_time_is_spent_and_they_take_turns(
     assert sandbox.created == {}
     assert ds.calls.count("register") == 2
     broker.close()
+
+
+def test_a_record_error_during_a_left_discard_is_raised_and_the_discard_kept(
+    tmp_path: Path,
+) -> None:
+    """The record's own rule (D22): its error is never taken for a failed
+    discard; it ends the tick, and the discard is still left."""
+    from agent_core_broker.record import ExecutionRecordError
+
+    broker, sandbox, _ds, _clock = _world(tmp_path)
+    sandbox.costs[("discard", None)] = HANG_MS
+    assert _start(broker) == DEADLINE_UNAVAILABLE
+    [receipt] = sandbox.created
+
+    def broken(receipt_id: Any) -> None:
+        raise ExecutionRecordError("synthetic: the record failed")
+
+    sandbox.discard = broken  # type: ignore[method-assign]
+    with pytest.raises(ExecutionRecordError, match="synthetic"):
+        broker.tick()
+    assert broker.discards_left == frozenset({receipt})
+    broker.close()
