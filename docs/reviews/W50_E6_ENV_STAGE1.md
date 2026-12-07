@@ -90,6 +90,13 @@
 > - 項目 14 の image の ID（W58 の判断 2）：承認の値の名前を `work_image_id` とし（BC-5、6 章 #28）、W51 の項目 14 の一時の container の image の ID が違えば FAIL（【提案】を決定にした）。
 > - 0.3 の表に決定の行を加えた。段の番号は付け替えていない。
 
+> **W60 での変更（設計担当の W60 の指示（W59 の判断を仰ぐ点 1〜5 への決定））**：
+>
+> - 決定 1：BC-10 に、権威の置き場と anchor の鍵の setuid・setgid・sticky の bit（`0o7000`）もすべて 0 であることを書いた（付いていれば FAIL）。9.3 の 2 行も合わせた。
+> - 決定 2：W51 の項目 14 で image が無い時を、事実 `image_id: null`（UNCONFIRMED）と決めた。`image_id` の欄が無いか形が違えば FAIL（形の不正）。
+> - 決定 3〜5（I1 の合わない承認は `BoundsError` のまま、理由の順は今のまま、B の能力の検出が `image_id` を出すのは①が判定器を取り込む時）は、この文書の変更なし。
+> - 0.3 の表に決定の行を加えた。段の番号は付け替えていない。
+
 ## 0. 前提
 
 ### 0.1 ラベル
@@ -138,6 +145,8 @@
 | 置き場と鍵の配置の判定（P116 の K1・I2・K2） | 【決定（設計担当）。W59】：BC-10 の配置そのもの（group・other の bit が 0、ACL の規則はそのまま。所有者の bit は鍵に r・置き場に rwx。鍵は置き場の直下）を判定する。harness だけの判定はこれに含める | BC-10、9.3。W51 の項目 6 |
 | 承認の値の照らし直し（P116 の I1） | 【決定（設計担当）。W59】：判定器の中で、承認の 5 つの値を承認の定数と照らし直す | W51 の項目 6 |
 | 項目 14 の image の ID（W58 の判断 2） | 【決定（設計担当）。W59】：承認の値 `work_image_id` と事実の ID が違えば FAIL | BC-5、6 章 #28。W51 の項目 14 |
+| 置き場と鍵の特別な bit（W59 の判断 1） | 【決定（設計担当）。W60】：setuid・setgid・sticky の bit（`0o7000`）もすべて 0。付いていれば FAIL | BC-10、9.3。W51 の項目 6 |
+| 項目 14 で image が無い時（W59 の判断 2） | 【決定（設計担当）。W60】：事実 `image_id: null` は UNCONFIRMED（image が無い）。`image_id` の欄が無いか形が違えば FAIL（形の不正） | W51 の項目 14 |
 
 ### 0.4 出どころ
 
@@ -347,7 +356,7 @@
 | BC-7 | CPU・記憶・PID・disk の上限をかける | 上限の値 | PF-09 |
 | BC-8 | tracefs の instance を用意する（`record-tgid`、cgroup・sched・signal の tracepoint）。各 tracepoint の `format` のファイルを写して保存する（W49 5.4 の 8：T18-F1 の対処に要る） | instance の名前、`format` のファイルの SHA-256 | PF-01・14 |
 | BC-9 | 証拠のディレクトリを作る。鍵は置かない（R の `prepare_vm.sh` の計画の 10） | ディレクトリの所有者と mode | PF-10 |
-| BC-10 | 起動器と権威を、VM の中の authority の UID で置く（OD-87-13 の決定。W52 で統一）。権威の置き場と鍵の置き場は、所有者 authority、group・other の権限なしにする。**鍵を読めるのは authority と guest の root だけ**で、guest の root は TCB の前提で読める（W49 4.2.2。W52 追記2。P109 の K-4）。p1・p2・ds・collector・harness から読めず、書けないことを記録する。**事前点検（W51 の項目 6）の判定器は、harness が読める配置も、書けるだけの配置も FAIL にする**（【決定（設計担当）。W58 の決定 1】）。**判定器は、この配置そのものを判定する**（【決定（設計担当）。W59。P116 の K1・I2・K2】）：置き場と鍵の group と other の bit（mode の `0o077`）がすべて 0（p1・p2・ds・collector・harness のどれかが届けば、その役を名指しして FAIL。役が届かなくても bit があれば FAIL。ACL の規則はそのまま）、所有者の bit は鍵に r・置き場に rwx（authority が使える）、鍵は置き場の直下（`dirname(anchor_key_path) == authority_store_path`。承認を読む時にも拒む）。置き場と鍵のパスは承認の値（`authority_store_path`・`anchor_key_path`）で、事実のパスが違えば FAIL のまま（UNCONFIRMED にしない。W58 の決定 3）。anchor の鍵はここでは置かない（2.1.4 で渡す） | 置き場、置き場の所有者と mode | PF-07 |
+| BC-10 | 起動器と権威を、VM の中の authority の UID で置く（OD-87-13 の決定。W52 で統一）。権威の置き場と鍵の置き場は、所有者 authority、group・other の権限なしにする。**鍵を読めるのは authority と guest の root だけ**で、guest の root は TCB の前提で読める（W49 4.2.2。W52 追記2。P109 の K-4）。p1・p2・ds・collector・harness から読めず、書けないことを記録する。**事前点検（W51 の項目 6）の判定器は、harness が読める配置も、書けるだけの配置も FAIL にする**（【決定（設計担当）。W58 の決定 1】）。**判定器は、この配置そのものを判定する**（【決定（設計担当）。W59。P116 の K1・I2・K2】）：置き場と鍵の group と other の bit（mode の `0o077`）がすべて 0（p1・p2・ds・collector・harness のどれかが届けば、その役を名指しして FAIL。役が届かなくても bit があれば FAIL。ACL の規則はそのまま）、setuid・setgid・sticky の bit（mode の `0o7000`）もすべて 0（付いていれば FAIL。【決定（設計担当）。W60 の決定 1】）、所有者の bit は鍵に r・置き場に rwx（authority が使える）、鍵は置き場の直下（`dirname(anchor_key_path) == authority_store_path`。承認を読む時にも拒む）。置き場と鍵のパスは承認の値（`authority_store_path`・`anchor_key_path`）で、事実のパスが違えば FAIL のまま（UNCONFIRMED にしない。W58 の決定 3）。anchor の鍵はここでは置かない（2.1.4 で渡す） | 置き場、置き場の所有者と mode | PF-07 |
 | BC-10a | **権威と起動器の systemd の unit を入れる**（W52 追記2。P109 の K-6。OD-87-11 の決定）：`User=` は authority。unit の時間の上限 `RuntimeMaxSec=` を外側の期限にする。`Restart=no`（起動し直さない。W54。P111 F9）。unit は構築の時から有効にせず、1 回の実行ごとに起動する。`max_run_s` との関係と二つの時計の始まりは、1.1 の「`max_run_s` と `RuntimeMaxSec` の定義」による（W54。P111 F8）。`RuntimeMaxSec` の値は B8 で固定し、それまでは仮の値を入れて記録する。unit は DS の unit と別にする【提案。unit の設定の名前は systemd の文書による。対象の版では未確認】 | unit の SHA-256、`User=`、`RuntimeMaxSec`、`TimeoutStopSec`、`Restart=` の値、有効にしていないこと | W51 の項目 2 |
 | BC-11 | 送信の拒否が効いていることを、VM の外の側の規則として記録する。試験用の宛先への接続の試みは段階 3 で行う | 規則の写し | PF-08 |
 | BC-12 | 上の記録の SHA-256 の一覧をまとめる。`config_digest` の入力は W51 3.1.1 の定義による（設定だけ。起動や呼び出しのたびに変わる値は入れない。W54。P111 F1） | 一覧 | 段階 3 で `config_digest` を計算 |
@@ -905,8 +914,8 @@ E-5 の台本には無く、W49・W50 の決定で E-6 に加わるもの。
 | collector の UID | `agentcore-e6-collector`（案）。system・home なし・`nologin`・主の group | OD-87-2（W49 4.2.3） | BC-3 |
 | authority の UID | `agentcore-e6-authority`（案）。起動器と権威が動く | OD-87-2、OD-87-13（W49 4.2.8） | BC-3、BC-10 |
 | harness の UID | `agentcore-e6-harness`（案）。権威の置き場と鍵を読めず、書けない（書けるだけでも判定器は FAIL。W58 の決定 1。W59 から、p1・p2・ds・collector も同じく判定する：P116 の K1） | OD-87-2（P108 の H-05）、W58 の決定 1 | BC-3、BC-10 |
-| 権威の置き場 | 所有者 authority のディレクトリ、group・other の権限なし（判定器は mode の `0o077` が 0 で、所有者に rwx があることを見る。W59）。パスは承認の値 `authority_store_path`（案：`/var/lib/agentcore-e6-authority`。判定器の W57 の J3。違えば FAIL：W58 の決定 3） | OD-87-13、W57 の J3、W58 の決定 3 | BC-10 |
-| anchor の鍵 | 権威の置き場の**直下**のファイル、所有者 authority、0400（判定器は group・other の bit が 0 で、所有者に r があることを見る。直下でなければ承認を拒む。W59）。パスは承認の値 `anchor_key_path`（案：`<権威の置き場>/anchor.key`）。VM の外で作り、管理の経路で渡す | OD-87-13、OD-W49-11a、W57 の J3 | 2.1.4（K-1〜K-8） |
+| 権威の置き場 | 所有者 authority のディレクトリ、group・other の権限なし（判定器は mode の `0o077`（W59）と `0o7000`（W60）が 0 で、所有者に rwx があることを見る）。パスは承認の値 `authority_store_path`（案：`/var/lib/agentcore-e6-authority`。判定器の W57 の J3。違えば FAIL：W58 の決定 3） | OD-87-13、W57 の J3、W58 の決定 3 | BC-10 |
+| anchor の鍵 | 権威の置き場の**直下**のファイル、所有者 authority、0400（判定器は group・other の bit（W59）と setuid・setgid・sticky の bit（W60）が 0 で、所有者に r があることを見る。直下でなければ承認を拒む。W59）。パスは承認の値 `anchor_key_path`（案：`<権威の置き場>/anchor.key`）。VM の外で作り、管理の経路で渡す | OD-87-13、OD-W49-11a、W57 の J3 | 2.1.4（K-1〜K-8） |
 | 収集の鍵 | 権威が実行ごとに作り、収集の主体と検証者にだけ渡す（案） | 1.2 の `trust.collector_key_delivery`（【オーナー記入】） | 1.2、D-4 |
 | 権威と起動器の unit | `User=` authority、`RuntimeMaxSec`、`Restart=no`、有効にしない | OD-87-11（P109 の K-6・K-7、P111 F8・F9） | BC-10a |
 | trace の instance | `record-tgid`、tracepoint、`format` のファイルの写し | W49 5.4 の 8（T18-F1） | BC-8 |
