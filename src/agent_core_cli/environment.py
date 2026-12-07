@@ -96,6 +96,7 @@ from agent_core.types.ledger import (
     RecordApproval,
     ResumeScope,
     SetBudgetCap,
+    SetBudgetStop,
     SetCounterCap,
     SetRunWindow,
     SetStepCapDefault,
@@ -152,6 +153,16 @@ PROVISIONAL_LIMITS: Final = CapacityLimits(
 START_EVENTS = 4
 # P-2: owner operations that set up new work (a Run's grant and its limits).
 NEW_WORK_OWNER_OPS = (InstallRunGrant, SetBudgetCap, SetCounterCap, SetRunWindow, SetStepCapDefault)
+
+
+def is_new_work(op: LedgerOp) -> bool:
+    """P-2: an owner operation that lets new work start. U04: the owner's budget
+    resume (``SetBudgetStop``, ``stopped=False``) is new work too; the budget stop
+    is not (a stop is never refused at the limit)."""
+    if isinstance(op, SetBudgetStop):
+        return not op.stopped
+    return isinstance(op, NEW_WORK_OWNER_OPS)
+
 
 # P-6 compatibility: the fixed guidance for a stored format this version does not
 # support (no automatic migration; status, stop and recovery stay available).
@@ -612,7 +623,7 @@ class Session:
     def _owner_ops(self, *ops: LedgerOp) -> None:
         # P-2: owner operations that set up new work are refused at the limit;
         # stops, recovery, reconciliation, approvals and management are not.
-        if any(isinstance(op, NEW_WORK_OWNER_OPS) for op in ops) and (
+        if any(is_new_work(op) for op in ops) and (
             self.sm.capacity is not None and self.sm.capacity.level() is CapacityLevel.LIMITED
         ):
             raise CapacityLimitedError(NewWork.RUN.value)

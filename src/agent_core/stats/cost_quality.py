@@ -1,6 +1,8 @@
-"""Cost to quality and the zero cases (D 12.1-12.3, E 10.2; U03). Standard
+"""Cost to quality and the zero cases (D 12.1-12.3, E 10.2; U03, U04). Standard
 library only; pure. Amounts are integer micro units of one currency.
 
+- The actual cost (D 12.1): total, mean, median, p90 and maximum together
+  (``spend_summary``); the costliest failed trials (``costliest_failures``).
 - The basis (E 10.2): the success rate actually measured at a fixed budget, and
   the cumulative actual cost (``fixed_budget_success_rate``).
 - Cost to quality (D 12.2): each trial gives the cumulative cost at which it
@@ -149,6 +151,57 @@ def fixed_budget_success_rate(trials: Sequence[TrialCost], budget_micro: int) ->
         rate=None if not trials else successes / len(trials),
         total_cost_micro=total,
     )
+
+
+# ---------------------------------------------------------------- D 12.1: the actual cost
+
+
+@dataclass(frozen=True)
+class SpendSummary:
+    """D 12.1: the actual cost per valid trial (no censoring). Never the median
+    alone: the total and the mean go with it. ``None`` when there is no trial."""
+
+    trials: int
+    total_micro: int
+    mean_micro: float | None
+    median_micro: float | None
+    p90_micro: int | None  # nearest rank: the ceil(0.9 n)-th smallest
+    max_micro: int | None
+
+
+def spend_summary(costs: Sequence[int]) -> SpendSummary:
+    values = sorted(_amount(c, "a cost") for c in costs)
+    if not values:
+        return SpendSummary(0, 0, None, None, None, None)
+    total = sum(values)
+    n = len(values)
+    middle = n // 2
+    median = float(values[middle]) if n % 2 else (values[middle - 1] + values[middle]) / 2
+    rank = -(-9 * n // 10)  # ceil(0.9 n), integers only
+    return SpendSummary(n, total, total / n, median, values[rank - 1], values[-1])
+
+
+@dataclass(frozen=True)
+class CostlyFailure:
+    trial_id: str
+    cost_micro: int
+    censoring: Censoring
+
+
+def costliest_failures(
+    trials: Sequence[tuple[str, TrialCost]], n: int
+) -> tuple[CostlyFailure, ...]:
+    """D 12.1: the ``n`` failed trials that cost the most (never hidden). Ties in
+    the order of the trial id."""
+    _count(n, "n")
+    failed = [
+        CostlyFailure(trial_id, t.cost_micro, t.censoring)
+        for trial_id, t in trials
+        if type(t) is TrialCost and t.censoring is not None
+    ]
+    if len(failed) != sum(1 for _, t in trials if type(t) is not TrialCost or not t.succeeded):
+        raise ValueError("trials are TrialCost")
+    return tuple(sorted(failed, key=lambda f: (-f.cost_micro, f.trial_id))[:n])
 
 
 # ---------------------------------------------------------------- D 12.3: the zero cases
