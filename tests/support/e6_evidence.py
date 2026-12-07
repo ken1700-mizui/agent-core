@@ -65,6 +65,18 @@ def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _ascii_count(value: Any) -> int | None:
+    """W59 (T17-F5): a count written in collected text. Only the ASCII
+    digits 0-9 (never a superscript, Arabic-Indic or full-width digit, which
+    ``str.isdigit()`` and ``\\d`` accept) and at most 18 of them, so that
+    ``int()`` can never refuse it (CPython refuses more than 4300 digits).
+    Anything else is None, and the judge gives a closed verdict, never an
+    exception."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]{1,18}", value) is None:
+        return None
+    return int(value)
+
+
 def _str(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
@@ -855,9 +867,9 @@ def judge_tmpfs_limit(output: str, *, limit_mib: int) -> Verdict:
         return Verdict(FAIL, ("the probe write failed: the cause is unknown",))
     if f["result"] != "enospc":
         return Verdict(FAIL, (f"stopped by {f['result'][:40]}, not ENOSPC",))
-    if not f["written_mib"].isdigit():
+    written = _ascii_count(f["written_mib"])
+    if written is None:
         return Verdict(UNCONFIRMED, ("the amount is not a number",))
-    written = int(f["written_mib"])
     if not limit_mib - 1 <= written <= limit_mib:
         return Verdict(FAIL, (f"{written} MiB written: not the {limit_mib} MiB boundary",))
     return Verdict(PASS, (), {"written_mib": written})
@@ -898,7 +910,14 @@ MIN_KERNEL = (5, 14)  # SG1_AND_SR04_PLAN.md 3 (line 76), D53
 
 def _check_kernel(f: dict[str, Any], ctx: _Context) -> _Problem:
     release = f.get("release")
-    found = re.fullmatch(r"(\d+)\.(\d+)[\w.\-+]*", release) if isinstance(release, str) else None
+    # W59 (T17-F5): ASCII digits only (re.ASCII: no Arabic-Indic or
+    # full-width digits), and each number short enough for int() and whole
+    # (no longer number cut into its first nine digits)
+    found = (
+        re.fullmatch(r"([0-9]{1,9})\.([0-9]{1,9})(?![0-9])[\w.\-+]*", release, re.ASCII)
+        if isinstance(release, str)
+        else None
+    )
     if found is None:
         return "no kernel release"
     if (int(found[1]), int(found[2])) < MIN_KERNEL:
