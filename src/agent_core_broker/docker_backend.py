@@ -469,7 +469,10 @@ class DockerSandbox:
             problems.append("Mounts")  # D120 (T11-F3): only the approved staged input
         for name in ("Mounts", "DeviceCgroupRules", "DeviceRequests", "Sysctls", "VolumesFrom"):
             if host.get(name) not in (None, [], {}):
-                problems.append(name)  # D120 (T11-F3): none of these is ever asked for
+                # D120 (T11-F3): none of these is ever asked for. D121 (D120
+                # decision 9): HostConfig's Mounts is named apart from the
+                # container's Mounts above ("Mounts,HostConfig.Mounts")
+                problems.append("HostConfig.Mounts" if name == "Mounts" else name)
         if host.get("Runtime") != DEFAULT_RUNTIME:
             problems.append("Runtime")
         for name, required in (("MaskedPaths", MASKED_PATHS), ("ReadonlyPaths", READONLY_PATHS)):
