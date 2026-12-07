@@ -1,0 +1,385 @@
+"""The send gate of the Egress Gateway (PEP P3): E 3.2, 3.4, 30.1, 30.3 and 35.
+
+One read-write lock orders sending against revocation. A send holds the read
+lock briefly: once to claim the Receipt (CAS, once), check it and start the first
+call, then again for every write (35.4). Revocation holds the write lock: it
+raises the generation, revokes the issued and claimed Receipts and closes
+connections whose request is not fully written (a failed close is reported in
+the acknowledgement), and acknowledges only after releasing the lock. So no
+operation that had not started when revocation took the lock starts after the
+acknowledgement (E 3.2). A waiting revocation stops new readers
+from entering, so it is not starved.
+
+States (E 3.1, 35.2): DISPATCH_STARTED is recorded before the first call that may
+start external communication (``Transport.open``); REQUEST_SENT_POSSIBLY once the
+OS has accepted one byte. A failure before that is FAILED_DEFINITE, after it
+OUTCOME_UNKNOWN. Nothing is retried automatically (30.3).
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Annotated, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from agent_core_egress.errors import EgressRefusedError
+from agent_core_egress.transport import (
+    Connection,
+    Transport,
+    TransportFailedError,
+    TransportWouldBlockError,
+)
+
+# E 3.4: provisional send Lease, TTL 3 seconds, renewed every second.
+MAX_LEASE_TTL = 3.0
+VERIFIED_RETRY_SAFE = "verified_retry_safe"
+
+_Id = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128)]
+_Mono = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+
+
+class MonotonicClock(Protocol):
+    """Seconds on a monotonic clock (G01 designer decision 6: injected)."""
+
+    def now(self) -> float: ...
+
+
+class ReceiptState(StrEnum):
+    ISSUED = "ISSUED"
+    CLAIMED = "CLAIMED"
+    USED = "USED"
+    REVOKED = "REVOKED"
+    NOT_DISPATCHED = "NOT_DISPATCHED"
+
+
+class AttemptState(StrEnum):
+    DISPATCH_AUTHORIZED = "DISPATCH_AUTHORIZED"
+    DISPATCH_STARTED = "DISPATCH_STARTED"
+    REQUEST_SENT_POSSIBLY = "REQUEST_SENT_POSSIBLY"
+    COMPLETED = "COMPLETED"
+    FAILED_DEFINITE = "FAILED_DEFINITE"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+    ABORTED_BEFORE_DISPATCH = "ABORTED_BEFORE_DISPATCH"
+
+
+_TERMINAL = frozenset(
+    {
+        AttemptState.COMPLETED,
+        AttemptState.FAILED_DEFINITE,
+        AttemptState.OUTCOME_UNKNOWN,
+        AttemptState.ABORTED_BEFORE_DISPATCH,
+    }
+)
+
+
+class Receipt(BaseModel):
+    """Issued by P1's consumption transaction (E 3.3). The expiries are seconds on
+    this PEP's monotonic clock."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    receipt_id: _Id
+    permit_id: _Id
+    attempt_id: _Id
+    pep_instance_id: _Id
+    revocation_gen: Annotated[int, Field(strict=True, ge=0)]
+    expires_mono: _Mono
+    approval_expires_mono: _Mono
+
+
+@dataclass(frozen=True)
+class Ack:
+    """The acknowledgement of a revocation. ``started_before`` lists the attempts
+    that reached DISPATCH_STARTED under an older generation: they go to
+    reconciliation (E 3.2)."""
+
+    revocation_gen: int
+    started_before: tuple[str, ...]
+    close_failed: tuple[str, ...] = ()
+
+
+def may_retry_automatically(
+    *,
+    declares_no_billing_or_side_effects: bool,
+    external_guarantee: str,
+    budget_reservable: bool,
+    is_model_call: bool,
+) -> bool:
+    """E 30.3: all three conditions, and never a model call (it is billed)."""
+    if is_model_call:
+        return False
+    return (
+        declares_no_billing_or_side_effects
+        and external_guarantee == VERIFIED_RETRY_SAFE
+        and budget_reservable
+    )
+
+
+class _RWLock:
+    """Readers share, a writer is alone; a waiting writer blocks new readers."""
+
+    def __init__(
+        self, on_read_wait: Callable[[], object] | None, on_write_wait: Callable[[], object] | None
+    ) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+        self._on_read_wait = on_read_wait
+        self._on_write_wait = on_write_wait
+
+    @contextmanager
+    def read(self) -> Iterator[None]:
+        with self._cond:
+            while self._writer or self._waiting_writers:
+                if self._on_read_wait is not None:
+                    self._on_read_wait()
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def write(self) -> Iterator[None]:
+        with self._cond:
+            self._waiting_writers += 1
+            if self._on_write_wait is not None:
+                self._on_write_wait()
+            while self._writer or self._readers:
+                self._cond.wait()
+            self._waiting_writers -= 1
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
+class Dispatch:
+    """One attempt inside the gate. ``step`` makes one write, after the gate check."""
+
+    def __init__(self, gate: SendGate, receipt: Receipt | None, receipt_id: str, wire: bytes):
+        self._gate = gate
+        self.receipt = receipt
+        self.receipt_id = receipt_id
+        self.attempt_id = receipt.attempt_id if receipt is not None else ""
+        self._wire = wire
+        self.state = AttemptState.DISPATCH_AUTHORIZED
+        self.reason: str | None = None
+        self.bytes_sent = 0
+        self.write_calls = 0
+        self.connection: Connection | None = None
+        self.close_failed = False
+
+    @property
+    def written(self) -> bool:
+        return self.bytes_sent == len(self._wire) and self.state is (
+            AttemptState.REQUEST_SENT_POSSIBLY
+        )
+
+    @property
+    def unfinished(self) -> bool:
+        return self.state not in _TERMINAL and not self.written
+
+    def _end(self, reason: str) -> None:
+        """Classify, then close: no byte accepted is definite, any byte is unknown.
+        A failed close is recorded (``close_failed``), not hidden."""
+        self.state = (
+            AttemptState.OUTCOME_UNKNOWN if self.bytes_sent > 0 else AttemptState.FAILED_DEFINITE
+        )
+        self.reason = reason
+        if self.connection is not None:
+            try:
+                self.connection.close()
+            except TransportFailedError:
+                self.close_failed = True
+
+    def step(self) -> bool:
+        """One write. True when the request is fully written or the attempt ended."""
+        with self._gate._lock.read():
+            receipt, connection = self.receipt, self.connection
+            if not self.unfinished or receipt is None or connection is None:
+                return True
+            problem = self._gate._problem(receipt, generation=True)
+            if problem is not None:
+                self._end(problem)
+                return True
+            self.write_calls += 1
+            if self.write_calls > self._gate._max_write_calls:
+                self._end("WRITE_LIMIT")
+                return True
+            try:
+                accepted = connection.write(self._wire[self.bytes_sent :])
+            except TransportWouldBlockError:
+                return False
+            except TransportFailedError:
+                self._end("WRITE_FAILED")
+                return True
+            if accepted > 0:
+                self.bytes_sent += accepted
+                self.state = AttemptState.REQUEST_SENT_POSSIBLY
+            return self.written
+
+    def complete(self) -> None:
+        if not self.written:
+            raise EgressRefusedError("NOT_WRITTEN")
+        self.state = AttemptState.COMPLETED
+
+    def receive_failed(self) -> None:
+        if not self.written:
+            raise EgressRefusedError("NOT_WRITTEN")
+        self.state = AttemptState.OUTCOME_UNKNOWN
+        self.reason = "RECEIVE_FAILED"
+
+
+class SendGate:
+    def __init__(
+        self,
+        *,
+        pep_instance_id: str,
+        revocation_gen: int,
+        clock: MonotonicClock,
+        transport: Transport,
+        margin: float,
+        max_write_calls: int = 64,
+        on_read_wait: Callable[[], object] | None = None,
+        on_write_wait: Callable[[], object] | None = None,
+    ) -> None:
+        if margin < 0:
+            raise ValueError("NEGATIVE_MARGIN")
+        self._pep = pep_instance_id
+        self._gen = revocation_gen
+        self._clock = clock
+        self._transport = transport
+        self._margin = margin
+        self._max_write_calls = max_write_calls
+        self._lock = _RWLock(on_read_wait, on_write_wait)
+        self._table = threading.Lock()  # the receipt table's CAS
+        self._receipts: dict[str, Receipt] = {}
+        self._states: dict[str, ReceiptState] = {}
+        self._dispatches: dict[str, Dispatch] = {}
+        self._lease_until: float | None = None
+        self._stopped = False
+
+    @property
+    def revocation_gen(self) -> int:
+        return self._gen
+
+    # ------------------------------------------------------------ P1's inputs
+
+    def accept_receipt(self, receipt: Receipt) -> None:
+        with self._table:
+            if receipt.receipt_id in self._receipts:
+                raise EgressRefusedError("RECEIPT_EXISTS")
+            self._receipts[receipt.receipt_id] = receipt
+            self._states[receipt.receipt_id] = ReceiptState.ISSUED
+
+    def receipt_state(self, receipt_id: str) -> ReceiptState:
+        return self._states[receipt_id]
+
+    def dispatch(self, attempt_id: str) -> Dispatch:
+        return self._dispatches[attempt_id]
+
+    def grant_lease(self, ttl: float) -> None:
+        """Grant or renew the send Lease: valid until now + ttl (E 3.4)."""
+        if not 0 < ttl <= MAX_LEASE_TTL:
+            raise ValueError("LEASE_TTL_OUT_OF_RANGE")
+        self._lease_until = self._clock.now() + ttl
+
+    def set_stopped(self, stopped: bool) -> None:
+        self._stopped = stopped
+
+    def revoke(self, new_gen: int) -> Ack:
+        """E 3.2 (revocation side) and 35.3."""
+        with self._lock.write():
+            if new_gen <= self._gen:
+                raise EgressRefusedError("STALE_REVOCATION")
+            self._gen = new_gen
+            with self._table:
+                for rid, state in self._states.items():
+                    if state in (ReceiptState.ISSUED, ReceiptState.CLAIMED):
+                        self._states[rid] = ReceiptState.REVOKED
+            closed: list[Dispatch] = []
+            for d in self._dispatches.values():
+                if d.unfinished and d.connection is not None:
+                    d._end("REVOKED")
+                    closed.append(d)
+            started = tuple(
+                d.attempt_id
+                for d in self._dispatches.values()
+                if d.receipt is not None and d.receipt.revocation_gen < new_gen
+            )
+            failed = tuple(d.attempt_id for d in closed if d.close_failed)
+        return Ack(revocation_gen=new_gen, started_before=started, close_failed=failed)
+
+    # ------------------------------------------------------------ the send side
+
+    def _problem(self, receipt: Receipt, *, generation: bool) -> str | None:
+        if generation and receipt.revocation_gen != self._gen:
+            return "REVOKED_GEN"
+        now = self._clock.now()
+        if not now + self._margin < min(receipt.expires_mono, receipt.approval_expires_mono):
+            return "EXPIRED"
+        if self._stopped:
+            return "STOPPED"
+        if self._lease_until is None or not now < self._lease_until:
+            return "LEASE_EXPIRED"
+        return None
+
+    def _claim(self, receipt_id: str) -> Receipt | str:
+        with self._table:
+            receipt = self._receipts.get(receipt_id)
+            if receipt is None:
+                return "UNKNOWN_RECEIPT"
+            if self._states[receipt_id] is not ReceiptState.ISSUED:
+                return "RECEIPT_NOT_ISSUED"
+            self._states[receipt_id] = ReceiptState.CLAIMED
+            return receipt
+
+    def begin(self, receipt_id: str, destination_id: str, wire: bytes) -> Dispatch:
+        """E 3.2 (send side): claim, check, record DISPATCH_STARTED, start the first call."""
+        with self._lock.read():
+            claimed = self._claim(receipt_id)
+            if isinstance(claimed, str):
+                d = Dispatch(self, None, receipt_id, wire)
+                d.state, d.reason = AttemptState.ABORTED_BEFORE_DISPATCH, claimed
+                return d
+            d = Dispatch(self, claimed, receipt_id, wire)
+            problem = None
+            if claimed.pep_instance_id != self._pep:
+                problem = "PEP_MISMATCH"
+            if problem is None:
+                problem = self._problem(claimed, generation=True)
+            if problem is not None:
+                with self._table:
+                    self._states[receipt_id] = ReceiptState.NOT_DISPATCHED
+                d.state, d.reason = AttemptState.ABORTED_BEFORE_DISPATCH, problem
+                return d
+            with self._table:
+                self._states[receipt_id] = ReceiptState.USED
+            self._dispatches[d.attempt_id] = d
+            d.state = AttemptState.DISPATCH_STARTED
+            try:
+                d.connection = self._transport.open(destination_id)
+            except TransportFailedError:
+                d.state, d.reason = AttemptState.FAILED_DEFINITE, "OPEN_FAILED"
+            return d
+
+    def send(self, receipt_id: str, destination_id: str, wire: bytes) -> Dispatch:
+        """Begin and write until done or ended. No automatic retry (E 30.3)."""
+        d = self.begin(receipt_id, destination_id, wire)
+        while not d.step():
+            pass
+        return d
