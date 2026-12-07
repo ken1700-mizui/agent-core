@@ -1,6 +1,6 @@
 # D119 P117 の直し（B の E-6 の部品：中断の報告、後始末の確かめ、VM の確かめ）
 
-> 文書の状態：**DRAFT**（2026-12-07）。B だけの直し。判断を仰ぐ点は 9 章。
+> 文書の状態：**DRAFT**（2026-12-07）。B だけの直し。判断を仰ぐ点は 9 章。回帰と静的な検査は 8 章。
 
 ## 1. 要約
 
@@ -116,7 +116,31 @@ D117 の文書の「script は走らせない」は、D119 からは当たらな
 
 ## 8. 回帰と静的な検査【実験】
 
-（11 章の後に書く）
+木は B `68af781`（code と試験。後の 2 つの commit は文書だけ）と A `68d2f72`（D118 の決定の記録と STATUS。code は D118 のまま）。走らせ方は D118 と同じ（`scripts/reg.sh`。印 `not privileged and not sandbox and not simulation and not e5 and not e6`、`-W error::ResourceWarning`、`-p euidplug -s`）。記録は証拠の枝の `reglogs/`。
+
+| 集合 | A UID 1000 | A UID 0 | B UID 1000 | B UID 0 |
+|---|---|---|---|---|
+| 回帰の集合（set） | 2539 passed | 2539 passed | 2838 passed | 2838 passed |
+| C6-A の試作（c6a） | 1082 passed | 1082 passed | 1082 passed | 1082 passed |
+| 判定器の集合（judge） | 1087 passed、3 deselected | 1087 passed、3 deselected | 1712 passed、3 deselected | 1712 passed、3 deselected |
+| D80 の集合（d80） | — | — | 2 passed、34 deselected | 2 passed、34 deselected |
+| bp | 6 passed | 6 passed | 6 passed | 6 passed |
+| B の全部（`tests/`） | — | — | 17 failed、6872 passed、141 deselected | 14 failed、6875 passed、141 deselected |
+
+- **B の全部の失敗**：どちらの UID も `tests/unit/test_secret_scan.py` だけ（UID 1000 で 17、UID 0 で 14）。理由は、`-s` の下で `euidplug` が書く `EUID <uid> <node id>` の行が、試験の捕まえた stdout に混ざること（`assert (0, '\nEUID 0 …') == (0, '')`、`'' != 'blob.bin: binary-file-not-allowed'` など）。走らせ方の問題で、D119 の変更とは関係しない。同じ file を `euidplug` と `-s` なしで走らせると A・B とも UID 0 で 59 passed（`reglogs/secretscan_plain_wt-{a,b}_uid0.txt`）。UID 1000 だけの 3 件（`test_this_repository_has_no_findings`）は、scan が 2（走査の誤り）を返した。木の持ち主が root で、UID 1000 の git がその repository を拒む（safe.directory）ためと見る【推定、git の出力は記録に無い】。UID 0 では通った。
+- **数の照合**：B の全部の合計 6889（UID 1000 と UID 0 で同じ）は、P118 の時点の 6820 に D119 の新しい試験 69 を足した数と一致する。
+- **静的な検査**（`scripts/static.sh`）：
+
+| 検査 | A `68d2f72` | B `68af781` |
+|---|---|---|
+| ruff check | All checks passed | All checks passed |
+| ruff format | 403 files already formatted | 461 files already formatted |
+| mypy | 403 source files、問題なし | 461 source files、問題なし |
+| lint-imports | 10 kept、0 broken | 10 kept、0 broken |
+| 守るもの（`ast_protected.py HEAD`） | 11 SAME | 11 SAME |
+| 判定器の 4 file と C6-A の試作の差分（凍結の木に対して） | 空 | 空 |
+
+- **CI**：push の後に `check_ci.sh` で A・B の head の workflow run と check を数える（結果は報告と証拠の枝 `logs/check_ci_*.txt`）。
 
 ## 9. 判断を仰ぐ点
 
