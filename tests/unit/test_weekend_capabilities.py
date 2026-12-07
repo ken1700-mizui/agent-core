@@ -1,5 +1,9 @@
 """Weekend W4 (provisional): capability discovery on FAKE roots only.
-Never reads this machine's own files; a discovery is not a qualification."""
+Never reads this machine's own files; a discovery is not a qualification.
+
+D117 (T18-F5): the mount table is read from ``proc/<pid>`` (never the
+``proc/self`` link) and PF-02 needs the ``ns/mnt`` links of ``<pid>`` and of
+PID 1 to agree, so the fake root carries them and ``pid`` is passed."""
 
 from __future__ import annotations
 
@@ -13,6 +17,8 @@ from support import e6_capabilities as cap
 from support import e6_evidence as e6
 
 PROFILE = "agentcore-synthetic"
+PID = 4242  # the discovering process in the fake root
+MOUNTINFO = f"proc/{PID}/mountinfo"
 
 
 def _root(tmp_path: Path, **change: str) -> Path:
@@ -23,7 +29,7 @@ def _root(tmp_path: Path, **change: str) -> Path:
         "proc/sys/kernel/osrelease": "6.8.0-synthetic\n",
         "sys/kernel/tracing/available_events": "\n".join(cap.TRACEPOINTS)
         + "\nsched:sched_switch\n",
-        "proc/self/mountinfo": (
+        MOUNTINFO: (
             "25 1 0:22 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n"
             "26 1 0:23 / /proc rw - proc proc rw\n"
         ),
@@ -36,6 +42,11 @@ def _root(tmp_path: Path, **change: str) -> Path:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
+    for pid in (PID, 1):  # the same mount namespace
+        (root / f"proc/{pid}/ns").mkdir(parents=True, exist_ok=True)
+        link = root / f"proc/{pid}/ns/mnt"
+        if not link.is_symlink():  # the root may be built twice
+            link.symlink_to("mnt:[4026531841]")
     return root
 
 
@@ -57,6 +68,7 @@ def _discover(root: Path, **kw: Any) -> dict[str, Any]:
         "unit_show": UNIT,
         "docker_info_json": DOCKER,
         "profile": PROFILE,
+        "pid": PID,
         **kw,
     }
     return cap.discover(root, **args)
@@ -81,7 +93,7 @@ def test_discovered_facts_satisfy_the_first_five_items(tmp_path: Path) -> None:
     [
         (
             {
-                "proc/self/mountinfo": "25 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+                MOUNTINFO: "25 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
                 "27 1 0:24 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu\n"
             },
             "PF-02",

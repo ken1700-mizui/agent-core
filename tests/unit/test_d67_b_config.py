@@ -84,34 +84,48 @@ def test_d66_09_reads_are_bounded_and_strict(tmp_path: Path, content: bytes) -> 
     assert cap.os_release(root) == {}
 
 
-@pytest.mark.parametrize("delegated", ["../escape", "/abs/path", "a//b", "a/./b", "", "a/../b"])
-def test_d66_09_the_delegated_path_must_be_contained(tmp_path: Path, delegated: str) -> None:
+PID = 4242  # D117 (T18-F5): the discovering process in the fake root
+
+
+def _mount_root(tmp_path: Path) -> Path:
+    """A fake root with ``proc/<PID>/mountinfo`` and the ``ns/mnt`` links of
+    ``<PID>`` and PID 1 in one namespace (D117: never ``proc/self``)."""
     root = tmp_path / "root"
-    (root / "proc" / "self").mkdir(parents=True)
-    (root / "proc" / "self" / "mountinfo").write_text(
+    (root / "proc" / str(PID)).mkdir(parents=True)
+    (root / "proc" / str(PID) / "mountinfo").write_text(
         "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
     )
-    assert cap.pf02(root, delegated) is None
+    for pid in (PID, 1):
+        (root / "proc" / str(pid) / "ns").mkdir(parents=True)
+        (root / "proc" / str(pid) / "ns" / "mnt").symlink_to("mnt:[4026531841]")
+    return root
+
+
+@pytest.mark.parametrize("delegated", ["../escape", "/abs/path", "a//b", "a/./b", "", "a/../b"])
+def test_d66_09_the_delegated_path_must_be_contained(tmp_path: Path, delegated: str) -> None:
+    root = _mount_root(tmp_path)
+    assert cap.pf02(root, delegated, pid=PID) is None
 
 
 def test_d66_09_a_linked_delegated_cgroup_is_not_its_kill_file(tmp_path: Path) -> None:
-    root = tmp_path / "root"
-    (root / "proc" / "self").mkdir(parents=True)
-    (root / "proc" / "self" / "mountinfo").write_text(
-        "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
-    )
+    root = _mount_root(tmp_path)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "cgroup.kill").write_text("")
     (root / "sys" / "fs" / "cgroup").mkdir(parents=True)
     (root / "sys" / "fs" / "cgroup" / "ds").symlink_to(elsewhere)
-    found = cap.pf02(root, "ds")
+    found = cap.pf02(root, "ds", pid=PID)
     assert found is not None
     assert found["cgroup_kill"] is False
+    assert found["delegated_owner"] is None  # D117: a link is not the directory
     (root / "sys" / "fs" / "cgroup" / "ds").unlink()
     (root / "sys" / "fs" / "cgroup" / "ds").mkdir()
     (root / "sys" / "fs" / "cgroup" / "ds" / "cgroup.kill").write_text("")
-    assert cap.pf02(root, "ds") == {**found, "cgroup_kill": True}
+    assert cap.pf02(root, "ds", pid=PID) == {
+        **found,
+        "cgroup_kill": True,
+        "delegated_owner": os.getuid(),
+    }
 
 
 def test_d66_09_contradictory_or_oversized_adapter_text_is_no_fact() -> None:

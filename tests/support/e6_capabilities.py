@@ -16,6 +16,19 @@ ancestor link such as ``root/etc`` -> elsewhere is refused), the file is
 opened non-blocking and read only when regular, the read is bounded and
 strictly UTF-8. The delegated cgroup path must be a plain relative path.
 Adapter text with a key given twice is contradictory: no fact.
+
+D117 (C02 T18-F5; W51 4.2): on a real system ``/etc/os-release`` and
+``/proc/self`` are links, so nothing could be discovered from the real ``/``,
+and ``cgroup.kill`` (mode 0200) was opened read-only (kernfs refuses). The
+no-link rule is kept; the links that may be followed are named:
+``etc/os-release`` -> ``usr/lib/os-release`` once (relative, lexically inside
+``root``; recorded by ``os_release_source``; a missing ``etc/os-release``
+reads ``usr/lib/os-release``); ``proc/<pid>`` (default ``os.getpid()``)
+replaces ``proc/self``, and PF-02 needs the ``ns/mnt`` link of ``<pid>`` to
+equal that of ``1``; ``cgroup.kill`` is examined with
+``stat(follow_symlinks=False)`` from its directory, never opened, and must be
+a regular file with the owner-write bit (the delegated directory's owner is
+recorded). Reads go to EOF, bounded.
 """
 
 from __future__ import annotations
@@ -23,6 +36,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import posixpath
 import re
 import stat
 from pathlib import Path, PurePosixPath
@@ -91,7 +105,16 @@ def _read(root: Path, relative: str) -> str | None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None  # a special file is never read
-        data = os.read(fd, MAX_FACT_BYTES + 1)
+        # D117 (W51 4.2 item 4): to EOF, bounded (a read may return a part)
+        parts: list[bytes] = []
+        size = 0
+        while size <= MAX_FACT_BYTES:
+            chunk = os.read(fd, MAX_FACT_BYTES + 1 - size)
+            if not chunk:
+                break
+            parts.append(chunk)
+            size += len(chunk)
+        data = b"".join(parts)
     finally:
         os.close(fd)
     if len(data) > MAX_FACT_BYTES:
@@ -112,8 +135,54 @@ def _is_regular(root: Path, relative: str) -> bool:
         os.close(fd)
 
 
+OS_RELEASE = "etc/os-release"
+OS_RELEASE_FALLBACK = "usr/lib/os-release"  # os-release(5); the one link followed
+
+
+def _os_release(root: Path) -> tuple[str | None, dict[str, str | None] | None]:
+    """D117 (T18-F5; W51 4.2 item 1): the os-release text and where it was
+    read: ``etc/os-release`` when regular; its link followed ONCE when the
+    link is relative, lexically inside ``root`` and resolves to
+    ``usr/lib/os-release`` (opened again without following any link);
+    ``usr/lib/os-release`` when ``etc/os-release`` is missing. Anything else
+    (``etc`` itself a link, another link, a special file): (None, None)."""
+    etc = _open_beneath(root, "etc", directory=True)
+    if etc is None:
+        return None, None
+    try:
+        try:
+            st = os.stat("os-release", dir_fd=etc, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        link = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            link = os.readlink("os-release", dir_fd=etc)
+    finally:
+        os.close(etc)
+    if st is None:
+        text, resolved, path = _read(root, OS_RELEASE_FALLBACK), OS_RELEASE_FALLBACK, None
+    elif stat.S_ISREG(st.st_mode):
+        text, resolved, path = _read(root, OS_RELEASE), OS_RELEASE, OS_RELEASE
+    elif link is not None:
+        target = posixpath.normpath(posixpath.join("etc", link))
+        if target != OS_RELEASE_FALLBACK:  # an absolute link never normalizes to it
+            return None, None  # absolute, outside, another name or a second link
+        text, resolved, path = _read(root, target), target, OS_RELEASE
+    else:
+        return None, None
+    if text is None:
+        return None, None
+    return text, {"path": path or resolved, "link": link, "resolved": resolved}
+
+
+def os_release_source(root: Path) -> dict[str, str | None] | None:
+    """D117: where ``os_release`` read its facts (the path, the link's
+    content, the resolved path), or None when nothing was read."""
+    return _os_release(root)[1]
+
+
 def os_release(root: Path) -> dict[str, str]:
-    text = _read(root, "etc/os-release") or ""
+    text = _os_release(root)[0] or ""
     found = {}
     for line in text.splitlines():
         if "=" in line and not line.startswith("#"):
@@ -122,10 +191,46 @@ def os_release(root: Path) -> dict[str, str]:
     return found
 
 
-def mounts(root: Path) -> list[tuple[str, str]]:
-    """(mount point, filesystem type) of ``proc/self/mountinfo``."""
+def _pid(pid: int | None) -> int | None:
+    """D117 (W51 4.2 item 2): the process whose ``proc/<pid>`` is read
+    (default: this one); a positive int, never a bool."""
+    value = os.getpid() if pid is None else pid
+    return value if type(value) is int and value > 0 else None
+
+
+def _ns_link(root: Path, pid: int) -> str | None:
+    """The ``proc/<pid>/ns/mnt`` link's value (None unless it is a link)."""
+    fd = _open_beneath(root, f"proc/{pid}/ns", directory=True)
+    if fd is None:
+        return None
+    try:
+        if not stat.S_ISLNK(os.stat("mnt", dir_fd=fd, follow_symlinks=False).st_mode):
+            return None
+        return os.readlink("mnt", dir_fd=fd)
+    except (FileNotFoundError, PermissionError):
+        return None  # missing, or refused by the kernel (ptrace mode): no fact
+    finally:
+        os.close(fd)
+
+
+def mount_namespace_matches(root: Path, *, pid: int | None = None) -> bool:
+    """D117 (W51 4.2 item 2): the discovery is in PID 1's mount namespace
+    (both ``ns/mnt`` link values read and equal); False otherwise."""
+    who = _pid(pid)
+    if who is None:
+        return False
+    mine, init = _ns_link(root, who), _ns_link(root, 1)
+    return mine is not None and mine == init
+
+
+def mounts(root: Path, *, pid: int | None = None) -> list[tuple[str, str]]:
+    """(mount point, filesystem type) of ``proc/<pid>/mountinfo`` (D117:
+    never ``proc/self``, a link on a real system)."""
+    who = _pid(pid)
+    if who is None:
+        return []
     found = []
-    for line in (_read(root, "proc/self/mountinfo") or "").splitlines():
+    for line in (_read(root, f"proc/{who}/mountinfo") or "").splitlines():
         left, sep, right = line.partition(" - ")
         parts, rest = left.split(), right.split()
         if sep and len(parts) >= 5 and rest:
@@ -142,17 +247,41 @@ def pf01(root: Path) -> dict[str, Any] | None:
     return {"release": release, "tracepoints": sorted(t for t in TRACEPOINTS if t in have)}
 
 
-def pf02(root: Path, delegated: str) -> dict[str, Any] | None:
+def _kill_file(root: Path, delegated: str) -> tuple[bool, int | None]:
+    """D117 (T18-F5; W51 4.2 item 3): (``cgroup.kill`` is a regular file with
+    the owner-write bit, the delegated directory's owner). The file is never
+    opened (kernfs refuses a read-only open of the write-only file): it is
+    examined with ``stat(follow_symlinks=False)`` from the directory's
+    descriptor, reached without following any link."""
+    fd = _open_beneath(root, f"sys/fs/cgroup/{delegated}", directory=True)
+    if fd is None:
+        return False, None
+    try:
+        owner = os.fstat(fd).st_uid
+        try:
+            st = os.stat("cgroup.kill", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False, owner
+    finally:
+        os.close(fd)
+    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & stat.S_IWUSR), owner
+
+
+def pf02(root: Path, delegated: str, *, pid: int | None = None) -> dict[str, Any] | None:
     if contained(delegated) is None:
         return None  # D66-09: the delegated path itself must be contained
-    found = mounts(root)
+    if not mount_namespace_matches(root, pid=pid):
+        return None  # D117: another (or an unknown) mount namespace: UNCONFIRMED
+    found = mounts(root, pid=pid)
     if not found:
         return None
     at_cgroup = [fs for point, fs in found if point == "/sys/fs/cgroup"]
+    kill, owner = _kill_file(root, delegated)
     return {
         "cgroup_fs": at_cgroup[0] if len(at_cgroup) == 1 else "unknown",
-        "cgroup_kill": _is_regular(root, f"sys/fs/cgroup/{delegated}/cgroup.kill"),
+        "cgroup_kill": kill,
         "v1_mounts": sorted(point for point, fs in found if fs == "cgroup"),
+        "delegated_owner": owner,
     }
 
 
@@ -215,13 +344,19 @@ def environment_facts(root: Path) -> dict[str, Any]:
 
 
 def discover(
-    root: Path, *, delegated: str, unit_show: str, docker_info_json: str, profile: str
+    root: Path,
+    *,
+    delegated: str,
+    unit_show: str,
+    docker_info_json: str,
+    profile: str,
+    pid: int | None = None,
 ) -> dict[str, Any]:
     """The PF facts that files and adapter text can show; an item whose
     facts cannot be read is left out (UNCONFIRMED, never guessed)."""
     found = {
         "PF-01": pf01(root),
-        "PF-02": pf02(root, delegated),
+        "PF-02": pf02(root, delegated, pid=pid),
         "PF-03": pf03(unit_show),
         "PF-04": pf04(root, profile),
         "PF-05": pf05(docker_info_json),
