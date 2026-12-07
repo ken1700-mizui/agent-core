@@ -178,7 +178,15 @@ C02 の script にある 8 件の外の観察（変えていない、4.6 の別�
 
 内部の属性（契約でない）を足した：`Broker.backend_errors`・`backend_unhealthy`・`response_errors`、`Supervisor.listing_error`。`status` には出していない（出すなら契約の変更、11 章）。
 
-型の検証の厳格化（T01）は推奨の方向（検証の時点で拒否）どおり。影響：以前に受け付けて記録された、対応しない deny や知らない scope の id の owner の操作は、読み戻しで検証に落ちる（閉じた側）。Phase 1／2 は合成のデータだけなので、既存の記録にあるかは確かめていない（未確認の項目）。
+型の検証の厳格化（T01）は推奨の方向（検証の時点で拒否）どおり。
+
+【D116 で訂正】当初ここに「以前に受け付けて記録された、対応しない deny や知らない scope の id の owner の操作は、読み戻しで検証に落ちる（閉じた側）」と書いたが、実際の振る舞いと違っていた（P113-F4、`t01_readback.py` で確認【実験】）。D112 の検証は書く時だけで、D112 より前の記録を開くと次のとおりだった：
+
+- 記録の Policy（`deny_resources` に対応しない形）：journal は開けるが、以後の Policy の読み出しがすべて `STORED_FORMAT_UNSUPPORTED (POLICY)` で失敗し、owner の操作で戻す道が無い（閉じた側だが、何が悪いかを報告しない）。
+- 記録の `DenyResource('**')`：検証されないまま残り、何にも当たらない（開いた側のまま）。
+- `StopScope(GLOBAL, 'all')`・種類に合わない tenant の stop：STOPPED のまま残り、`ResumeScope` で名指しできない（報告なし）。
+
+D116 からは、journal を開く時（`repair_projections` を含む）に記録の規則を調べ、上の 3 種があれば開かずに `StoredRuleUnsupportedError`（`STORED_RULE_UNSUPPORTED`、理由 `POLICY_DENY_PATTERN`・`DENY_LIST_PATTERN`・`STOP_SCOPE_ID`、決まった順）で拒否する。書き換え・移行はしない（閉じた側）。CLI は決まった符号だけを出し、記録の文字列は出さない。本番の記録はまだ無いので、該当する合成の home は初期化し直す（手順は `D116_Q01_P113_FIXES.md`）。
 
 ## 10. 回帰と静的な検査【実験】
 
