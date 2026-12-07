@@ -775,6 +775,7 @@ def test_the_spend_package_imports_only_itself_the_stdlib_and_pydantic() -> None
                         "hmac",
                         "json",
                         "typing",
+                        "zoneinfo",
                         "pydantic",
                         "re",
                     }, (path.name, name)
