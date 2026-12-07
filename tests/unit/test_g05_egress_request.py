@@ -688,6 +688,8 @@ def test_known_secrets_are_found_by_their_keyed_fingerprint() -> None:
         "sk-" + "Z9" * 20,
         "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
     ],
+    # Named ids: the values look like credentials and must not appear in test ids or logs.
+    ids=["anthropic", "aws", "private-key", "github", "slack", "openai", "jwt"],
 )
 def test_credential_shapes_are_found(value: str) -> None:
     req = _req(_loose(), body=f"x {value} y".encode())
