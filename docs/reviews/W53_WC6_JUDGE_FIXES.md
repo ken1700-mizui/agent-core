@@ -936,3 +936,139 @@ Python 3.12.3、Linux（cloud の container）。commit `4fdd9c4` の git の cl
 - A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない。
 - subagent は使っていない。
 - 実装した agent 自身の確かめであり、独立の審査ではない。
+
+
+## 17. W60：W59 の判断の反映と T17-F5
+
+状態：**DRAFT。** `dev/w-c6-judge` の `55eab20`（W59 の文書）の上に積んだ。T17-F5 の commit `b8808bc`、決定 1・2 の commit `ddd8807`、この章の commit はその次。A 枝・B 枝には取り込んでいない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない（`git diff --name-only 55eab20..ddd8807` は下の 5 ファイルだけ）。
+
+### 17.1 起点と範囲
+
+| 項目 | 値 |
+|---|---|
+| 起点 | `dev/w-c6-judge` の `55eab20`（W59 の 16 章。判定器は `4fdd9c4` と同じ） |
+| 指示 | W60：設計担当の決定（W59 の判断を仰ぐ点 1〜5）と T17-F5。T17-F5 は W59 の報告の後に「W59 の追記」としても届いていて、その時点で始めた作業（`b8808bc`）を W60 に含めた |
+| 読んだもの | ①の D117 の報告（agent-core-evidence `claude/d117-evidence` `2b9aa7f`。`d117_evidence.tar.gz` の `logs/t17_f5_repro.log`、`docs_text/D117_B_E6_PARTS.md` 9 章の判断 1。`SHA256SUMS` で照らして OK）。C02 の再現の script（`claude/agent-core-overnight-audit-2tye3n` `ff5f11b` の `C02_agent-core-audit-evidence_20261205.tar.gz` の `audit/evidence/T17/repro_exceptions.py`。`SHA256SUMS` で照らして OK。変えずに使った） |
+| 変えたもの | `tests/support/e6_evidence.py`（判定器）、`tests/support/e6_cases.py`（`_pids`）、新しい試験 `tests/unit/test_w59_wc6_t17f5.py`（T17-F5）・`tests/unit/test_w60_wc6_judge7.py`（決定 1・2）、`tests/unit/test_w59_wc6_judge6.py`（決定で期待の変わった 14 件）、この文書 |
+| 判定器の blob | `e6_evidence.py` `faf88139…`（`55eab20`）→ `b48769ee…`（`b8808bc`）→ `9ccf06da055e3827a0137f7760b9762a33f4d236`（`ddd8807`）。`e6_cases.py` → `dfc8568dfe40b5c2a94ea76bc10e310c43bfb321` |
+| 試験の blob | `test_w59_wc6_t17f5.py` `84fe0ccb2db467d460918473b904e5c4387e3972`（81 件）、`test_w60_wc6_judge7.py` `b59161434d897641e04b15dd99e5e547d5a8c487`（37 件）、`test_w59_wc6_judge6.py` `ccc90df9f6803bf6185dd3d2bce51b26ab11834e` |
+
+### 17.2 設計担当の決定と訂正
+
+| 決定 | 中身 | 判定器 |
+|---|---|---|
+| 1 | 権威の置き場と anchor の鍵で、setuid・setgid・sticky の bit（`0o7000`）もすべて 0。付いていれば FAIL | `_protected_stores`：group・other の bit の判定の後に `if mode & 0o7000:` → FAIL（`the … has a set-user-ID, set-group-ID or sticky bit`）。所有者の bit（I2）と ACL より先 |
+| 2 | 項目 14：事実に `image_id: null` があれば UNCONFIRMED（image が無い）。欄が無いか形が違えば FAIL（形の不正） | `_pf06`：欄が無い → FAIL（`the image of the temporary container is not shown`。今までの文）、`null` → UNCONFIRMED（`no work image: item 14 does not pull it, the temporary container did not run`。配置の判定の前。一時の container は走らないので配置は判定しない）、形が違う → FAIL（`the image ID of the temporary container is malformed`。新しい文）。承認が無くても同じ |
+| 3 | I1 で承認の値が合わない時は `BoundsError` のまま | 変更なし（試験で固定：`test_decision3_a_mismatched_approval_stays_a_bounds_error`） |
+| 4 | 理由で名指す順は今のまま | 変更なし。決定 1 の理由は group・other の後に置いたので、W59 までの理由は変わらない |
+| 5 | B への取り込み（能力の検出が `image_id` を出す）は①が判定器を取り込む時 | 変更なし（17.9） |
+
+T17-F5 の訂正：
+
+1. `_ascii_count(value)`（`e6_evidence.py`）：str で、ASCII の `0〜9` だけの 1〜18 桁なら `int`、それ以外は `None`。18 桁は `int()` が必ず受け付ける長さで、MiB や fork の数には十分（CPython は 4300 桁を超える文字列を `int()` で拒む）。
+2. tmpfs（`judge_tmpfs_limit`、もとの `e6_evidence.py:858`）：`written_mib` を `_ascii_count` で読む。`None` なら今までどおり UNCONFIRMED（`the amount is not a number`）。
+3. RES-PIDS（`e6_cases._pids`）：`forked` を `_ascii_count` で読む。`None` なら FAIL（`the fork limit was not shown`）。上限は今までどおり文字列 `"64"` とちょうど比べる（`'064'`・`'٦٤'` は FAIL）。
+4. PF-01（`_check_kernel`。同じ種類として見つけた）：`re.fullmatch(r"([0-9]{1,9})\.([0-9]{1,9})(?![0-9])[\w.\-+]*", release, re.ASCII)`。ASCII だけ（後ろの部分も `re.ASCII` の `\w`）、各数は 9 桁まで、9 桁より長い数を 9 桁で切って読まない（先読み）。合わなければ今までどおり FAIL（`no kernel release`）。
+
+### 17.3 再現（先に失敗）
+
+**T17-F5。** C02 の `repro_exceptions.py` を、凍結 `fa93376` と W59 の判定器（`4fdd9c4`。`55eab20` と同じ）で両 UID で走らせた（`run_c02.py` で木を `sys.path` に入れるだけ）。
+
+| 値 | C02 の記録（D117 の凍結 B・今の B も同じ） | `fa93376`・`4fdd9c4`（両 UID で同じ） | 訂正後 `b8808bc`・`ddd8807` |
+|---|---|---|---|
+| tmpfs `'16'` | PASS | PASS | PASS |
+| tmpfs `'١٦'` | **PASS** | **PASS** | UNCONFIRMED（`the amount is not a number`） |
+| tmpfs `'²'` | **ValueError** | **ValueError** | UNCONFIRMED（同） |
+| RES-PIDS limit `'64'` | PASS | PASS | PASS |
+| RES-PIDS limit `''`・`'6²'` | **ValueError** | FAIL（W53 で直した） | FAIL |
+| RES-PIDS forked `'²'` | **ValueError** | FAIL（W53 で直した） | FAIL |
+
+- RES-PIDS の 3 件は、W53（T17-F1）で `_pids` を ASCII の正規表現と「上限はちょうど `"64"`」に直した時に閉じた側になっていた（指示のとおり）。tmpfs の `written_mib` は `str.isdigit()` のままだった。
+- 自分の probe（`t17f5_probe.py`、46 件）で同じ種類の残りを探した。`fa93376` と `4fdd9c4` で 17 件が食い違い（両 UID・両方の木で同じ）：
+  - tmpfs：`'²'`・`'6²'` は ValueError、`'١٦'`・`'۱۶'`・`'１６'`・`'𝟏𝟔'`・`'1٦'` は PASS、5000 桁の数は ValueError。`str.isdigit()` が真の非 ASCII の文字 798 個（1 つ、2 つ、`"1"` の後）では 134 件が PASS、384 件が ValueError。
+  - RES-PIDS：`forked` が 5000 桁の数（`'9'*5000`、`'0'*5000 + '1'`）で ValueError（`[0-9]+` は ASCII だが長さを限らない）。
+  - PF-01：カーネルの版の `\d` が非 ASCII の数字を受け付け、`'٦.٨.0'`・`'6.٨'`・`'６.８'`・`'5.١٤'` が PASS（6.8・5.14 と読む）。5000 桁の版は ValueError。
+- 訂正後（`b8808bc` の clone）：46 件すべて期待どおり（食い違い 0、両 UID で同じ）。798 個の非 ASCII の数字は、tmpfs で 2394 件すべて UNCONFIRMED、RES-PIDS で 1596 件すべて FAIL、例外 0。
+
+**決定 1・2。** 新しい試験を `55eab20` で先に走らせた（両 UID）。
+
+| ケース | `55eab20` | 訂正後 `ddd8807` |
+|---|---|---|
+| 置き場 1700・2700・4700・7700、鍵 4400・2400・1400・6600 | **PASS** | FAIL（`… has a set-user-ID, set-group-ID or sticky bit`） |
+| 鍵 4000（特別な bit と、所有者の r なし） | FAIL（`the authority cannot read the anchor_key`） | FAIL（特別な bit を先に名指す） |
+| 鍵 2400 と、置き場の拡張の ACL | UNCONFIRMED（ACL） | FAIL（特別な bit） |
+| 置き場 1770 | FAIL（group・other） | FAIL（group・other。順は変わらない） |
+| `image_id: null`（承認あり・なし・配置の事実なし） | **FAIL**（示されていない） | UNCONFIRMED（image が無い） |
+| `image_id` の欄が無い | FAIL（示されていない） | FAIL（同じ文） |
+| `image_id` の形が違う（16 の値：`""`・`busybox`・大文字・改行つき・`"null"`・`False`・`0`・list・dict など） | FAIL（示されていない） | FAIL（`malformed`） |
+
+### 17.4 試験
+
+| 試験 | 凍結（赤） | 訂正後 `ddd8807` |
+|---|---|---|
+| `test_w59_wc6_t17f5.py`（81 件） | `fa93376`・`55eab20` とも 29 failed、52 passed（両 UID で同じ。失敗の一覧も同じ） | 81 passed |
+| `test_w60_wc6_judge7.py`（37 件） | `55eab20` で 29 failed、8 passed（両 UID で同じ。失敗の一覧も同じ） | 37 passed |
+| W53〜W60 の判定器の試験（9 ファイル） | — | 681 passed（両 UID） |
+
+- `test_w59_wc6_t17f5.py`：C02 の値そのもの（判定器と `judge_independent` の両方の経路）、tmpfs の ASCII の数（境界の 14・17、18 桁は数、19 桁は数でない）と形の不正な 19 の値、`str.isdigit()` が真の全ての非 ASCII の文字の掃引（tmpfs・RES-PIDS・PF-01）、RES-PIDS の `forked`・上限の形の不正、PF-01 の ASCII の版（9 桁の境界）と形の不正な 12 の版。凍結で通る 52 件は、ASCII の数の判定、RES-PIDS の上限（W53 で直っていた）、RES-PIDS の非 ASCII の掃引など。
+- `test_w60_wc6_judge7.py`：決まった配置の対照、決定 1（8 つの mode、決まった mode、理由の順 3 件）、決定 2（`null` の 3 件、欄なし、形の不正 16 件を承認ありとなしで、違う image、承認なし）、決定 3（`replace` で広げた承認は `BoundsError`）。事実は `support.e6_spec_fixture` の決まった配置。
+- 決定で期待を変えた W59 の試験（14 件）：`test_k1_owner_bits_and_special_bits_alone_pass` の置き場 1700・2700（PASS → FAIL。試験は `test_k1_owner_bits_alone_pass` にして鍵 0600・0700 だけを残し、特別な bit は W60 の試験へ）、`test_item14_an_image_id_not_shown_fails` の 12 件（欄なしは `test_item14_no_image_id_fails` で同じ文、`None` は外して W60 の試験で UNCONFIRMED、形の違う 10 件は `test_item14_a_malformed_image_id_fails` で `malformed`）、`test_item14_without_an_approval_it_is_unconfirmed` の `busybox`（文が `malformed` に）。
+
+### 17.5 変異
+
+`/opt/w60/scripts/w60_mutate.py`（W59 の `w59_mutate.py` から）。`ddd8807` の clone の写しに一つずつ当て、W53〜W60 の判定器の試験 9 ファイルを走らせ、生き残れば E-6 の全試験（`e6_` を読むファイル）を走らせる。W59 の X32・X36 は PF-06 の新しい文に当て直した。
+
+| 集合 | 結果 |
+|---|---|
+| P116 の V 系 33 件 | 29/33 を殺した。生き残りは V04・V20・V21・V36（P116 と W59 と同じ 4 件。E-6 の全試験 1470 件も通る） |
+| W59 の X01〜X38 | 38/38 を殺した |
+| T17-F5 の T01〜T17（`\d`、長さの限りなし・19 桁・17 桁・0 桁、前方一致、str でない値、tmpfs を `isdigit()` に戻す、FAIL にする、RES-PIDS を `isdigit()` に戻す・上限を数として読む、PF-01 の `re.ASCII` を外す・`\d` に戻す・先読みを外す・長さの限りなし・8 桁） | 17/17 を殺した |
+| 決定 1・2 の U01〜U14（特別な bit を見ない・sticky／setgid／setuid の一つを見ない・置き場だけ・鍵だけ・所有者の bit の後に・group・other の前に、`null` を FAIL に戻す・PASS にする・欄なしを `null` と扱う・偽の値を `null` と扱う・配置の後に・形の不正を「示されていない」の文に） | 14/14 を殺した |
+| 合計 | 98/102 を殺した（すべて判定器の試験 9 ファイルで。出力の文「KILLED by W53-W59 tests」は W59 の script から引き継いだ文で、走らせたのは W60 の試験を含む 9 ファイル） |
+
+- T17-F5 の変異は、W60 の前に `b8808bc` でも走らせた（V・X・T の 88 件のうち 84 件を殺し、生き残りは V04・V20・V21・V36。T07 は最初の回で文が 2 か所に当たり当てられなかったので、当てる文を一意にして T07 だけ走らせ直し、殺した。`w59_mutants_t17f5*.json`）。
+
+### 17.6 確かめた結果
+
+Python 3.12.3、Linux（cloud の container）。commit `ddd8807` の git の clone で走らせた（UID 0 は root 所有の clone、UID 1000 は UID 1000 所有の clone）。条件は 16.9 と同じ。
+
+| 確認 | UID 0 | UID 1000 |
+|---|---|---|
+| 既定の試験の集合 | 6299 passed、141 deselected | 6299 passed、141 deselected |
+| E-6 の判定器の試験（`e6_` を読む 38 ファイル） | 1470 passed、3 deselected | 1470 passed、3 deselected |
+| `test_w59_wc6_t17f5.py`・`test_w60_wc6_judge7.py`（赤） | 29 failed・29 failed | 同じ（失敗の一覧も同じ） |
+| `t17f5_probe.py`（`b8808bc`） | 46 件、食い違い 0 | UID 0 と同じ（`euid` を除く） |
+
+- 上の既定の試験の集合は 2 回目の結果。1 回目（背景の job から `run_all.sh` で起動）は、両 UID とも `tests/unit/test_wp10_cli_process.py::test_sigint_while_waiting_for_input` の 1 件が failed（6298 passed。CLI が SIGINT の後 60 秒で終わらず `TimeoutExpired`）。`b8808bc` の途中の回でも同じだった。
+- 原因：背景の job は SIGINT を無視した状態（`SigIgn` の bit `0x2`）で始まり、pytest とそこから起動される CLI がそれを継ぐ。Python は起動の時に SIGINT が無視されていると `KeyboardInterrupt` の handler を入れないので、試験の送る SIGINT で CLI が終わらない。確かめ：この試験 1 件を、SIGINT が既定の shell で走らせると 1 passed（1.67 秒）、`trap '' INT` の下で走らせると 1 failed（61.02 秒、同じ `TimeoutExpired`）。判定器（`tests/support`）の変更とは関係しない。
+- 2 回目は SIGINT を既定に戻してから（`sigdfl.py`。起動の時の `SigIgn` は `0000000001001000` で bit `0x2` が無いことを記録）、同じ clone で既定の試験の集合を両 UID で走らせ直した。E-6 の判定器の試験と静的な検査は 1 回目の結果（SIGINT に関わる試験を含まない）。
+
+静的な検査（commit `ddd8807` の clone で。`tools/secret_scan.py` は文書の commit の後にも走らせた）：
+
+| 検査 | 結果 |
+|---|---|
+| `ruff format --check .` | 393 files already formatted |
+| `ruff check .` | All checks passed! |
+| `mypy` | Success: no issues found in 393 source files |
+| `lint-imports` | Contracts: 10 kept, 0 broken |
+| `tools/secret_scan.py --mode worktree`・`index`・`commit` | いずれも rc 0（文書の commit の後も rc 0） |
+
+### 17.7 計画書の直し（`dev/plan-c-sg1` の `b09ee7f` の上の `897f593`・`e1a93e1`）
+
+- `897f593`（T17-F5）：W49 は T17-F5 を W-C6b（B だけ）に振り分けていた（W52 の H-13）。箇所が判定器の `tests/support` の中にあるので W-C6 に移した（W49 の変更の段、W-C6・W-C6b の行、指摘の表に T17-F5 の行）。
+- `e1a93e1`（決定 1〜5）：W50 の 0.3 に決定の行（2 行）、BC-10 と 9.3 の 2 行に `0o7000`。W51 の項目 6 の止め方に決定 1・3、項目 14 の止め方に決定 2（【決定】）、5 章の PF-06・PF-07 の行、7 章に W51-D18、7.1、8 章の「点検の事実でどう表すか」を決まったものに改めた。W49 の変更の段と W-C6 の中身・期待に決定 1〜5 を加えた。段と行の番号は付け替えていない。
+
+### 17.8 止めて判断を仰ぐ点
+
+1. **PF-01 も直した。** 指示の場所は tmpfs と `_pids` だが、「数は ASCII の 0〜9 だけ」に当たる箇所として PF-01 のカーネルの版（`\d`）も直した。版の後ろの部分（`-45-generic` など）も ASCII に限ったので、`6.8.٠-generic` は FAIL になる。
+2. **長さの限り。** 数は 18 桁まで、カーネルの版の各数は 9 桁まで。これを超える ASCII の数字の列は、`int()` の 4300 桁の限りによる ValueError を避けるため、数ではないとした（tmpfs は UNCONFIRMED、RES-PIDS・PF-01 は FAIL）。先頭の 0（`'016'`）は数として受け付ける（今までどおり）。RES-PIDS の上限だけは `"64"` とちょうど比べるので `'064'` は FAIL。
+3. **tmpfs の形の不正は UNCONFIRMED。** 今までの判定（`isdigit()` が偽なら UNCONFIRMED）に合わせた。RES-PIDS・PF-01 の形の不正は今までどおり FAIL。どれも閉じた側。
+4. **`image_id: null` の時の配置。** 決定 2 の UNCONFIRMED は、配置の事実（`container_cgroup_under_parent`・`parent_owner_uid`）より先に返す。image が無ければ一時の container は走らないので配置は示されない、と読んだ。配置の事実が FAIL を示していても UNCONFIRMED になる（どちらも閉じた側）。`False`・`0`・`""` は `null` でなく形の不正（FAIL）。
+5. **B の写し。** B の `tests/support` は T17-F5 の直す前のまま（D117 の再現では B の今の木でも RES-PIDS の 3 件が ValueError）。決定 5 のとおり、①が W-C6 の判定器を取り込む時に入る。その時、B の能力の検出が PF-06 の `image_id` を出す必要がある（出さなければ PF-06 は FAIL、image が無ければ `null`）。
+
+### 17.9 守ったこと、していないこと
+
+- 有料の API、実のモデル、外部の VM、E-5／E-6 の実行、特権の試験、課金はしていない。試験は `-m "not privileged and not sandbox and not simulation and not e5 and not e6"` で走らせた。
+- A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない。
+- subagent は使っていない。
+- 実装した agent 自身の確かめであり、独立の審査ではない。
