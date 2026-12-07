@@ -1,11 +1,21 @@
-"""P2's client of the Deadline Supervisor (a ``SupervisorPort``)."""
+"""P2's client of the Deadline Supervisor (a ``SupervisorPort``).
+
+D121 (D120 decision 1): a call ends within ``CALL_TIMEOUT_S`` as a whole (its
+connect, send and every receive), and within what is left of the current
+``time_limit`` when one is set: P2 sets one to what is left of the request on
+the START path, so a supervisor that stops answering cannot hold a request
+past ``REQUEST_BUDGET_MS``. Before D121 each socket operation had its own
+5 s, and a call had no bound as a whole."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import secrets
 import socket
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -45,17 +55,56 @@ class DsUnavailableError(Exception):
     """The supervisor could not be reached or answered wrongly: nothing starts."""
 
 
+# D121: the bound of one call as a whole (the connector's own timeout before D121).
+CALL_TIMEOUT_S = 5.0
+# D121: the end (``time.monotonic``) of the current call of this thread, which
+# the connector's connect also keeps to; and of the current ``time_limit``.
+_BOUNDS = threading.local()
+
+
+def _left(end: float) -> float:
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the time of the call is spent")
+    return left
+
+
 def unix_connector(path: Path, *, timeout_s: float = 5.0) -> Callable[[], socket.socket]:
     if not path.is_absolute():
         raise ValueError("the supervisor socket path must be absolute")
 
     def connect() -> socket.socket:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout_s)
-        s.connect(str(path))
+        try:
+            end: float | None = getattr(_BOUNDS, "call_end", None)
+            s.settimeout(timeout_s if end is None else min(timeout_s, _left(end)))
+            s.connect(str(path))
+        except BaseException:
+            s.close()
+            raise
         return s
 
     return connect
+
+
+class _Bounded:
+    """D121: the call's socket; every send and receive runs within what is
+    left of the call's end, so the call ends within it as a whole."""
+
+    def __init__(self, sock: socket.socket, end: float) -> None:
+        self._sock = sock
+        self._end = end
+
+    def getsockopt(self, level: int, option: int, size: int) -> bytes:
+        return self._sock.getsockopt(level, option, size)
+
+    def sendall(self, data: bytes) -> None:
+        self._sock.settimeout(_left(self._end))  # the socket timeout bounds the whole sendall
+        self._sock.sendall(data)
+
+    def recv(self, size: int) -> bytes:
+        self._sock.settimeout(_left(self._end))
+        return self._sock.recv(size)
 
 
 class SupervisorClient:
@@ -64,16 +113,45 @@ class SupervisorClient:
         self._key = key
         self._ds_uid = ds_uid
 
+    @contextlib.contextmanager
+    def time_limit(self, seconds: float) -> Iterator[None]:
+        """D121: every call in the block ends within ``seconds`` (and within
+        ``CALL_TIMEOUT_S``); none starts once nothing is left. Nested limits
+        keep the earlier end. Per thread."""
+        outer: float | None = getattr(_BOUNDS, "limit_end", None)
+        end = time.monotonic() + max(0.0, seconds)
+        _BOUNDS.limit_end = end if outer is None else min(outer, end)
+        try:
+            yield
+        finally:
+            _BOUNDS.limit_end = outer
+
+    def _call_end(self) -> float:
+        end = time.monotonic() + CALL_TIMEOUT_S
+        limit: float | None = getattr(_BOUNDS, "limit_end", None)
+        if limit is None:
+            return end
+        if limit - time.monotonic() <= 0:
+            raise DsUnavailableError("the time limit of the call is spent")
+        return min(end, limit)
+
     def _call(self, kind: str, **fields: Any) -> dict[str, Any]:
         rid = secrets.token_hex(8)
+        end = self._call_end()
+        _BOUNDS.call_end = end
         try:
             with self._connect() as s:
-                if peer_uid(s) != self._ds_uid:
+                bounded = _Bounded(s, end)
+                if peer_uid(bounded) != self._ds_uid:  # type: ignore[arg-type]
                     raise DsUnavailableError("the peer is not the supervisor's user")
-                s.sendall(seal(self._key, REQUEST, {"request_id": rid, "kind": kind, **fields}))
-                answer = open_sealed(self._key, RESPONSE, read_payload(s))
+                bounded.sendall(
+                    seal(self._key, REQUEST, {"request_id": rid, "kind": kind, **fields})
+                )
+                answer = open_sealed(self._key, RESPONSE, read_payload(bounded))  # type: ignore[arg-type]
         except (OSError, ValueError, DsIpcError) as exc:
             raise DsUnavailableError(f"{type(exc).__name__}: {exc}") from exc
+        finally:
+            _BOUNDS.call_end = None
         early = answer.get("request_id") is None and not answer.get("ok")
         if answer.get("request_id") != rid and not early:
             raise DsUnavailableError("the answer is for another request")

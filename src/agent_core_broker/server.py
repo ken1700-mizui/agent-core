@@ -116,10 +116,11 @@ RETRY_BUDGET_MS = 3_000
 # within TICK_BUDGET_MS (the rest is its next tick), so a request is answered
 # within TICK_BUDGET_MS + REQUEST_BUDGET_MS, still shorter than P1's timeout.
 # D120 (P118 #2): "its own backend calls" are every call to the sandbox (Docker),
-# the START path's too (create, start_created, start, pid_of). The Deadline
-# Supervisor's calls during a START (status, reserve, register, confirm_start,
-# started) are not under REQUEST_BUDGET_MS: each is bounded only by the
-# supervisor client's own socket timeout.
+# the START path's too (create, start_created, start, pid_of). D121 (D120
+# decision 1): the Deadline Supervisor's calls during a START (status, reserve,
+# register, confirm_start, started) are under REQUEST_BUDGET_MS too: each runs
+# within min(the supervisor client's own bound (5 s), what is left of the
+# request), and none starts once nothing is left (``_ds``).
 # Provisional, like RETRY_BUDGET_MS (OD-87-10).
 DUE_BUDGET_MS = 3_000
 DUE_TRY_MS = 1_000
@@ -565,6 +566,27 @@ class Broker:
         with self.sandbox.time_limit(cap / 1000):
             return call(*args, **kw)
 
+    def _ds(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
+        """D121 (D120 decision 1): one Deadline Supervisor call of the START
+        path (``status``, ``reserve``, ``register``, ``confirm_start``,
+        ``started``), run within what is left of the request: the supervisor
+        client's ``time_limit`` cuts the call's own bound (5 s) to it. None
+        starts once nothing is left: that is ``DsUnavailableError``, answered
+        as any unavailable supervisor (before the acceptance
+        DEADLINE_UNAVAILABLE, "not run"; ``started`` records it). A port with
+        no ``time_limit`` is an in-process supervisor (tests): no socket to
+        wait on."""
+        cap = self._cap_ms()
+        if cap is None:
+            return call(*args)  # outside a request (not on the START path)
+        if cap <= 0:
+            raise DsUnavailableError(f"{what}: the time of the request is spent")
+        limit = getattr(self._supervisor, "time_limit", None)
+        if limit is None:
+            return call(*args)
+        with limit(cap / 1000):
+            return call(*args)
+
     def _answering(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
         """A backend call while answering a request: a failure that remains is
         the request's SANDBOX_FAILURE (nothing is changed by it)."""
@@ -739,14 +761,14 @@ class Broker:
         if create is None:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # no supervised target
         try:
-            if ds.status().health is not DsHealth.OK:
+            if self._ds("status", ds.status).health is not DsHealth.OK:
                 raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
         except (DsRefusedError, DsUnavailableError) as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
         try:
             # A1 (E5-R03): the supervisor's parent for this Receipt, before the
             # container exists (None in the layouts without a parent).
-            reservation = ds.reserve(body.receipt_id)
+            reservation = self._ds("reserve", ds.reserve, body.receipt_id)
         except (DsRefusedError, DsUnavailableError, ValueError) as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
         staged = self._inputs.get(str(body.attempt_id))
@@ -760,7 +782,9 @@ class Broker:
         except Exception as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
         try:
-            ds.register(
+            self._ds(
+                "register",
+                ds.register,
                 Registration(
                     receipt_id=body.receipt_id,
                     attempt_id=body.attempt_id,
@@ -768,9 +792,9 @@ class Broker:
                     deadline_ms=body.deadline_ms,
                     grace_ms=body.grace_ms,
                     p2_instance=self._instance,
-                )
+                ),
             )
-            ds.confirm_start(body.receipt_id)
+            self._ds("confirm_start", ds.confirm_start, body.receipt_id)
         except (DsRefusedError, DsUnavailableError, ValueError) as exc:
             with contextlib.suppress(Exception):
                 self.sandbox.discard(body.receipt_id)  # never started
@@ -789,7 +813,7 @@ class Broker:
             record.update(receipt_id, supervisor_report="no-pid")  # finished or not seen
             return
         try:
-            self._supervisor.started(receipt_id, pid)
+            self._ds("started", self._supervisor.started, receipt_id, pid)
         except DsRefusedError as exc:
             if exc.code is DsRefusal.NOT_A_MEMBER:
                 self._within_request("stop", self.sandbox.stop, receipt_id, 0)
