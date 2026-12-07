@@ -479,10 +479,14 @@ def _record_cost(
     cur: sqlite3.Cursor, row: dict[str, Any], target: ReservationState, actual: int, now_ms: int
 ) -> dict[str, Any]:
     """Record the base cost. Adjustments (CORRECTION, UNEXPLAINED) stay as they are."""
+    # U04 (Q05 R4): an excess already recorded with a lower bound above the
+    # reservation (``_report_usage``) is not recorded again; only what the actual
+    # amount adds above max(reservation, that lower bound) is a new OVERRUN entry.
+    recorded = max(row["reserved_micro"], row["spent_lower_micro"])
     row = _move(cur, row, target, now_ms, hold_micro=0, spent_micro=actual, spent_known=1)
-    if actual > row["reserved_micro"]:
+    if actual > recorded:
         # The actual amount is recorded in full; new reservations stop (E 4.1).
-        _entry(cur, row, "OVERRUN", now_ms, delta=actual - row["reserved_micro"])
+        _entry(cur, row, "OVERRUN", now_ms, delta=actual - recorded)
         _block(cur, row, _OVERRUN_SCOPES, "OVERRUN")
     _check_overrun(cur, row, now_ms)
     return row
