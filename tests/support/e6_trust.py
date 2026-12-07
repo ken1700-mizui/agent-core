@@ -18,6 +18,10 @@ synthetic inputs:
   evidence names;
 - the export digest is retained by the authority (``ExportLedger``), apart
   from the export it describes;
+- D121 (W62 D-13): the out-of-VM operator's preflight record (W53,
+  ``RunEvidence.preflight_ledger``) is kept by the authority
+  (``PreflightRecords``) and handed to the replay as its own input; the
+  export carries only its fingerprint;
 - subject and authority are separate objects: the subject is handed only a
   collector and verified inputs; acceptance is handed the grant, the anchor
   and the ledger by the authority.
@@ -538,6 +542,7 @@ class SyntheticLauncher:
         self._root = evidence_root
         self._max = max_retained
         self._ledger = ExportLedger()
+        self._preflight = PreflightRecords()
         self._granted: dict[str, CollectorTrust] = {}  # grant MAC -> its collector
         self._replay_module = REPLAY_MODULE
         self._live: set[str] = set()  # retained evidence directories
@@ -547,6 +552,11 @@ class SyntheticLauncher:
     def ledger(self) -> ExportLedger:
         """The authority's own record of export digests."""
         return self._ledger
+
+    @property
+    def preflight(self) -> PreflightRecords:
+        """D121 (D-13): the out-of-VM operator's preflight records."""
+        return self._preflight
 
     def grant(
         self, identity: TrustAnchor, collector: CollectorTrust, inputs: Mapping[str, bytes]
@@ -587,6 +597,10 @@ class SyntheticLauncher:
         - the export digest IT retained for ``run_id`` (its ledger), its
           record key and its FIXED replay implementation, run on the export
           at ``export_dir`` into a directory the authority owns;
+        - D121 (D-13): the out-of-VM preflight record IT keeps for
+          ``run_id`` (``preflight``), handed to the replay as its own input
+          (an empty one when none is kept: PF-10 and PF-11 stay
+          UNCONFIRMED);
         - the reconstructed evidence of THAT spec and run, of the granted
           session, bound by its canonical digest and by the CONTENT of
           every retained file (record, snapshots), kept for the bundle's
@@ -653,6 +667,7 @@ class SyntheticLauncher:
             key=self._record_key,
             trust=collector,
             workdir=work,
+            preflight_ledger=self._preflight.recorded(run_id) or {},
         )
         a = replay.assessment
         if not (a.integrity and a.completeness and a.authenticity):
@@ -1140,6 +1155,49 @@ class ExportLedger:
 
     def retained(self, run_id: str) -> str | None:
         return self._digests.get(run_id)
+
+
+class PreflightRecords:
+    """D121 (W62 D-13): the authority's store of the out-of-VM operator's
+    preflight records (W53: ``{"PF-10": {"manifest_sha256": ...},
+    "PF-11": {"procedure_sha256": {...}}}``), never inside the export and
+    never written by the subject. One record per run, kept as canonical JSON
+    (a later change of the caller's mapping changes nothing); ``recorded``
+    returns a fresh copy each time."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, bytes] = {}
+        self._mutex = threading.Lock()
+
+    def record(self, run_id: str, ledger: Mapping[str, Any]) -> str:
+        """Keep ``ledger`` for ``run_id`` once; returns its fingerprint
+        (``preflight_fingerprint``). ``TrustError`` when it is not a JSON
+        object or a record of the run is already kept."""
+        given, named = cast(object, ledger), cast(object, run_id)
+        if not isinstance(named, str) or not named or not isinstance(given, Mapping):
+            raise TrustError("a preflight record is a mapping kept for a named run")
+        try:
+            body = json.dumps(dict(ledger), sort_keys=True, separators=(",", ":"),
+                              allow_nan=False).encode()  # fmt: skip
+        except (TypeError, ValueError) as exc:
+            raise TrustError(f"the preflight record is not JSON: {exc}") from exc
+        with self._mutex:
+            if run_id in self._records:
+                raise TrustError(f"a preflight record of {run_id} is already kept")
+            self._records[run_id] = body
+        return hashlib.sha256(body).hexdigest()
+
+    def recorded(self, run_id: str) -> dict[str, Any] | None:
+        with self._mutex:
+            body = self._records.get(run_id)
+        return None if body is None else cast(dict[str, Any], json.loads(body))
+
+
+def preflight_fingerprint(ledger: Mapping[str, Any]) -> str:
+    """D121 (D-13): the fingerprint of a preflight record, as the export
+    carries it (SHA-256 of its canonical JSON)."""
+    body = json.dumps(dict(ledger), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(body.encode()).hexdigest()
 
 
 def formal_acceptance(
