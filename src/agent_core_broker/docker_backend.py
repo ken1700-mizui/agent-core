@@ -114,6 +114,40 @@ class DockerProfile:
         }
 
 
+# D120 (C02 T11-F3): what the inspected container must show besides the
+# profile's own settings. The runtime is the daemon's default; the masked and
+# read-only paths keep at least these of the daemon's default spec (moby's
+# defaults since long before API 1.44; a newer daemon may add more, never
+# fewer). A setting that is not reported cannot be compared: refused.
+DEFAULT_RUNTIME = "runc"
+MASKED_PATHS = frozenset({
+    "/proc/asound", "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
+    "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/proc/scsi", "/sys/firmware",
+})  # fmt: skip
+READONLY_PATHS = frozenset(
+    {"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"}
+)
+
+
+def _expected_mounts(input_dir: Path | None) -> list[dict[str, Any]]:
+    """D120 (T11-F3): the one mount a container may have: the approved
+    staged input at ``/in``, read-only (none without an input)."""
+    if input_dir is None:
+        return []
+    return [{"Type": "bind", "Source": str(input_dir), "Destination": "/in", "RW": False}]
+
+
+def _mounts(found: Any) -> list[tuple[Any, ...]] | None:
+    """The compared part of the inspected ``Mounts`` (type, source,
+    destination, read-write), in order; None when it is not a list of
+    mounts (refused)."""
+    if found is None:
+        return []
+    if not isinstance(found, list) or not all(isinstance(m, dict) for m in found):
+        return None
+    return [(m.get("Type"), m.get("Source"), m.get("Destination"), m.get("RW")) for m in found]
+
+
 # Fixed diagnostic programs (E-4). Each prints one line; a failure of the check
 # it makes is exit 3. Bounded by design (counts, sizes, the profile's limits).
 DIAGNOSTIC_PROGRAMS: dict[str, str] = {
@@ -431,10 +465,17 @@ class DockerSandbox:
             problems.append("Config")
         if any(not e.startswith("PATH=") for e in config.get("Env") or []):
             problems.append("Env")
-        if inspected.get("Mounts") and any(
-            m.get("Type") != "bind" or m.get("RW") for m in inspected.get("Mounts") or []
-        ):
-            problems.append("Mounts")
+        if _mounts(inspected.get("Mounts")) != _mounts(_expected_mounts(input_dir)):
+            problems.append("Mounts")  # D120 (T11-F3): only the approved staged input
+        for name in ("Mounts", "DeviceCgroupRules", "DeviceRequests", "Sysctls", "VolumesFrom"):
+            if host.get(name) not in (None, [], {}):
+                problems.append(name)  # D120 (T11-F3): none of these is ever asked for
+        if host.get("Runtime") != DEFAULT_RUNTIME:
+            problems.append("Runtime")
+        for name, required in (("MaskedPaths", MASKED_PATHS), ("ReadonlyPaths", READONLY_PATHS)):
+            paths = host.get(name)
+            if not isinstance(paths, list) or not required <= set(paths):
+                problems.append(name)  # D120 (T11-F3): never looser than the default
         return problems
 
     def create(
