@@ -17,12 +17,19 @@ a new trial whenever the chain and the ledger disagree or the remaining budget
 cannot cover the trial cap (fail closed). The Results Store is a copy that
 ``check_chain`` compares, never the enforcement.
 
-A stop (an OVERRUN or UNEXPLAINED block on the EXPERIMENT scope, E 4.1, D 10.2)
-is the experiment's, not one home's (U01, C02 T04-F1): a blocked home is not
-closed, no successor follows a home blocked after its closing, a carried hold
-settled above its amount stops the experiment from its resolution on (the open
-tip's caps are lowered to its use and never raised again), and a blocked origin
-whose resolution would not show the stop is not resolved.
+A stop (a block on the EXPERIMENT scope: an OVERRUN, an UNEXPLAINED, or the
+owner's ``SetBudgetStop``; E 4.1, D 10.2) is the experiment's, not one home's
+(U01, U02; C02 T04-F1):
+- a blocked home is not closed, and no successor follows a home blocked after
+  its closing;
+- a stop elsewhere reaches the open tip as the owner's ``SetBudgetStop`` in the
+  tip's ledger: ``resolve`` applies it (before its record) when the origin is
+  blocked or the hold settled above its amount, and ``sync_stops`` applies it
+  when any home of the chain is blocked;
+- a blocked tip's caps are lowered to what it uses (``repair``). This is the one
+  exception to "caps are the chain's absolute values";
+- only the owner's resume (``resume``: ``SetBudgetStop`` with ``stopped=False``
+  in every blocked home) lifts a stop; the caps are then the chain's values.
 """
 
 from __future__ import annotations
@@ -44,7 +51,7 @@ from agent_core.types.experiment_budget import (
     OpeningStatement,
 )
 from agent_core.types.ids import ExperimentId, HomeId, ReservationId, RunId
-from agent_core.types.ledger import LedgerOp, SetBudgetCap, SetCounterCap
+from agent_core.types.ledger import LedgerOp, SetBudgetCap, SetBudgetStop, SetCounterCap
 from agent_core.types.serialization import dump_json
 from agent_core.types.values import Budget, Currency
 
@@ -159,21 +166,30 @@ def _check_spec(st: ChainState, spec: ExperimentSpec) -> None:
             raise _refuse("CHAIN_BALANCE")
 
 
-def _stopped(st: ChainState) -> bool:
-    """U01 (C02 T04-F1): a carried hold settled above its amount is an OVERRUN in
-    its origin home (the amount is at least the reservation), which stops the
-    experiment (E 4.1, WP-09 4.2). The resolution keeps it in the chain, so every
-    later step sees it; ledger blocks are never lifted, nor is this."""
-    return any(r.settled_xtu > r.carried_xtu for r in st.resolutions)
-
-
 def _blocked(home: ExperimentHomePort, experiment_id: ExperimentId) -> bool:
     return home.scope_usage(EXPERIMENT, str(experiment_id)).blocked
 
 
+def _stop_op(experiment_id: ExperimentId, *, stopped: bool, evidence_ref: str) -> SetBudgetStop:
+    return SetBudgetStop(
+        op="set_budget_stop",
+        scope_type=EXPERIMENT,
+        scope_id=str(experiment_id),
+        stopped=stopped,
+        evidence_ref=evidence_ref,
+    )
+
+
+def _stop(home: ExperimentHomePort, experiment_id: ExperimentId, evidence_ref: str) -> None:
+    """U02: the owner's stop of the experiment in this home's ledger (idempotent)."""
+    if not _blocked(home, experiment_id):
+        home.apply_owner(_stop_op(experiment_id, stopped=True, evidence_ref=evidence_ref))
+
+
 def _stop_caps(home: ExperimentHomePort, experiment_id: ExperimentId) -> None:
-    """A stopped experiment's open tip: its caps lowered to what it uses (as a
-    closing does), so its ledger takes no new work, even at zero XTU."""
+    """A stopped tip: its caps lowered to what it uses (as a closing does), so its
+    ledger takes no new work even if the block were gone. The one exception to
+    "caps are the chain's absolute values" (U01, U02)."""
     exp = str(experiment_id)
     usage = home.scope_usage(EXPERIMENT, exp)
     counter = home.counter(EXPERIMENT, exp, CounterKind.WORK_UNITS)
@@ -277,17 +293,15 @@ def admit_trial(chain: HomeChainPort, home: ExperimentHomePort, spec: Experiment
     if st.tip_closing is not None:
         raise _refuse("HOME_CLOSED")
     _check_spec(st, spec)
-    if _stopped(st):
-        raise _refuse("EXPERIMENT_STOPPED")
     cap = _expected_cap(st, spec)
     usage = home.scope_usage(EXPERIMENT, str(spec.experiment_id))
     counter = home.counter(EXPERIMENT, str(spec.experiment_id), CounterKind.WORK_UNITS)
+    if usage.blocked:  # U02: first, so a stopped tip's lowered caps read as the stop
+        raise _refuse("LEDGER_BLOCKED")
     if usage.cap_micro != cap:
         raise _refuse("LEDGER_CAP_MISMATCH")
     if counter is None or counter.cap != tip.work_units_cap:
         raise _refuse("LEDGER_WORK_CAP_MISMATCH")
-    if usage.blocked:
-        raise _refuse("LEDGER_BLOCKED")
     remaining = cap - usage.hold_micro - usage.spent_micro
     if remaining < spec.budget.trial_cap_xtu:
         raise _refuse("REMAINING_BELOW_TRIAL_CAP")
@@ -333,8 +347,6 @@ def close(
     exp = str(spec.experiment_id)
     usage = home.scope_usage(EXPERIMENT, exp)
     # U01 (C02 T04-F1): a stopped experiment is not carried on to a new home.
-    if _stopped(st):
-        raise _refuse("EXPERIMENT_STOPPED")
     if usage.blocked:
         raise _refuse("LEDGER_BLOCKED")
     counter = home.counter(EXPERIMENT, exp, CounterKind.WORK_UNITS)
@@ -394,9 +406,7 @@ def open_successor(
     if previous.home_id != closing.home_id:
         raise _refuse("NOT_THE_PREVIOUS_HOME")
     # U01 (C02 T04-F1): a stop recorded in the closed home after its closing
-    # (a carried hold reconciled there) is not dropped by the switch. (A stop in
-    # the chain cannot appear after the closing: ``close`` refused it before, and a
-    # closed tip records no resolution.)
+    # (a carried hold reconciled there) is not dropped by the switch.
     if _blocked(previous, spec.experiment_id):
         raise _refuse("PREVIOUS_BLOCKED")
     if tip.index + 2 > spec.budget.max_homes:
@@ -459,16 +469,15 @@ def resolve(
     view = origin.reservation(str(hold.reservation_id))
     if view is None or view.state not in _SETTLED or view.hold_micro != 0 or not view.spent_known:
         raise _refuse("NOT_SETTLED")
-    if view.spent_micro <= hold.xtu and _blocked(origin, spec.experiment_id):
-        # U01 (C02 T04-F1): the origin home is stopped (UNEXPLAINED, or an OVERRUN
-        # elsewhere in it), but this record would not show it (``_stopped``):
-        # not resolved, so the experiment cannot complete until investigated.
-        raise _refuse("ORIGIN_BLOCKED")
     entries = origin.ledger_entries(str(hold.reservation_id))
     origin_ref = (
         "sha256:"
         + hashlib.sha256(b"".join(dump_json(e) for e in entries) + dump_json(view)).hexdigest()
     )
+    if view.spent_micro > hold.xtu or _blocked(origin, spec.experiment_id):
+        # U02 (C02 T04-F1): settled above the carried amount (an OVERRUN there) or
+        # the origin stopped: the tip stops first (owner's op), then the record.
+        _stop(current, spec.experiment_id, origin_ref)
     record = CarriedHoldResolved(
         experiment_id=spec.experiment_id,
         recorded_in=tip.home_id,
@@ -491,10 +500,61 @@ def repair(chain: HomeChainPort, home: ExperimentHomePort, spec: ExperimentSpec)
     if st.tip_closing is not None:
         raise _refuse("HOME_CLOSED")
     _check_spec(st, spec)
-    if _stopped(st):
-        _stop_caps(home, spec.experiment_id)  # never raised again (U01, T04-F1)
+    if _blocked(home, spec.experiment_id):
+        _stop_caps(home, spec.experiment_id)  # U02: never raised while stopped
         return
     _set_caps(home, spec.experiment_id, _expected_cap(st, spec), tip.work_units_cap)
+
+
+def _chain_homes(
+    st: ChainState, homes: Mapping[HomeId, ExperimentHomePort]
+) -> list[ExperimentHomePort]:
+    found = []
+    for opening in st.openings:
+        home = homes.get(opening.home_id)
+        if home is None:
+            raise _refuse("HOME_MISSING")
+        found.append(home)
+    return found
+
+
+def sync_stops(
+    chain: HomeChainPort, homes: Mapping[HomeId, ExperimentHomePort], spec: ExperimentSpec
+) -> bool:
+    """U02 (C02 T04-F1): a stop in any home of the chain (a closed one too)
+    stops the open tip with the owner's op. Call before ``admit_trial`` (WP2-12).
+    True when the experiment is stopped."""
+    st = state(chain, spec.experiment_id)
+    _check_spec(st, spec)
+    blocked = [h.home_id for h in _chain_homes(st, homes) if _blocked(h, spec.experiment_id)]
+    tip = st.tip
+    if not blocked or tip is None:
+        return bool(blocked)
+    if st.tip_closing is None:
+        ref = hashlib.sha256("\n".join(sorted(str(h) for h in blocked)).encode()).hexdigest()
+        _stop(homes[tip.home_id], spec.experiment_id, "sha256:" + ref)
+        repair(chain, homes[tip.home_id], spec)
+    return True
+
+
+def resume(
+    chain: HomeChainPort,
+    homes: Mapping[HomeId, ExperimentHomePort],
+    spec: ExperimentSpec,
+    *,
+    evidence_ref: str,
+) -> None:
+    """U02: the owner's resume after the investigation: ``SetBudgetStop`` with
+    ``stopped=False`` in every blocked home of the chain (each lifts that home's
+    blocks), then the open tip's caps are the chain's values again."""
+    st = state(chain, spec.experiment_id)
+    _check_spec(st, spec)
+    for home in _chain_homes(st, homes):
+        if _blocked(home, spec.experiment_id):
+            home.apply_owner(_stop_op(spec.experiment_id, stopped=False, evidence_ref=evidence_ref))
+    tip = st.tip
+    if tip is not None and st.tip_closing is None:
+        repair(chain, homes[tip.home_id], spec)
 
 
 # ---------------------------------------------------------------- the check at the end
@@ -557,6 +617,11 @@ def check_chain(
         mismatches.append("RESULTS_STORE_MISMATCH")
     if ledger_held:
         mismatches.append("UNRESOLVED_HOLDS")
+    # U02 (C02 T04-F3): a stopped experiment, or one above its cap, is not complete.
+    if any(u.blocked for u in usages.values()):
+        mismatches.append("EXPERIMENT_STOPPED")
+    if ledger_settled + ledger_held > spec.budget.experiment_cap_xtu:
+        mismatches.append("OVER_EXPERIMENT_CAP")
     return ChainCheck(
         settled_xtu=ledger_settled,
         unresolved_xtu=ledger_held,

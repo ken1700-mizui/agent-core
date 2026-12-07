@@ -113,6 +113,7 @@ from agent_core.types.ledger import (
     RevokeAccess,
     RevokeApproval,
     SetBudgetCap,
+    SetBudgetStop,
     SetCounterCap,
     SetRunWindow,
     SetStepCapDefault,
@@ -1135,6 +1136,41 @@ def _adjust(cur: sqlite3.Cursor, op: Correct | Unexplained, now_ms: int) -> None
     _check_overrun(cur, row, now_ms)
 
 
+_OWNER_STOP: Final = "OWNER_STOP"
+
+
+def _budget_stop(cur: sqlite3.Cursor, op: SetBudgetStop, now_ms: int) -> None:
+    """U02 (C02 T04-F1): the owner's stop or resume of one budget scope. A stop
+    adds a block (as an OVERRUN or an UNEXPLAINED does) and revokes the scope's
+    outstanding permits and receipts; a resume lifts every block of the scope and
+    is refused when there is none. Both are audited."""
+    scope = (op.scope_type.value, op.scope_id)
+    if op.stopped:
+        cur.execute(
+            "INSERT OR IGNORE INTO budget_blocks "
+            "(scope_type, scope_id, reservation_id, reason) VALUES (?, ?, ?, ?)",
+            (*scope, op.evidence_ref, _OWNER_STOP),
+        )
+        _revoke_in_scope(cur, op.scope_type, op.scope_id, now_ms)
+    else:
+        found = cur.execute(
+            "SELECT 1 FROM budget_blocks WHERE scope_type = ? AND scope_id = ? LIMIT 1", scope
+        ).fetchone()
+        if found is None:
+            raise ReservationStateError("SCOPE_NOT_STOPPED")
+        cur.execute("DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ?", scope)
+    _audit(
+        cur,
+        now_ms,
+        "BUDGET_STOP" if op.stopped else "BUDGET_RESUME",
+        {"scope": f"{op.scope_type.value}:{op.scope_id}", "evidence": op.evidence_ref},
+        "STOP" if op.stopped else "ALLOW",
+        None,
+        None,
+        None,
+    )
+
+
 def _void(cur: sqlite3.Cursor, op: VoidAllocation, now_ms: int) -> None:
     row = _row(cur, op.reservation_id)
     if row is None:
@@ -1241,6 +1277,8 @@ def apply_op(
         _recover(cur, now_ms)
     elif isinstance(op, SetBudgetCap | SetCounterCap | SetRunWindow | InstallPriceTable):
         _owner(cur, op, now_ms)
+    elif isinstance(op, SetBudgetStop):
+        _budget_stop(cur, op, now_ms)
     elif isinstance(op, SetStepCapDefault):
         old = cur.execute(
             "SELECT cap_micro FROM step_cap_defaults WHERE run_id = ?", (str(op.run_id),)

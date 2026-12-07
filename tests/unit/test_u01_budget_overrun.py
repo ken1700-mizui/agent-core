@@ -8,8 +8,9 @@
   and what a closing would carry).
 - T04-F1: an experiment's stop (OVERRUN, UNEXPLAINED) survives a home switch:
   a blocked home is not closed, no successor is opened after a block in the
-  closed home, an origin home's overrun settled through ``resolve`` stops the
-  tip, and a blocked origin without one is not resolved.
+  closed home, and ``resolve`` stops the tip when the origin is blocked or its
+  hold settled above the carried amount (U02: the owner's ``SetBudgetStop`` in
+  the tip's ledger; three tests changed in U02, see U02_LEDGER_STOP_RESUME.md).
 - T08-F2: the home chain's stored key columns must equal the MAC'd body, and
   ``state`` refuses two records for one key.
 
@@ -29,11 +30,7 @@ from agent_core.adapters.sqlite_home_chain import ChainIntegrityError, HomeChain
 from agent_core.runtime import experiment_budget as eb
 from agent_core.runtime.execution_gate import SyntheticResult
 from agent_core.types.cost import BudgetScopeType, ReservationState
-from agent_core.types.errors import (
-    BudgetBlockedError,
-    BudgetExceededError,
-    CounterCapExceededError,
-)
+from agent_core.types.errors import BudgetBlockedError
 from agent_core.types.ids import HomeId
 from agent_core.types.ledger import Reconcile, Unexplained
 from agent_core.types.model import CostStatus, Usage, UsageStatus
@@ -381,31 +378,33 @@ def test_an_overrun_settled_in_the_origin_stops_the_tip(tmp_path: Path) -> None:
     hold = eb.state(chain, sp.experiment_id).unresolved[0]
     record = eb.resolve(chain, h2.home, h1.home, hold, sp)
     assert (record.carried_xtu, record.settled_xtu) == (1_000, 1_500)
-    with pytest.raises(eb.ExperimentBudgetError, match="EXPERIMENT_STOPPED"):
+    # U02: the stop is the owner's op in the tip's ledger (a block), not a chain value.
+    with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
         eb.admit_trial(chain, h2.home, sp)
     usage, work = ew.usage(h2, sp), ew.work(h2, sp)
+    assert usage.blocked
     assert (usage.cap_micro, usage.hold_micro, usage.spent_micro) == (1_000, 1_000, 0)
     assert work.cap == work.used  # no new work, even at zero XTU
-    with pytest.raises((BudgetExceededError, CounterCapExceededError)):
+    with pytest.raises(BudgetBlockedError):
         ew.trial(h2, sp, reserve=1_000, cost=300)  # the tip's ledger refuses
-    with pytest.raises((BudgetExceededError, CounterCapExceededError)):
+    with pytest.raises(BudgetBlockedError):
         ew.trial(h2, sp, reserve=0, cost=None)
     eb.repair(chain, h2.home, sp)  # never raises the caps of a stopped experiment
     assert (ew.usage(h2, sp).cap_micro, ew.work(h2, sp).cap) == (1_000, work.used)
-    with pytest.raises(eb.ExperimentBudgetError, match="EXPERIMENT_STOPPED"):
+    with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
         eb.close(chain, h2.home, sp)
     chain.close()
 
 
 def test_the_stop_reaches_a_later_successor(tmp_path: Path) -> None:
-    """A stop recorded by a resolution stays in the chain: refused in every later step."""
+    """A stop applied by a resolution stays in the tip's ledger: refused in every later step."""
     sp = ew.spec()
     chain, h1, h2, held = _carried(tmp_path, sp)
     ew.reconcile(h1, held, 1_001)
     eb.resolve(chain, h2.home, h1.home, eb.state(chain, sp.experiment_id).unresolved[0], sp)
-    with pytest.raises(eb.ExperimentBudgetError, match="EXPERIMENT_STOPPED"):
+    with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
         eb.admit_trial(chain, h2.home, sp)
-    with pytest.raises(eb.ExperimentBudgetError, match="EXPERIMENT_STOPPED"):
+    with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
         eb.close(chain, h2.home, sp)
     chain.close()
 
@@ -423,20 +422,24 @@ def test_a_carried_hold_settled_in_full_does_not_stop(tmp_path: Path) -> None:
     chain.close()
 
 
-def test_a_blocked_origin_without_an_overrun_is_not_resolved(tmp_path: Path) -> None:
+def test_a_blocked_origin_without_an_overrun_stops_the_tip(tmp_path: Path) -> None:
+    """U02 (was ``..._is_not_resolved`` in U01): resolved, and the tip is stopped."""
     sp = ew.spec()
     chain, h1, h2, held = _carried(tmp_path, sp)
     ew.reconcile(h1, held, 300)
     _unexplained(h1, held, 50)  # 350 settled, below the 1,000 carried; h1 blocked
     hold = eb.state(chain, sp.experiment_id).unresolved[0]
-    with pytest.raises(eb.ExperimentBudgetError, match="ORIGIN_BLOCKED"):
-        eb.resolve(chain, h2.home, h1.home, hold, sp)
+    record = eb.resolve(chain, h2.home, h1.home, hold, sp)
+    assert record.delta_xtu == 650
     st = eb.state(chain, sp.experiment_id)
-    assert st.resolutions == ()
-    assert st.unresolved == (hold,)
-    assert ew.usage(h2, sp).cap_micro == 9_000  # the carried 1,000 is still counted
+    assert st.unresolved == ()
+    assert ew.usage(h2, sp).blocked
+    assert ew.usage(h2, sp).cap_micro == 0  # its use: the stopped tip's caps
+    with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
+        eb.admit_trial(chain, h2.home, sp)
     check = eb.check_chain(chain, _homes(h1, h2), sp)
     assert not check.completable
+    assert "EXPERIMENT_STOPPED" in check.mismatches
     chain.close()
 
 

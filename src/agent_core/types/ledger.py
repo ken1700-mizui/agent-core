@@ -15,8 +15,8 @@ Pairing with runtime transitions (enforced by the SQLite journal):
   ``DISPATCH_AUTHORIZED`` (claim the receipt) and ``DISPATCH_STARTED`` (mark
   active). Operations bound to a transition are refused without it.
 - Owner operations (policy, grants, caps, counters, run windows, stop and
-  resume, revocation, deny list) are accepted only through the owner path, with
-  the owner channel's MAC.
+  resume, budget stop and resume, revocation, deny list) are accepted only
+  through the owner path, with the owner channel's MAC.
 """
 
 from __future__ import annotations
@@ -281,6 +281,20 @@ class SetBudgetCap(FrozenModel):
     cap: Budget
 
 
+class SetBudgetStop(FrozenModel):
+    """U02 (C02 T04-F1): the owner stops (``stopped=True``) or resumes
+    (``stopped=False``) new reservations in one budget scope. A stop is a block
+    like an OVERRUN's or an UNEXPLAINED's; a resume lifts every block of the
+    scope, which only the owner may decide (after the investigation). The
+    evidence names what the decision rests on."""
+
+    op: Literal["set_budget_stop"]
+    scope_type: BudgetScopeType
+    scope_id: Annotated[str, Field(min_length=1, max_length=128)]
+    stopped: bool  # strict by FrozenModel: 1, 0 and "true" are refused
+    evidence_ref: Digest
+
+
 class SetStepCapDefault(FrozenModel):
     """WP-15: the owner's budget cap for every Step of one Run that has no cap of
     its own (the agent loop creates its Steps; it never sets caps)."""
@@ -420,6 +434,7 @@ OWNER_OPS = (
     "set_counter_cap",
     "set_run_window",
     "set_step_cap_default",
+    "set_budget_stop",
     "install_policy",
     "install_run_grant",
     "stop_scope",
@@ -460,7 +475,8 @@ LedgerOp = Annotated[
     | SetBudgetCap
     | SetCounterCap
     | SetRunWindow
-    | SetStepCapDefault,
+    | SetStepCapDefault
+    | SetBudgetStop,
     Field(discriminator="op"),
 ]
 
