@@ -1,0 +1,123 @@
+"""Records of the Spend Ledger (E 34.1).
+
+Amounts are integers in the smallest currency unit, from 0 to 2**63 - 1 (E 4.3).
+A ``CHARGE`` carries the allocation's cumulative values (each new one replaces the
+last): ``actual_confirmed`` never goes down; ``pending_unknown`` goes down only
+when a later reconciliation settles it.
+
+The idempotency key of a record follows from its body (``idempotency_key``), so
+a stored record cannot carry a key of another record.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+MAX_AMOUNT = 2**63 - 1
+
+Amount = Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT)]
+Ident = Annotated[
+    str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+]
+# A budget month (the calendar month of the budget time zone; G04 decides which).
+Month = Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")]
+Hash = Annotated[str, StringConstraints(strict=True, pattern=r"^sha256:[0-9a-f]{64}$")]
+SignatureValue = Annotated[
+    str, StringConstraints(strict=True, pattern=r"^(?:[0-9a-f]{64}|[0-9a-f]{128})$")
+]
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(
+        strict=True,
+        frozen=True,
+        extra="forbid",
+        allow_inf_nan=False,
+        validate_default=True,
+        revalidate_instances="always",
+        hide_input_in_errors=True,
+    )
+
+
+class EnvelopeOpen(_Frozen):
+    """An environment's budget envelope for one month, with the monthly cap in force."""
+
+    kind: Literal["ENVELOPE_OPEN"] = "ENVELOPE_OPEN"
+    envelope_id: Ident
+    env_id: Ident
+    month: Month
+    amount: Amount
+    monthly_cap: Amount
+
+
+class EnvelopeClose(_Frozen):
+    kind: Literal["ENVELOPE_CLOSE"] = "ENVELOPE_CLOSE"
+    envelope_id: Ident
+
+
+class Allocate(_Frozen):
+    kind: Literal["ALLOCATE"] = "ALLOCATE"
+    alloc_id: Ident
+    run_plan_id: Ident
+    run_id: Ident
+    env_id: Ident
+    month: Month
+    amount_max: Amount
+
+
+class Charge(_Frozen):
+    kind: Literal["CHARGE"] = "CHARGE"
+    alloc_id: Ident
+    charge_id: Ident
+    actual_confirmed: Amount
+    pending_unknown: Amount
+
+
+class Release(_Frozen):
+    """The one final release of an allocation's unused amount."""
+
+    kind: Literal["RELEASE"] = "RELEASE"
+    alloc_id: Ident
+    release_id: Ident
+    release_amount: Amount
+
+
+Body = Annotated[
+    EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release, Field(discriminator="kind")
+]
+
+
+def idempotency_key(body: EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release) -> str:
+    """The key that makes a record unique in the ledger (E 34.1)."""
+    if isinstance(body, EnvelopeOpen):
+        return f"envelope:{body.envelope_id}"
+    if isinstance(body, EnvelopeClose):
+        return f"close:{body.envelope_id}"
+    if isinstance(body, Allocate):
+        return f"alloc:{body.alloc_id}"
+    if isinstance(body, Charge):
+        return f"charge:{body.charge_id}"
+    return f"release:{body.release_id}"
+
+
+class Signature(_Frozen):
+    key_id: Ident
+    value: SignatureValue
+
+
+class SignedEntry(_Frozen):
+    """One stored record: its place in the chain, its body and its signature."""
+
+    seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    prev_hash: Hash
+    idempotency_key: Annotated[str, StringConstraints(strict=True, max_length=200)]
+    body: Body
+    signature: Signature
+
+    @model_validator(mode="after")
+    def _key_follows_the_body(self) -> Self:
+        if self.idempotency_key != idempotency_key(self.body):
+            raise ValueError("idempotency key does not follow the body")
+        return self
