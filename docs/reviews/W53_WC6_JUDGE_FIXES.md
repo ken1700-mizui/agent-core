@@ -795,3 +795,144 @@ Python 3.12.3、Linux（cloud の container）。commit `2338ef6` の git の cl
 - A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない。
 - subagent は使っていない。
 - 実装した agent 自身の確かめであり、独立の審査ではない。
+
+## 16. W59：P116 の直し（K1〜K3・I1・I2）と、項目 14 の image の ID（DRAFT）
+
+状態：**DRAFT。** `dev/w-c6-judge` の `fa93376` の上に積んだ（判定器と試験の commit `4fdd9c4`、この章の commit はその次）。A 枝・B 枝には取り込んでいない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない（`git diff --name-only fa93376..4fdd9c4` は下の 9 ファイルだけ）。
+
+### 16.1 起点と範囲
+
+| 項目 | 値 |
+|---|---|
+| 起点 | `dev/w-c6-judge` の `fa93376`（W58） |
+| 読んだもの | agent-core-evidence `claude/p116-evidence` の `0edc10a` の `reviews/p116/`（`REPORT.md`、`scripts/p116_probe.py`、`scripts/p116_mutate.py`、`out/mut/p116_mutants.json`。`SHA256SUMS` で照らして OK） |
+| 決定 | 設計担当の決定：K1（BC-10 の配置そのものを判定する）、I2（所有者の bit）、K2（鍵は置き場の直下）、I1（判定器の中で承認の値を照らし直す）、K3（P116 の生き残りの 4 件を殺す試験）、項目 14 の image の ID（W58 の判断を仰ぐ点 2） |
+| 変えたもの | `tests/support/e6_evidence.py`（判定器）、`tests/support/e6_spec_fixture.py`（承認の値と PF-06 の事実）、`tests/unit/test_w53_wc6_judge.py`・`test_w55_wc6_judge2.py`・`test_w56_wc6_judge3.py`・`test_w57_wc6_judge4.py`・`test_w58_wc6_judge5.py`（承認の値に `work_image_id`、PF-06 の事実に `image_id` を足した。決定で期待の変わった 7 件は 16.4）、新しい試験 `tests/unit/test_w59_wc6_judge6.py`・`tests/unit/test_w59_wc6_p116_survivors.py`、この文書 |
+| 判定器の blob | 凍結 `06869f81b2fdd8bbd32e1a19ac71d71ce1dd8aea`（`fa93376`）→ 訂正後 `faf881392d19dac926a6a997e14fc47f3fb9400e` |
+| 新しい試験の blob | `test_w59_wc6_judge6.py` `320e4a1cb8c29f0252aa69562b99002d2dae4fe6`（119 件）、`test_w59_wc6_p116_survivors.py` `b4b43a00b6458dff3df3290bbc523812018f9967`（19 件）。どちらも凍結の判定器でそのまま走る |
+
+### 16.2 訂正の中身
+
+1. **K1（BC-10 の配置）。** `_harness_reads` を `_protected_stores` に置き換えた。権威の置き場と anchor の鍵について、パス・種類の確かめの後に、`STORE_DENIED_ROLES`（harness・p1・p2・ds・collector）の順に、各役の UID と group（主と補助）で mode が読み（置き場は r か x、鍵は r）か書き（w）を許すかを見て、許せばその役を名指しして FAIL（`the harness can read the anchor_key`、`P1 can write the authority_store` など）。所有者が authority でないことは harness の直後に見る（W57 の理由を残すため）。どの役も届かなくても、group と other の bit（`mode & 0o077`）が 0 でなければ FAIL（`the anchor_key gives its group or others a permission`）。harness だけを見ていた判定は、この判定に含めた。ACL の規則（mode が閉じていても ACL の事実が無いか拡張の ACL があれば UNCONFIRMED）はそのまま。
+2. **I2（所有者の bit）。** 鍵は所有者の r（`0o400`）、置き場は所有者の rwx（`0o700`）が無ければ FAIL（`the authority cannot read the anchor_key`／`the authority cannot read, write and search the authority_store`）。
+3. **K2（鍵は置き場の直下）。** `_key_in_store`（`key.rpartition("/")[0] == store`）。`preflight_expected` は、W57 のパスの規則の後に、直下でない鍵を拒む（`BoundsError: the anchor key is not directly in the authority's store`）。判定器が承認を使う時にも、I1 の照らし直しで同じ規則を見る。
+4. **I1（承認の値の照らし直し）。** `_approved_values_problem` が、`PreflightExpected` の `docker_socket_roles`・`ipc_group_roles`・`ds_group_roles`（型が frozenset で、承認の定数と等しい）、`authority_store_path`・`anchor_key_path`（正規化されたパスで、鍵が置き場の直下）、`work_image_id`（形）を照らす。`judge_preflight` は、合わなければ `BoundsError: the preflight expectation is not an approved one: …` を投げる（判定はしない）。`dataclasses.replace` で広げた・狭めた承認も、ここで拒まれる。生の dict は今までどおり承認なし（UNCONFIRMED）。
+5. **項目 14 の image の ID。** `PreflightExpected` に `work_image_id` を加え、`_EXPECTED_KEYS` に入れて必須にした。形は `sha256:` と 64 桁の小文字の 16 進（`docker image inspect --format '{{.Id}}'` の形。A `tools/e5/setup_host.sh` 60・112〜113 行）。それ以外は `BoundsError`。PF-06（W51 の項目 14）は、一時の container の image の ID（事実 `image_id`）が無いか形が違えば FAIL（`the image of the temporary container is not shown`）、承認の値と違えば FAIL（`the temporary container's image is not the approved work image`）。どちらも置き場の判定より先（項目 14 は違う image を走らせない）。承認が無ければ、形が正しい時は今までどおり UNCONFIRMED。
+6. **K3。** 16.5。
+
+### 16.3 再現（凍結 `fa93376`）と訂正後
+
+P116 の `p116_probe.py`（P116 の証拠の写しを変えずに使った）を、凍結 `fa93376` で両 UID で走らせた。出力は P116 の証拠の出力（`out/probe/p116_probe_fa93376_uid{0,1000}.txt`）と byte で同じ（157 件、決定と食い違う件 0。答えの無い 12 件を含む）。
+
+訂正後の木では、`p116_probe.py` はそのままでは走り切らない：承認に `work_image_id` が無いので、承認を作る所で `BoundsError: the preflight expectation is malformed` になり、73 件（すべて BoundsError）を出した後、237 行（`dataclasses.replace(approval()[0], …)`）で止まる（両 UID で同じ）。閉じた側の拒否で、PASS に倒れる件は無い。
+
+そこで、`p116_probe.py` に 2 つだけ足した `p116_probe_w59.py` を作った（差分 46 行：承認に `work_image_id` を足す、W59 の決定で答えの決まる 13 件の「want」を決定から付ける）。159 件（P116 の 157 件と、`work_image_id` の欠け・null の 2 件）。
+
+| ケース（P116 の名） | 決定 | 凍結 `fa93376` | 訂正後 `4fdd9c4` |
+|---|---|---|---|
+| F-p1-reads-key（鍵 0440、group が p1） | K1 | **PASS** | FAIL（`P1 can read the anchor_key`） |
+| F-p2-reads-key | K1 | **PASS** | FAIL（`P2 can read the anchor_key`） |
+| F-ds-reads-key | K1 | **PASS** | FAIL（`the DS can read the anchor_key`） |
+| F-collector-reads-key | K1 | **PASS** | FAIL（`the collector can read the anchor_key`） |
+| F-p1-writes-store（置き場 0730、group が p1） | K1 | **PASS** | FAIL（`P1 can read the authority_store`。x が先） |
+| F-store-group-ipc（置き場 0770、group が agentcore-ipc） | K1 | **PASS** | FAIL（`P1 can read the authority_store`） |
+| D1-key-0420-p2-group（鍵 0420、group が p2） | K1（W58 では PASS が答え） | PASS | FAIL（`P2 can write the anchor_key`） |
+| F-key-0000 | I2 | **PASS** | FAIL（`the authority cannot read the anchor_key`） |
+| F-store-0000 | I2 | **PASS** | FAIL（`the authority cannot read, write and search the authority_store`） |
+| A-key-nested（承認の鍵が置き場の 2 段下） | K2 | **ACCEPTED** | BoundsError（`not directly in the authority's store`） |
+| F-nested-approved（承認と事実の両方で 2 段下） | K2 | **PASS** | BoundsError（承認を読む所で） |
+| F-store-key-nested（事実だけ 2 段下） | K2 | FAIL（`not at its approved path`） | FAIL（同じ） |
+| D2-approval-widened-replace（`dataclasses.replace` で ipc に ds） | I1 | **PASS** | `BoundsError`（`… ipc_group_roles is not the approved roles`。`judge_preflight` が投げる） |
+| A-missing-work_image_id・A-null-work_image_id | 項目 14 | （凍結は欄を知らない） | BoundsError（`malformed`／`the work image needs its approved image ID`） |
+| ほかの 144 件 | — | P116 と同じ | P116 と同じ答え（食い違い 0） |
+
+- `p116_probe_w59.py` の「want」との食い違い：凍結 `fa93376` で 13 件（上の太字の 11 件と、凍結が `work_image_id` を知らないことによる A-missing-work_image_id・A-ok の 2 件）、訂正後 `4fdd9c4` で **0 件**。A-key-nested は凍結でも BoundsError だが、凍結が `work_image_id` を知らない欄として拒んだもので、入れ子を拒んだのではない。
+- 両 UID の出力は、`euid` の欄を除いて同じ（6 つの出力のすべて）。
+
+### 16.4 試験
+
+| 試験 | 凍結 `fa93376` | 訂正後 `4fdd9c4` |
+|---|---|---|
+| `test_w59_wc6_judge6.py`（119 件） | 107 failed、12 passed（両 UID で同じ。失敗の一覧も同じ） | 119 passed（両 UID） |
+| `test_w59_wc6_p116_survivors.py`（19 件） | 19 passed（両 UID。今の判定は正しく、理由を固定する試験） | 19 passed（両 UID） |
+| W53〜W59 の判定器の試験（7 ファイル） | — | 566 passed |
+
+- 凍結で通る 12 件：対照、所有者が他の役・root の 5 件（W57 の理由のまま）、harness を先に名指す 1 件、所有者の bit と特別な bit だけの 4 件、事実だけ入れ子の鍵 1 件。
+- 主な試験：K1（役ごとに主の group での読み・書き、置き場の r・x・w、補助の group、agentcore-ipc、役の所有、届かない group・other の bit、harness が先、ACL の規則）、I2（鍵の 4 つの mode、置き場の 6 つの mode、ACL より先）、K2（入れ子の承認、別の置き場の直下、事実の入れ子、`replace` の入れ子、W57 のパスの規則が理由を保つ 8 件）、I1（5 つの値と image の ID の 19 の書き換え、P116 のケースそのもの、同じ値の写しと生の dict）、項目 14（承認の image、違う image、置き場より先、形の違う 12 件、承認なし、承認の欠け、承認の形の違う 13 件）。
+- 決定で期待を変えた既存の試験（7 件）：
+  - W55 `test_pf07_a_key_others_may_only_execute_is_not_read`：鍵 0401 は PASS → FAIL（other の bit。K1）。
+  - W57 `test_j3_a_key_deeper_below_the_store_is_accepted` → `…_is_refused`：2 段下の鍵は BoundsError（K2）。
+  - W58 `test_d1_writes_by_the_owner_or_another_group_are_not_the_harness`：0600 は PASS のまま、0640・0750（group の bit）と 0420（group が p2）は FAIL（K1）。
+  - W58 `test_d2_the_judge_takes_the_{ipc,ds}_roles_from_the_approval`：`replace` で広げた・狭めた承認は PASS／FAIL → BoundsError（I1）。
+- そのほかの既存の試験の直しは、承認の値に `work_image_id`、PF-06 の事実に `image_id` を足しただけ。
+
+### 16.5 K3：P116 の生き残りの 4 件
+
+`test_w59_wc6_p116_survivors.py` は、生き残りが見る件の判定と理由をちょうどで固定する。今のコードは正しく判定していたので、凍結でも通る。P116 の `p116_mutate.py` を変えずに、凍結 `fa93376` にこの 1 ファイルだけを足した写しで走らせた（`p116_on_fa93376_with_k3.json`）。
+
+| 変異 | P116（凍結、試験なし） | 凍結 ＋ K3 の試験 | 殺した試験 |
+|---|---|---|---|
+| V06 書きを harness の主の group だけで見る | 生き残り | **殺した** | harness の補助の group から鍵 0420・0620、置き場 0720 に書ける → `the harness can write the …` |
+| V05 パスを大文字と小文字の区別なしで比べる | 生き残り | **殺した** | 事実のパス `/VAR/…`・`…/Anchor.key` → `the … is not at its approved path` |
+| V13 agentcore-ds の GID に負の数を許す | 生き残り | **殺した** | `ds_group_gid` -1・-2、`ipc_group_gid` -1 → `the agentcore-ipc and agentcore-ds groups are not shown` |
+| V01 パスの空の部分を許す | 生き残り | **殺した** | 承認の `//`・末尾の `/` → BoundsError（`below it need their paths`）、事実の `//`・末尾の `/` → `the … is malformed` |
+| V04・V20・V21・V36（P116 が害の小さいもの・同等とした 4 件） | 生き残り | 生き残り（変えていない） | — |
+
+訂正後の木でも、4 件（V06 は書き直した形）はすべて殺した（16.6）。
+
+### 16.6 変異
+
+`/opt/w59/scripts/w59_mutate.py`。訂正後の木（`4fdd9c4`）の写しに一つずつ当て、W53〜W59 の判定器の試験 7 ファイルを走らせ、生き残れば E-6 の全試験（`e6_` を読む 36 ファイル）を走らせる。
+
+| 集合 | 結果 |
+|---|---|
+| P116 の V 系 33 件（P116 の証拠の `p116_mutate.py` から読む。W59 で文の変わった V06・V07・V08・V09・V10・V30・V38 の 7 件は、同じ壊し方に当て直した） | 29 件を殺した、4 件が生き残り（V04・V20・V21・V36。P116 と同じ 4 件） |
+| W59 の X01〜X38 | 38 件すべてを殺した |
+| 合計 | 71 件のうち 67 件を殺した（すべて 1 段目。当てられなかったもの 0） |
+
+X01〜X38 の中身：K1（bit の判定を消す、group だけ・other だけ、鍵だけ、harness だけを見る、collector・DS を見ない、harness だけの書き、ほかの役の主の group だけ、所有者の判定を消す、P1 を先に、置き場を r だけで読む）、I2（鍵に r か w、置き場に r と x だけ・どれか 1 つ、所有者の bit の判定を消す）、K2（承認を読む時・照らし直す時の直下の判定を消す、何段下でもよい、前方一致、入れ子に古い理由）、I1（照らし直しを呼ばない、3 つの役のどれかを照らさない、型を問わない、狭めた役を許す、パスの形・image の形を照らさない）、項目 14（承認と比べない、形を問わない、大文字、`sha256:` を任意、前方一致、置き場の後に、承認の形を照らさない、承認の欄を任意に）。
+
+- 最初の回で、P116 の V02（`.` の部分を許す）と V03（鍵が置き場そのもの）が、訂正後の木で生き残った。K2 の直下の規則が、W57 のパスの試験のケース（`…/./anchor.key`、鍵＝置き場）を別の理由で拒むようになったため。V02 は害がある（承認の `/var/lib/./…` を受け付ける）ので、W57 のパスの規則が自分の理由で拒むことを固定する試験（`test_k2_the_path_rules_before_it_keep_their_reason`、8 件）を足し、両方を殺した。上の表はその後の最終の回。
+
+### 16.7 計画書の直し（`dev/plan-c-sg1` の `b853b85` の上の `b09ee7f`）
+
+W49・W50・W51 だけを直した。W50 の 0.3 に決定の行（3 行）を加え、BC-10 に配置そのものの判定（K1・I2・K2）を、9.3 の harness・権威の置き場・anchor の鍵の行に同じことを、BC-5 と 6 章 #28 に承認の値の名前 `work_image_id` を書いた。W51 の項目 6 の期待と止め方に K1・I2・K2・I1 を、項目 14 の止め方の「image の ID が承認の値の ID と違う → 走らせずに FAIL」を【提案】から【決定】に改め事実 `image_id` を書き、5 章の PF-06・PF-07 の行、7 章（W51-D17）、7.1、8 章を合わせた。W49 6.1 の W-C6 の中身に W59 の決定を加えた。段と行の番号は付け替えていない。
+
+### 16.8 止めて判断を仰ぐ点
+
+1. **set-ID と sticky の bit。** 決定の「group と other の bit」を `0o077` と読み、`0o7000`（setuid・setgid・sticky）は見ない（置き場 1700・2700 は PASS。試験で固定した）。setgid の置き場（2700）は、中に作るファイルの group を置き場の group にするが、group の bit は 0 のままなので役は届かない。
+2. **項目 14 で image が無い時。** W51 の項目 14 は「image が無い → UNCONFIRMED（取得しない）」とするが、点検の事実でそれをどう表すかは決まっていない。判定器は今、`image_id` が無いか形が違えば FAIL（示されていない）とする。image が無いことを表す事実の形（例：`image_id: null` を UNCONFIRMED にする）は決定が要る。
+3. **I1 の応じ方。** 照らし直しで合わない承認は、`judge_preflight` が `BoundsError` を投げる（`preflight_expected` と同じ拒み方）。UNCONFIRMED（承認なし）として扱う形もあり得る。また、照らし直しには決定の 5 つの値に加えて、新しい承認の値 `work_image_id` の形も入れた。
+4. **理由の順。** K1 の判定で名指す順を harness、所有者、p1・p2・ds・collector にした（W55〜W58 の理由を変えないため）。どの順でも判定（FAIL）は同じ。
+5. **B への取り込み。** 承認の文書（実の qualification の `preflight_expected`）に `work_image_id` が要る。B の `e6_capabilities.py` は、PF-06 の事実に `image_id` を出す必要がある（今は出さないので、取り込めば PF-06 は FAIL になる）。P116 の取り込みの注意 3 に加わる。
+
+### 16.9 確かめた結果
+
+Python 3.12.3、Linux（cloud の container）。commit `4fdd9c4` の git の clone で走らせた（UID 0 は root 所有の clone、UID 1000 は UID 1000 所有の clone）。UID 1000 は `setpriv --reuid=1000 --regid=1000 --clear-groups env -i PATH=... HOME=...`。両方で `-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`、fd の上限は既定のまま。UID 0 の basetemp は root 所有 0700 の `/root/w59-rbt0` の下。
+
+| 確認 | UID 0 | UID 1000 |
+|---|---|---|
+| 既定の試験の集合 | 6184 passed、141 deselected（rc 0） | 6184 passed、141 deselected（rc 0） |
+| E-6 の判定器の試験（`e6_` を読む 36 ファイル） | 1355 passed、3 deselected | 1355 passed、3 deselected |
+| `test_w59_wc6_judge6.py`・`test_w59_wc6_p116_survivors.py`（訂正後） | 119 passed・19 passed | 119 passed・19 passed |
+| 同（凍結 `fa93376`） | 107 failed・12 passed／19 passed | 同じ（失敗の一覧も同じ） |
+| `p116_probe.py`（凍結） | P116 の出力と byte で同じ | P116 の出力と byte で同じ |
+| `p116_probe_w59.py`（訂正後） | 159 件、食い違い 0 | UID 0 と同じ（`euid` を除く） |
+| 変異 | 16.6 の表 | — |
+
+静的な検査（commit `4fdd9c4` の clone で。`tools/secret_scan.py` は文書の commit の後にも走らせた）：
+
+| 検査 | 結果 |
+|---|---|
+| `ruff format --check` | 391 files already formatted |
+| `ruff check` | All checks passed! |
+| `mypy` | Success: no issues found in 391 source files |
+| `lint-imports` | Contracts: 10 kept, 0 broken |
+| `tools/secret_scan.py`（worktree・index・commit） | rc 0（3 つとも） |
+
+### 16.10 守ったこと、していないこと
+
+- 有料の API、実のモデル、外部の VM、E-5／E-6 の実行、特権の試験、課金はしていない。試験は `-m "not privileged and not sandbox and not simulation and not e5 and not e6"` で走らせた。
+- A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない。
+- subagent は使っていない。
+- 実装した agent 自身の確かめであり、独立の審査ではない。
