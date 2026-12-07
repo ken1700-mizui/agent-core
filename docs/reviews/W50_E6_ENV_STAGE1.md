@@ -72,6 +72,17 @@
 > - 対応表で見つけたほかの抜け（9.4 の G-4〜G-15）：commit の照合（BC-2a）、image の ID の照合と、image の取得を BC-2 から BC-5（userns-remap の後）へ移すこと（BC-5、E1-2・E2-2）、BC-1 の記録の追加、6 つの役の作り方（BC-3）、Python と `.venv`（BC-2a）、DS の鍵の生成と unit の始め方（BC-6）、`/run/agentcore` の起動し直し（BC-3a）、broker の記録と staging（BC-6a）、秘密の走査（BC-2a）、`RestartSec=3` を持ち込まないこと（BC-6）。
 > - 1.1 に `agentcore-ipc` と `agentcore-ds` の group の所属の行を加えた。1.3 と 4 章の 7 行を合わせた。6 章に #27〜#31、7 章に確かめていないことを加えた。段は足しただけで、既存の段の番号は付け替えていない。
 
+> **W58 での変更（W57 の判断を仰ぐ点 1〜7 への設計担当の決定）**：
+>
+> - 決定 1：harness が権威の置き場か anchor の鍵に**書けるだけ**の配置も FAIL にする（BC-10 の「読めず、書けない」に判定を合わせた）。BC-10 と 9.3 に書いた。判定器は W58 で直した（`dev/w-c6-judge`）。
+> - 決定 2：`agentcore-ipc` と `agentcore-ds` の group に入ってよい役を、承認の値 `ipc_group_roles`（`["p1", "p2"]` ちょうど）と `ds_group_roles`（`["ds", "p2"]` ちょうど）にした。どちらも必須で、それ以外は承認の値を読む時点で拒む。1.1 の 2 行に書いた。
+> - 決定 3：権威の置き場か鍵が承認のパスと違う時は FAIL のまま（UNCONFIRMED にしない）。BC-10 と 9.3 に書いた。
+> - 決定 4：DS の unit は `enable` する（2.3 の S-8 の起動し直しの後も見張りを続けるため）。BC-6 の (6)、9.4 の G-10 に書き、6 章 #30 を外した。
+> - 決定 5：broker の記録と staging は、実行ごとに新しく作る（2.2.1 の NR と同じ考え方）。BC-6a を鍵だけにし、新しい 2.2.2 に実行ごとの段（BR-1〜BR-4）を置いた。9.4 の G-12 の【未確認】を外し、6 章 #29 を置き場だけにした。
+> - 決定 6：E-6 の作業の image は、E-5 と同じ busybox を image の ID で固定して使う。W51 の項目 14 の一時の container も同じ image にする。ID は承認の値に入れ、値そのものは段階 2 で決める。BC-2・BC-5、9.4 の G-5、6 章 #28 に書いた。
+> - 決定 7：image の取得を BC-5 に移したことは、このままにする（userns-remap の前に取得した image が見えないかは、段階 2 で確かめる）。9.4 の G-15 と 7 章に書いた。
+> - 0.3 の表に決定の行を加えた。段の番号は付け替えていない（2.2.2 を足しただけ）。
+
 ## 0. 前提
 
 ### 0.1 ラベル
@@ -110,6 +121,13 @@
 | OD-87-11（外側の期限） | 【決定（設計担当）】：延期。外側の期限は systemd の unit の時間の上限と VM の外の緊急の停止 | BC-10 |
 | OD-87-14（W13〜W17 の取り込み） | 【決定（設計担当）】：必要なものを選んで取り込む（D95 の候補「取り込まない」からの変更） | この文書は文書だけで、取り込みはしていない（0.4 の注） |
 | E-6 の独立の担当（OD-W49-13） | **オーナーが機械（OD-W49-7）と一緒に決める**（設計担当の決定。W49 7.1。W54。P111 F4） | 【オーナー記入】のまま。2.0 の破棄を始める者でもある |
+| harness の書き（W57 の判断 1） | 【決定（設計担当）。W58】：harness が書けるだけの配置も FAIL | BC-10、9.3。W51 の項目 6 |
+| `agentcore-ipc`・`agentcore-ds` の group の役（W57 の判断 2） | 【決定（設計担当）。W58】：承認の値 `ipc_group_roles`（`["p1", "p2"]` ちょうど）・`ds_group_roles`（`["ds", "p2"]` ちょうど）。必須 | 1.1、W51 の項目 6 |
+| 置き場と鍵のパスの食い違い（W57 の判断 3） | 【決定（設計担当）。W58】：FAIL のまま | BC-10、9.3。W51 の項目 6 |
+| DS の unit の `enable`（W57 の判断 4） | 【決定（設計担当）。W58】：`enable` する | BC-6 の (6)、9.4 の G-10 |
+| broker の記録と staging（W57 の判断 5） | 【決定（設計担当）。W58】：実行ごとに新しく作る（NR と同じ考え方） | BC-6a、2.2.2、9.4 の G-12 |
+| E-6 の作業の image（W57 の判断 6） | 【決定（設計担当）。W58】：E-5 と同じ busybox を image の ID で固定。W51 の項目 14 の一時の container も同じ image。ID は承認の値で、値は段階 2 で決める | BC-2、BC-5、9.4 の G-5、6 章 #28、W51 の項目 14 |
+| image の取得の段（W57 の判断 7） | 【決定（設計担当）。W58】：BC-5 のまま。段階 2 で確かめる | BC-5、9.4 の G-15、7 章 |
 
 ### 0.4 出どころ
 
@@ -150,8 +168,8 @@
 | `users.authority`（雛形に無い。追加） | 【オーナー記入】（案：`agentcore-e6-authority`） | 同左 | OD-87-2 の決定（W49 4.2.3）。起動器と権威が動く UID（OD-87-13 の決定）。名前は【提案】 |
 | `users.harness`（雛形に無い。W52 で追加） | 【オーナー記入】（案：`agentcore-e6-harness`） | 同左 | OD-87-2 の決定（W49 4.2.3。P108 の H-05）。試験の harness（調整役）が動く UID。anchor・鍵・権威の置き場を読めず、書けない。名前は【提案】 |
 | `docker` group の所属（雛形に無い欄。W56 で追加） | p2 だけ（`users.p2`）。p1・ds・collector・authority・harness は入れない | 同左 | Docker の socket を使うのは P2 だけで、DS は Docker に触れない（A の `src/agent_core_supervisor/__init__.py:3`「no Docker access」）。根拠：A（`impl/phase-2-evaluation` の `d738f1b`）の `src/agent_core_broker/__main__.py:61`（`--docker-socket`）・`src/agent_core_broker/docker_api.py:30`（`DEFAULT_SOCKET`）、`docs/design/phase-2/E5_E6_EXECUTION_PLAN.md` 230 行（`agentcore-p2` だけ `docker` の群）・80 行（DS は docker の群になく、Docker のソケットに接続できない）、`docs/design/phase-2/DEADLINE_SUPERVISOR_DESIGN.md` 26 行（Docker API での停止は不採用。P2 だけが持つ）・172 行（DS は Docker API を持たない）【確認済み】。事前点検の承認の値は `docker_socket_roles: ["p2"]`（W51 の項目 6）。構築は BC-3・BC-5 |
-| `agentcore-ipc` group の所属（雛形に無い欄。W57 で追加） | p1・p2 だけ。ds・collector・authority・harness は入れない | 同左 | P2 の broker の socket の置き場 `/run/agentcore`（p2:`agentcore-ipc`、2750）の group で、P1 が P2 に接続するのに要る。根拠：A（`impl/phase-2-evaluation` の `1924851`）の `tests/support/os_layout.py` 22〜23・37 行、`tools/e5/setup_host.sh` 82・85〜86 行、`docs/design/phase-2/E5_E6_EXECUTION_PLAN.md` 283 行（E5-R04。`agentcore-ipc` の群は P1 と P2 だけ）【確認済み】。構築は BC-3・BC-3a。事前点検は W51 の項目 6（P114 PL4） |
-| `agentcore-ds` group の所属（雛形に無い欄。W57 で欄にした） | ds（主の group）と p2。p1・collector・authority・harness は入れない | 同左 | DS の socket のディレクトリ（`Group=agentcore-ds`・`RuntimeDirectoryMode=0750`）に p2 が届くため。根拠：A の `deploy/deadline-supervisor/agentcore-deadline-supervisor.service` 13・54・55 行、`tools/e5/setup_host.sh` 84 行【確認済み】。構築は BC-3（W56）。事前点検は W51 の項目 6（P114 PL4） |
+| `agentcore-ipc` group の所属（雛形に無い欄。W57 で追加） | p1・p2 だけ。ds・collector・authority・harness は入れない | 同左 | P2 の broker の socket の置き場 `/run/agentcore`（p2:`agentcore-ipc`、2750）の group で、P1 が P2 に接続するのに要る。根拠：A（`impl/phase-2-evaluation` の `1924851`）の `tests/support/os_layout.py` 22〜23・37 行、`tools/e5/setup_host.sh` 82・85〜86 行、`docs/design/phase-2/E5_E6_EXECUTION_PLAN.md` 283 行（E5-R04。`agentcore-ipc` の群は P1 と P2 だけ）【確認済み】。構築は BC-3・BC-3a。事前点検は W51 の項目 6（P114 PL4）。**入ってよい役は承認の値 `ipc_group_roles`（必須。`["p1", "p2"]` ちょうどに限る。W58 の決定 2）** |
+| `agentcore-ds` group の所属（雛形に無い欄。W57 で欄にした） | ds（主の group）と p2。p1・collector・authority・harness は入れない | 同左 | DS の socket のディレクトリ（`Group=agentcore-ds`・`RuntimeDirectoryMode=0750`）に p2 が届くため。根拠：A の `deploy/deadline-supervisor/agentcore-deadline-supervisor.service` 13・54・55 行、`tools/e5/setup_host.sh` 84 行【確認済み】。構築は BC-3（W56）。事前点検は W51 の項目 6（P114 PL4）。**入ってよい役は承認の値 `ds_group_roles`（必須。`["ds", "p2"]` ちょうどに限る。W58 の決定 2）** |
 | 管理の root | 試験の担当の別のアカウント。使用を記録。guest の root は TCB（W49 4.2.2）で、anchor の鍵を含む VM の中のすべてを読める | 同左 | D53 8.2、PF-07【確認済み】。TCB の前提は OD-87-1 の B（オーナー承認済み（2026-12-06）。W52 追記2。P109 の K-4） |
 | `cgroup.delegated` | `system.slice/agentcore-deadline-supervisor.service`（`/sys/fs/cgroup` からの相対のパス） | 同左 | A の unit の `--cgroup-root`（`/sys/fs/cgroup/system.slice/agentcore-deadline-supervisor.service`）【確認済み】。R の検証の規則は相対のパスを要する（P109 の V1。W52 追記2 で訂正） |
 | `cgroup.v1_mounts_allowed` | `false` | `false` | R の雛形 |
@@ -308,18 +326,18 @@
 | 段 | すること | 記録 | 対応する PF |
 |---|---|---|---|
 | BC-1 | OS の点の版、カーネルの版、systemd の版、起動の引数を記録する。自動の更新を止める。cgroup v1 を有効にする指定が無いことを記録する。**host の識別として、`/etc/machine-id` と `/sys/class/dmi/id/product_uuid` の SHA-256 を記録し、VM の外の作業の記録に写す**（W52 で追加。W51-D8。E1-1／E2-1 の識別子と並べて、W51 3.2 の `expected_host` にする）。NV-1（PF-12）は VM の中では記録しない。非 VM の開発の環境で確かめる（OD-W49-20 の決定。W54。P111 F3。1.3 の 12 行）。**cgroup の fs の種類（例：`stat -fc %T /sys/fs/cgroup`。`cgroup2fs` のはず）、PID 1 の名前（`/proc/1/comm`。`systemd` のはず）、SELinux の有無も記録する**（W57。付録 A の G-6。A `1924851` の `tools/e5/setup_host.sh` 69・70・72 行。例。未確認） | 版の一覧、host の識別の SHA-256、cgroup の fs の種類、PID 1 の名前、SELinux の有無 | PF-01・02・03、W51 3.2 |
-| BC-2 | 要る package を取得し、版とハッシュを記録する。W51 の項目 14 で使う承認した最小の container の image と、E-6 の作業の image（6 章 #28）は、段階 2 で取得する（W52 で追加。段階 3 では取得しない）。**ただし image の取得は BC-5 で、`daemon.json`（userns-remap）を読ませた後に行う**（W57。付録 A の G-15。Docker はここではまだ入っていない）。送信の許可は、BC-2a の `uv sync` と BC-5 の image の取得が済んでから閉じる（E1-2／E2-2。W57） | package の一覧と SHA-256（image の digest と ID は BC-5。W57） | PF-05・06・08 |
+| BC-2 | 要る package を取得し、版とハッシュを記録する。E-6 の作業の image は、段階 2 で取得する（W52 で追加。段階 3 では取得しない）。**E-6 の作業の image は E-5 と同じ busybox を image の ID で固定して使い、W51 の項目 14 の一時の container も同じ image にする**（W58 の決定 6。E-5 の固定：A `1924851` の `tools/e5/setup_host.sh` 59〜60 行【確認済み】。ID は承認の値で、値そのものは段階 2 で決める。6 章 #28）。**ただし image の取得は BC-5 で、`daemon.json`（userns-remap）を読ませた後に行う**（W57。付録 A の G-15。Docker はここではまだ入っていない）。送信の許可は、BC-2a の `uv sync` と BC-5 の image の取得が済んでから閉じる（E1-2／E2-2。W57） | package の一覧と SHA-256（image の digest と ID は BC-5。W57） | PF-05・06・08 |
 | BC-2a | **コードを置く**（W57。P114 PL3、付録 A の G-4・G-8・G-13。A `1924851` の `tools/e5/setup_host.sh` 48〜54・61・91〜98 行と、`.github/workflows/ci.yml` の `sandbox-e5` の写し【確認済み】。命令は例。未確認）：<br>(1) VM の外で、承認した commit（40 桁の SHA。6 章 #27）の秘密の走査を走らせる（`tools/secret_scan.py --mode commit`。E-5 の CI と同じ）。<br>(2) `/opt/agent-core` が無いことを確かめ、管理の経路でその commit を `/opt/agent-core` に置く（例：git の bundle）。`git rev-parse HEAD` が承認した SHA と同じことを確かめる。<br>(3) BC-2 の送信の許可の間に、Python 3.12（`.python-version`）と、hash で確かめた uv（`tools/ci/uv-requirements.txt`）を入れ、`uv sync --locked` で `/opt/agent-core/.venv` を作る（E-5 では CI の job が作った）。<br>(4) `chown -R root:root /opt/agent-core`、`chmod -R u+rwX,go+rX,go-w /opt/agent-core`（実行の利用者がコードを書き換えられない）。<br>(5) `.venv` の site-packages に `.pth`（中身は `/opt/agent-core/src`。名前は【提案】`agentcore_e6_src.pth`）を置く。DS は `python -I` で動き、`PYTHONPATH` を読まない（DS の unit の 14 行）。<br>(6) `/opt/agent-core/.venv/bin/python -I -c 'import agent_core_supervisor, agent_core_broker'` が通ることを確かめる | commit の SHA、秘密の走査の結果、`uv.lock` の SHA-256、`.pth` の中身、import の結果、`/opt/agent-core` の `stat`（所有者・mode） | PF-03・06（DS の unit が動く前提） |
 | BC-3 | 利用者を作る：p1・p2・ds・collector・authority・harness（名前は 1.1。harness は W52 で追加）。ds は shell なし（R の `prepare_vm.sh` の計画の 3）。**6 つの役とも、system の利用者・home なし・shell なし（`nologin`）・同じ名前の主の group で作る**（例：`useradd --system --no-create-home --shell /usr/sbin/nologin --user-group <名前>`。A `1924851` の `tools/e5/setup_host.sh` 79〜81 行の写し。例。未確認。W57。付録 A の G-7）。**`docker` group には、ここでは誰も加えない**（group は BC-5 で Docker を入れた時にできる。加えるのは BC-5 で p2 だけ。W56）。**p2 を `agentcore-ds` の group に加える**（DS の socket `/run/agentcore-ds/ds.sock` のディレクトリは `Group=agentcore-ds`・`RuntimeDirectoryMode=0750`。A の `deploy/deadline-supervisor/agentcore-deadline-supervisor.service` 13・54・55 行、`E5_E6_EXECUTION_PLAN.md` 230 行（DS-05 の 5 の決定）【確認済み】。W56 で追加）。**`agentcore-ipc` の group を作り（例：`groupadd --system agentcore-ipc`）、p1 と p2 だけを加える**（P2 の broker の socket の置き場 `/run/agentcore` の group。BC-3a。A `1924851` の `tools/e5/setup_host.sh` 82・85〜86 行、`tests/support/os_layout.py` 22〜23 行【確認済み】。W57。P114 PL1）。ds・collector・authority・harness は `agentcore-ipc` に入れない | UID・GID の一覧、各役の主の group と所属の group の一覧（例：`id -g`・`id -G`。例。未確認。W56）、**`getent group agentcore-ipc`（所属は p1・p2 だけ）と `getent group agentcore-ds`（所属は p2。ds は主の group）の写し**（W57。PL1・PL4） | PF-07 |
 | BC-3a | **P1・P2 の OS の配置を作る**（W57。P114 PL1。A `1924851` の `tests/support/os_layout.py` 34〜38 行の配置【確認済み】）：`/var/lib/agentcore-p1`（p1:p1、0700）、`/var/lib/agentcore-p2`（p2:p2、0700）、`/run/agentcore`（p2:`agentcore-ipc`、2750。setgid）。E-5 の `os_layout apply` は GitHub Actions の外では拒む（`os_layout.py` 75〜76 行）ので使わず、同じ値で作る（例：`install -d -m 0700 -o <p1> -g <p1> /var/lib/agentcore-p1`。例。未確認）。**`/run` は起動し直すと消える**【推測】ので、`/run/agentcore` は起動のたびに作り直す設定にする（例：`/etc/tmpfiles.d/agentcore.conf` に `d /run/agentcore 2750 <p2> agentcore-ipc -`。例。未確認。付録 A の G-11。2.3 の S-8 で起動し直すため）。BC-2a の後に行う。確かめには、引数なしの `cd /opt/agent-core/tests && /opt/agent-core/.venv/bin/python -m support.os_layout`（確かめだけで、違いが無ければ `layout ok`。`os_layout.py` 83〜88 行。例。未確認）を使える。ただし利用者の名前を E-5 と変えた時は、`os_layout.py` の名前（22〜23・35〜37 行）と合わないので使えない | 3 つのディレクトリの `stat`（所有者・group・4 桁の mode）、tmpfiles の設定の SHA-256、確かめの結果 | PF-07（W51 の項目 6） |
 | BC-4 | AppArmor を有効にし、決めた profile（1.1）を enforce で読み込む | profile の一覧 | PF-04 |
-| BC-5 | Docker を固定の版で入れ、`/etc/docker/daemon.json` を A の `daemon.json.example`（5.4 に写した）の値にする。**入れた後、p2 だけを `docker` group に加える**（例：`usermod -aG docker <p2 の名前>`。例。未確認）。p1・ds・collector・authority・harness と、管理の root の作業に使う利用者は加えない。Docker の socket を使うのは P2 だけ（1.1 の「`docker` group の所属」。W56）。**`daemon.json` は `systemctl restart docker` で読ませ、`docker info` が答えるまで待つ**（A `1924851` の `tools/e5/setup_host.sh` 109〜110 行。W57）。**その後、E-6 の作業の image と W51 の項目 14 の最小の image を digest で取得し、image の ID（例：`docker image inspect --format '{{.Id}}'`。例。未確認）が承認した ID（6 章 #28）と違えば止める**（W57。付録 A の G-5・G-15。`setup_host.sh` 111〜113 行。broker の docker の backend は digest と ID の両方を要る：A の `src/agent_core_broker/__main__.py` 58・59・79〜81 行。userns-remap を有効にする前に取得した image は、有効にした後の Docker から見えない【推測】）。取得が済んだら送信の許可を閉じる（E1-2／E2-2） | `docker info` の写し、`daemon.json` の SHA-256、`getent group docker` の写し（所属は p2 だけ）、Docker の socket の `stat`（所有者・group・4 桁の mode）（W56）、image の digest と ID（W57） | PF-05・06・07 |
-| BC-6 | DS の unit を A の雛形（`agentcore-deadline-supervisor.service`）から入れる。次の (1)〜(6) の順に行う（W57。P114 PL2・PL3、付録 A の G-9・G-10・G-14。A `1924851` の `tools/e5/setup_host.sh` 119〜153 行の写し【確認済み】。命令は例。未確認）：<br>(1) **置き場を作る**：`/etc/agentcore-ds` と `/var/lib/agentcore-ds`（ds:ds、0700）、`/etc/agentcore-p2`（p2:p2、0700）。init は unit を始める前に走るので、unit の `StateDirectory=`（unit の 56 行）ではまだできていない。`/etc/agentcore-ds` は unit も作らない（PL3）。<br>(2) **DS の鍵を作る**：`umask 077` で、32 byte の乱数を 16 進の 64 文字にし、`/etc/agentcore-ds/ds.key`（ds:ds、0600。unit の `--key-file`）と、**P2 の写し `/etc/agentcore-p2/ds.key`（p2:p2、0600）**に書く。P2 の写しは、P2 の broker が DS に封をした要求を送る鍵（`--supervisor-key-file`。A の `src/agent_core_broker/__main__.py` 66・89〜98 行）で、broker は group・other が読める鍵を拒む（同 33〜37 行）。鍵は表示も記録もしない（2.0）（PL2・G-9）。<br>(3) **unit を置く**：`AGENTCORE_P2_UID` を BC-3 の p2 の UID に置き換える。`RestartSec=1` はそのまま（E-5 の `RestartSec=3` は E-5 の起動し直しの確かめのためだけで、持ち込まない。G-14）。置き換えの後の雛形と置いた unit の SHA-256 を照らす。<br>(4) **記録を作る**：DS の記録は ds の UID で `agent_core_supervisor init` で作る（記録を作る唯一の道。DS-01。A の `__main__.py` 89 行【確認済み】）。**この記録は点検用の記録**で、事前点検の項目 14 の登録が残る。本番の記録は点検の後に 2.2.1 で新しく作る（W52 追記2。P109-08）。<br>(5) **始める**：`systemctl daemon-reload` の後に unit を始め、`/run/agentcore-ds/ds.sock` ができるまで待ち、unit が active であることを確かめる（G-10）。<br>(6) **起動し直しの後**：2.3 の S-8 で VM を起動し直すので、unit を `enable` するかを決める（6 章 #30。【提案】`enable` する。E-5 は runner を捨てるので `enable` しない） | unit の SHA-256、委任の cgroup の所有者、点検用の記録の作成の時刻、**3 つの置き場と 2 つの鍵のファイルの `stat`（所有者・4 桁の mode。鍵の中身と SHA-256 は記録しない）、unit の状態、`enable` したか**（W57） | PF-03・06・07 |
-| BC-6a | **P1・P2 の broker の鍵と置き場を置く**（W57。P114 PL2、付録 A の G-12。A `1924851` の `tests/support/os_world.py` 48〜81 行（開発と E-5 の試験の配置）、`src/agent_core_broker/__main__.py` 33〜37・49〜60・79〜80 行【確認済み】。命令は例。未確認）：(1) broker の鍵を 1 つ作る（`umask 077`、32 byte の乱数を 16 進の 64 文字。broker は 16 進として読む：同 37 行）。(2) P2 の写しを p2 の置き場に（p2:p2、0600）、P1 の写しを p1 の置き場に（p1:p1、0600）置く。パスは【オーナー記入】（案：`/var/lib/agentcore-p2/broker.key`・`/var/lib/agentcore-p1/broker.key`。6 章 #29）。(3) P2 の staging のディレクトリ（p2:p2、0711。案：`/var/lib/agentcore-p2/staging`）を作る。docker の backend は staging が無いと始まらない（同 79〜80 行）。(4) broker の記録は p2 の UID で `agent_core_broker init --record <記録> --key-file <P2 の写し>` で作る。**記録を実行ごとに作るか、構築の時に一度だけ作るかは【未確認】**（E-6 の harness の設計で決める。開発と E-5 の試験は試験ごとに作る：`os_world.py` 66〜81 行）。BC-3a の後に行う | 2 つの鍵のファイルと staging の `stat`（所有者・4 桁の mode。鍵の中身と SHA-256 は記録しない）、記録を作ったならその時刻 | —（E-6 の実行の前提。K-5 で読めないことを確かめる） |
+| BC-5 | Docker を固定の版で入れ、`/etc/docker/daemon.json` を A の `daemon.json.example`（5.4 に写した）の値にする。**入れた後、p2 だけを `docker` group に加える**（例：`usermod -aG docker <p2 の名前>`。例。未確認）。p1・ds・collector・authority・harness と、管理の root の作業に使う利用者は加えない。Docker の socket を使うのは P2 だけ（1.1 の「`docker` group の所属」。W56）。**`daemon.json` は `systemctl restart docker` で読ませ、`docker info` が答えるまで待つ**（A `1924851` の `tools/e5/setup_host.sh` 109〜110 行。W57）。**その後、E-6 の作業の image（E-5 と同じ busybox。W51 の項目 14 の一時の container も同じ image。W58 の決定 6）を digest で取得し、image の ID（例：`docker image inspect --format '{{.Id}}'`。例。未確認）が承認の値の ID（6 章 #28）と違えば止める**（W57。付録 A の G-5・G-15。`setup_host.sh` 111〜113 行。broker の docker の backend は digest と ID の両方を要る：A の `src/agent_core_broker/__main__.py` 58・59・79〜81 行。userns-remap を有効にする前に取得した image は、有効にした後の Docker から見えない【推測】。取得をこの段に置くことは W58 の決定 7 でこのまま。見えないかは段階 2 で確かめる）。取得が済んだら送信の許可を閉じる（E1-2／E2-2） | `docker info` の写し、`daemon.json` の SHA-256、`getent group docker` の写し（所属は p2 だけ）、Docker の socket の `stat`（所有者・group・4 桁の mode）（W56）、image の digest と ID（W57） | PF-05・06・07 |
+| BC-6 | DS の unit を A の雛形（`agentcore-deadline-supervisor.service`）から入れる。次の (1)〜(6) の順に行う（W57。P114 PL2・PL3、付録 A の G-9・G-10・G-14。A `1924851` の `tools/e5/setup_host.sh` 119〜153 行の写し【確認済み】。命令は例。未確認）：<br>(1) **置き場を作る**：`/etc/agentcore-ds` と `/var/lib/agentcore-ds`（ds:ds、0700）、`/etc/agentcore-p2`（p2:p2、0700）。init は unit を始める前に走るので、unit の `StateDirectory=`（unit の 56 行）ではまだできていない。`/etc/agentcore-ds` は unit も作らない（PL3）。<br>(2) **DS の鍵を作る**：`umask 077` で、32 byte の乱数を 16 進の 64 文字にし、`/etc/agentcore-ds/ds.key`（ds:ds、0600。unit の `--key-file`）と、**P2 の写し `/etc/agentcore-p2/ds.key`（p2:p2、0600）**に書く。P2 の写しは、P2 の broker が DS に封をした要求を送る鍵（`--supervisor-key-file`。A の `src/agent_core_broker/__main__.py` 66・89〜98 行）で、broker は group・other が読める鍵を拒む（同 33〜37 行）。鍵は表示も記録もしない（2.0）（PL2・G-9）。<br>(3) **unit を置く**：`AGENTCORE_P2_UID` を BC-3 の p2 の UID に置き換える。`RestartSec=1` はそのまま（E-5 の `RestartSec=3` は E-5 の起動し直しの確かめのためだけで、持ち込まない。G-14）。置き換えの後の雛形と置いた unit の SHA-256 を照らす。<br>(4) **記録を作る**：DS の記録は ds の UID で `agent_core_supervisor init` で作る（記録を作る唯一の道。DS-01。A の `__main__.py` 89 行【確認済み】）。**この記録は点検用の記録**で、事前点検の項目 14 の登録が残る。本番の記録は点検の後に 2.2.1 で新しく作る（W52 追記2。P109-08）。<br>(5) **始める**：`systemctl daemon-reload` の後に unit を始め、`/run/agentcore-ds/ds.sock` ができるまで待ち、unit が active であることを確かめる（G-10）。<br>(6) **起動し直しの後も見張る**：unit を `enable` する（【決定（設計担当）。W58 の決定 4】。2.3 の S-8 で VM を起動し直した後も DS が見張りを続けるため。例：`systemctl enable <unit>`。例。未確認。E-5 は runner を捨てるので `enable` しない）。`systemctl is-enabled` の結果を記録する | unit の SHA-256、委任の cgroup の所有者、点検用の記録の作成の時刻、**3 つの置き場と 2 つの鍵のファイルの `stat`（所有者・4 桁の mode。鍵の中身と SHA-256 は記録しない）、unit の状態、`enable` したか**（W57）、`is-enabled` の結果（`enabled` のはず。W58） | PF-03・06・07 |
+| BC-6a | **P1・P2 の broker の鍵と置き場を置く**（W57。P114 PL2、付録 A の G-12。A `1924851` の `tests/support/os_world.py` 48〜81 行（開発と E-5 の試験の配置）、`src/agent_core_broker/__main__.py` 33〜37・49〜60・79〜80 行【確認済み】。命令は例。未確認）：(1) broker の鍵を 1 つ作る（`umask 077`、32 byte の乱数を 16 進の 64 文字。broker は 16 進として読む：同 37 行）。(2) P2 の写しを p2 の置き場に（p2:p2、0600）、P1 の写しを p1 の置き場に（p1:p1、0600）置く。パスは【オーナー記入】（案：`/var/lib/agentcore-p2/broker.key`・`/var/lib/agentcore-p1/broker.key`。6 章 #29）。(3) **broker の記録と P2 の staging のディレクトリは、この段では作らない**。実行ごとに新しく作る（【決定（設計担当）。W58 の決定 5】。2.2.1 の NR と同じ考え方。手順は 2.2.2 の BR-1〜BR-4。開発と E-5 の試験も試験ごとに作る：`os_world.py` 66〜81 行）。BC-3a の後に行う | 2 つの鍵のファイルの `stat`（所有者・4 桁の mode。鍵の中身と SHA-256 は記録しない）。記録と staging が無いこと（W58） | —（E-6 の実行の前提。K-5 で読めないことを確かめる） |
 | BC-7 | CPU・記憶・PID・disk の上限をかける | 上限の値 | PF-09 |
 | BC-8 | tracefs の instance を用意する（`record-tgid`、cgroup・sched・signal の tracepoint）。各 tracepoint の `format` のファイルを写して保存する（W49 5.4 の 8：T18-F1 の対処に要る） | instance の名前、`format` のファイルの SHA-256 | PF-01・14 |
 | BC-9 | 証拠のディレクトリを作る。鍵は置かない（R の `prepare_vm.sh` の計画の 10） | ディレクトリの所有者と mode | PF-10 |
-| BC-10 | 起動器と権威を、VM の中の authority の UID で置く（OD-87-13 の決定。W52 で統一）。権威の置き場と鍵の置き場は、所有者 authority、group・other の権限なしにする。**鍵を読めるのは authority と guest の root だけ**で、guest の root は TCB の前提で読める（W49 4.2.2。W52 追記2。P109 の K-4）。p1・p2・ds・collector・harness から読めず、書けないことを記録する。anchor の鍵はここでは置かない（2.1.4 で渡す） | 置き場、置き場の所有者と mode | PF-07 |
+| BC-10 | 起動器と権威を、VM の中の authority の UID で置く（OD-87-13 の決定。W52 で統一）。権威の置き場と鍵の置き場は、所有者 authority、group・other の権限なしにする。**鍵を読めるのは authority と guest の root だけ**で、guest の root は TCB の前提で読める（W49 4.2.2。W52 追記2。P109 の K-4）。p1・p2・ds・collector・harness から読めず、書けないことを記録する。**事前点検（W51 の項目 6）の判定器は、harness が読める配置も、書けるだけの配置も FAIL にする**（【決定（設計担当）。W58 の決定 1】）。置き場と鍵のパスは承認の値（`authority_store_path`・`anchor_key_path`）で、事実のパスが違えば FAIL のまま（UNCONFIRMED にしない。W58 の決定 3）。anchor の鍵はここでは置かない（2.1.4 で渡す） | 置き場、置き場の所有者と mode | PF-07 |
 | BC-10a | **権威と起動器の systemd の unit を入れる**（W52 追記2。P109 の K-6。OD-87-11 の決定）：`User=` は authority。unit の時間の上限 `RuntimeMaxSec=` を外側の期限にする。`Restart=no`（起動し直さない。W54。P111 F9）。unit は構築の時から有効にせず、1 回の実行ごとに起動する。`max_run_s` との関係と二つの時計の始まりは、1.1 の「`max_run_s` と `RuntimeMaxSec` の定義」による（W54。P111 F8）。`RuntimeMaxSec` の値は B8 で固定し、それまでは仮の値を入れて記録する。unit は DS の unit と別にする【提案。unit の設定の名前は systemd の文書による。対象の版では未確認】 | unit の SHA-256、`User=`、`RuntimeMaxSec`、`TimeoutStopSec`、`Restart=` の値、有効にしていないこと | W51 の項目 2 |
 | BC-11 | 送信の拒否が効いていることを、VM の外の側の規則として記録する。試験用の宛先への接続の試みは段階 3 で行う | 規則の写し | PF-08 |
 | BC-12 | 上の記録の SHA-256 の一覧をまとめる。`config_digest` の入力は W51 3.1.1 の定義による（設定だけ。起動や呼び出しのたびに変わる値は入れない。W54。P111 F1） | 一覧 | 段階 3 で `config_digest` を計算 |
@@ -371,6 +389,20 @@ R の `prepare_vm.sh` の計画の表示（10 段）は、上の BC-1・BC-3〜B
 
 - DS の鍵は変えない（鍵の交換は設定の変更になるため）【提案】。
 - 点検用の記録は、点検の証拠として D-1／R-1 で取り出す。
+
+#### 2.2.2 実行ごとに broker の記録と staging を新しく作る段（W58。設計担当の決定 5）【提案】
+
+broker の記録と P2 の staging のディレクトリは、構築の時に作らず、E-6 の実行のたびに新しく作る（2.2.1 の NR と同じ考え方：前の実行や点検の行を次の実行に残さない）。根拠：broker は記録と staging が無いと始まらない（A `1924851` の `src/agent_core_broker/__main__.py` 49〜50・60・79〜80 行）。記録は `agent_core_broker init` で作る（`tests/support/os_world.py` 63〜81 行）【確認済み】。命令とパスは例。未確認。
+
+| 段 | すること | 記録 | 止める条件 |
+|---|---|---|---|
+| BR-1 | 前の実行の broker の記録とそれに付くファイル、staging のディレクトリがあれば、VM の中の証拠のディレクトリのその実行の場所へ移し、SHA-256 を記録する（NR-3 と同じ扱い） | 移したファイルの SHA-256 | 移せない |
+| BR-2 | P2 の staging のディレクトリ（p2:p2、0711。案：`/var/lib/agentcore-p2/staging`。6 章 #29）を新しく作る | `stat`（所有者・4 桁の mode） | 既にある、所有者・mode が違う |
+| BR-3 | p2 の UID で `agent_core_broker init --record <記録> --key-file <P2 の broker の鍵>` を走らせ、記録を新しく作る（案：`/var/lib/agentcore-p2/broker.log`。6 章 #29。BC-6a の鍵を使う） | 作成の時刻 | 既に記録がある、init が失敗する |
+| BR-4 | 実行の記録に、BR-1〜BR-3 の記録を写す | 写し | — |
+
+- broker の鍵は実行ごとに変えない（BC-6a で構築の時に置いたもの）【提案】。
+- 前の記録と staging は、証拠として D-1／R-1 で取り出す。
 
 ### 2.3 緊急の停止の試験の手順（段階 3。適格の承認の後だけ）
 
@@ -683,9 +715,9 @@ W54 の注（P111 F4）：設計担当の決定で、OD-W49-13（E-6 の独立�
 | 25 | 止めた後に破棄か続行かを決める期限、D-1・R-1 の取り出しの失敗の期限（W52 追記2。P109-01） | 2.0、E1-0、E2-0 | 例：24 時間。期限の中に決めなければ破棄。**空なら E1-1（E2-1）に進まない**。期限が過ぎた時に破棄を始めるのは独立の担当（#13）、決まっていなければオーナー（W54。P111 F11） |
 | 26 | `RuntimeMaxSec` の仮の値と、`max_run_s` との余裕（W52 追記2。K-7） | 1.1、BC-10a | 関係は 1.1 の「`max_run_s` と `RuntimeMaxSec` の定義」。余裕は W51 の項目 2 で照らす（空なら UNCONFIRMED。W54。P111 F8）。`RuntimeMaxSec` の値そのものは B8 で固定。`max_run_s` は 0 にしない |
 | 27 | 承認した commit の SHA（40 桁）（W57 で追加） | BC-2a | E-6 の実行の対象の branch への取り込み（W49 の W-C14）の後の commit |
-| 28 | E-6 の作業の image の digest と ID（W57 で追加） | BC-2、BC-5 | E-5 は busybox の固定の digest と ID（A の `tools/e5/setup_host.sh` 59〜60 行）。W51 の項目 14 の最小の image と同じにするかも決める |
-| 29 | broker の鍵・記録・staging の置き場（W57 で追加） | BC-6a | 案あり。記録を実行ごとに作るかは E-6 の harness の設計で決める（【未確認】） |
-| 30 | DS の unit を `enable` するか（W57 で追加） | BC-6 | 案：`enable` する（2.3 の S-8 で起動し直すため） |
+| 28 | E-6 の作業の image の digest と ID（W57 で追加） | BC-2、BC-5 | **W58 の決定 6**：E-5 と同じ busybox を image の ID で固定し、W51 の項目 14 の一時の container も同じ image にする（E-5 の固定は A の `tools/e5/setup_host.sh` 59〜60 行）。ID は承認の値に入れる。残るのは値そのもので、段階 2 で決める |
+| 29 | broker の鍵・記録・staging の置き場（W57 で追加） | BC-6a、2.2.2 | 案あり。記録と staging は実行ごとに新しく作る（W58 の決定 5。2.2.2）。残るのは置き場のパスだけ |
+| 30 | （W58 で外した。DS の unit は `enable` する：W58 の決定 4。BC-6 の (6)） | BC-6 | 番号は残す |
 | 31 | 証拠のディレクトリのパスと所有者（W57 で追加） | BC-9 | 案：`/var/lib/agentcore-e6/evidence`。E-5 は `/var/lib/agentcore-e5/evidence`（0755。`setup_host.sh` 99 行） |
 
 ---
@@ -699,7 +731,7 @@ W54 の注（P111 F4）：設計担当の決定で、OD-W49-13（E-6 の独立�
 - 2.3 の停止の試験の手段が、期限の中で効くか。
 - `/run` が tmpfs で起動し直すと消えるか。tmpfiles.d の書式（W57。BC-3a）。
 - Ubuntu 24.04 の Python の版が `.python-version`（3.12）と合うか。uv で作る `.venv` が system の python に結び付くか（W57。BC-2a）。
-- userns-remap を有効にする前に取得した image が、有効にした後に見えないか（W57。BC-5）。
+- userns-remap を有効にする前に取得した image が、有効にした後に見えないか（W57。BC-5）。取得を BC-5 に置くことは W58 の決定 7 でこのままにし、段階 2 で確かめる。
 - `python -m support.os_layout` を E-6 の VM で確かめに使えるか（W57。BC-3a）。
 - すべての命令の名前と手順は、実の VM で検証していない。
 
@@ -711,6 +743,7 @@ W54 の注（P111 F4）：設計担当の決定で、OD-W49-13（E-6 の独立�
 - 1.3・4 章の行の番号と、5.4 の点検の順の番号は、W52 の W49 でも変わっていない。
 - W54 で、③の P111 の点検の結果と、設計担当の決定（2026-12-06、P111 の後）に合わせた（冒頭の一覧）。行と点検の順の番号は変えていない。点検の順 13（PF-12）は、番号を残したまま VM の事前点検の外に出した。
 - W57 で、③の P114 の結果と、A（`1924851`）の E-5 の構築の台本との突き合わせ（付録 A。9 章）に合わせた（冒頭の一覧）。1.3・4 章の行と点検の順の番号は変えていない。段は BC-2a・BC-3a・BC-6a を足しただけで、既存の段の番号は付け替えていない。
+- W58 で、W57 の判断を仰ぐ点 1〜7 への設計担当の決定を書き込んだ（冒頭の一覧）。2.2.2 を足しただけで、行・段・点検の順の番号は変えていない。
 
 ---
 
@@ -751,7 +784,7 @@ W54 の注（P111 F4）：設計担当の決定で、OD-W49-13（E-6 の独立�
 | 55 | 結果のディレクトリを作る | BC-9 | 変える | BC-9 で、所有者と mode を決めて作る |
 | 56 | ここから先の出力を RAW の log に回す | 2.0、D-1 | 変える | E-6 の記録は VM の外の作業の記録（2.0）と、D-1 で取り出す証拠。秘密を表示しない規則（2.0）は同じ |
 | 57 | 失敗した段の名前と終了の番号を出す | 2.0 | 変える | 止めた段と結果を作業の記録に書く（2.0） |
-| 59 | 固定の image（busybox）の digest | BC-2、BC-5 | 変える | E-6 の作業の image は承認した値（【オーナー記入】。6 章 #28）。W51 の項目 14 の最小の image と同じにするかもオーナーが決める |
+| 59 | 固定の image（busybox）の digest | BC-2、BC-5 | 同じ（W58） | **W58 の決定 6**：E-6 の作業の image も E-5 と同じ busybox で、image の ID で固定する。W51 の項目 14 の一時の container も同じ image。ID は承認の値で、値そのものは段階 2 で決める（6 章 #28） |
 | 60 | 固定の image の ID | BC-5 | 変える | **W50 は digest だけを記録していた（G-5）**。broker の docker の backend は `--image-digest` と `--image-id` の両方を要る（A の `src/agent_core_broker/__main__.py` 58・59・79〜81 行）。BC-5 に、取得した image の ID を承認した値と照らす手順を加えた |
 | 61 | コードの置き場 `/opt/agent-core` | BC-2a | 同じ | DS の unit の `ExecStart` が `/opt/agent-core/.venv/bin/python` を使う（unit の 14 行）。置き場を変えると unit も変わる（PL3） |
 | 62 | DS の unit の名前 | BC-6 | 同じ | `agentcore-deadline-supervisor.service`（`cgroup.delegated` のパスもこの名前による。1.1） |
@@ -819,7 +852,7 @@ W54 の注（P111 F4）：設計担当の決定で、OD-W49-13（E-6 の独立�
 | 144 | 置いた unit を結果に写す | BC-6 | 同じ | BC-6 の記録（unit の SHA-256） |
 | 145〜147 | ds の UID で `agent_core_supervisor init` を走らせ、DS の記録を作る | BC-6 | 同じ | W50 の BC-6 にある（点検用の記録）。本番の記録は 2.2.1 の NR-4 |
 | 148 | `systemctl daemon-reload` | BC-6 | 同じ | **W50 に明記が無かった（G-10）**。BC-6 に加えた |
-| 149 | DS の unit を始める | BC-6 | 変える | **W50 に始める手順が無かった（G-10）**。事前点検（W51）は DS が動いていることを要る。E-5 は unit を `enable` しない（runner を捨てるため）。E-6 は 2.3 の S-8 で VM を起動し直すので、`enable` するかを決める（6 章 #30。【提案】`enable` する） |
+| 149 | DS の unit を始める | BC-6 | 変える | **W50 に始める手順が無かった（G-10）**。事前点検（W51）は DS が動いていることを要る。E-5 は unit を `enable` しない（runner を捨てるため）。E-6 は 2.3 の S-8 で VM を起動し直すので、`enable` する（**W58 の決定 4**。6 章 #30 は外した） |
 | 150 | DS の socket ができるまで最大 30 秒待つ | BC-6 | 同じ | BC-6 に加えた |
 | 151 | unit の状態を記録 | BC-6 | 同じ | BC-6 の記録 |
 | 152 | unit が active でなければ拒む | BC-6 | 同じ | BC-6 の止める条件 |
@@ -861,8 +894,8 @@ E-5 の台本には無く、W49・W50 の決定で E-6 に加わるもの。
 |---|---|---|---|
 | collector の UID | `agentcore-e6-collector`（案）。system・home なし・`nologin`・主の group | OD-87-2（W49 4.2.3） | BC-3 |
 | authority の UID | `agentcore-e6-authority`（案）。起動器と権威が動く | OD-87-2、OD-87-13（W49 4.2.8） | BC-3、BC-10 |
-| harness の UID | `agentcore-e6-harness`（案）。権威の置き場と鍵を読めず、書けない | OD-87-2（P108 の H-05） | BC-3、BC-10 |
-| 権威の置き場 | 所有者 authority のディレクトリ、group・other の権限なし。パスは承認の値 `authority_store_path`（案：`/var/lib/agentcore-e6-authority`。判定器の W57 の J3） | OD-87-13、W57 の J3 | BC-10 |
+| harness の UID | `agentcore-e6-harness`（案）。権威の置き場と鍵を読めず、書けない（書けるだけでも判定器は FAIL。W58 の決定 1） | OD-87-2（P108 の H-05）、W58 の決定 1 | BC-3、BC-10 |
+| 権威の置き場 | 所有者 authority のディレクトリ、group・other の権限なし。パスは承認の値 `authority_store_path`（案：`/var/lib/agentcore-e6-authority`。判定器の W57 の J3。違えば FAIL：W58 の決定 3） | OD-87-13、W57 の J3、W58 の決定 3 | BC-10 |
 | anchor の鍵 | 権威の置き場の下のファイル、所有者 authority、0400。パスは承認の値 `anchor_key_path`（案：`<権威の置き場>/anchor.key`）。VM の外で作り、管理の経路で渡す | OD-87-13、OD-W49-11a、W57 の J3 | 2.1.4（K-1〜K-8） |
 | 収集の鍵 | 権威が実行ごとに作り、収集の主体と検証者にだけ渡す（案） | 1.2 の `trust.collector_key_delivery`（【オーナー記入】） | 1.2、D-4 |
 | 権威と起動器の unit | `User=` authority、`RuntimeMaxSec`、`Restart=no`、有効にしない | OD-87-11（P109 の K-6・K-7、P111 F8・F9） | BC-10a |
@@ -884,19 +917,19 @@ E-5 の台本には無く、W49・W50 の決定で E-6 に加わるもの。
 | PL1（P114） | `agentcore-ipc` の group（p1・p2 だけ）、`/run/agentcore`（p2:`agentcore-ipc`、2750）、`/var/lib/agentcore-p1`・`-p2`（0700）を作る段が無い | `setup_host.sh` 82・85〜86・102 行、`os_layout.py` 22〜23・35〜37 行 | E-6 が動かなくなる：P1 が P2 の broker の socket に届かず、P1・P2 の状態の置き場が無い | BC-3、BC-3a。`getent` と `stat` を記録 |
 | PL2（P114） | P2 の DS の鍵の写し（`/etc/agentcore-p2/ds.key`、0600）と、P1・P2 の broker の鍵を置く段が無い。D-4 の一覧と K-5 の対象にも無い | `setup_host.sh` 120・124・127〜128 行、`os_world.py` 54〜58 行、`__main__.py` 33〜37・54・66 行 | E-6 が動かなくなる：P2 が DS に封をした要求を送れず、P1 と P2 の broker の間の認証ができない | BC-6、BC-6a、D-4、K-5 |
 | PL3（P114） | コードを `/opt/agent-core` に置いて `.pth` で読ませる段が無い。init の前に `/etc/agentcore-ds` と `/var/lib/agentcore-ds` を作る手順が無い | `setup_host.sh` 61・91〜98・119 行、unit の 14・17・53・56 行 | E-6 が動かなくなる：DS の unit が python を見つけられず、init が置き場の無さで失敗する | BC-2a、BC-6 |
-| PL4（P114） | 事前点検の PF-07 が `agentcore-ipc` と `agentcore-ds` の group の所属を見ない | `setup_host.sh` 84〜86 行、`os_layout.py` 22〜23 行 | 開いた側の穴：ほかの役が group に入っていても通る | W51 の項目 6、判定器（W57。`dev/w-c6-judge`） |
+| PL4（P114） | 事前点検の PF-07 が `agentcore-ipc` と `agentcore-ds` の group の所属を見ない | `setup_host.sh` 84〜86 行、`os_layout.py` 22〜23 行 | 開いた側の穴：ほかの役が group に入っていても通る | W51 の項目 6、判定器（W57。`dev/w-c6-judge`）。**W58 の決定 2**：役は承認の値 `ipc_group_roles`・`ds_group_roles` |
 | G-4 | 置いたコードの commit を承認した SHA と照らす段が無い | `setup_host.sh` 49・51〜53 行 | 承認していないコードで動きうる | BC-2a |
-| G-5 | 作業の image の ID を記録せず、照らさない。E-6 の作業の image が決まっていない | `setup_host.sh` 59〜60・111〜113 行、`__main__.py` 58〜59・79〜81 行 | E-6 が動かなくなる：broker の docker の backend は ID が無いと始まらない（`__main__.py` 79〜80 行） | BC-5、6 章 #28 |
+| G-5 | 作業の image の ID を記録せず、照らさない。E-6 の作業の image が決まっていない | `setup_host.sh` 59〜60・111〜113 行、`__main__.py` 58〜59・79〜81 行 | E-6 が動かなくなる：broker の docker の backend は ID が無いと始まらない（`__main__.py` 79〜80 行） | BC-5、6 章 #28。**W58 の決定 6**：E-5 と同じ busybox を ID で固定、項目 14 も同じ image、ID は承認の値（値は段階 2） |
 | G-6 | BC-1 に cgroup の fs の種類、PID 1 の名前、SELinux の有無の記録が無い | `setup_host.sh` 69・70・72 行 | 記録の抜け（1.3 の 2・3 行の用意が弱い） | BC-1 |
 | G-7 | p1・p2・collector・authority・harness の作り方（system・home なし・`nologin`・主の group）が無い | `setup_host.sh` 79〜81 行 | 主の group が無いと判定器の PF-07 が FAIL にする（W55 の P112 F3） | BC-3 |
 | G-8 | Python 3.12 と locked な `.venv` を作る段が無い | ci.yml の `sandbox-e5`（`setup-python` の 3.12、`uv sync --locked`）、`.python-version`（3.12）、`setup_host.sh` 92・95 行 | E-6 が動かなくなる：`/opt/agent-core/.venv/bin/python` が無い | BC-2a（BC-2 の送信の許可の間に作る） |
 | G-9 | DS の鍵を作る手順が無い（「ds だけが読める」とだけある） | `setup_host.sh` 121〜129 行 | E-6 が動かなくなる：DS が始まらない | BC-6 |
-| G-10 | DS の unit を `daemon-reload` して始め、socket を待つ手順が無い。起動し直しの後に DS が始まるか（`enable`）が決まっていない | `setup_host.sh` 148〜153 行 | 事前点検が DS の動きを読めない。S-8 の後に DS が動かない | BC-6、6 章 #30 |
+| G-10 | DS の unit を `daemon-reload` して始め、socket を待つ手順が無い。起動し直しの後に DS が始まるか（`enable`）が決まっていない | `setup_host.sh` 148〜153 行 | 事前点検が DS の動きを読めない。S-8 の後に DS が動かない | BC-6。**W58 の決定 4**：`enable` する（6 章 #30 は外した） |
 | G-11 | `/run/agentcore` は起動し直すと消える | `os_layout.py` 37 行、2.3 の S-8 | S-8 の後に P1 が P2 に届かない | BC-3a（起動のたびに作り直す設定） |
-| G-12 | broker の記録（`agent_core_broker init`）と staging のディレクトリ（p2、0711）を作る段が無い | `os_world.py` 63〜81 行、`__main__.py` 49〜50・60・79〜80 行 | E-6 が動かなくなる：broker は記録と staging が無いと始まらない | BC-6a。記録を実行ごとに作るか一度だけ作るかは【未確認】（E-6 の harness が決める） |
+| G-12 | broker の記録（`agent_core_broker init`）と staging のディレクトリ（p2、0711）を作る段が無い | `os_world.py` 63〜81 行、`__main__.py` 49〜50・60・79〜80 行 | E-6 が動かなくなる：broker は記録と staging が無いと始まらない | BC-6a、2.2.2。**W58 の決定 5**：記録と staging は実行ごとに新しく作る（NR と同じ考え方） |
 | G-13 | 承認した commit の秘密の走査（E-5 では CI の job が `setup_host.sh` の前に走らせる） | ci.yml の `sandbox-e5`（`tools/secret_scan.py --mode commit`） | 秘密を VM に入れうる（D-1 で取り出す証拠に混ざりうる） | BC-2a（VM の外で、置く前に走らせる） |
 | G-14 | E-5 の `RestartSec=3` は E-6 に持ち込まない、と書いていなかった | `setup_host.sh` 28・134・139 行 | 持ち込むと D57 の E-6 の設定と食い違う | BC-6 に明記 |
-| G-15 | image の取得が BC-2（Docker を入れる前、userns-remap を有効にする前）にあった。送信の許可も BC-2 の後に閉じる書き方だった | `setup_host.sh` 107〜113 行（`daemon.json` と起動し直しの後に取得） | E-6 が動かなくなる：Docker が無くて取得できない。入れた後に取得しても、userns-remap の前なら有効にした後に image が見えない【推測】 | 取得を BC-5 に移し、送信の許可は BC-2a・BC-5 の取得の後に閉じる（E1-2・E2-2・BC-2） |
+| G-15 | image の取得が BC-2（Docker を入れる前、userns-remap を有効にする前）にあった。送信の許可も BC-2 の後に閉じる書き方だった | `setup_host.sh` 107〜113 行（`daemon.json` と起動し直しの後に取得） | E-6 が動かなくなる：Docker が無くて取得できない。入れた後に取得しても、userns-remap の前なら有効にした後に image が見えない【推測】 | 取得を BC-5 に移し、送信の許可は BC-2a・BC-5 の取得の後に閉じる（E1-2・E2-2・BC-2）。**W58 の決定 7**：このままにし、段階 2 で確かめる |
 
 - `setup_host.sh` の行のうち、表で「要らない」としたもの（1・2〜36・44・45・54・64・74・77・89・100・105・117・134・140 行）と、`os_layout.py` の 1〜20・26〜31・75〜76・83〜85 行は、理由を表に書いた。
 - 上の一覧の「E-6 が動かなくなる」ものは、PL1・PL2・PL3・G-5・G-8・G-9・G-10・G-11・G-12・G-15 の 10 件。
