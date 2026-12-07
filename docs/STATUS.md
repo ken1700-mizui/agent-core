@@ -40,6 +40,18 @@ C02（`claude/agent-core-overnight-audit-2tye3n` のアーカイブ、`audit/rep
 | 圧縮を Agent のループに入れる前 | T14-F2：ST5 の `reconstruct` が、要約が引かない利用者の message（I3）と project の規則を落とし、tool の組の片方だけを運ぶことがある |
 | Phase 3A の前 | T08-F1：`sqlite_*` という名前の余分な trigger や index が journal の schema の確認を素通りし、journal の書き込みの transaction の中で毎回走る |
 
+### 1.2 E-6 の VM で確かめる項目（D121、D119・D120 の判断から）
+
+開発の環境（container）では確かめられず、E-6 の VM で実の値を見て確かめる項目。どれも、今の実装は分からない時に閉じた側（事実なし、または拒む）に倒す。
+
+| 項目 | 何を確かめるか | 関わる判断 |
+|---|---|---|
+| `systemd-detect-virt --vm` の出力 | VM の名前（`none` や container の名前でない）が出ること | D119 の判断 3（F3） |
+| 実の kernfs での `cgroup.kill` の `stat` | 権限の無い時に `EACCES` で拒まれ、事実なし（UNCONFIRMED）に倒れること | D119 の判断 4（F4） |
+| `docker inspect` の `Runtime`・`MaskedPaths`・`ReadonlyPaths` | `Runtime` が `runc` と報告され、`MaskedPaths`・`ReadonlyPaths` が daemon の既定を含むこと | D120 の判断 3（T11-F3） |
+| bind の `Source` に symlink がある時の値 | staging の path に symlink がある時、inspect の `Source` が字のままか解決した path か（解決した path なら拒まれる：閉じた側） | D120 の判断 7 |
+| 実の kernel の `print_fmt` の `\\` の形 | 実の kernel の trace の format に `\\` の後に `"`・`\` 以外の字が続く形があるか（あれば今は拒まれる：閉じた側） | D119 の判断 5 |
+
 ## 2. 作業単位の進捗
 
 > この章の各行は、記録した時点の状態を残している（「CI が未実行」「レビュー待ち」などは当時の記述）。現在の状態は1章と `docs/reviews/PHASE_1_ACCEPTANCE.md`（1章、8章、11章）を正とする。
