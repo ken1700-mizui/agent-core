@@ -27,7 +27,7 @@ from agent_core.types.tools import (
     ToolRegistration,
     canonical_json,
 )
-from agent_core_broker.server import Broker
+from agent_core_broker.server import EMPTY_INPUT_REF, Broker
 from support import broker_world as bw
 from support import builders as b
 from support import ledger_world as lw
@@ -77,7 +77,9 @@ def program(name: str = "exit0", **overrides: Any) -> SandboxProgram:
     values: dict[str, Any] = {
         "sandbox_profile_hash": bw.PROFILE,
         "image_digest": b.digest("image"),
-        "workspace_ref": b.digest("workspace"),
+        # D120 (C02 T11-F4): a program without input. A broker without an inbox
+        # prepares no other workspace_ref (before: any digest, never delivered).
+        "workspace_ref": EMPTY_INPUT_REF,
         "program_ref": bw.fake_ref(name),
         "deadline_ms": 60_000,
         "grace_ms": 100,
