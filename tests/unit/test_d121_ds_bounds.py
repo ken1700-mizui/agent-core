@@ -154,7 +154,13 @@ def test_p1_receives_the_reason_within_the_budget_when_the_supervisor_hangs(
         else:
             assert entry is None  # not run: nothing accepted
             assert sandbox.runs == {}  # nothing started
-            assert sandbox.created == {}  # a created container was discarded
+            # P119 #1 (D121): a created container is discarded within what is
+            # left of the request, or, when nothing is left, by the watchdog
+            left = set(sandbox.created)
+            assert left == set(broker.discards_left), (left, broker.discards_left)
+            broker.tick()
+            assert sandbox.created == {}
+            assert broker.discards_left == frozenset()
 
 
 class _Recording:

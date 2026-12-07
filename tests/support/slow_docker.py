@@ -13,6 +13,7 @@ succeeds (``ok``) or fails; cut short by the time limit, it fails.
 
 D120 (P118 #2): ``create``, ``start_created`` and ``pid_of`` (the START path)
 are such calls too.
+D121 (P119 #1): ``discard`` (a created container that never started) too.
 """
 
 from __future__ import annotations
@@ -107,6 +108,12 @@ class SlowSandbox(FakeSandbox):
     def pid_of(self, receipt_id: ReceiptId) -> int | None:
         self._call("pid_of", receipt_id)
         return super().pid_of(receipt_id)
+
+    # D121 (P119 #1): the discard of a created container that never started
+    # (Docker: an inspect and a DELETE) hangs like the others.
+    def discard(self, receipt_id: ReceiptId) -> None:
+        self._call("discard", receipt_id)
+        super().discard(receipt_id)
 
     def calls(self, method: str, receipt: Any = None) -> list[tuple[float, float | None, Any]]:
         """``(at, limit, grace_ms)`` of every call of ``method`` (to ``receipt``)."""
