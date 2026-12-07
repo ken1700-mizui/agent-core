@@ -308,6 +308,13 @@ def _undo(undo: Any, check: Any, args: tuple[str, ...], what: str) -> str | None
     return f"{what} not shown recovered" + (f" ({last})" if last else "")
 
 
+def _recovery_view(adapter: Any) -> Any:
+    """D117 (C02 T18-F2): the adapter as recovery calls it -- outside the
+    coordinator's work budget (``recovery_view`` of a metered adapter), the
+    adapter itself otherwise."""
+    return getattr(adapter, "recovery_view", adapter)
+
+
 def recover(
     case: CaseDef, request: CaseRequest, adapters: AdapterSet, pending: list[str]
 ) -> tuple[str, list[str]]:
@@ -329,9 +336,12 @@ def recover(
         if problem:
             problems.append(problem)
     if "trace" in pending:
+        # D117 (C02 T18-F2): the recovery's stop is never refused by the work
+        # budget (a metered stop left the window open once the time was used)
+        trace = _recovery_view(adapters.trace_source)
         problem = _undo(
-            adapters.trace_source.stop,
-            adapters.trace_source,
+            trace.stop,
+            trace,
             (str(request.window_id),),
             "the trace window",
         )

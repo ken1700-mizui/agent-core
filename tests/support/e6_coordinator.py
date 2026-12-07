@@ -345,6 +345,12 @@ class _Metered:
     def __init__(self, inner: Any, gate: _Gate, label: str) -> None:
         self._inner, self._gate, self._label = inner, gate, label
 
+    @property
+    def recovery_view(self) -> Any:
+        """D117 (C02 T18-F2): the adapter for recovery (``e6_collect.recover``):
+        never refused by the work budget, like ``restore`` and ``is_active``."""
+        return self._inner
+
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._inner, name)
         if name in _UNMETERED or not callable(attr):
@@ -406,9 +412,9 @@ def _protected(
     collector: TrustedCollector | None = None,
     name: str = "",
     phase: str = "case",
-) -> tuple[Any, str, list[str], str | None]:
+) -> tuple[Any, str, list[str], str | None, BaseException | None]:
     """One protected lifecycle and its disposition: (the body's result or
-    None, disposition, reasons, the token it armed). D72 (D71-05): with a
+    None, disposition, reasons, the token it armed, the failure -- D117). D72 (D71-05): with a
     ``collector``, the lifecycle and its disposition are observed as
     original evidence for the whole-run verdict."""
     before = len(tracked.tokens)
@@ -421,10 +427,16 @@ def _protected(
     try:
         with bounded_run(bounds, tracked, clock) as run:
             result = body(_Gate(run, clock, run_limit))
-    except Exception as exc:  # noqa: BLE001 -- disposed below, never swallowed
+    except BaseException as exc:  # noqa: BLE001 -- disposed below; an interruption raised again
         failure = exc
     token = tracked.tokens[-1] if len(tracked.tokens) > before else None
     disposition, reasons = _dispose(failure, token, tracked)
+    # D117 (C02 T18-F3): an interruption (a ``BaseException`` that is not an
+    # ``Exception``, also one the clean-up turned into its own failure) is
+    # disposed and observed like any failure, then raised again below
+    interruption = _interruption(failure)
+    if interruption is not None and disposition == CLEAN:
+        disposition = ORDINARY
     if collector is not None:
         try:
             observe_lifecycle(
@@ -436,7 +448,36 @@ def _protected(
             reasons.append(f"the lifecycle was not observed: {exc}")
             if disposition == CLEAN:
                 disposition = ORDINARY
-    return result, disposition, reasons, token
+    if interruption is not None:
+        interruption.e6_lifecycle = _Interrupted(  # type: ignore[attr-defined]
+            disposition, tuple(reasons), token, not isinstance(failure, CleanupIncompleteError)
+        )
+        raise interruption
+    return result, disposition, reasons, token, failure
+
+
+@dataclass(frozen=True)
+class _Interrupted:
+    """D117 (T18-F3): what the interrupted lifecycle was disposed as."""
+
+    disposition: str
+    reasons: tuple[str, ...]
+    token: str | None
+    cleanup_verified: bool
+
+
+def _interruption(failure: BaseException | None) -> BaseException | None:
+    """D117 (T18-F3): the interruption in ``failure`` or its causes (a
+    ``BaseException`` that is not an ``Exception``: ``KeyboardInterrupt``,
+    ``SystemExit``, ...), or None. Bounded walk (cycles and depth)."""
+    seen: set[int] = set()
+    current = failure
+    while current is not None and id(current) not in seen and len(seen) < 64:
+        if not isinstance(current, Exception):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _key(r: CaseRequest) -> tuple[str, str]:
@@ -616,54 +657,74 @@ def run_e6(
     independents: list[IndependentExecution] = []
     cost_attempts: list[str] = []
     disposition, halted_after = CLEAN, None
-    for p in runnable:
-        r = p.request
-        if disposition in HALTING:
-            outcomes.append(_unexecuted(r, f"the run halted after {halted_after} ({disposition})"))
-            continue
-        bounds = spec.cases.get(r.case_id)
-        if bounds is not None and clock() + bounds.max_duration_s > work_limit:
-            outcomes.append(_unexecuted(r, "it cannot fit the run's deadline"))
-            continue
-        outcome = _run_one(
-            spec, p, by_id, guarded, tracked, clock, collector, used_slots, work_limit,
-            diagnostic if p.diagnostic else None, cost_attempts,
-        )  # fmt: skip
-        outcomes.append(outcome)
-        if outcome.disposition in HALTING:
-            disposition, halted_after = str(outcome.disposition), f"{r.case_id}/{r.receipt}"
-        elif outcome.disposition == ORDINARY and disposition == CLEAN:
-            disposition = ORDINARY
-        collected = outcome.collection.execution if outcome.collection is not None else None
-        if outcome.status == "collected" and collected is not None:
-            executions.append(collected)
-    for j in runnable_judged:  # D68 Type C, after the receipt cases
-        if disposition in HALTING:
-            outcomes.append(
-                CaseOutcome(
-                    j.instance_id,
-                    "-",
-                    "unexecuted",
-                    (f"not started: the run halted after {halted_after}",),
+    current: list[tuple[str, str]] = []  # D117 (T18-F3): the case being run
+    initial = len(outcomes)  # the reconciliation's rows; then one row per planned case
+    try:
+        for p in runnable:
+            r = p.request
+            if disposition in HALTING:
+                outcomes.append(
+                    _unexecuted(r, f"the run halted after {halted_after} ({disposition})")
                 )
+                continue
+            bounds = spec.cases.get(r.case_id)
+            if bounds is not None and clock() + bounds.max_duration_s > work_limit:
+                outcomes.append(_unexecuted(r, "it cannot fit the run's deadline"))
+                continue
+            current[:] = [(r.case_id, r.receipt)]
+            outcome = _run_one(
+                spec, p, by_id, guarded, tracked, clock, collector, used_slots, work_limit,
+                diagnostic if p.diagnostic else None, cost_attempts,
+            )  # fmt: skip
+            current.clear()
+            outcomes.append(outcome)
+            if outcome.disposition in HALTING:
+                disposition, halted_after = str(outcome.disposition), f"{r.case_id}/{r.receipt}"
+            elif outcome.disposition == ORDINARY and disposition == CLEAN:
+                disposition = ORDINARY
+            collected = outcome.collection.execution if outcome.collection is not None else None
+            if outcome.status == "collected" and collected is not None:
+                executions.append(collected)
+        for j in runnable_judged:  # D68 Type C, after the receipt cases
+            if disposition in HALTING:
+                outcomes.append(
+                    CaseOutcome(
+                        j.instance_id,
+                        "-",
+                        "unexecuted",
+                        (f"not started: the run halted after {halted_after}",),
+                    )
+                )
+                continue
+            case_id = spec.population.instances[j.instance_id].case_id
+            if clock() + spec.cases[case_id].max_duration_s > work_limit:
+                outcomes.append(
+                    CaseOutcome(case_id, "-", "unexecuted", ("not started: it cannot fit",))
+                )
+                continue
+            current[:] = [(case_id, "-")]
+            outcome, execution = _judge_one(
+                spec, j, tracked, clock, collector, work_limit, trust.provenance
             )
-            continue
-        case_id = spec.population.instances[j.instance_id].case_id
-        if clock() + spec.cases[case_id].max_duration_s > work_limit:
-            outcomes.append(
-                CaseOutcome(case_id, "-", "unexecuted", ("not started: it cannot fit",))
-            )
-            continue
-        outcome, execution = _judge_one(
-            spec, j, tracked, clock, collector, work_limit, trust.provenance
-        )
-        outcomes.append(outcome)
-        if execution is not None:
-            independents.append(execution)
-        if outcome.disposition in HALTING:
-            disposition, halted_after = str(outcome.disposition), j.instance_id
-        elif outcome.disposition == ORDINARY and disposition == CLEAN:
-            disposition = ORDINARY
+            current.clear()
+            outcomes.append(outcome)
+            if execution is not None:
+                independents.append(execution)
+            if outcome.disposition in HALTING:
+                disposition, halted_after = str(outcome.disposition), j.instance_id
+            elif outcome.disposition == ORDINARY and disposition == CLEAN:
+                disposition = ORDINARY
+    except BaseException as interruption:
+        # D117 (C02 T18-F3): an interruption (or any failure escaping the
+        # cases) leaves a report, the halted finalization (``finish``: seal,
+        # release) runs, and the SAME exception is raised again with the
+        # report attached (``e6_report``) -- the D111 policy
+        _interrupted(
+            interruption, spec, outcomes, runnable, runnable_judged, current, initial,
+            finish=finish, bounds=finalize, tracked=tracked, clock=clock, run_end=run_end,
+            collector=collector,
+        )  # fmt: skip
+        raise
     # D72 (D71-04): the final reading of P1's journal is part of the
     # protected, reserved finalization (never outside it)
     final, final_disposition, snapshots = _finalize(
@@ -696,6 +757,70 @@ def run_e6(
         return _report(spec, outcomes, final, disposition, halted_after, evidence)
     acceptance = accept_e6(spec, evidence, trust=trust)
     return _report(spec, outcomes, acceptance, disposition, halted_after, evidence)
+
+
+def _interrupted(
+    interruption: BaseException,
+    spec: RunSpec,
+    outcomes: list[CaseOutcome],
+    runnable: Sequence[PlannedCase],
+    runnable_judged: Sequence[PlannedJudgment],
+    current: list[tuple[str, str]],
+    initial: int,
+    *,
+    finish: Callable[[], None],
+    bounds: RunBounds,
+    tracked: _Tracked,
+    clock: Callable[[], float],
+    run_end: float,
+    collector: TrustedCollector,
+) -> None:
+    """D117 (C02 T18-F3): the report of an interrupted run, attached to the
+    interruption (``e6_report``), after the halted finalization (nothing is
+    read; ``finish`` seals and releases). The interrupted case is failed
+    (unsafe: its lifecycle did not end normally), every case without an
+    outcome is unexecuted, and the run's disposition is unsafe (FAIL). An
+    interruption of the finalization itself is raised instead, with the
+    report, its context being the first (Python's implicit chaining)."""
+    why = f"the run was interrupted: {_describe(interruption)}"
+    rows = list(outcomes)
+    lifecycle = getattr(interruption, "e6_lifecycle", None)
+    for case_id, receipt in current:
+        if isinstance(lifecycle, _Interrupted):
+            rows.append(
+                CaseOutcome(
+                    case_id, receipt, "failed", (why, *lifecycle.reasons),
+                    cleanup_verified=lifecycle.cleanup_verified, disposition=UNSAFE,
+                    token=lifecycle.token,
+                )
+            )  # fmt: skip
+        else:  # interrupted outside its protected lifecycle: its clean-up is unknown
+            rows.append(CaseOutcome(case_id, receipt, "failed", (why,), disposition=UNSAFE))
+    planned = [(p.request.case_id, p.request.receipt) for p in runnable] + [
+        (spec.population.instances[j.instance_id].case_id if spec.population else "-", "-")
+        for j in runnable_judged
+    ]
+    for case_id, receipt in planned[len(rows) - initial :]:  # one row per planned case
+        rows.append(CaseOutcome(case_id, receipt, "unexecuted", (f"not started: {why}",)))
+    reasons = [why]
+    where = f"{current[0][0]}/{current[0][1]}" if current else "the interruption"
+
+    def report() -> RunReport:
+        return _report(spec, rows, Verdict(FAIL, tuple(reasons)), UNSAFE, where)
+
+    try:
+        final, _, _ = _finalize(
+            finish, bounds, tracked, clock, run_end,
+            collector=collector, read_final=lambda: (), halted=True,
+        )  # fmt: skip
+        if final is not None:
+            reasons.extend(final.reasons)
+        collector.seal()
+    except BaseException as second:
+        reasons.append(f"the finalization failed: {_describe(second)}")
+        second.e6_report = report()  # type: ignore[attr-defined]
+        raise
+    interruption.e6_report = report()  # type: ignore[attr-defined]
 
 
 def _final_readings(
@@ -739,7 +864,7 @@ def _judge_one(
     assert spec.population is not None
     inst = spec.population.instances[j.instance_id]
     bounds = spec.cases[inst.case_id]
-    facts, disposition, reasons, token = _protected(
+    facts, disposition, reasons, token, _ = _protected(
         bounds, tracked, clock, work_limit, lambda gate: gate.step("collect", j.collect),
         collector=collector, name=f"judged:{inst.instance_id}", phase="judged",
     )  # fmt: skip
@@ -851,7 +976,7 @@ def _finalize(
             raise
         gate.step("finish", finish)
 
-    _, disposition, reasons, _ = _protected(
+    _, disposition, reasons, _, _ = _protected(
         bounds, tracked, clock, run_end, body,
         collector=collector, name="finalization", phase="finalization",
     )  # fmt: skip
@@ -1060,11 +1185,13 @@ def _run_one(
         _observe_cleanups(spec, r, result, prober, holder.get("op"), collector, cost_attempts)
         return result
 
-    collection, disposition, reasons, token = _protected(
+    collection, disposition, reasons, token, failure = _protected(
         bounds, tracked, clock, work_limit, body,
         collector=collector, name=f"case:{r.case_id}/{r.receipt or r.attempt_id}",
     )  # fmt: skip
-    cleanup = disposition != UNSAFE or not any("CleanupIncompleteError" in x for x in reasons)
+    # D117 (C02 T18-F4): from the failure's type, whatever the disposition (an
+    # emergency whose clean-up also failed was reported verified)
+    cleanup = not isinstance(failure, CleanupIncompleteError)
     if disposition == EMERGENCY:
         return CaseOutcome(
             r.case_id, r.receipt, "emergency", tuple(reasons), collection, cleanup, EMERGENCY, token
