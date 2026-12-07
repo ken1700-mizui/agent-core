@@ -120,7 +120,9 @@ RETRY_BUDGET_MS = 3_000
 # decision 1): the Deadline Supervisor's calls during a START (status, reserve,
 # register, confirm_start, started) are under REQUEST_BUDGET_MS too: each runs
 # within min(the supervisor client's own bound (5 s), what is left of the
-# request), and none starts once nothing is left (``_ds``).
+# request), and none starts once nothing is left (``_ds``). D121 (P119 #1): the
+# discard of a created container after the supervisor refused it is under it
+# too; what does not fit is left to the watchdog (``_discard_or_leave``).
 # Provisional, like RETRY_BUDGET_MS (OD-87-10).
 DUE_BUDGET_MS = 3_000
 DUE_TRY_MS = 1_000
@@ -268,6 +270,11 @@ class Broker:
         self._request_end: int | None = None
         self._tick_end: int | None = None
         self._observe_failed_last: set[ReceiptId] = set()
+        # D121 (P119 #1): created containers (never started) whose discard did
+        # not end within their START request: every tick tries them again
+        # (within the tick), and a START of such a receipt is refused. In the
+        # order of their last try (a failed one goes last: they take turns).
+        self._left_to_discard: dict[ReceiptId, None] = {}
 
     @classmethod
     def open(
@@ -323,6 +330,13 @@ class Broker:
         with self._lock:
             record = self._opened
             return SandboxState.NOT_SEEN if record is None else record.state(receipt_id)
+
+    @property
+    def discards_left(self) -> frozenset[ReceiptId]:
+        """D121 (P119 #1): the created containers (never started) whose discard
+        is left to the watchdog."""
+        with self._lock:
+            return frozenset(self._left_to_discard)
 
     def start_watchdog(self, cycle_s: float) -> Watchdog:
         return Watchdog(self, cycle_s)
@@ -760,6 +774,9 @@ class Broker:
         create = getattr(self.sandbox, "create", None)
         if create is None:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # no supervised target
+        if body.receipt_id in self._left_to_discard:
+            # D121 (P119 #1): its created container is still to be discarded
+            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
         try:
             if self._ds("status", ds.status).health is not DsHealth.OK:
                 raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
@@ -796,10 +813,42 @@ class Broker:
             )
             self._ds("confirm_start", ds.confirm_start, body.receipt_id)
         except (DsRefusedError, DsUnavailableError, ValueError) as exc:
-            with contextlib.suppress(Exception):
-                self.sandbox.discard(body.receipt_id)  # never started
+            self._discard_or_leave(body.receipt_id)  # never started
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
         return True
+
+    def _discard_or_leave(self, receipt_id: ReceiptId) -> None:
+        """D121 (P119 #1): discard a created container that never started,
+        within what is left of the request (``_within_request``). If it fails,
+        or nothing is left, it is recorded and left to the watchdog (every tick
+        tries it again); the request is still answered within its bound. Before
+        D121 the discard was bounded by nothing but Docker's own timeout."""
+        try:
+            self._within_request("discard", self.sandbox.discard, receipt_id)
+        except Exception as exc:  # noqa: BLE001 -- recorded; the watchdog's now
+            _keep(self.backend_errors, f"discard {receipt_id}: {type(exc).__name__}: {exc}")
+            self._left_to_discard[receipt_id] = None
+
+    def _discard_left(self) -> None:
+        """D121 (P119 #1): one try (with the backend's retries) of each discard
+        left by a START, within what is left of the tick (and of the request,
+        for the tick before one); none starts once nothing is left. Done ones
+        are forgotten; a failed one is kept and goes last, so one that keeps
+        hanging cannot keep the others from being tried. A created container
+        never started: nothing runs meanwhile, so a discard left over is
+        recorded but does not refuse new starts."""
+        for receipt in list(self._left_to_discard):
+            if self._time_spent(f"discard {receipt}"):
+                return
+            del self._left_to_discard[receipt]
+            try:
+                self._backend("discard", self.sandbox.discard, receipt)
+            except ExecutionRecordError:
+                self._left_to_discard[receipt] = None
+                raise
+            except Exception as exc:  # noqa: BLE001 -- recorded; kept for the next tick
+                _keep(self.backend_errors, f"discard {receipt}: {type(exc).__name__}: {exc}")
+                self._left_to_discard[receipt] = None  # last: they take turns
 
     def _report_started(self, receipt_id: ReceiptId, record: ExecutionRecord) -> None:
         """After the start, report the container's init process. If the
@@ -1212,6 +1261,7 @@ class Broker:
                 else:
                     self._observe_failed_last.discard(receipt)
                 unhealthy = unhealthy or failed
+            self._discard_left()  # D121 (P119 #1): after the deadlines and observes
             self._enforce_due()  # what fell due during the tick
             found = unhealthy or self._due_failure
             self.backend_unhealthy = found if complete else found or self.backend_unhealthy
