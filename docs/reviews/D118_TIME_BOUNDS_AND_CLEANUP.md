@@ -1,6 +1,6 @@
 # D118 P115 と Q02 の直し（P2 の時間の上限、C6 の後始末、起動器の確定）
 
-> 文書の状態：**DRAFT**（2026-12-07）。仮の値（`DUE_BUDGET_MS` など）はオーナーの判断を仰ぐ点（10 章）。10 章の判断を仰ぐ点 1〜6 は、D119 の指示で決まった（10.1、すべて案どおり）。
+> 文書の状態：**DRAFT**（2026-12-07）。仮の値（`DUE_BUDGET_MS` など）はオーナーの判断を仰ぐ点（10 章）。10 章の判断を仰ぐ点 1〜6 は、D119 の指示で決まった（10.1、すべて案どおり）。D120 で 2.2・6 章・8 章の数を P118 の指摘（#10・#12）どおりに直した。
 
 ## 1. 要約
 
@@ -29,7 +29,9 @@
 
 ### 2.2 既存の試験の変更（D113 の試験）
 
-`tests/unit/test_d113_retry_budget.py` の 3 本を新しい上限に合わせた。基準は下げていない。
+`tests/unit/test_d113_retry_budget.py` の 6 関数を新しい上限に合わせた（D120 で訂正：前は「3 本」と書いていた。P118 #10）。基準は下げていない。
+
+- 変えた 6 関数：`test_the_retries_of_one_request_operation_end_within_the_budget`（要求の操作）、`test_a_retry_never_starts_once_the_budget_is_spent`（予算の後のやり直し）、期限が他の操作のやり直しの間に来る 3 関数（D120 で名前を中身に合わせた：`test_a_deadline_reached_during_another_executions_retries_is_stopped_within_one_try`・`test_a_deadline_that_falls_due_during_the_last_retry_is_stopped_within_one_try`・`test_a_deadline_reached_while_the_tick_works_is_stopped_within_one_try`。前の名前は `..._is_enforced_before_the_next`・`..._is_enforced_in_the_same_tick`・`..._is_judged_when_its_turn_comes`）、`test_the_other_executions_are_tried_once_before_a_retry_not_retried`（一続きの 1 回の訪問、上限は DUE_TRY 以下）。
 
 - 要求の操作の試験は、「最初の試みは Docker 自身の timeout」を「最初の試みも要求の残りの中（`limit <= 3000`）」に変え、要求の全体を `REQUEST_BUDGET_MS` 以下にした（前より厳しい）。
 - 予算を使い切った後のやり直しの試験は、watchdog の tick で示す形にした。要求の経路では最初の試みも上限の下にあり、予算の外の最初の試みはもう起きない。
@@ -130,7 +132,7 @@ D116 の文書 4.1 に書いた。E-6 の攻撃者は sandbox の中の作業で
 
 ## 6. 守るもの
 
-- 守るクラスと C6-A の試作：`ast_protected.py HEAD` で 11 SAME（11 章）。
+- 守るクラスと C6-A の試作：すべて SAME。数え方は二つある（D120 で訂正、P118 #12）。P113・P118 の `ast_protected.py`（すべての `.py` の、守る名前の定義を一つずつ）では A 13・B 14。D118 の `ast_protected.py HEAD`（4 つの file の、file と名前の組）では 11。前はこの文書に 11 とだけ書いていた。
 - ② の判定器の 4 ファイル（`tests/support/e6_cases.py`・`e6_evidence.py`・`e6_harness.py`・`e6_spec_fixture.py`）は変えていない。
 
 ## 7. 外部の契約
@@ -161,7 +163,7 @@ D116 の文書 4.1 に書いた。E-6 の攻撃者は sandbox の中の作業で
   - ruff format：A 403 files、B 457 files、直すところ無し。
   - mypy：A 403 files、B 457 files、問題無し。
   - import-linter：A・B とも 10 kept、0 broken。
-  - `ast_protected.py HEAD`：A・B とも 11 SAME。
+  - `ast_protected.py HEAD`：A・B とも 11 SAME（file と名前の組で数える。定義ごとに数えると A 13・B 14、すべて SAME。D120 で書き足した）。
   - ② の判定器の 4 ファイルと C6-A の試作：凍結の木（A `369f182`、B `daac738`）からの差分なし。
 
 ## 9. 未確認の項目
