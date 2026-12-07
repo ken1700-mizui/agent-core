@@ -22,7 +22,7 @@ from agent_core.types.records import Attempt
 from agent_core_broker.docker_api import DockerAPI
 from agent_core_broker.docker_backend import LABEL, DockerProfile, DockerSandbox, program_ref
 from agent_core_broker.record import ExecutionRecord
-from agent_core_broker.server import Broker
+from agent_core_broker.server import EMPTY_INPUT_REF, Broker
 from support import broker_world as bw
 from support import builders as b
 from support import ledger_world as lw
@@ -73,7 +73,9 @@ def program(name: str, **overrides: Any) -> SandboxProgram:
     values: dict[str, Any] = {
         "sandbox_profile_hash": PROFILE.profile_hash(),
         "image_digest": b.digest(IMAGE_DIGEST),
-        "workspace_ref": b.digest("workspace"),
+        # D120 (C02 T11-F4): a program without input. A broker without an inbox
+        # prepares no other workspace_ref (before: any digest, never delivered).
+        "workspace_ref": EMPTY_INPUT_REF,
         "program_ref": program_ref(name),
         "deadline_ms": 30_000,
         "grace_ms": 1_000,
