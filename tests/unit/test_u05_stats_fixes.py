@@ -273,6 +273,14 @@ def test_t13_f5_one_run_and_one_journal_position_per_trial(tmp_path: Path) -> No
     store.close()
 
 
+def _paired(s: e.ExperimentSpec, trials: Any) -> int:
+    configs: dict[str, set[str]] = {}
+    for t in trials:
+        if t.validity is e.Validity.VALID:
+            configs.setdefault(str(t.task_ref), set()).add(str(t.config_hash))
+    return sum(1 for seen in configs.values() if seen == set(s.config_hashes))
+
+
 def _analysis(store: SqliteResultsStore, s: e.ExperimentSpec, **kw: Any) -> e.AnalysisResult:
     trials = store.trials(s.experiment_id)
     counts = e.success_counts(trials)
@@ -285,7 +293,7 @@ def _analysis(store: SqliteResultsStore, s: e.ExperimentSpec, **kw: Any) -> e.An
         "estimate_ppm": 50_000,
         "ci_low_ppm": 10_000,
         "ci_high_ppm": 90_000,
-        "n_tasks": len({t.task_ref for t in trials if t.validity is e.Validity.VALID}),
+        "n_tasks": _paired(s, trials),  # U06b: the paired tasks (U05 8.3)
         "n_trials_valid": counts.denominator,
         "n_trials_invalid": counts.invalid,
         "violations": e.safety_summary(trials).violations,

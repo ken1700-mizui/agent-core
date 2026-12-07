@@ -486,19 +486,42 @@ def naive_task_interval(tasks: Sequence[TaskPair], *, level: float) -> float:
 # ---------------------------------------------------------------- one analysis
 
 
+# U06b (C02 T13-F7): the registered number of random sign patterns of the
+# Monte Carlo cluster sign flip (WP2-07_PREREGISTRATION.md 2: all 2**C patterns
+# up to 16 clusters, otherwise 9,999 random ones).
+REGISTERED_SIGN_FLIP_PATTERNS: Final = 9_999
+
+
 @dataclass(frozen=True)
 class AnalysisPlan:
+    """``iterations`` is the bootstrap count (a sensitivity analysis only);
+    ``sign_flip_patterns`` is the sign flip's. A registered plan (the default)
+    uses the registered count; another count is only for a plan marked
+    ``registered=False`` (simulations, tests), on which nothing is decided."""
+
     seed: int
     iterations: int = 2_000
     level: float = 0.95
     weighting: Weighting = Weighting.TASK_COUNT
     min_clusters_for_t: int = 30  # D 8.2 candidate (PROVISIONAL)
     sensitivity: bool = True  # D 8.2: also report the other method; never decides
+    sign_flip_patterns: int = REGISTERED_SIGN_FLIP_PATTERNS
+    registered: bool = True
 
     def __post_init__(self) -> None:
         # U05 (C02 T13-F6): out-of-range settings are refused.
         if type(self.iterations) is not int or self.iterations < 1:
             raise ValueError("iterations is a positive integer")
+        # U06b (C02 T13-F7): the registered analysis uses the registered count.
+        if type(self.sign_flip_patterns) is not int or self.sign_flip_patterns < 1:
+            raise ValueError("sign_flip_patterns is a positive integer")
+        if type(self.registered) is not bool:
+            raise ValueError("registered is True or False")
+        if self.registered and self.sign_flip_patterns != REGISTERED_SIGN_FLIP_PATTERNS:
+            raise ValueError(
+                "a registered plan uses the registered 9,999 sign-flip patterns "
+                "(another count only with registered=False)"
+            )
         if not 0.0 < _finite(self.level, "level") < 1.0:
             raise ValueError("level is in (0, 1)")
         if type(self.min_clusters_for_t) is not int or self.min_clusters_for_t < 2:
@@ -521,12 +544,16 @@ class AnalysisOutput:
     standard_error: float | None = None
     exact: bool | None = None
     sensitivity: tuple[tuple[str, float, float], ...] = ()
+    sign_flip_patterns: int = REGISTERED_SIGN_FLIP_PATTERNS
+    registered: bool = True
 
 
 def _primary(scores: ClusterScores, plan: AnalysisPlan, rng: random.Random) -> IntervalResult:
     if len(scores.clusters) >= plan.min_clusters_for_t:
         return cluster_t_interval(scores, level=plan.level)
-    return cluster_sign_flip_interval(scores, level=plan.level, rng=rng, iterations=plan.iterations)
+    return cluster_sign_flip_interval(
+        scores, level=plan.level, rng=rng, iterations=plan.sign_flip_patterns
+    )
 
 
 def analyse(tasks: Sequence[TaskPair], plan: AnalysisPlan) -> AnalysisOutput:
@@ -541,7 +568,7 @@ def analyse(tasks: Sequence[TaskPair], plan: AnalysisPlan) -> AnalysisOutput:
     if plan.sensitivity:
         if primary.method is Method.CLUSTER_T:
             other = cluster_sign_flip_interval(
-                scores, level=plan.level, rng=rng, iterations=plan.iterations
+                scores, level=plan.level, rng=rng, iterations=plan.sign_flip_patterns
             )
         else:
             other = cluster_t_interval(scores, level=plan.level)
@@ -569,6 +596,8 @@ def analyse(tasks: Sequence[TaskPair], plan: AnalysisPlan) -> AnalysisOutput:
         standard_error=primary.standard_error,
         exact=primary.exact,
         sensitivity=tuple(extra),
+        sign_flip_patterns=plan.sign_flip_patterns,
+        registered=plan.registered,
     )
 
 
@@ -764,6 +793,8 @@ def _at_level(plan: AnalysisPlan, alpha_one_sided: float) -> AnalysisPlan:
         weighting=plan.weighting,
         min_clusters_for_t=plan.min_clusters_for_t,
         sensitivity=plan.sensitivity,
+        sign_flip_patterns=plan.sign_flip_patterns,
+        registered=plan.registered,
     )
 
 
@@ -785,6 +816,8 @@ def decide(
     each at the registered alpha); stage 2, the registered rule at its evidence
     level (rule B over several metrics with Holm; A then B as a fixed
     sequence). A safety violation blocks adoption (Safety Gate)."""
+    if not plan.registered:  # U06b (C02 T13-F7): decided only on the registered analysis
+        raise ValueError("a decision is made on a registered plan only")
     alpha = registration.alpha_one_sided
     reasons: list[str] = []
     if safety_violations != 0:

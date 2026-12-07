@@ -256,9 +256,16 @@ class _Registry:
             raise ResultsStoreRefusedError("the analysis counts are not the store's")
         if r.violations != e.safety_summary(trials).violations:
             raise ResultsStoreRefusedError("the analysis violations are not the store's")
-        tasks = {t.task_ref for t in trials if t.validity is e.Validity.VALID}
-        if r.n_tasks > len(tasks):
-            raise ResultsStoreRefusedError("the analysis names more tasks than the store holds")
+        # U06b (U05 8.3): the analysis's tasks are the paired ones, with a valid
+        # trial in every configuration of the spec; an unpaired task is not in it.
+        valid: dict[str, set[str]] = {}
+        for t in trials:
+            if t.validity is e.Validity.VALID:
+                valid.setdefault(str(t.task_ref), set()).add(str(t.config_hash))
+        configs = {str(c) for c in exp.spec.config_hashes}
+        paired = sum(1 for seen in valid.values() if seen == configs)
+        if r.n_tasks != paired:
+            raise ResultsStoreRefusedError("the analysis tasks are not the store's paired tasks")
         if e.cost_summary(trials, exp.reconciliations).held_total:
             raise ResultsStoreRefusedError("an analysis waits for every hold to be settled")
 
