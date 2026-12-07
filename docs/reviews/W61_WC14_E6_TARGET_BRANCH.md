@@ -4,8 +4,9 @@
 >
 > - W49 の計画書の 6.1 にある **W-C14**（担当は設計担当。②が案を書く）にあたる。
 > - 調べた先頭（2026-12-07 の `git ls-remote` で確かめた値）：
->   - A `impl/phase-2-evaluation` `369f182b050c69b6b6bf88e2003537062d20acd7`
->   - B `dev/weekend-e6-development` `daac738053b8e374f83746367754196c2e05f9e3`
+>   - A `impl/phase-2-evaluation` `369f182b050c69b6b6bf88e2003537062d20acd7`、書いている間に①が D118 を足して **`20bfaceaafbaaf17191944669e5c2b4e6abcc0fe`**
+>   - B `dev/weekend-e6-development` `daac738053b8e374f83746367754196c2e05f9e3`、同じく D118 で **`eb1df0c99cec39e5ba5c80ad13bc43794490f3f9`**
+>   - 2 章の数と結論は、新しい先頭（A `20bface`・B `eb1df0c`）で確かめ直した（2.8）。2.7 の試しの木だけは古い先頭（`369f182`・`daac738`）で作った。
 >   - 判定器 `dev/w-c6-judge` `1249a11df2b97ce4190a3b48ec4fb1a2132e5718`（W61 の注記の commit `0e519df` は文書の 1 行だけ）
 >   - `main` `d0b8635f234022f5d94c2124c4b6dc8efb62cb5c`、`impl/phase-1-foundation` `cfb31bf`
 > - この文書で変えたもの：この 1 ファイルの追加だけ。`src/`・`tests/`・既存の文書は変えていない。A・B には push していない。
@@ -27,6 +28,8 @@
 - 試験は 2.7 だけ（試しの merge の木を手元の clone で走らせた。push していない）。
 
 ## 2. A と B が持つもの、違うもの
+
+2.1〜2.6 の数は A `369f182`・B `daac738` で数えた。新しい先頭での違いは 2.8。
 
 ### 2.1 歴史の関係【確認済み】
 
@@ -101,6 +104,14 @@ A の `STATUS.md` は「進捗の正本」と書いている。B の `STATUS.md`
 - **つまり、判定器を入れると B の部品は閉じた側に倒れる（誤った PASS は出ない）が、B の合成の正しい run が PASS に届かない**。原因は、B の合成の fixture・能力の検出・coordinator が、判定器が W53〜W60 で新しく求める承認の値（`PreflightExpected`：役と UID の配置、`docker_socket_roles` など、`work_image_id`）と事実（PF-05 の AppArmor・seccomp・`daemon.json`、PF-06 の `image_id`、PF-07 の group と ACL など）を渡していないことだと見込む【推測。1 件ずつの切り分けはしていない】。
 - 出力は証拠の枝の `out/AJ_e6_uid0.txt`・`out/BJ_e6_uid0.txt`。
 
+### 2.8 新しい先頭（A `20bface`・B `eb1df0c`）での確かめ直し【確認済み】
+
+- 足されたのは D118（P2 の時間の上限、C6 の後始末、起動器の確かめ）。A は `232e2db`・`54f127f`＋docs 2、B は `6516465`・`68f1066`＋docs 2。`src/agent_core_broker/{docker_api,server}.py`、`tests/support/e6_c6.py`・`e6_launcher.py`・`slow_docker.py`、試験を変えた。
+- A と B の `src/`・`pyproject.toml`・`uv.lock`・`.python-version`・`.github`・`evaluation`：差なし。共通の `tests/support` の e6 のモジュール：すべて同じ blob。docs 以外の差：B だけの 56 ファイルと `test_wp10_cli_process.py`（2.2 と同じ）。
+- 歴史：A だけ 99（68 が B と同じ patch-id。残り 31 のうち docs 以外は `232e2db` の 1 つで、B の `6516465` との差は `test_wp10_cli_process.py` の文脈だけ）、B だけ 141。merge の commit は A・B とも 0。
+- 判定器の 7 つの既存ファイルは、A・B とも `dfe1e09` から変わっていない。判定器の試しの merge は、新しい A・B でも衝突なし（rc 0）。B を A に merge した時の衝突は、同じ docs の 4 ファイルだけ。
+- **この文書の推奨と条件は、新しい先頭でも変わらない**。D118 の例は、`test_wp10_cli_process.py` の A・B の違いが patch-id の比較を乱すことを示す（3.4 で A にも入れることを勧める理由が 1 つ増えた）。
+
 ## 3. E-6 をどの枝のどの commit で実行するか
 
 ### 3.1 実行の対象の木に要るもの【確認済み＋提案】
@@ -126,7 +137,7 @@ A の `STATUS.md` は「進捗の正本」と書いている。B の `STATUS.md`
 
 承認する B の commit を `T`、それが追う A の commit を `A_T` とし、次をすべて満たすことを承認の条件にする（設計担当が決めてよい技術の点。6.2）：
 
-1. **A の docs 以外の commit が、すべて B に入っている**：`git cherry T A_T` の `+` の行が docs の commit だけ。
+1. **A の docs 以外の commit が、すべて B に入っている**：`git cherry T A_T` の `+` の行が docs の commit だけか、B の対になる commit との差が名指しした例外の path の中だけ（2.8：D118 の `232e2db` と `6516465` は `test_wp10_cli_process.py` の文脈だけで patch-id が違う）。
 2. **製品のコードが同じ**：`git diff A_T T -- src pyproject.toml uv.lock .python-version .github` が空。
 3. **共通の `tests/support` が同じ**：2.2 の 14 モジュール（W-C3・判定器の後の版）が A_T と T で同じ blob。
 4. **A との差は決めた path の中だけ**：`git diff --name-only A_T T` から `docs/` を除いたものが、B だけの部品の一覧（`tests/support` の 15、`tests/unit` の B の試験、`tools/e6/`、`deploy/e6/`）と、名指しした例外（今は `tests/unit/test_wp10_cli_process.py`）に収まる。
