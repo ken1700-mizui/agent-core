@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from support import e6_coordinator as co
 from support import e6_evidence as e6
 from support import e6_fakes as fk
 from support import supervisor_world as dsw
@@ -215,13 +216,20 @@ def test_d69_07_the_finalization_never_starts_after_the_deadline(tmp_path: Path)
     """Before: the finalization armed a new protection at any time, up to
     past the approved total. Each release here takes 14 synthetic seconds
     after its check: the third case ends at t=42 and a 10 s finalization
-    cannot end by t=50."""
+    cannot end by t=50.
+
+    D121 (the owner's decision D121-1, D119 decision 2): the run started (its
+    collector, its three cases), so the run's ``finish`` (seal, release) is
+    called exactly once after the finalization that never started, at t=42,
+    and the report says so. Before D121 it was never called. The
+    finalization itself still never starts (no protection is armed for it)."""
     c = fk.coordinated_run(tmp_path / "ds", change_doc=_tight)
     c.run_adapter.disarm_takes = 14.0
     finished: list[float] = []
     report = _coord(c, finish=lambda: finished.append(c.clock()))
-    assert finished == []  # never started
-    assert c.run_adapter.arms == 3  # no protection armed for it
+    assert finished == [42.0]  # once, late, by run_e6 (before D121: never)
+    assert co.LATE_FINISH in report.reasons
+    assert c.run_adapter.arms == 3  # no protection armed for the finalization
     assert report.verdict == e6.FAIL
     assert report.disposition == UNSAFE
     assert report.acceptance is not None
