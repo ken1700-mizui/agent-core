@@ -1229,6 +1229,27 @@ class TrustedLauncher:
             export_digest=export_digest,
         )
 
+    def record_preflight(self, launch: Launch, ledger: Mapping[str, Any]) -> None:
+        """D121 (W62 D-13): the out-of-VM operator's preflight record of the
+        launch's run, kept once by the authority (never in the export) and
+        handed to the replay as its own input when the run is verified."""
+        try:
+            own = self._own(launch)
+            try:
+                fingerprint = self._authority.preflight.record(own.spec.run_id, ledger)
+            except trust.TrustError as exc:
+                raise LaunchRefusedError(f"the preflight record is refused: {exc}") from exc
+        except Exception as exc:
+            self._note("preflight_refused", reason=_reason(exc))
+            raise
+        self._record.append(
+            _MINT,
+            "preflight_recorded",
+            launch_id=own.launch_id,
+            run_id=own.spec.run_id,
+            preflight_sha256=fingerprint,
+        )
+
     def verify(self, launch: Launch, export_dir: Path) -> trust.VerifiedRun:
         """The authority's verified bundle of the launch's run (L6)."""
         try:
