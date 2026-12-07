@@ -693,3 +693,105 @@ Python 3.12.3、Linux（cloud の container）。commit `b70bbe7` の git の cl
 - A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない。
 - subagent は使っていない。
 - 実装した agent 自身の確かめであり、独立の審査ではない。
+
+## 15. W58：W57 の判断への設計担当の決定（判定器の決定 1・2）（DRAFT）
+
+状態：**DRAFT。** `dev/w-c6-judge` の `48eb24f` の上に積んだ（判定器と試験の commit `2338ef6`、この章の commit はその次）。A 枝・B 枝には取り込んでいない。E-5／E-6 の実行、実の VM、特権の試験、有料の API、課金はしていない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない（`git diff --name-only 48eb24f..2338ef6` は下の 7 ファイルだけ）。
+
+### 15.1 起点と範囲
+
+| 項目 | 値 |
+|---|---|
+| 起点 | `dev/w-c6-judge` の `48eb24f`（W57） |
+| 決定 | W57 の判断を仰ぐ点 1〜7 への設計担当の決定。判定器に入るのは決定 1（harness の書きも FAIL）と決定 2（`agentcore-ipc`・`agentcore-ds` の役を承認の値に）。決定 3（パスの食い違いは FAIL のまま）は W57 の判定器のまま。決定 4〜7 は計画書だけ（15.6） |
+| 変えたもの | `tests/support/e6_evidence.py`（判定器）、`tests/support/e6_spec_fixture.py`（承認の値）、`tests/unit/test_w53_wc6_judge.py`・`test_w55_wc6_judge2.py`・`test_w56_wc6_judge3.py`・`test_w57_wc6_judge4.py`（承認の値に二つの欄を足した）、新しい試験 `tests/unit/test_w58_wc6_judge5.py`、この文書 |
+| 判定器の blob | 凍結 `ea066c2c52c5f0d8a538ec2106715d4d56995387`（`48eb24f`）→ 訂正後 `06869f81b2fdd8bbd32e1a19ac71d71ce1dd8aea` |
+| 新しい試験の blob | `216a7f251533fb96dcd7833cb1dd7182a2cd416e`（13 の関数、47 件。凍結の判定器でもそのまま走るよう、自己完結にした） |
+
+### 15.2 訂正の中身
+
+1. **決定 1：harness の書き。** `_harness_reads` で、読みの確かめの後に、harness の UID と group から w（`0o2`）が届けば FAIL（`the harness can write the X`）。読みと同じ `_access`（所有者・group・other の順の POSIX の規則）を使い、ACL の規則（mode が読みも書きも許さない時に ACL の事実が無いか拡張の ACL があれば UNCONFIRMED）はそのまま。読めて書ける時は読みの理由を先に出す。所有者（authority）や harness の入っていない group の w は harness の書きではない。W50 BC-10 の「読めず、書けない」に合わせた。
+2. **決定 2：group の役は承認の値。** `PreflightExpected` に `ipc_group_roles`・`ds_group_roles`（frozenset）を加え、`_EXPECTED_KEYS` に入れて必須にした。値は list で `["p1", "p2"]`・`["ds", "p2"]` に厳密に等しい（`_strict_equal`。`APPROVED_IPC_GROUP_ROLES`・`APPROVED_DS_GROUP_ROLES`。順も含む）。それ以外（欠け、順が違う、多い・少ない、重複、大文字、tuple、文字列、None、dict、空）は `BoundsError`（`the agentcore-ipc group roles are not exactly ["p1", "p2"]`／`the agentcore-ds group roles are not exactly ["ds", "p2"]`。欠けは `the preflight expectation is malformed`）。`_group_members` は承認の値（`ctx.expected`）から役を取り、W57 の定数 `IPC_GROUP_ROLES`・`DS_GROUP_ROLES` は消した。
+3. **決定 3：** パスの食い違いは FAIL のまま（W57 の J3。変えていない）。
+
+### 15.3 再現（凍結 `48eb24f`）と訂正後
+
+`/opt/w58/scripts/w58_repro.py` で、各木の試験の補助（`test_w58_wc6_judge5.py`）から事実と承認を作って判定した。UID 0 と UID 1000 の出力は、`euid` の欄を除いて同じ。
+
+| # | ケース | 凍結 `48eb24f` | 訂正後 `2338ef6` |
+|---|---|---|---|
+| 対照 | E-5 の配置 | PASS | PASS |
+| D1-a | 鍵 0420、group が harness | **PASS** | FAIL（`the harness can write the anchor_key`） |
+| D1-b | 鍵 0402（other の w） | **PASS** | FAIL（同上） |
+| D1-c | 鍵 0620、group が harness（Y16 のケース） | **PASS** | FAIL（同上） |
+| D1-d | 置き場 0720、group が harness | **PASS** | FAIL（`the harness can write the authority_store`） |
+| D1-e | 置き場 0702 | **PASS** | FAIL（同上） |
+| D1-f | 鍵 0460（読めて書ける） | FAIL（`can read`） | FAIL（`can read`。読みが先） |
+| D1-g・h | 鍵 0600（所有者の w）、鍵 0420 で group が p2 | PASS | PASS（harness の書きではない） |
+| D2-a | 承認に `["p1","p2"]`・`["ds","p2"]` | `BoundsError`（凍結は欄を知らない：`malformed`） | PASS |
+| D2-b・c | ipc・ds の役の欄が無い | `BoundsError`（`malformed`） | `BoundsError`（`malformed`） |
+| D2-d〜m | `["p2","p1"]`・ds を足す・p2 だけ・空・重複・文字列、`["ds"]`・p1 を足す・`["p2","ds"]`・`"P2"` | `BoundsError`（`malformed`。凍結は役を定数で持ち、欄を拒むだけ） | `BoundsError`（`not exactly [...]`） |
+| D2-n・o | 承認の役を広げる（ds を ipc に）・狭める（ds から p2 を除く）（`dataclasses.replace`） | （凍結は欄が無い） | PASS・FAIL（判定器は承認の役を使う） |
+
+### 15.4 試験
+
+| 試験 | 凍結 `48eb24f` | 訂正後 `2338ef6` |
+|---|---|---|
+| `test_w58_wc6_judge5.py`（47 件） | 35 failed、12 passed（両 UID で同じ。失敗の一覧も同じ） | 47 passed（両 UID） |
+| W53〜W57 の判定器の試験 | — | 381 passed（W53〜W58 の 6 ファイルで 428 passed） |
+
+- 凍結で通る 12 件：対照、読みが先の 4 件、所有者やほかの group の w の 4 件、ACL の規則の 1 件、group の役の欄の欠け 2 件（凍結も欄の集合で拒む）。
+- 主な試験：決定 1（書けるだけの 5 件、読みが先の 4 件、harness の書きでない 4 件、Y16、ACL の規則、書きの FAIL が ACL の UNCONFIRMED に勝つ）、決定 2（対照、欠け 2 件、ipc の悪い値 13 件、ds の悪い値 12 件、判定器が承認の役を使う 2 件）。
+- 既存の試験の直し：承認の値（fixture、W53・W55 の dict、W56・W57 の補助）に `ipc_group_roles`・`ds_group_roles` を足しただけ。期待を変えた試験は無い。
+
+### 15.5 変異
+
+`/opt/w58/scripts/w58_mutate.py`（W57 の変異の台本を元にした）。訂正後の木の写しに一つずつ当て、W53〜W58 の判定器の試験を走らせ、生き残れば E-6 の全試験を走らせる。
+
+| 集合 | 結果 |
+|---|---|
+| P114 の変異（34 件）と W57 の Z01〜Z30。W58 で文の変わった Z22〜Z25・Z28・Z29 は同じ壊し方に当て直した（承認の役に足す・除く、ds の行を消す、`_group_members` の呼び出しを消す） | 64 件すべて殺した。**W57 で生き残った Y16（ファイルの w を読みとする）は、決定 1 の試験で殺した**（最初に失敗した試験：`test_d1_a_store_the_harness_can_write_fails`） |
+| W58 の W01〜W14 | 14 件すべて殺した |
+| 合計 | 78 件のうち 78 件を殺した（`w58_mutants.json`） |
+
+W01〜W14 の中身：決定 1（書きを見ない、ファイルだけ、鍵だけ、書きを読みの前に、harness の group を見ない、other の bit だけ）、決定 2（ipc・ds の検証を消す、tuple を受ける、順を問わない、判定器が自分の定数を使う ×2、役の欄を任意にして欠ければ承認の役、二つの値を入れ替える）。
+
+### 15.6 計画書の直し（`dev/plan-c-sg1` の `9e010fe` の上の `b853b85`）
+
+W49・W50・W51 だけを直した。決定 1〜3 は W50 の BC-10・9.3・1.1、W51 の項目 6、W49 6.1 の W-C6 に、決定 4（DS の unit を `enable`）は W50 の BC-6・G-10 に、決定 5（broker の記録と staging は実行ごとに新しく作る）は W50 の BC-6a・新しい 2.2.2（BR-1〜BR-4）・G-12 に、決定 6（作業の image は E-5 と同じ busybox を ID で固定、項目 14 も同じ、ID は承認の値で値は段階 2）は W50 の BC-2・BC-5・G-5・付録 A の 59 行と W51 の項目 14 に、決定 7（image の取得は BC-5 のまま、段階 2 で確かめる）は W50 の G-15・7 章に書いた。W50 の 0.3 に決定の行を加え、6 章の #30 を外し、#28・#29 を残る値だけにした。W51 に W51-D16 を加えた。段と行の番号は付け替えていない。
+
+### 15.7 止めて判断を仰ぐ点
+
+1. **group の役の順。** 決定 2 の「ちょうど」を、list の順まで含むと読んだ（`["p2","p1"]` は拒む）。`docker_socket_roles` の `["p2"]` と同じ厳密さ。
+2. **項目 14 の image の ID が承認と違う時。** W51 の項目 14 に「走らせずに FAIL」と【提案】で書いた。判定器はまだ項目 14 の image の ID を見ない（事実の形が決まっていない。値は段階 2）。
+3. **2.2.2 の BR-1（前の実行の記録と staging を証拠へ移す）** は NR-3 に倣った【提案】で、決定の外。
+
+### 15.8 確かめた結果
+
+Python 3.12.3、Linux（cloud の container）。commit `2338ef6` の git の clone で走らせた（UID 0 は root 所有の clone、UID 1000 は UID 1000 所有の clone）。UID 1000 は `setpriv --reuid=1000 --regid=1000 --clear-groups env -i PATH=... HOME=...`。両方で `-m "not privileged and not sandbox and not simulation and not e5 and not e6" -W error::ResourceWarning`、fd の上限は既定のまま。UID 0 の basetemp は root 所有 0700 の `/root/w58-rbt0` の下。
+
+| 確認 | UID 0 | UID 1000 |
+|---|---|---|
+| 既定の試験の集合 | 6046 passed、141 deselected（rc 0） | 6046 passed、141 deselected（rc 0） |
+| E-6 の判定器の試験（`e6_` を読む 34 ファイル） | 1217 passed、3 deselected（rc 0） | 1217 passed、3 deselected（rc 0） |
+| `test_w58_wc6_judge5.py`（訂正後） | 47 passed | 47 passed |
+| `test_w58_wc6_judge5.py`（凍結 `48eb24f`） | 35 failed、12 passed | 35 failed、12 passed（失敗の一覧も同じ） |
+| 再現（15.3） | 15.3 の表 | UID 0 と同じ（`euid` を除く） |
+| 変異（78 件） | 15.5 の表 | — |
+
+静的な検査（commit `2338ef6` の clone で。`tools/secret_scan.py` は文書の commit の後にも走らせた）：
+
+| 検査 | 結果 |
+|---|---|
+| `ruff format --check .` | 389 files already formatted |
+| `ruff check .` | All checks passed |
+| `mypy` | no issues found in 389 source files |
+| `PYTHONPATH=src lint-imports` | Contracts: 10 kept, 0 broken |
+| `tools/secret_scan.py --mode worktree／index／commit` | すべて rc 0 |
+
+### 15.9 守ったこと、していないこと
+
+- 有料の API、実のモデル、外部の VM、E-5／E-6 の実行、特権の試験、課金はしていない。試験は `-m "not privileged and not sandbox and not simulation and not e5 and not e6"` で走らせた。
+- A 枝・B 枝には push していない。`src/`、`e6_trust.py`、`e6_launcher.py`、`e6_c6.py` には触っていない。
+- subagent は使っていない。
+- 実装した agent 自身の確かめであり、独立の審査ではない。
