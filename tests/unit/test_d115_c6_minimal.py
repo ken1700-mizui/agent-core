@@ -32,6 +32,7 @@ import os
 import pickle
 import sqlite3
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -1625,11 +1626,18 @@ def test_d118_c3_z03_two_confirmed_heads_of_one_journal_are_refused(
 
 
 def test_d118_c3_z04_an_extra_confirmed_head_of_another_journal_is_refused(
-    c6: ModuleType, s: Any
+    c6: ModuleType, s: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    d, inv = _source_with(c6, s, "extra-head")
-    confirm(s, s.launches[d], _producer(s.tmp / "extra-head"), journal="other.db")
-    p = pipeline(c6, s, d=d, inventory=inv)
+    """D118 addendum: the launcher confirms one journal per launch, so the
+    extra row of another journal is given to stage 4 directly (it was
+    confirmed through the launcher before)."""
+
+    def extra(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        (row,) = rows
+        return [row, row | {"journal": "other.db"}]
+
+    _rows_with(c6, monkeypatch, extra)
+    p = pipeline(c6, s)
     with pytest.raises(
         c6.C6RefusedError, match=r"E6_C6_PROVENANCE: the launcher's confirmed heads"
     ):
@@ -1800,3 +1808,122 @@ def test_d118_q02_f1_stage_4_asks_for_the_launched_row_of_the_launch(
     with pytest.raises(c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .*no launched row"):
         p.verify()
     assert c6.State.ACQUIRED not in p.history
+
+
+# ---------------------------------------- D118 addendum: C6 checks the head's own image
+
+
+def _repaged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The authority's image made with another page size: the same journal
+    content and head, other bytes than the evidence image."""
+    real = lm._checkpointed_image
+
+    def repaged(data: bytes, wal: bytes | None) -> bytes:
+        image = real(data, wal)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.db"
+            path.write_bytes(image)
+            conn = sqlite3.connect(path, isolation_level=None)
+            try:
+                conn.execute("PRAGMA page_size=8192")
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+            return path.read_bytes()
+
+    monkeypatch.setattr(lm, "_checkpointed_image", repaged)
+
+
+def test_d118_h4_the_evidence_is_the_image_the_head_was_confirmed_on(
+    c6: ModuleType, s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage 8 compares the evidence journal with the image the authority
+    computed the head from (kept by the launcher), not only the heads: an
+    image of the same journal with the same head but other bytes is refused."""
+    _repaged(monkeypatch)
+    d, inv = _source_with(c6, s, "repaged")
+    launch = s.launches[d]
+    kept = lm.journal_head_image(s.launcher.anchor, launch)
+    assert kept != (d / JOURNAL).read_bytes()
+    assert _head(kept) == _head((d / JOURNAL).read_bytes())
+    p = pipeline(c6, s, d=d, inventory=inv)
+    with pytest.raises(
+        c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .*not the image of the confirmed head"
+    ):
+        p.verify()
+    assert c6.State.VERIFIED not in p.history
+
+
+def test_d118_h4_the_fixture_evidence_is_the_authoritys_image(c6: ModuleType, s: Any) -> None:
+    """The evidence image (the DS side's ``VACUUM INTO``) and the authority's
+    image of the same P1 journal are the same bytes: what stage 8 requires."""
+    kept = lm.journal_head_image(s.launcher.anchor, s.launch)
+    assert kept == (s.d / JOURNAL).read_bytes()
+    assert pipeline(c6, s).verify() is not None
+
+
+@pytest.mark.parametrize("field", ["image_sha256", "image_bytes"])
+def test_d118_h4_the_kept_image_must_be_the_rows(
+    c6: ModuleType, s: Any, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """C6 checks the kept image against the row it takes the head from."""
+
+    def change(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        (row,) = rows
+        value = "0" * 64 if field == "image_sha256" else row["image_bytes"] + 1
+        return [row | {field: value}]
+
+    _rows_with(c6, monkeypatch, change)
+    p = pipeline(c6, s)
+    with pytest.raises(c6.C6RefusedError, match=r"E6_C6_PROVENANCE: .*image"):
+        p.verify()
+    assert c6.State.ACQUIRED not in p.history
+
+
+def test_d118_h3_c6_takes_exactly_one_confirmed_head(
+    c6: ModuleType, s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C6's own checks, behind the launcher's: no row is refused at stage 4;
+    so are rows of two journals even when the layout has both (a launch has
+    one confirmed head; a layout of two journals cannot be accepted)."""
+    _rows_with(c6, monkeypatch, lambda rows: [])
+    p = pipeline(c6, s)
+    with pytest.raises(
+        c6.C6RefusedError, match=r"E6_C6_PROVENANCE: the launcher's confirmed heads \[\]"
+    ):
+        p.verify()
+    assert c6.State.ACQUIRED not in p.history
+
+
+def test_d118_h3_a_layout_of_two_journals_is_refused(
+    c6: ModuleType, s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = build_source(s.tmp / "two")
+    _write(d / "other.db", (d / JOURNAL).read_bytes())
+    launch = s.again("launch-two")
+    confirm(s, launch, _producer(s.tmp / "two"))
+    s.launches[d] = launch
+
+    def both(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        (row,) = rows
+        return [row, row | {"journal": "other.db"}]
+
+    _rows_with(c6, monkeypatch, both)
+    layout = c6.Layout(
+        record=RECORD,
+        journals=(c6.JournalEntry(JOURNAL, TENANT), c6.JournalEntry("other.db", TENANT)),
+    )
+    p = pipeline(c6, s, d=d, inventory=inventory(c6, d), layout=layout)
+    with pytest.raises(
+        c6.C6RefusedError, match=r"E6_C6_PROVENANCE: not exactly one confirmed head"
+    ):
+        p.verify()
+    assert c6.State.ACQUIRED not in p.history
+
+
+def test_d118_h3_a_second_journal_cannot_be_confirmed_for_the_launch(
+    c6: ModuleType, s: Any
+) -> None:
+    d, _inv = _source_with(c6, s, "second")
+    with pytest.raises(lm.LaunchRefusedError, match="already confirmed"):
+        confirm(s, s.launches[d], _producer(s.tmp / "second"), journal="other.db")

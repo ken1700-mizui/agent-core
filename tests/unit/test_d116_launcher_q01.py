@@ -738,7 +738,9 @@ def test_w3_the_rows_of_another_launch_are_not_this_launchs(w: Any) -> None:
     second = w.launcher.launch(_permit(w, launch_id="launch-2"), w.inputs)
     _place(w, first.launch_id, _p1_journal(w.tmp / "p1"))
     w.launcher.confirm_journal_head(first, journal="p1-journal.db", tenant=_tenant())
-    assert lm.journal_head_rows(w.launcher.anchor, second) == ()
+    # D118 addendum: a launch without its one confirmed row is refused (was: no rows)
+    with pytest.raises(lm.RecordError, match="not exactly one"):
+        lm.journal_head_rows(w.launcher.anchor, second)
     assert len(lm.journal_head_rows(w.launcher.anchor, first)) == 1
 
 
@@ -955,6 +957,232 @@ def test_d118_w04_a_journal_name_with_a_plain_prefix_is_refused(w: Any) -> None:
     _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"), journal="p1 journal.db")
     with pytest.raises(lm.LaunchRefusedError, match="plain name"):
         _confirm(w, launch, journal="p1 journal.db")
+
+
+# ---------------------------------------------------------------- D118 addendum (P115 item 6)
+# The confirmed head: computed by the authority from a WAL-free image it
+# made itself, MACed under its own key domain, one row per launch, and the
+# very image kept for C6.
+
+
+_HEAD_FIELDS = (
+    "launch_id", "journal", "image_sha256", "image_bytes", "tenant", "owner_epoch",
+    "tenant_seq", "head_hash",
+)  # fmt: skip
+
+
+def _live_p1(w: Any, events: int = 3) -> tuple[Any, Path]:
+    """A P1 journal still open (its last commits only in the WAL)."""
+    from agent_core.adapters.sqlite_journal import SqliteJournal
+    from agent_core.adapters.system import OsRandomSource, SystemClock
+    from agent_core.types.ids import RunId
+    from support import builders as b
+    from support.fakes import append_next
+
+    root = w.tmp / "live-p1"
+    root.mkdir(mode=0o700, exist_ok=True)
+    path = root / "journal.db"
+    journal = SqliteJournal.open(path, clock=SystemClock(), random=OsRandomSource())
+    run = b.new_id(RunId)
+    for n in range(events):
+        append_next(
+            journal, b.event_draft(owner_epoch=journal.owner_epoch, run_id=run if n else None)
+        )
+    return journal, path
+
+
+def _builders() -> Any:
+    from support import builders
+
+    return builders
+
+
+def _snap_head(image: bytes) -> tuple[int, int, str]:
+    from agent_core.adapters.sqlite_journal import SqliteJournal
+    from agent_core.types.ids import TenantId
+
+    snap = SqliteJournal.open_verified_bytes(image, max_bytes=lm.MAX_JOURNAL_IMAGE)
+    try:
+        head = snap.verify_tenant(TenantId(_tenant()))
+        epoch = snap.owner_epoch
+    finally:
+        snap.close()
+    assert head is not None
+    return epoch, head.tenant_seq, str(head.head_hash)
+
+
+def _confirmed(w: Any) -> tuple[Any, dict[str, Any]]:
+    launch = w.launcher.launch(w.permit, w.inputs)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    _confirm(w, launch)
+    return launch, _rows(w)[-1]
+
+
+def test_d118_h1_the_head_is_the_authoritys_own_from_the_wal_p1_left(w: Any) -> None:
+    """P1 stopped with its last commits only in the WAL: the authority
+    checkpoints them into its own WAL-free image and computes the head from
+    it (the image it keeps), the very head of P1's journal."""
+    launch = w.launcher.launch(w.permit, w.inputs)
+    journal, path = _live_p1(w)
+    try:
+        assert Path(f"{path}-wal").stat().st_size > 0
+        _place(w, launch.launch_id, path)
+        live = journal.verify_tenant(_builders().TENANT)
+    finally:
+        journal.close()
+    assert live is not None
+    seq, digest = _confirm(w, launch)
+    assert (seq, digest) == (live.tenant_seq, str(live.head_hash))
+    image = lm.journal_head_image(w.launcher.anchor, launch)
+    assert image[18:20] == b"\x01\x01"  # the kept image is WAL-free
+    assert _snap_head(image)[1:] == (seq, digest)
+
+
+def test_d118_h1_a_wal_mode_image_gives_no_head(w: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The head is computed only from a WAL-free image: an image still in
+    WAL mode (its committed WAL content may be missing) is refused."""
+    real = lm._checkpointed_image
+
+    def wal_mode(data: bytes, wal: bytes | None) -> bytes:
+        image = real(data, wal)
+        return image[:18] + b"\x02\x02" + image[20:]
+
+    monkeypatch.setattr(lm, "_checkpointed_image", wal_mode)
+    launch = w.launcher.launch(w.permit, w.inputs)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    with pytest.raises(lm.LaunchRefusedError, match="cannot be read"):
+        _confirm(w, launch)
+    assert lm.JOURNAL_HEAD_OP not in [r["op"] for r in _rows(w)]
+
+
+def test_d118_h1_no_head_value_is_taken_from_the_caller(w: Any) -> None:
+    import inspect
+
+    params = inspect.signature(lm.TrustedLauncher.confirm_journal_head).parameters
+    assert list(params) == ["self", "launch", "journal", "tenant"]
+    launch = w.launcher.launch(w.permit, w.inputs)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1"))
+    with pytest.raises(TypeError):
+        w.launcher.confirm_journal_head(
+            launch, journal="p1-journal.db", tenant=_tenant(), tenant_seq=1,
+            head_hash="sha256:" + "0" * 64,
+        )  # fmt: skip
+
+
+def test_d118_h2_the_row_binds_the_head_under_its_own_key_domain(w: Any) -> None:
+    keys = lm.derive_keys(OWNER_KEY)
+    assert len({keys.permit, keys.record, keys.bundle, keys.head}) == 4
+    assert lm._INFO_HEAD not in (lm._INFO_PERMIT, lm._INFO_RECORD, lm._INFO_BUNDLE)
+    launch, row = _confirmed(w)
+    image = lm.journal_head_image(w.launcher.anchor, launch)
+    epoch, seq, digest = _snap_head(image)
+    assert lm.HEAD_FIELDS == _HEAD_FIELDS
+    assert {k: row[k] for k in _HEAD_FIELDS} == {
+        "launch_id": launch.launch_id, "journal": "p1-journal.db",
+        "image_sha256": hashlib.sha256(image).hexdigest(), "image_bytes": len(image),
+        "tenant": _tenant(), "owner_epoch": epoch, "tenant_seq": seq, "head_hash": digest,
+    }  # fmt: skip
+    assert row["head_mac"] == lm.journal_head_mac(keys.head, row)
+    body = json.dumps({k: row[k] for k in _HEAD_FIELDS}, sort_keys=True, separators=(",", ":"))
+    spec = b"agent-core/e6-journal-head/v1\n" + body.encode("ascii") + b"\n"
+    assert row["head_mac"] == hmac.new(keys.head, spec, hashlib.sha256).hexdigest()
+    assert epoch >= 1
+    assert row["head_mac"] != lm.journal_head_mac(keys.record, row)
+
+
+def _served(w: Any, monkeypatch: pytest.MonkeyPatch, change: Any) -> None:
+    """The launcher's verified record as ``change`` (rows -> rows) makes it:
+    one check of ``journal_head_rows`` at a time."""
+    real = w.launcher.verified_record
+
+    def rows() -> tuple[dict[str, Any], ...]:
+        return tuple(change([dict(r) for r in real()]))
+
+    monkeypatch.setattr(w.launcher, "verified_record", rows)
+
+
+@pytest.mark.parametrize(
+    "field", [*_HEAD_FIELDS[1:], "head_mac", "no-mac", "record-key-mac"]
+)  # fmt: skip
+def test_d118_h2_a_row_whose_head_mac_does_not_verify_is_refused(
+    w: Any, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    launch, _row = _confirmed(w)
+    keys = lm.derive_keys(OWNER_KEY)
+
+    def change(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        row = rows[-1]
+        if field == "no-mac":
+            del row["head_mac"]
+        elif field == "record-key-mac":
+            row["head_mac"] = lm.journal_head_mac(keys.record, row)
+        elif isinstance(row[field], int):
+            row[field] += 1
+        else:
+            row[field] = row[field][:-1] + ("0" if row[field][-1] != "0" else "1")
+        return rows
+
+    _served(w, monkeypatch, change)
+    with pytest.raises(lm.RecordError, match="head MAC"):
+        lm.journal_head_rows(w.launcher.anchor, launch)
+
+
+def test_d118_h3_one_confirmation_per_launch(w: Any) -> None:
+    """A second confirmation of the launch is refused, for any journal."""
+    launch, _row = _confirmed(w)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1-other"), journal="other.db")
+    with pytest.raises(lm.LaunchRefusedError, match="already confirmed"):
+        _confirm(w, launch, journal="other.db")
+    assert _rows(w)[-1]["op"] == "head_refused"
+    assert [r["op"] for r in _rows(w)].count(lm.JOURNAL_HEAD_OP) == 1
+
+
+def test_d118_h3_a_launch_without_its_confirmed_row_gets_none(w: Any) -> None:
+    launch = w.launcher.launch(w.permit, w.inputs)
+    with pytest.raises(lm.RecordError, match="not exactly one"):
+        lm.journal_head_rows(w.launcher.anchor, launch)
+    with pytest.raises(lm.RecordError, match="not exactly one"):
+        lm.journal_head_image(w.launcher.anchor, launch)
+
+
+def test_d118_h3_two_rows_of_a_launch_are_refused(w: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    launch, _row = _confirmed(w)
+    _served(w, monkeypatch, lambda rows: [*rows, dict(rows[-1])])
+    with pytest.raises(lm.RecordError, match="not exactly one"):
+        lm.journal_head_rows(w.launcher.anchor, launch)
+    with pytest.raises(lm.RecordError, match="not exactly one"):
+        lm.journal_head_image(w.launcher.anchor, launch)
+
+
+def test_d118_h4_the_image_kept_is_the_one_the_head_was_computed_from(w: Any) -> None:
+    """After the confirmation, P1's files change: the kept image does not
+    (the authority never reads them again), and it gives the row's head."""
+    launch, row = _confirmed(w)
+    before = lm.journal_head_image(w.launcher.anchor, launch)
+    _place(w, launch.launch_id, _p1_journal(w.tmp / "p1-later", events=6))
+    after = lm.journal_head_image(w.launcher.anchor, launch)
+    assert after == before
+    assert hashlib.sha256(after).hexdigest() == row["image_sha256"]
+    assert _snap_head(after) == (row["owner_epoch"], row["tenant_seq"], row["head_hash"])
+
+
+def test_d118_h4_a_kept_image_that_is_not_the_rows_is_refused(w: Any) -> None:
+    launch, _row = _confirmed(w)
+    journal, image = w.launcher._heads[launch.launch_id]
+    w.launcher._heads[launch.launch_id] = (journal, image[:-1] + bytes([image[-1] ^ 1]))
+    with pytest.raises(lm.RecordError, match="not the image"):
+        lm.journal_head_image(w.launcher.anchor, launch)
+
+
+def test_d118_h4_the_image_is_given_only_for_an_issued_live_anchor_and_its_launch(
+    w: Any,
+) -> None:
+    launch, _row = _confirmed(w)
+    with pytest.raises(lm.RecordError, match="not admitted"):
+        lm.journal_head_image(w.launcher.anchor, dataclasses.replace(launch))
+    w.launcher.close()
+    with pytest.raises(lm.RecordError, match="closed"):
+        lm.journal_head_image(w.launcher.anchor, launch)
 
 
 # ---------------------------------------------------------------- Q02-F5: the launcher's gaps
