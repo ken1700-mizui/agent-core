@@ -39,6 +39,7 @@ from agent_core.types.sandbox import (
     StopRequest,
 )
 from agent_core_broker.record import ExecutionRecord, ExecutionRecordError, read_entries
+from agent_core_broker.server import EMPTY_INPUT_REF
 from support import broker_world as bw
 from support import builders as b
 
@@ -96,7 +97,9 @@ def test_prepare_start_status_collect_reap(tmp_path: Path) -> None:
             attempt_id=start.attempt_id,
             sandbox_profile_hash=bw.PROFILE,
             image_digest=b.digest("image"),
-            workspace_ref=b.digest("workspace"),
+            # D120 (C02 T11-F4): a broker without an inbox prepares only a
+            # program without input (before: any workspace_ref, fail-open).
+            workspace_ref=EMPTY_INPUT_REF,
         )
     )
     assert prepared.prepared
@@ -126,7 +129,9 @@ def test_an_unknown_profile_is_not_prepared(tmp_path: Path) -> None:
             attempt_id=b.new_id(AttemptId),
             sandbox_profile_hash=b.digest("another profile"),
             image_digest=b.digest("image"),
-            workspace_ref=b.digest("workspace"),
+            # D120: an input-less program, so that the profile is the only
+            # reason for the refusal (an undelivered input is refused anyway).
+            workspace_ref=EMPTY_INPUT_REF,
         )
     )
     assert not result.prepared

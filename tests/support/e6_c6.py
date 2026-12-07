@@ -156,6 +156,11 @@ class C6RefusedError(Exception):
         self.outcome = outcome
 
 
+def _released(lock: RecordLock) -> bool:
+    """The lock's state, read anew (after a ``release``)."""
+    return lock.released
+
+
 def _reason(exc: BaseException) -> str:
     if isinstance(exc, C6RefusedError):
         return str(exc)
@@ -970,6 +975,15 @@ class Pipeline:
             self._trace.append("leased")
             self._move(State.LEASED)
             return self._use(use)
+        except BaseException as exc:
+            # D120 (P118 #5): an interruption once the evidence is consumed and
+            # before its disposal began (around the lease's start, between the
+            # use and stage 13): never left without an outcome, the lock, or
+            # the claim's disposal (the pipeline cannot be abandoned any more).
+            if self._consumed and self._outcome is None:
+                self._fail(exc)
+                self._dispose()
+            raise
         finally:
             self._gate.release()
 
@@ -983,6 +997,7 @@ class Pipeline:
             except Exception as exc:
                 raise C6RefusedError("E6_C6_USE", f"{type(exc).__name__}: {exc}") from exc
             self._stage12()
+            self._result = result  # D120 (P118 #5): inside, an interruption here is a failure
         except BaseException as exc:
             self._fail(exc)
             self._dispose()
@@ -990,7 +1005,6 @@ class Pipeline:
                 raise
             assert self._outcome is not None
             return self._outcome
-        self._result = result
         self._dispose()  # D118 (P115-C1): the lease ends inside stage 13
         assert self._outcome is not None
         return self._outcome
@@ -1088,10 +1102,16 @@ class Pipeline:
         earlier one did; each failure (an error or an interruption) is a
         problem of the disposal (CLEANUP_INCOMPLETE, an Outcome), never a raw
         error that skips the rest. An interruption leaves after the disposal.
-        The claim's release is confirmed by its status (RELEASED)."""
-        self._move(State.DISPOSING)
+        The claim's release is confirmed by its status (RELEASED).
+
+        D120 (P118 #5): the whole disposal is one ``try``/``finally``: an
+        interruption between its steps (outside ``step``) never leaves it
+        without an outcome; ``_cut_short`` leaves CLEANUP_INCOMPLETE and
+        returns the lock (kept only when the disposal authority was refused,
+        as before)."""
         problems: list[str] = []
         interrupted: list[BaseException] = []
+        authority: bool | None = None  # None: not asked for (yet)
 
         def step(what: str, call: Callable[[], Any]) -> tuple[bool, Any]:
             try:
@@ -1102,24 +1122,57 @@ class Pipeline:
                     interrupted.append(exc)
                 return False, None
 
-        ended, lease_problems = step("the lease end", self._end_lease)
-        if ended:
-            problems.extend(lease_problems)
-        budget, copy = self._budget, self._copy
-        if budget is not None and copy is not None:
-            step("the budget", lambda: budget.abandon(copy))  # an unbegun assembly is released
-        _, held = step("the claim status", self._claim_held)
-        if held or self._lock is not None:
-            token = self._token
-            authority, _ = step("the disposal is not authorized", self._authorize)
-            if authority and self._lock is not None:
-                step("the lock", self._unlock)
-            if authority and not problems and token is not None and self._claim_committed:
-                step("the claim", lambda: self._release_claim(token))
-        self._move(State.CLEANUP_INCOMPLETE if problems else State.DISPOSED)
-        self._finish(problems)
+        try:
+            self._move(State.DISPOSING)
+            ended, lease_problems = step("the lease end", self._end_lease)
+            if ended:
+                problems.extend(lease_problems)
+            budget, copy = self._budget, self._copy
+            if budget is not None and copy is not None:
+                step("the budget", lambda: budget.abandon(copy))  # an unbegun assembly is released
+            _, held = step("the claim status", self._claim_held)
+            if held or self._lock is not None:
+                token = self._token
+                authority, _ = step("the disposal is not authorized", self._authorize)
+                if authority and self._lock is not None:
+                    step("the lock", self._unlock)
+                if authority and not problems and token is not None and self._claim_committed:
+                    step("the claim", lambda: self._release_claim(token))
+            self._move(State.CLEANUP_INCOMPLETE if problems else State.DISPOSED)
+            self._finish(problems)
+        finally:
+            if self._outcome is None:
+                self._cut_short(problems, authority)
         if interrupted:
             raise interrupted[0]
+
+    def _cut_short(self, problems: list[str], authority: bool | None) -> None:
+        """D120 (P118 #5): the disposal was cut short (an interruption outside
+        its steps) before it gave an outcome. CLEANUP_INCOMPLETE is left
+        (never accepted, the claim is not released) and the lock is returned,
+        unless the disposal authority was refused (C6-A: then the lock is
+        kept). Recorded; the interruption itself goes on."""
+        reasons = [*problems, "the disposal was interrupted before its outcome"]
+        lock = self._lock
+        if authority is not False and lock is not None and not lock.released:
+            try:
+                lock.release()
+            except BaseException as exc:  # noqa: BLE001 -- recorded as a cleanup problem (CLEANUP_INCOMPLETE); the interruption that cut the disposal short goes on
+                reasons.append(f"the lock: {_reason(exc)}")
+            else:
+                if _released(lock):  # read again: ``release`` changed it
+                    self._trace.append("unlock")
+                else:
+                    reasons.append("the lock: not released")
+        for target in (State.DISPOSING, State.CLEANUP_INCOMPLETE, State.REJECTED):
+            if target in TRANSITIONS.get(self._state, frozenset()):
+                self._move(target)
+        reason = "E6_C6_CLEANUP_INCOMPLETE: " + "; ".join(reasons)
+        self._outcome = Outcome(
+            accepted=False, state=self._state or State.REJECTED,
+            reason="; ".join(r for r in (self._failure, reason) if r), result=None,
+            history=tuple(self._history), cleanup_confirmed=False,
+        )  # fmt: skip
 
     def _authorize(self) -> None:
         self._approve(Resource.SCANS, 1, Purpose.CLEANUP)

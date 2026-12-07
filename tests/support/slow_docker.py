@@ -10,6 +10,9 @@ time limit, ``None`` without one).
 ``script[(method, receipt)] = [(ok, ms), ...]``: the next calls of that method
 for that receipt, in order, before ``costs`` apply: each takes ``ms`` and then
 succeeds (``ok``) or fails; cut short by the time limit, it fails.
+
+D120 (P118 #2): ``create``, ``start_created`` and ``pid_of`` (the START path)
+are such calls too.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_core.types.ids import ReceiptId
+from agent_core.types.sandbox import Containment
 from agent_core_broker.docker_api import DockerError
 from agent_core_broker.fake import FakeSandbox
 
@@ -90,6 +94,19 @@ class SlowSandbox(FakeSandbox):
     def reap(self, receipt_id: ReceiptId) -> None:
         self._call("reap", receipt_id)
         super().reap(receipt_id)
+
+    # D120 (P118 #2): the START path's own backend calls hang like the others.
+    def create(self, receipt_id: ReceiptId, ref: str, deadline_ms: int, **extra: Any) -> str:
+        self._call("create", receipt_id)
+        return super().create(receipt_id, ref, deadline_ms, **extra)
+
+    def start_created(self, receipt_id: ReceiptId) -> Containment:
+        self._call("start_created", receipt_id)
+        return super().start_created(receipt_id)
+
+    def pid_of(self, receipt_id: ReceiptId) -> int | None:
+        self._call("pid_of", receipt_id)
+        return super().pid_of(receipt_id)
 
     def calls(self, method: str, receipt: Any = None) -> list[tuple[float, float | None, Any]]:
         """``(at, limit, grace_ms)`` of every call of ``method`` (to ``receipt``)."""

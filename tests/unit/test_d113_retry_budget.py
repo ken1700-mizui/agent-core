@@ -292,9 +292,12 @@ def test_an_expired_execution_is_stopped_before_another_executions_retries(
     broker.close()
 
 
-def test_a_deadline_reached_during_another_executions_retries_is_enforced_before_the_next(
+def test_a_deadline_reached_during_another_executions_retries_is_stopped_within_one_try(
     tmp_path: Path,
 ) -> None:
+    """D120 (P118 #10): named for what it holds since D118: the stop comes at
+    most one try (1000 ms) after the deadline, in this tick or at the very
+    start of the next one (``_tick_until_stopped``)."""
     broker, sandbox, clock = _broker(tmp_path)
     slow = _start(broker, deadline_ms=600_000)
     due = _start(broker, deadline_ms=1_000)
@@ -389,13 +392,14 @@ def test_real_time_the_retries_end_within_the_budget_and_others_are_not_held(
     broker.close()
 
 
-def test_a_deadline_that_falls_due_during_the_last_retry_is_enforced_in_the_same_tick(
+def test_a_deadline_that_falls_due_during_the_last_retry_is_stopped_within_one_try(
     tmp_path: Path,
 ) -> None:
     """After the last retry no further retry runs: the tick enforces what fell
-    due during it once more at its end (it does not wait for the next tick).
-    D118: a watchdog tick now ends within TICK_BUDGET_MS, before this deadline;
-    the next tick enforces it first, at its very start."""
+    due during it once more at its end. D118: a watchdog tick now ends within
+    TICK_BUDGET_MS, before this deadline; the next tick enforces it first, at
+    its very start. D120 (P118 #10): named for that (it was "in the same
+    tick"); the stop is at most one try (1000 ms) after the deadline."""
     broker, sandbox, clock = _broker(tmp_path)
     slow = _start(broker, deadline_ms=600_000)
     due = _start(broker, deadline_ms=1_000)
@@ -406,12 +410,14 @@ def test_a_deadline_that_falls_due_during_the_last_retry_is_enforced_in_the_same
     broker.close()
 
 
-def test_a_deadline_reached_while_the_tick_works_is_judged_when_its_turn_comes(
+def test_a_deadline_reached_while_the_tick_works_is_stopped_within_one_try(
     tmp_path: Path,
 ) -> None:
     """Each execution's expiry is judged when the tick reaches it, not at the
-    tick's start: one that fell due meanwhile is stopped at once, not after the
-    next execution's first try."""
+    tick's start: one that fell due meanwhile is stopped within one try, not
+    after the next execution's first try. D120 (P118 #10): since D118 the
+    stop may be at the very start of the next tick (``_tick_until_stopped``);
+    the name said it was judged in this tick."""
     broker, sandbox, clock = _broker(tmp_path)
     first = _start(broker, deadline_ms=1_000)  # expired: handled first
     due = _start(broker, deadline_ms=4_000)

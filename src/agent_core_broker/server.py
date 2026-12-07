@@ -115,6 +115,11 @@ RETRY_BUDGET_MS = 3_000
 # the watchdog's). A watchdog tick holds the lock a request waits for: it ends
 # within TICK_BUDGET_MS (the rest is its next tick), so a request is answered
 # within TICK_BUDGET_MS + REQUEST_BUDGET_MS, still shorter than P1's timeout.
+# D120 (P118 #2): "its own backend calls" are every call to the sandbox (Docker),
+# the START path's too (create, start_created, start, pid_of). The Deadline
+# Supervisor's calls during a START (status, reserve, register, confirm_start,
+# started) are not under REQUEST_BUDGET_MS: each is bounded only by the
+# supervisor client's own socket timeout.
 # Provisional, like RETRY_BUDGET_MS (OD-87-10).
 DUE_BUDGET_MS = 3_000
 DUE_TRY_MS = 1_000
@@ -122,6 +127,10 @@ REQUEST_BUDGET_MS = 3_000
 REQUEST_TICK_MS = 1_000
 TICK_BUDGET_MS = 1_500
 _KEPT_ERRORS = 100
+
+
+class _RequestTimeSpentError(Exception):
+    """D120 (P118 #2): nothing was left of the request for a START call."""
 
 
 class _BackendError(Exception):
@@ -248,6 +257,11 @@ class Broker:
         self._due_spent = 0
         self._due_failed_last: set[ReceiptId] = set()
         self._stop_asked: dict[ReceiptId, int] = {}
+        # D120 (P118 #1): when each receipt's enforcement was last tried (the
+        # order of the tries: a number that only grows), so the failed ones
+        # take turns, the one tried longest ago first.
+        self._due_tried: dict[ReceiptId, int] = {}
+        self._due_tries = 0
         # D118 (P115-N3): the end of the current request and of the tick before
         # it (broker clock, ms; None outside a request).
         self._request_end: int | None = None
@@ -535,6 +549,22 @@ class Broker:
         ends = [end for end in (self._request_end, self._tick_end) if end is not None]
         return None if not ends else min(ends) - self._clock.monotonic_ms()
 
+    def _within_request(self, what: str, call: Callable[..., Any], *args: Any, **kw: Any) -> Any:
+        """D120 (P118 #2): one backend call of the START path (``create``,
+        ``start_created``, ``start``, ``pid_of``, a stop of an unsupervised
+        container), run once within what is left of the request (the
+        sandbox's ``time_limit``); none starts once nothing is left
+        (``_RequestTimeSpentError``). The caller answers it as before: a
+        refusal before the acceptance is "not run", after it SANDBOX_FAILURE."""
+        cap = self._cap_ms()
+        if cap is None:
+            return call(*args, **kw)  # outside a request (not on the START path)
+        if cap <= 0:
+            _keep(self.backend_errors, f"{what}: the time of the request is spent")
+            raise _RequestTimeSpentError(what)
+        with self.sandbox.time_limit(cap / 1000):
+            return call(*args, **kw)
+
     def _answering(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
         """A backend call while answering a request: a failure that remains is
         the request's SANDBOX_FAILURE (nothing is changed by it)."""
@@ -602,11 +632,14 @@ class Broker:
 
     def _stage_input(self, body: PrepareRequest) -> bool:
         """S-R04: a bundle named by the approved workspace_ref, checked (regular
-        file, size, digests, reference) and staged read-only; False refuses."""
-        if self._inbox is None:
-            return True
+        file, size, digests, reference) and staged read-only; False refuses.
+
+        D120 (C02 T11-F4): without an inbox no input can be delivered: only a
+        program without input is prepared (never run without its input)."""
         if body.workspace_ref == EMPTY_INPUT_REF:
             return True  # the approved program has no input
+        if self._inbox is None:
+            return False  # the input cannot be delivered (the closed side)
         path = self._inbox / (body.workspace_ref.split(":", 1)[1] + ".json")
         if not path.exists():
             return False  # named by the approval but not delivered: never run without it
@@ -662,10 +695,14 @@ class Broker:
         # answered as "not run" (RECORD_UNAVAILABLE is for before this point).
         try:
             if supervised:
-                containment = self.sandbox.start_created(body.receipt_id)
+                containment = self._within_request(
+                    "start_created", self.sandbox.start_created, body.receipt_id
+                )
             else:
                 staged = self._inputs.get(str(body.attempt_id))
-                containment = self.sandbox.start(
+                containment = self._within_request(
+                    "start",
+                    self.sandbox.start,
                     body.receipt_id,
                     body.program_ref,
                     body.deadline_ms,
@@ -717,7 +754,9 @@ class Broker:
         if reservation.cgroup_parent is not None:
             extra["cgroup_parent"] = reservation.cgroup_parent
         try:
-            container_id = create(body.receipt_id, body.program_ref, body.deadline_ms, **extra)
+            container_id = self._within_request(
+                "create", create, body.receipt_id, body.program_ref, body.deadline_ms, **extra
+            )
         except Exception as exc:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE) from exc
         try:
@@ -745,7 +784,7 @@ class Broker:
         if self._supervisor is None:
             record.update(receipt_id, supervised="dev-diagnostics-without-supervisor")
             return
-        pid = self.sandbox.pid_of(receipt_id)
+        pid = self._within_request("pid_of", self.sandbox.pid_of, receipt_id)
         if pid is None:
             record.update(receipt_id, supervisor_report="no-pid")  # finished or not seen
             return
@@ -753,7 +792,7 @@ class Broker:
             self._supervisor.started(receipt_id, pid)
         except DsRefusedError as exc:
             if exc.code is DsRefusal.NOT_A_MEMBER:
-                self.sandbox.stop(receipt_id, 0)
+                self._within_request("stop", self.sandbox.stop, receipt_id, 0)
                 record.update(receipt_id, supervisor_report="NOT_A_MEMBER", stopped_by="p2")
                 raise
             record.update(receipt_id, supervisor_report=exc.code.value)
@@ -763,6 +802,7 @@ class Broker:
     def _release(self, receipt_id: ReceiptId) -> None:
         self._stop_asked.pop(receipt_id, None)
         self._due_failed_last.discard(receipt_id)
+        self._due_tried.pop(receipt_id, None)
         self._observe_failed_last.discard(receipt_id)
         if self._supervisor is None:
             return
@@ -942,7 +982,12 @@ class Broker:
         request. What does not fit is deferred to the next tick: recorded, new
         starts refused meanwhile. Receipts whose last try failed go after the
         others, so a hanging one cannot hold the others' deadlines tick after
-        tick. A deadline that cannot be read is due (closed side)."""
+        tick. A deadline that cannot be read is due (closed side).
+
+        D120 (P118 #1): among the receipts whose last try failed, the one
+        tried longest ago goes first (not the most urgent): they take turns,
+        so two or more that never answer cannot keep one that answers again
+        from ever being tried."""
         record = self._record
         if record is None or record.broken is not None:
             return
@@ -964,12 +1009,7 @@ class Broker:
         if not due:
             return
         now, boot = self._clock.monotonic_ms(), self._boot_now()
-        due.sort(
-            key=lambda e: (
-                ReceiptId(e["receipt_id"]) in self._due_failed_last,
-                self._urgency(e, now, boot),
-            )
-        )
+        due.sort(key=lambda e: self._due_order(ReceiptId(e["receipt_id"]), e, now, boot))
         for index, entry in enumerate(due):
             receipt = ReceiptId(entry["receipt_id"])
             left = self._due_left_ms()
@@ -980,6 +1020,8 @@ class Broker:
                 self.backend_unhealthy = self.backend_unhealthy or f"due {receipt} deferred"
                 return
             handled.add(receipt)
+            self._due_tries += 1
+            self._due_tried[receipt] = self._due_tries
             began = self._clock.monotonic_ms()
             try:
                 end = began + min(left, DUE_TRY_MS)
@@ -991,6 +1033,19 @@ class Broker:
                 self._due_failed_last.add(receipt)
             else:
                 self._due_failed_last.discard(receipt)
+
+    def _due_order(
+        self, receipt: ReceiptId, entry: dict[str, Any], now: int, boot: tuple[str, int] | None
+    ) -> tuple[bool, int, float]:
+        """D120 (P118 #1): the order of the enforcement. The receipts whose
+        last try failed go after the others and, among themselves, by when
+        they were last tried (longest ago first); then by urgency."""
+        failed = receipt in self._due_failed_last
+        return (
+            failed,
+            self._due_tried.get(receipt, 0) if failed else 0,
+            self._urgency(entry, now, boot),
+        )
 
     def _grace_left(self, receipt: ReceiptId, entry: dict[str, Any]) -> int:
         """D118: the grace still owed to a deadline stop: counted from when the
