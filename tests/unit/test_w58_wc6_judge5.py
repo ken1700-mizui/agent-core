@@ -61,6 +61,8 @@ GROUP_ROLES_DOC: dict[str, Any] = {
     "ipc_group_roles": ["p1", "p2"],
     "ds_group_roles": ["ds", "p2"],
 }
+# W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+IMAGE_DOC: dict[str, Any] = {"work_image_id": "sha256:" + "9" * 64}
 LABEL = {"p1": "P1", "p2": "P2", "ds": "DS"}
 DAEMON = {
     "userns-remap": "default",
@@ -83,6 +85,8 @@ def _doc(**change: Any) -> dict[str, Any]:
     doc = {**copy.deepcopy(BASE_DOC), **copy.deepcopy(NEW_DOC)}
     if "ipc_group_roles" in _fields():
         doc.update(copy.deepcopy(GROUP_ROLES_DOC))
+    if "work_image_id" in _fields():
+        doc.update(IMAGE_DOC)
     doc.update(change)
     return {k: v for k, v in doc.items() if v is not _DROP}
 
@@ -90,6 +94,8 @@ def _doc(**change: Any) -> dict[str, Any]:
 def _full_doc(**change: Any) -> dict[str, Any]:
     """The W58 approval document, the group roles always in it."""
     doc = {**copy.deepcopy(BASE_DOC), **copy.deepcopy(NEW_DOC), **copy.deepcopy(GROUP_ROLES_DOC)}
+    if "work_image_id" in _fields():
+        doc.update(IMAGE_DOC)
     doc.update(change)
     return {k: v for k, v in doc.items() if v is not _DROP}
 
@@ -229,21 +235,31 @@ def test_d1_read_is_named_before_write(what: str, change: dict[str, Any]) -> Non
 
 
 @pytest.mark.parametrize(
-    ("what", "change"),
+    ("what", "change", "reason"),
     [
-        ("anchor_key", {"mode": "0600"}),
-        ("anchor_key", {"mode": "0640"}),
-        ("authority_store", {"mode": "0750"}),
-        ("anchor_key", {"gid": UIDS["p2"], "mode": "0420"}),
+        ("anchor_key", {"mode": "0600"}, None),
+        ("anchor_key", {"mode": "0640"}, "the anchor_key gives its group or others a permission"),
+        (
+            "authority_store",
+            {"mode": "0750"},
+            "the authority_store gives its group or others a permission",
+        ),
+        ("anchor_key", {"gid": UIDS["p2"], "mode": "0420"}, "P2 can write the anchor_key"),
     ],
 )
 def test_d1_writes_by_the_owner_or_another_group_are_not_the_harness(
-    what: str, change: dict[str, Any]
+    what: str, change: dict[str, Any], reason: str | None
 ) -> None:
     """The authority's own write bit, and a write bit for a group the harness
-    is not in, are not the harness's write."""
+    is not in, are not the harness's write. W59 (designer decision K1): the
+    owner's write still passes; a group bit is now a FAIL, naming the role
+    it lets in (P2 here) or else the bit itself."""
     verdict = _verdict(_pf07(protected_stores=_stores(**{what: change})))
-    assert verdict.result == e6.PASS, (change, verdict.reasons)
+    if reason is None:
+        assert verdict.result == e6.PASS, (change, verdict.reasons)
+    else:
+        assert verdict.result == e6.FAIL, change
+        assert verdict.reasons == (reason,), change
 
 
 def test_d1_y16_a_write_only_key_is_write_not_read() -> None:
@@ -342,8 +358,9 @@ def test_d2_any_ds_roles_but_exactly_ds_p2_are_refused(roles: Any) -> None:
 
 def _with_roles(**roles: Any) -> Any:
     """An approval whose group roles differ from the only approvable ones.
-    It cannot be read from a document; it shows that the judge takes the
-    roles from the approval and not from a constant of its own."""
+    It cannot be read from a document. W58 used it to show that the judge
+    takes the roles from the approval; W59 (designer decision I1): the judge
+    checks them again, so such an instance is refused (P116 I1)."""
     import dataclasses
 
     return dataclasses.replace(e6.preflight_expected(_full_doc()), **roles)
@@ -354,10 +371,9 @@ def test_d2_the_judge_takes_the_ipc_roles_from_the_approval() -> None:
     assert _verdict(facts, e6.preflight_expected(_full_doc())).reasons == (
         "DS is in the agentcore-ipc group",
     )
-    widened = _with_roles(ipc_group_roles=frozenset({"p1", "p2", "ds"}))
-    assert _verdict(facts, widened).result == e6.PASS
-    narrowed = _with_roles(ipc_group_roles=frozenset({"p2"}))
-    assert _verdict(_pf07(), narrowed).reasons == ("P1 is in the agentcore-ipc group",)
+    for roles in (frozenset({"p1", "p2", "ds"}), frozenset({"p2"})):
+        with pytest.raises(e6.BoundsError, match="ipc_group_roles is not the approved roles"):
+            _verdict(facts, _with_roles(ipc_group_roles=roles))
 
 
 def test_d2_the_judge_takes_the_ds_roles_from_the_approval() -> None:
@@ -365,7 +381,6 @@ def test_d2_the_judge_takes_the_ds_roles_from_the_approval() -> None:
     assert _verdict(facts, e6.preflight_expected(_full_doc())).reasons == (
         "collector is in the agentcore-ds group",
     )
-    widened = _with_roles(ds_group_roles=frozenset({"ds", "p2", "collector"}))
-    assert _verdict(facts, widened).result == e6.PASS
-    narrowed = _with_roles(ds_group_roles=frozenset({"ds"}))
-    assert _verdict(_pf07(), narrowed).reasons == ("P2 is in the agentcore-ds group",)
+    for roles in (frozenset({"ds", "p2", "collector"}), frozenset({"ds"})):
+        with pytest.raises(e6.BoundsError, match="ds_group_roles is not the approved roles"):
+            _verdict(facts, _with_roles(ds_group_roles=roles))

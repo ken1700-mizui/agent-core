@@ -63,6 +63,8 @@ EXPECTED_DOC: dict[str, Any] = {
     # W58 (designer decision 2): the two groups' roles, approved values
     "ipc_group_roles": ["p1", "p2"],
     "ds_group_roles": ["ds", "p2"],
+    # W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+    "work_image_id": "sha256:" + "9" * 64,
 }
 IPC_GID = 990
 # W57 (PL4): each role's supplementary groups (docker, agentcore-ipc,
@@ -244,7 +246,11 @@ def _all_items() -> dict[str, Any]:
         },
         "PF-03": {"unit_settings": dict(UNIT), "invocation_id": "inv"},
         "PF-05": _pf05(),
-        "PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS["ds"]},
+        "PF-06": {
+            "container_cgroup_under_parent": True,
+            "parent_owner_uid": UIDS["ds"],
+            "image_id": "sha256:" + "9" * 64,
+        },
         "PF-07": _pf07(),
         "PF-10": _pf10(copy.deepcopy(MANIFEST)),
         "PF-11": _pf11(),
@@ -585,9 +591,12 @@ def test_pf07_the_harness_cannot_read_the_authority_store_nor_the_key(
 
 
 def test_pf07_a_key_others_may_only_execute_is_not_read() -> None:
-    """A file is read by its r bit; a directory also by listing or search."""
+    """A file is read by its r bit; a directory also by listing or search.
+    W59 (designer decision K1): the other bit itself is now a FAIL (BC-10:
+    no group or other permission), though no role reads the key."""
     verdict = _one("PF-07", _pf07(protected_stores=_stores("anchor_key", mode="0401")))
-    assert verdict.result == e6.PASS
+    assert verdict.result == e6.FAIL
+    assert verdict.reasons == ("the anchor_key gives its group or others a permission",)
 
 
 @pytest.mark.parametrize(
@@ -800,7 +809,13 @@ def test_i3_pf11_a_spec_mismatch_fails_even_without_a_record() -> None:
 
 
 def test_i4_x1_without_pf07_says_pf07_is_not_shown() -> None:
-    facts = {"PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": 1001}}
+    facts = {
+        "PF-06": {
+            "container_cgroup_under_parent": True,
+            "parent_owner_uid": 1001,
+            "image_id": "sha256:" + "9" * 64,
+        }
+    }
     verdict = _judge(facts)["PF-06"]
     assert verdict.result == e6.UNCONFIRMED
     assert verdict.reasons == ("the DS UID is not shown (PF-07 is not shown)",)

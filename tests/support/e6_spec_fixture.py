@@ -32,6 +32,10 @@ GROUPS: dict[str, list[int]] = {
 }
 
 
+# W59: a synthetic image ID (no such image exists)
+WORK_IMAGE_ID = "sha256:" + "9" * 64
+
+
 def expected_doc() -> dict[str, Any]:
     return {
         "users": dict(USERS),
@@ -53,6 +57,8 @@ def expected_doc() -> dict[str, Any]:
         # W58 (designer decision 2): the two groups' roles, approved values
         "ipc_group_roles": ["p1", "p2"],
         "ds_group_roles": ["ds", "p2"],
+        # W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+        "work_image_id": WORK_IMAGE_ID,
     }
 
 
@@ -126,7 +132,12 @@ def good_items() -> dict[str, Any]:
             "cgroup_driver": "cgroupfs",
             "daemon_json": json.loads(json.dumps(dict(REQUIRED_DAEMON_JSON))),
         },
-        "PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS["ds"]},
+        # W59: item 14's temporary container runs the approved work image
+        "PF-06": {
+            "container_cgroup_under_parent": True,
+            "parent_owner_uid": UIDS["ds"],
+            "image_id": expected["work_image_id"],
+        },
         "PF-07": {
             "users": {role: {"name": USERS[role], "uid": UIDS[role]} for role in USERS},
             "ds_cap_eff": "0000000000000000",

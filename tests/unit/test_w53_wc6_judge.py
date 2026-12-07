@@ -62,6 +62,8 @@ EXPECTED_DOC: dict[str, Any] = {
     # W58 (designer decision 2): the two groups' roles, approved values
     "ipc_group_roles": ["p1", "p2"],
     "ds_group_roles": ["ds", "p2"],
+    # W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+    "work_image_id": "sha256:" + "9" * 64,
 }
 # W57 (PL4): each role's supplementary groups (docker 999, agentcore-ipc 990,
 # agentcore-ds = the DS's primary group)
@@ -285,7 +287,16 @@ P109: list[tuple[str, str, dict[str, Any], str]] = [
     ),
     ("D7-e", "PF-05", {**DOCKER_OK, "security_options": "name=usernsXX"}, "!PASS"),
     ("D7-f", "PF-05", {**DOCKER_OK, "docker_version": ""}, "!PASS"),
-    ("X1", "PF-06", {"container_cgroup_under_parent": True, "parent_owner_uid": 1001}, "!PASS"),
+    (
+        "X1",
+        "PF-06",
+        {
+            "container_cgroup_under_parent": True,
+            "parent_owner_uid": 1001,
+            "image_id": "sha256:" + "9" * 64,
+        },
+        "!PASS",
+    ),
     (
         "X2",
         "PF-03",
@@ -568,7 +579,11 @@ def test_pf05_without_an_approved_version_is_unconfirmed() -> None:
 def test_pf06_x1_the_parent_must_be_owned_by_the_ds_uid() -> None:
     facts = {
         "PF-07": _pf07(),
-        "PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS["p1"]},
+        "PF-06": {
+            "container_cgroup_under_parent": True,
+            "parent_owner_uid": UIDS["p1"],
+            "image_id": "sha256:" + "9" * 64,
+        },
     }
     verdict = _judge(facts)["PF-06"]
     assert verdict.result == e6.FAIL
@@ -578,7 +593,13 @@ def test_pf06_x1_the_parent_must_be_owned_by_the_ds_uid() -> None:
 
 
 def test_pf06_without_the_ds_uid_shown_is_never_pass() -> None:
-    facts = {"PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS["ds"]}}
+    facts = {
+        "PF-06": {
+            "container_cgroup_under_parent": True,
+            "parent_owner_uid": UIDS["ds"],
+            "image_id": "sha256:" + "9" * 64,
+        }
+    }
     assert _judge(facts)["PF-06"].result == e6.UNCONFIRMED
     facts["PF-07"] = _shared()  # PF-07 does not establish the DS UID
     assert _judge(facts)["PF-06"].result == e6.UNCONFIRMED
@@ -588,7 +609,11 @@ def test_pf06_without_the_ds_uid_shown_is_never_pass() -> None:
 def test_pf06_a_malformed_owner_fails(owner: Any) -> None:
     facts = {
         "PF-07": _pf07(),
-        "PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": owner},
+        "PF-06": {
+            "container_cgroup_under_parent": True,
+            "parent_owner_uid": owner,
+            "image_id": "sha256:" + "9" * 64,
+        },
     }
     assert _judge(facts)["PF-06"].result == e6.FAIL
 
@@ -971,7 +996,11 @@ def _facts(doc: dict[str, Any]) -> dict[str, Any]:
             "PF-01": {"release": "6.8.0", "tracepoints": TP5},
             "PF-03": {"unit_settings": dict(UNIT), "invocation_id": "inv"},
             "PF-05": _pf05(),
-            "PF-06": {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS["ds"]},
+            "PF-06": {
+                "container_cgroup_under_parent": True,
+                "parent_owner_uid": UIDS["ds"],
+                "image_id": "sha256:" + "9" * 64,
+            },
             "PF-07": _pf07(),
             "PF-10": _pf10(),
             "PF-11": _pf11(),

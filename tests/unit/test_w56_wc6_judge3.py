@@ -83,6 +83,9 @@ def _approval() -> Any:
         # W58 (designer decision 2): the two groups' roles, approved values
         doc["ipc_group_roles"] = ["p1", "p2"]
         doc["ds_group_roles"] = ["ds", "p2"]
+    if "work_image_id" in getattr(e6.PreflightExpected, "__dataclass_fields__", {}):
+        # W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+        doc["work_image_id"] = "sha256:" + "9" * 64
     return e6.preflight_expected(doc)
 
 
@@ -92,6 +95,7 @@ def _no_roles_doc() -> dict[str, Any]:
     doc["anchor_key_path"] = "/var/lib/agentcore-e6-authority/anchor.key"
     doc["ipc_group_roles"] = ["p1", "p2"]
     doc["ds_group_roles"] = ["ds", "p2"]
+    doc["work_image_id"] = "sha256:" + "9" * 64
     del doc["docker_socket_roles"]
     return doc
 

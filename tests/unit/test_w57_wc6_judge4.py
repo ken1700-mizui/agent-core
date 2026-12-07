@@ -90,6 +90,9 @@ def _doc(**change: Any) -> dict[str, Any]:
     if "ipc_group_roles" in _fields():
         # W58 (designer decision 2): the two groups' roles, approved values
         doc["ipc_group_roles"], doc["ds_group_roles"] = ["p1", "p2"], ["ds", "p2"]
+    if "work_image_id" in _fields():
+        # W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+        doc["work_image_id"] = "sha256:" + "9" * 64
     doc.update(change)
     return {k: v for k, v in doc.items() if v is not _DROP}
 
@@ -296,12 +299,13 @@ def test_j3_malformed_store_paths_are_refused(change: dict[str, Any]) -> None:
         e6.preflight_expected(_doc(**change))
 
 
-def test_j3_a_key_deeper_below_the_store_is_accepted() -> None:
+def test_j3_a_key_deeper_below_the_store_is_refused() -> None:
+    """W59 (designer decision K2): the key directly in the store only; W57
+    accepted a key deeper below it (P116 K2)."""
     if "authority_store_path" not in _fields():
         pytest.fail("the approval names no store paths")
-    approval = _approval(anchor_key_path=STORE + "/keys/anchor.key")
-    stores = _stores(anchor_key={"path": STORE + "/keys/anchor.key"})
-    assert _verdict(_pf07(protected_stores=stores), approval).result == e6.PASS
+    with pytest.raises(e6.BoundsError, match="not directly in the authority's store"):
+        _approval(anchor_key_path=STORE + "/keys/anchor.key")
 
 
 @pytest.mark.parametrize(
@@ -417,14 +421,22 @@ def test_pl4_no_other_role_is_in_agentcore_ds(role: str) -> None:
 def test_j4_y29_pf06_the_parent_owned_by_another_role_fails(owner: str) -> None:
     """Y29: PF-06 is the DS's (DEADLINE_SUPERVISOR_DESIGN 200: the DS makes
     and owns the parent); P2 holding it is W55's kind of role mix-up."""
-    pf06 = {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS[owner]}
+    pf06 = {
+        "container_cgroup_under_parent": True,
+        "parent_owner_uid": UIDS[owner],
+        "image_id": "sha256:" + "9" * 64,
+    }
     verdict = e6.judge_preflight({"PF-06": pf06, "PF-07": _pf07()}, _approval(), ledger={})
     assert verdict["PF-06"].result == e6.FAIL, owner
     assert verdict["PF-06"].reasons == ("the parent cgroup is not owned by the DS UID",)
 
 
 def test_j4_y29_pf06_the_ds_owning_the_parent_is_the_control() -> None:
-    pf06 = {"container_cgroup_under_parent": True, "parent_owner_uid": UIDS["ds"]}
+    pf06 = {
+        "container_cgroup_under_parent": True,
+        "parent_owner_uid": UIDS["ds"],
+        "image_id": "sha256:" + "9" * 64,
+    }
     verdict = e6.judge_preflight({"PF-06": pf06, "PF-07": _pf07()}, _approval(), ledger={})
     assert verdict["PF-06"].result == e6.PASS
 

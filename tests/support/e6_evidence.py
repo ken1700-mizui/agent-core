@@ -966,7 +966,15 @@ class PreflightExpected:
     ``ipc_group_roles`` and ``ds_group_roles`` (W58, designer decision 2) are
     the roles approved in the agentcore-ipc and agentcore-ds groups:
     required, and exactly P1 and P2, and the DS and P2 (A
-    tools/e5/setup_host.sh 84-86, tests/support/os_layout.py 22-23)."""
+    tools/e5/setup_host.sh 84-86, tests/support/os_layout.py 22-23).
+    W59 (designer decision K2): the key is directly in the store
+    (``dirname(anchor_key_path) == authority_store_path``). W59 (W58
+    judgment 2; W50 BC-2, BC-5, 6 #28; W51 item 14): ``work_image_id`` is
+    the approved ID (``sha256:`` and 64 hex digits) of the E-6 work image,
+    E-5's busybox, also the image of item 14's temporary container. W59
+    (designer decision I1): ``judge_preflight`` checks the approved values
+    again, so an instance not made by ``preflight_expected`` (for example
+    by ``dataclasses.replace``) cannot widen them."""
 
     users: Mapping[str, str]
     docker_version: str
@@ -979,6 +987,7 @@ class PreflightExpected:
     anchor_key_path: str
     ipc_group_roles: frozenset[str]
     ds_group_roles: frozenset[str]
+    work_image_id: str
 
 
 _EXPECTED_KEYS = frozenset(
@@ -996,6 +1005,8 @@ _EXPECTED_KEYS = frozenset(
         # W58 (designer decision 2): the two groups' roles, required
         "ipc_group_roles",
         "ds_group_roles",
+        # W59 (W58 judgment 2; W51 item 14): the work image's approved ID
+        "work_image_id",
     }
 )
 # W57 (P114 J2, W56 decision 2): the only approvable Docker socket roles. P1
@@ -1010,6 +1021,18 @@ APPROVED_DS_GROUP_ROLES = ("ds", "p2")
 
 def _hex64(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _image_id(value: Any) -> bool:
+    """W59: a Docker image ID as ``docker image inspect --format '{{.Id}}'``
+    shows it (A tools/e5/setup_host.sh 60, 112-113)."""
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
+
+
+def _key_in_store(store: str, key: str) -> bool:
+    """W59 (designer decision K2): the key directly in the store
+    (``dirname(key) == store``), never in a directory below it."""
+    return key.rpartition("/")[0] == store
 
 
 def _name(value: Any) -> bool:
@@ -1050,6 +1073,10 @@ def preflight_expected(doc: Any) -> PreflightExpected:
     store, key = _area_path(doc["authority_store_path"]), _area_path(doc["anchor_key_path"])
     if store is None or key is None or not key.startswith(store + "/"):
         raise BoundsError("the authority's store and the anchor key below it need their paths")
+    if not _key_in_store(store, key):
+        raise BoundsError("the anchor key is not directly in the authority's store")
+    if not _image_id(doc["work_image_id"]):
+        raise BoundsError("the work image needs its approved image ID (sha256: and 64 hex digits)")
     return PreflightExpected(
         MappingProxyType(dict(users)),
         doc["docker_version"],
@@ -1062,7 +1089,30 @@ def preflight_expected(doc: Any) -> PreflightExpected:
         key,
         frozenset(doc["ipc_group_roles"]),
         frozenset(doc["ds_group_roles"]),
+        doc["work_image_id"],
     )
+
+
+def _approved_values_problem(expected: PreflightExpected) -> str | None:
+    """W59 (designer decision I1): the approved values of an instance,
+    checked again against the approved constants and forms (the same rules
+    as ``preflight_expected``), whoever made the instance."""
+    for name, approved in (
+        ("docker_socket_roles", APPROVED_SOCKET_ROLES),
+        ("ipc_group_roles", APPROVED_IPC_GROUP_ROLES),
+        ("ds_group_roles", APPROVED_DS_GROUP_ROLES),
+    ):
+        roles = getattr(expected, name)
+        if type(roles) is not frozenset or roles != frozenset(approved):
+            return f"{name} is not the approved roles"
+    store, key = expected.authority_store_path, expected.anchor_key_path
+    if _area_path(store) != store or _area_path(key) != key:
+        return "the store or key path is not an approved path"
+    if not _key_in_store(store, key):
+        return "the anchor key is not directly in the authority's store"
+    if not _image_id(expected.work_image_id):
+        return "the work image ID is not an image ID"
+    return None
 
 
 @dataclass(frozen=True)
@@ -1237,6 +1287,16 @@ ROLE_ORDER = ("p1", "p2", "ds", "collector", "authority", "harness")
 _ROLE_LABEL = {"p1": "P1", "p2": "P2", "ds": "DS"}
 # W55 (designer decision; W50 BC-10): what the harness must not read
 PROTECTED_STORES = frozenset({"authority_store", "anchor_key"})
+# W59 (designer decision K1; W50 BC-10): the roles that can neither read nor
+# write the store and the key, the harness named first (W55-W58)
+STORE_DENIED_ROLES = ("harness", "p1", "p2", "ds", "collector")
+_STORE_LABEL = {
+    "harness": "the harness",
+    "p1": "P1",
+    "p2": "P2",
+    "ds": "the DS",
+    "collector": "the collector",
+}
 _GROUP_KEYS = frozenset({"primary", "gids"})
 _STORE_KEYS = frozenset({"path", "is_dir", "uid", "gid", "mode"})
 # W56 (W55 decision 3): whether the entry has an extended ACL (getfacl);
@@ -1283,15 +1343,25 @@ def _groups(f: dict[str, Any]) -> dict[str, list[int]] | str:
     return out
 
 
-def _harness_reads(
-    f: dict[str, Any], uids: Mapping[str, int], gids: list[int], expected: PreflightExpected
+def _protected_stores(
+    f: dict[str, Any],
+    uids: Mapping[str, int],
+    groups: Mapping[str, list[int]],
+    expected: PreflightExpected,
 ) -> _Problem:
     """W55 (designer decision): the harness UID cannot read the authority's
     store nor the anchor key (W51 item 6: by owner and mode; a directory is
     read by listing or searching it). W57 (P114 J3; W50 BC-10): the entries
     are the approved paths, the store a directory and the key a file, both
     owned by the authority. W58 (designer decision 1; W50 BC-10): nor write
-    them; read is named first."""
+    them; read is named first.
+    W59 (designer decision K1): the judge judges BC-10's layout itself: no
+    group and no other bit (``mode & 0o077 == 0``), so that none of p1, p2,
+    ds, collector and harness reads or writes them (each is named when the
+    mode lets it in; the harness first, as before). (I2) The owner's bits
+    let the authority use them: ``r`` on the key, ``rwx`` on the store. The
+    ACL rule is W56's: a mode that keeps them closed still needs the ACL
+    fact, without an extended ACL."""
     stores = f.get("protected_stores")
     if not isinstance(stores, Mapping) or set(stores) != PROTECTED_STORES:
         return "the authority's store and the anchor key are not shown"
@@ -1316,14 +1386,26 @@ def _harness_reads(
             return f"the {what} is not at its approved path"
         if entry["is_dir"] is not (what == "authority_store"):
             return f"the {what} is not a {'directory' if what == 'authority_store' else 'file'}"
-        if _access(uids["harness"], gids, entry, 0o5 if entry["is_dir"] else 0o4):
-            return f"the harness can read the {what}"
-        # W58 (designer decision 1; W50 BC-10): nor write it (a directory's
-        # w bit lets entries be made or removed; a file's lets it be changed)
-        if _access(uids["harness"], gids, entry, 0o2):
-            return f"the harness can write the {what}"
-        if entry["uid"] != uids["authority"]:
-            return f"the {what} is not owned by the authority"
+        # the harness first, then the owner, then the other roles (W55-W58's
+        # reasons kept: a store the harness owns is named as read by it)
+        for role in STORE_DENIED_ROLES:
+            label = _STORE_LABEL[role]
+            if _access(uids[role], groups[role], entry, 0o5 if entry["is_dir"] else 0o4):
+                return f"{label} can read the {what}"
+            # W58 (designer decision 1; W50 BC-10): nor write it (a directory's
+            # w bit lets entries be made or removed; a file's lets it be changed)
+            if _access(uids[role], groups[role], entry, 0o2):
+                return f"{label} can write the {what}"
+            if role == "harness" and entry["uid"] != uids["authority"]:
+                return f"the {what} is not owned by the authority"
+        mode = _mode4(entry["mode"])
+        assert mode is not None  # a malformed mode is refused above
+        if mode & 0o077:
+            return f"the {what} gives its group or others a permission"
+        if what == "anchor_key" and not mode & 0o400:
+            return "the authority cannot read the anchor_key"
+        if what == "authority_store" and mode & 0o700 != 0o700:
+            return "the authority cannot read, write and search the authority_store"
         if unknown is None:
             unknown = _acl_unknown(entry, f"the {what}")
     return unknown
@@ -1397,13 +1479,21 @@ def _pf07(f: dict[str, Any], ctx: _Context) -> _Problem:
     found += _group_members(f, groups, docker_gid, ctx.expected)
     # W57 (P114 J1): the mode decided every role above; the ACL may still open it
     found.append(_acl_unknown(sock, "the Docker socket"))
-    found.append(_harness_reads(f, uids, groups["harness"], ctx.expected))
+    found.append(_protected_stores(f, uids, groups, ctx.expected))
     return _worst(found)
 
 
 def _pf06(f: dict[str, Any], ctx: _Context) -> _Problem:
     """The container under the reserved parent, and the parent still owned
-    by the DS UID that PF-07 shows (W53, P109 X1: never just ``>= 1``)."""
+    by the DS UID that PF-07 shows (W53, P109 X1: never just ``>= 1``).
+    W59 (W58 judgment 2; W51 item 14): the temporary container's image ID
+    is shown, and an ID other than the approved ``work_image_id`` is a FAIL
+    (item 14 does not run it), named before the placement."""
+    image = f.get("image_id")
+    if not _image_id(image):
+        return "the image of the temporary container is not shown"
+    if ctx.expected is not None and image != ctx.expected.work_image_id:
+        return "the temporary container's image is not the approved work image"
     owner = _count(f.get("parent_owner_uid"), minimum=0)
     if f.get("container_cgroup_under_parent") is not True or owner is None:
         return "A1 placement with userns-remap not shown"
@@ -1634,9 +1724,16 @@ def judge_preflight(
     is UNCONFIRMED without it. ``ledger`` is the out-of-VM operator's record
     (``{"PF-10": {"manifest_sha256": ...}, "PF-11": {"procedure_sha256":
     {...}}}``), never part of the facts. An ``expected`` that is not a
-    ``PreflightExpected`` is no approval."""
+    ``PreflightExpected`` is no approval. W59 (designer decision I1): a
+    ``PreflightExpected`` whose approved values are not the approved
+    constants and forms is a ``BoundsError``, as in ``preflight_expected``."""
     if not isinstance(expected, PreflightExpected):
         expected = None  # W55 (P112 I5): only an approved expectation counts
+    else:
+        # W59 (designer decision I1): the approved values checked again
+        refused = _approved_values_problem(expected)
+        if refused is not None:
+            raise BoundsError(f"the preflight expectation is not an approved one: {refused}")
     ctx = _Context(facts, expected, ledger if isinstance(ledger, Mapping) else {})
     verdicts: dict[str, Verdict] = {}
     for item, check in PREFLIGHT.items():
