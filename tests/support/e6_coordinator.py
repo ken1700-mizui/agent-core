@@ -617,11 +617,21 @@ def run_e6(
     apart from ``facts`` and judged with them; without it PF-10 and PF-11
     are UNCONFIRMED. The export carries only its fingerprint. D121 (D117 9
     judgment 2): every trace window is read with the print formats PF-01
-    saved (``e6_tracefs.formats_of``)."""
+    saved (``e6_tracefs.formats_of``).
+
+    D121 (D119 decision 2): a return after the run started (its trusted
+    collector, from which on permits are used, records opened, containers
+    made) has called ``finish`` exactly once: when the finalization did not
+    call it (it could not start by the deadline, or its gate refused the
+    step), ``run_e6`` calls it after the finalization and says so
+    (``LATE_FINISH``); a failure of it is raised with the report. A return
+    before the start (the specification changed, no bounds or population,
+    no trust, a missing adapter, the preparation's budget) calls nothing and
+    reports why."""
     once = _Once(finish)
     progress = _Progress()
     try:
-        return _run_e6(
+        report = _run_e6(
             spec, plan, adapters=adapters, record_path=record_path, key=key, facts=facts,
             clock=clock, finish=once, judged=judged, trust=trust, progress=progress,
             preflight_ledger=preflight_ledger,
@@ -629,6 +639,22 @@ def run_e6(
     except BaseException as failure:
         _ended(failure, spec, plan, judged, progress, once)
         raise
+    if progress.collector is None or once.entered:
+        return report  # not started (nothing to finish), or finished once
+    report = replace(report, reasons=(*report.reasons, LATE_FINISH))
+    try:
+        once()
+    except BaseException as failure:
+        failure.e6_report = replace(  # type: ignore[attr-defined]
+            report, reasons=(*report.reasons, f"the run's finish failed: {_describe(failure)}")
+        )
+        raise
+    return report
+
+
+# D121 (D119 decision 2): the reason of a started run whose finalization did
+# not call ``finish`` (``run_e6`` called it after the finalization)
+LATE_FINISH = "the run's finish was called after the finalization did not call it"
 
 
 @dataclass
