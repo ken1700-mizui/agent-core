@@ -12,6 +12,7 @@ import pytest
 from agent_core_broker.docker_backend import DIAGNOSTIC_PROGRAMS
 from support import e6_evidence as e6
 from support import nv1_match as nv1
+from support.e6_spec_fixture import expected_doc
 
 MS = 1_000_000
 B_MS = 2_000_000
@@ -311,7 +312,12 @@ def test_dq8_restored_negatives(judge: str, out: str, result: str) -> None:
 
 
 def test_preflight_needs_specific_facts_never_a_flag() -> None:
-    verdicts = e6.judge_preflight({item: {"ok": True} for item in e6.PREFLIGHT})
+    generic = {item: {"ok": True} for item in e6.PREFLIGHT}
+    # W53: without the approved expectation an item that needs it is
+    # UNCONFIRMED; with it, a generic flag fails every item. Never PASS.
+    assert all(v.result != e6.PASS for v in e6.judge_preflight(generic).values())
+    expected = e6.preflight_expected(expected_doc())
+    verdicts = e6.judge_preflight(generic, expected, ledger={})
     assert all(v.result == e6.FAIL for v in verdicts.values())
     assert e6.judge_preflight({})["PF-13"].result == e6.UNCONFIRMED
 

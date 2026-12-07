@@ -24,6 +24,7 @@ from support import e6_evidence as e6
 from support import e6_harness as harness
 from support import nv1_match as nv1
 from support import supervisor_world as dsw
+from support.e6_spec_fixture import expected_doc
 from support.e6_trace import CpuStats, TraceCollector, TraceEvent
 
 MS = 1_000_000
@@ -308,7 +309,10 @@ def test_r09_nothing_runs_without_limits_and_an_external_stop(adapter: Adapter) 
 
 def test_r09_a_generic_ok_never_passes_preflight() -> None:
     generic = {item: {"ok": True} for item in e6.PREFLIGHT}
-    assert all(v.result == e6.FAIL for v in e6.judge_preflight(generic).values())
+    # W53: never PASS; FAIL for every item once the approved expectation is given
+    assert all(v.result != e6.PASS for v in e6.judge_preflight(generic).values())
+    expected = e6.preflight_expected(expected_doc())
+    assert all(v.result == e6.FAIL for v in e6.judge_preflight(generic, expected).values())
     assert e6.judge_preflight({})["PF-01"].result == e6.UNCONFIRMED
     good = {
         "release": "6.8.0-45-generic",
@@ -316,6 +320,7 @@ def test_r09_a_generic_ok_never_passes_preflight() -> None:
             "cgroup:cgroup_rmdir",
             "cgroup:cgroup_attach_task",
             "sched:sched_process_exit",
+            "sched:sched_process_fork",  # W53 (W51-D3): the fifth tracepoint
             "signal:signal_generate",
         ],
     }
