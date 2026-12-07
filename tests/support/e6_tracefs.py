@@ -10,11 +10,22 @@ Anything the parser cannot read makes the window INCOMPLETE (never
 dropped silently): a lost-events mark, a line that is not an event, an
 event without its fields, a CPU without its statistics.
 
-UNVERIFIED: the field names of each tracepoint on the E-6 kernel. The
-defaults (``FIELDS``) follow the tracepoint format files as commonly
-published; the real names must be read from
-``events/<subsystem>/<event>/format`` on the approved kernel and passed as
-``fields``.
+D117 (C02 T18-F1, C5-N1, C5-N2): the fields are read BY POSITION, following
+the event's print format (the ``print fmt`` of
+``events/<subsystem>/<event>/format``; PF saves the whole text and
+``print_fmt`` takes the format from it), never by scanning ``key=value``
+(the workload chooses ``comm``, printed after the fields that matter: a comm
+of ``a dst_id=7`` used to win). Each conversion is named by the label
+printed before it (``dst_id=%llu`` -> ``dst_id``); ``fields`` maps the
+canonical names to those labels. A line must match its whole format, in one
+way only (the lazy and the greedy reading agree; the line prefix likewise);
+an ambiguous line, a line of another format, an event without a usable
+format are not read, and the window is incomplete.
+
+UNVERIFIED: the print formats of the E-6 kernel. The defaults
+(``DEFAULT_FORMATS``, ``FIELDS``) follow the tracepoint definitions as
+commonly published; the real formats come from the approved kernel (PF) and
+are passed as ``formats``.
 
 D67 (D66-04): a signal keeps its code, generation type (``grp``) and result
 (``res``); their meaning is named only through a GIVEN ``signal_results``
@@ -35,9 +46,10 @@ from support.e5_signal_trace import _stats_block, cpu_list
 from support.e6_adapters import RawTrace
 from support.e6_trace import CpuStats, TraceCollector, TraceEvent
 
-# canonical field -> the tracepoint's field name (unverified defaults)
+# canonical field -> the label the print format gives it (unverified defaults)
 FIELDS: dict[str, dict[str, str]] = {
-    "sched:sched_process_fork": {"parent_pid": "parent_pid", "child_pid": "child_pid"},
+    # D117 (C02 T18-F1): the kernel prints the parent as ``pid=``
+    "sched:sched_process_fork": {"parent_pid": "pid", "child_pid": "child_pid"},
     "sched:sched_process_exit": {"pid": "pid"},
     "cgroup:cgroup_rmdir": {"id": "id"},
     "cgroup:cgroup_attach_task": {"pid": "pid", "dst_id": "dst_id"},
@@ -49,15 +61,33 @@ FIELDS: dict[str, dict[str, str]] = {
         "res": "res",
     },
 }
+# event -> its print format (unverified defaults; the real ones come from PF)
+DEFAULT_FORMATS: dict[str, str] = {
+    "sched:sched_process_fork": "comm=%s pid=%d child_comm=%s child_pid=%d",
+    "sched:sched_process_exit": "comm=%s pid=%d prio=%d",
+    "cgroup:cgroup_rmdir": "root=%d id=%llu level=%d path=%s",
+    "cgroup:cgroup_attach_task": (
+        "dst_root=%d dst_id=%llu dst_level=%d dst_path=%s pid=%d comm=%s"
+    ),
+    "signal:signal_generate": "sig=%d errno=%d code=%d comm=%s pid=%d grp=%d res=%d",
+}
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 MAX_LINE_BYTES = 4096
 MAX_STATS_BLOCKS = 1024
 
-_LINE = re.compile(
-    r"^\s*(?P<comm>.+?)-(?P<tid>\d+)\s+(?:\(\s*(?P<tgid>[\d-]+)\)\s+)?\[(?P<cpu>\d+)\]\s+"
-    r"(?:\S{4,6}\s+)?(?P<sec>\d+)\.(?P<frac>\d{1,9}):\s+(?P<event>\w+):\s+(?P<rest>.*)$"
+_PREFIX = (
+    r"^\s*(?P<comm>.+{q})-(?P<tid>\d+)\s+(?:\(\s*(?P<tgid>[\d-]+)\)\s+)?\[(?P<cpu>\d+)\]\s+"
+    r"(?:\S{{4,6}}\s+)?(?P<sec>\d+)\.(?P<frac>\d{{1,9}}):\s+(?P<event>\w+):\s+(?P<rest>.*)$"
 )
-_FIELD = re.compile(r"(\w+)=(\S+)")
+_LINE = re.compile(_PREFIX.format(q="?"))
+# D117: the same prefix read greedily; a line where the two disagree is ambiguous
+_LINE_GREEDY = re.compile(_PREFIX.format(q=""))
+# a conversion of a print format (only these are read; anything else -> unusable)
+_CONVERSION = re.compile(r"%(?P<spec>lld|llu|ld|lu|d|i|u|s|%)")
+_SIGNED = r"-?\d+"
+_UNSIGNED = r"\d+"
+_LABEL = re.compile(r"(?:^|\s)(\w+)=$")
+_PRINT_FMT = re.compile(r'^print fmt: "((?:[^"\\]|\\.)*)"', re.MULTILINE)
 _LOST = re.compile(r"\[LOST \d+ EVENTS\]")
 _SUBSYSTEM = {
     "sched_process_fork": "sched",
@@ -86,12 +116,86 @@ def _int(value: str) -> int | None:
     return int(value) if re.fullmatch(r"-?\d+", value) else None
 
 
+def print_fmt(format_text: str) -> str | None:
+    """The print format of a saved tracepoint ``format`` text (the quoted
+    string of its ``print fmt:`` line), or None when there is none. Only
+    ``\\"`` and ``\\\\`` are unescaped; any other escape makes it unusable
+    (None)."""
+    m = _PRINT_FMT.search(format_text)
+    if m is None:
+        return None
+    body = m.group(1)
+    if re.search(r'\\[^"\\]', body):
+        return None
+    return re.sub(r'\\(["\\])', r"\1", body)
+
+
+@dataclass(frozen=True)
+class _Format:
+    """A print format compiled to two whole-line readings (lazy, greedy)."""
+
+    lazy: re.Pattern[str]
+    greedy: re.Pattern[str]
+    labels: tuple[str, ...]
+
+
+def _compile(fmt: str, wanted: Mapping[str, str]) -> _Format | str:
+    """The compiled format, or why it is unusable (fail closed)."""
+    if not fmt:
+        return "an empty format"
+    lazy: list[str] = []
+    greedy: list[str] = []
+    labels: list[str] = []
+    numeric: set[str] = set()
+    literal = ""
+    pos = 0
+    while (at := fmt.find("%", pos)) != -1:
+        literal += fmt[pos:at]
+        m = _CONVERSION.match(fmt, at)
+        if m is None:
+            return f"an unsupported conversion at {at}"
+        pos = m.end()
+        spec = m.group("spec")
+        if spec == "%":
+            literal += "%"
+            continue
+        label = _LABEL.search(literal)
+        if label is None:
+            return f"a conversion without a label at {at}"
+        name = label.group(1)
+        if name in labels:
+            return f"the label {name} twice"
+        labels.append(name)
+        if spec == "s":
+            lazy.append(re.escape(literal) + "(.*?)")
+            greedy.append(re.escape(literal) + "(.*)")
+        else:
+            digits = _UNSIGNED if "u" in spec else _SIGNED
+            lazy.append(re.escape(literal) + f"({digits}?)")
+            greedy.append(re.escape(literal) + f"({digits})")
+            numeric.add(name)
+        literal = ""
+    literal += fmt[pos:]
+    if not labels:
+        return "no conversion"
+    for canonical, label_name in wanted.items():
+        if label_name not in numeric:
+            return f"no numeric {label_name} (for {canonical})"
+    tail = re.escape(literal)
+    return _Format(
+        re.compile("".join(lazy) + tail, re.DOTALL),
+        re.compile("".join(greedy) + tail, re.DOTALL),
+        tuple(labels),
+    )
+
+
 def parse_raw(
     raw: RawTrace,
     *,
     expected_cpus: frozenset[int],
     max_events: int,
     fields: Mapping[str, Mapping[str, str]] = FIELDS,
+    formats: Mapping[str, str] = DEFAULT_FORMATS,
     signal_results: Mapping[int, str] | None = None,
     max_input_bytes: int = MAX_INPUT_BYTES,
     max_line_bytes: int = MAX_LINE_BYTES,
@@ -109,6 +213,11 @@ def parse_raw(
     )
     problems: list[str] = []
     lines = events = lost = malformed = 0
+    compiled: dict[str, _Format | str] = {
+        name: _compile(formats[name], wanted) if name in formats else "no print format"
+        for name, wanted in fields.items()
+    }
+    reported: set[str] = set()
     text = raw.text
     if len(text.encode("utf-8", "surrogatepass")) > max_input_bytes:
         collector.overflow += 1  # never complete; nothing beyond the bound is read
@@ -132,13 +241,34 @@ def parse_raw(
             malformed += 1
             collector.unknown += 1
             continue
+        g = _LINE_GREEDY.match(line)
+        if g is None or g.groupdict() != m.groupdict():
+            malformed += 1  # D117: the prefix fits two ways
+            collector.unknown += 1
+            problems.append("a line prefix read two ways (ambiguous)")
+            continue
         event = m.group("event")
         name = f"{_SUBSYSTEM.get(event, '?')}:{event}"
-        found = dict(_FIELD.findall(m.group("rest")))
         wanted = fields.get(name)
         if wanted is None:
             collector.unknown += 1  # an event the window was not set up for
             continue
+        fmt = compiled[name]
+        if isinstance(fmt, str):
+            malformed += 1  # D117: no usable print format: nothing of it is read
+            collector.unknown += 1
+            if name not in reported:
+                reported.add(name)
+                problems.append(f"{name}: no usable print format ({fmt})")
+            continue
+        rest = m.group("rest")
+        first, second = fmt.lazy.fullmatch(rest), fmt.greedy.fullmatch(rest)
+        if first is not None and second is not None and first.groups() != second.groups():
+            malformed += 1  # D117: the fields fit the format two ways
+            collector.unknown += 1
+            problems.append(f"{name}: a line read two ways (ambiguous fields)")
+            continue
+        found = dict(zip(fmt.labels, first.groups(), strict=True)) if first is not None else {}
         values: dict[str, int] = {}
         for canonical, field_name in wanted.items():
             value = _int(found.get(field_name, ""))

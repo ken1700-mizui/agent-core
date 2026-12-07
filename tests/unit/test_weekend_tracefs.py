@@ -12,7 +12,7 @@ from support import e6_cases as cases
 from support import e6_evidence as e6
 from support.e6_adapters import RawTrace
 from support.e6_trace import KERNEL_SOURCE_SIGNAL_RESULTS
-from support.e6_tracefs import FIELDS, parse_raw
+from support.e6_tracefs import DEFAULT_FORMATS, FIELDS, parse_raw
 
 STATS = (
     "entries: {n}\noverrun: 0\ncommit overrun: 0\nbytes: 100\noldest event ts: 1.0\n"
@@ -196,10 +196,17 @@ def test_anything_unread_makes_the_window_incomplete(change: str) -> None:
 
 
 def test_the_field_names_are_configurable() -> None:
-    """The real names come from the approved kernel's format files."""
+    """The real names come from the approved kernel's format files. D117: the
+    format (with its labels) is given too; the fields are read by position."""
     renamed = {**FIELDS, "cgroup:cgroup_attach_task": {"pid": "pid", "dst_id": "dst_cgrp_id"}}
+    formats = {
+        **DEFAULT_FORMATS,
+        "cgroup:cgroup_attach_task": DEFAULT_FORMATS["cgroup:cgroup_attach_task"].replace(
+            "dst_id=", "dst_cgrp_id="
+        ),
+    }
     line = LINES[3].replace("dst_id=99", "dst_cgrp_id=99")
-    collector, report = _parse(_raw([LINES[1], LINES[2], line]), fields=renamed)
+    collector, report = _parse(_raw([LINES[1], LINES[2], line]), fields=renamed, formats=formats)
     assert report.malformed == 0
     assert collector.events[-1].fields == {"pid": 101, "dst_id": 99}
     _, default = _parse(_raw([LINES[1], LINES[2], line]))
