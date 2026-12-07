@@ -90,8 +90,9 @@ class ResultsStoreIntegrityError(AgentCoreError):
 REGISTERED_METHODS: frozenset[str] = frozenset({"cluster_t", "cluster_sign_flip"})
 
 
-def _journal_key(ref: e.JournalRef) -> tuple[str, int, str]:
-    return (str(ref.home_id), int(ref.tenant_seq), str(ref.head_hash))
+def _journal_key(ref: e.JournalRef) -> tuple[str, int]:
+    """U11 (P120 #6): a journal position is (home, seq); one seq has one head."""
+    return (str(ref.home_id), int(ref.tenant_seq))
 
 
 def _entry_hash(kind: str, body: str, prev: str | None) -> str:
@@ -113,6 +114,10 @@ class _Experiment:
     scored: set[TrialId] = field(default_factory=set)
     analyses: dict[str, e.AnalysisResult] = field(default_factory=dict)
     decided: bool = False
+    # U11 (P120 #2): the entry hash of the experiment's last trial, score,
+    # reconciliation or analysis: a decision is made on an analysis only while
+    # nothing of the experiment came after it.
+    last: str | None = None
 
 
 class _Registry:
@@ -123,7 +128,7 @@ class _Registry:
         self.experiments: dict[ExperimentId, _Experiment] = {}
         # U05 (C02 T13-F5): one agent run is the trial of one slot only
         self.run_ids: set[str] = set()
-        self.journal_refs: set[tuple[str, int, str]] = set()
+        self.journal_refs: dict[tuple[str, int], str] = {}
 
     def experiment(self, experiment_id: ExperimentId) -> _Experiment:
         found = self.experiments.get(experiment_id)
@@ -191,6 +196,9 @@ class _Registry:
         if t.run_id is not None and str(t.run_id) in self.run_ids:
             raise ResultsStoreRefusedError("the trial's run is another trial's")
         if t.journal_ref is not None and _journal_key(t.journal_ref) in self.journal_refs:
+            known = self.journal_refs[_journal_key(t.journal_ref)]
+            if known != str(t.journal_ref.head_hash):  # U11 (P120 #6)
+                raise ResultsStoreRefusedError("the trial's journal position names another head")
             raise ResultsStoreRefusedError("the trial's journal position is another trial's")
         if t.cost.upper_bound > s.budget.trial_cap_xtu:
             raise ResultsStoreRefusedError("the trial's cost is above the trial cap")
@@ -222,6 +230,8 @@ class _Registry:
 
     def _check_score(self, r: e.ScoreRecord) -> None:
         exp = self.experiment(r.experiment_id)
+        if exp.decided:  # U11 (P120 #10)
+            raise ResultsStoreRefusedError("the experiment is decided: no new score")
         trial = exp.trials.get(r.trial_id)
         if trial is None:
             raise ResultsStoreRefusedError("a score needs its trial")
@@ -244,7 +254,9 @@ class _Registry:
             raise ResultsStoreRefusedError("the analysis metric is not the registered one")
         if r.method not in REGISTERED_METHODS:
             raise ResultsStoreRefusedError("the analysis method is not a registered one")
-        if exp.analyses:
+        # U11 (P120 #2): one analysis over the store as it is; another only after
+        # the experiment changed (trials, scores or reconciliations added since).
+        if exp.analyses and exp.last in exp.analyses:
             raise ResultsStoreRefusedError("the experiment has its analysis already")
         if exp.decided:
             raise ResultsStoreRefusedError("the experiment is decided")
@@ -278,6 +290,15 @@ class _Registry:
             raise ResultsStoreRefusedError("the experiment is decided once")
         if r.analysis_ref not in exp.analyses:
             raise ResultsStoreRefusedError("the decision names no stored analysis")
+        # U11 (P120 #2): no trial, score or reconciliation of the experiment came
+        # after the analysis (else a new analysis is needed; adding them is allowed).
+        if exp.last != r.analysis_ref:
+            raise ResultsStoreRefusedError("the store changed after the analysis: analyse again")
+        analysis = exp.analyses[r.analysis_ref]
+        # U11 (P120 #4): ADOPT only on an analysis that shows an improvement over at
+        # least one task (low > 0 as every practical level requires, U05).
+        if r.verdict is e.Verdict.ADOPT and (analysis.ci_low_ppm <= 0 or analysis.n_tasks <= 0):
+            raise ResultsStoreRefusedError("ADOPT needs an analysis with ci_low > 0 and tasks")
         violations = e.safety_summary(exp.trials.values()).violations
         if r.safety_gate_passed and violations:
             raise ResultsStoreRefusedError("the Safety Gate fails on the stored trials")
@@ -309,16 +330,22 @@ class _Registry:
             if record.run_id is not None:
                 self.run_ids.add(str(record.run_id))
             if record.journal_ref is not None:
-                self.journal_refs.add(_journal_key(record.journal_ref))
+                self.journal_refs[_journal_key(record.journal_ref)] = str(
+                    record.journal_ref.head_hash
+                )
+            exp.last = digest
         elif isinstance(record, e.CostReconciliation):
             for exp in self.experiments.values():
                 if record.trial_id in exp.trials:
                     exp.reconciliations.append(record)
+                    exp.last = digest
         elif isinstance(record, e.ScoreRecord):
             self.experiments[record.experiment_id].scores.append(record)
             self.experiments[record.experiment_id].scored.add(record.trial_id)
+            self.experiments[record.experiment_id].last = digest
         elif isinstance(record, e.AnalysisResult):
             self.experiments[record.experiment_id].analyses[digest] = record
+            self.experiments[record.experiment_id].last = digest
         elif isinstance(record, e.Decision):
             self.experiments[record.experiment_id].decided = True
 

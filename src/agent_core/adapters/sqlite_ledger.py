@@ -482,7 +482,14 @@ def _record_cost(
     # U04 (Q05 R4): an excess already recorded with a lower bound above the
     # reservation (``_report_usage``) is not recorded again; only what the actual
     # amount adds above max(reservation, that lower bound) is a new OVERRUN entry.
-    recorded = max(row["reserved_micro"], row["spent_lower_micro"])
+    # U11 (P120 #1): a final report already recorded its excess (spent_known):
+    # the settlement compares with that cost too, so the same excess is not
+    # recorded (or blocked) again; only an amount above it is new.
+    recorded = max(
+        row["reserved_micro"],
+        row["spent_lower_micro"],
+        row["spent_micro"] if row["spent_known"] else 0,
+    )
     row = _move(cur, row, target, now_ms, hold_micro=0, spent_micro=actual, spent_known=1)
     if actual > recorded:
         # The actual amount is recorded in full; new reservations stop (E 4.1).

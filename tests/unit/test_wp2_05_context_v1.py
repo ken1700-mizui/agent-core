@@ -172,10 +172,25 @@ def _summary(**overrides: Any) -> cp.StructuredSummary:
     return cp.StructuredSummary(**values)
 
 
+def _decided() -> Any:
+    """U11: the summary's decision recorded in the Journal (KEY_DECISION), since a
+    summary may state only recorded decisions (U10, T14-F7 7b (iii), strict form)."""
+    return (
+        cw.journal_facts()
+        .facts[0]
+        .model_copy(
+            update={
+                "category": cp.FactCategory.KEY_DECISION,
+                "canonical_text": "Use the short format.",
+            }
+        )
+    )
+
+
 def test_a_summary_is_data_derived_from_its_sources() -> None:
     items = _items(pairs=2)
     summary = _summary()
-    cp.verify_summary(summary, items, facts=())
+    cp.verify_summary(summary, items, facts=(_decided(),))
     placed = cp.summary_item(summary, seq=99)
     assert placed.provenance.channel is Channel.MODEL_OUTPUT
     assert placed.provenance.provenance_class is ProvenanceClass.MODEL_HYPOTHESIS
@@ -209,7 +224,7 @@ def test_a_summary_cannot_claim_instruction_authority() -> None:
 
 
 def test_a_handoff_keeps_authoritative_facts_apart_from_the_summary() -> None:
-    facts = cw.journal_facts().facts
+    facts = (*cw.journal_facts().facts, _decided())  # U11: the decision recorded
     handoff = cp.make_handoff(facts=facts, summary=_summary(), items=_items(2))
     assert handoff.authoritative == tuple(sorted(f.fact_id for f in facts))
     assert handoff.summary.summary_id == "summary.1"

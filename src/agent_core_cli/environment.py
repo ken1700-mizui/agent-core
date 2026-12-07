@@ -158,10 +158,19 @@ NEW_WORK_OWNER_OPS = (InstallRunGrant, SetBudgetCap, SetCounterCap, SetRunWindow
 def is_new_work(op: LedgerOp) -> bool:
     """P-2: an owner operation that lets new work start. U04: the owner's budget
     resume (``SetBudgetStop``, ``stopped=False``) is new work too; the budget stop
-    is not (a stop is never refused at the limit)."""
+    is not (a stop-only batch passes at any limit). U11 (P120 #8): so is the
+    owner's scope resume (``ResumeScope``)."""
     if isinstance(op, SetBudgetStop):
         return not op.stopped
-    return isinstance(op, NEW_WORK_OWNER_OPS)
+    return isinstance(op, (*NEW_WORK_OWNER_OPS, ResumeScope))
+
+
+# U11 (P120 #5): a fixed note on a refused batch that holds a stop.
+STOP_ALONE = "a batch with new work is refused whole: send the stop alone"
+
+
+def _is_stop(op: LedgerOp) -> bool:
+    return isinstance(op, StopScope) or (isinstance(op, SetBudgetStop) and op.stopped)
 
 
 # P-6 compatibility: the fixed guidance for a stored format this version does not
@@ -626,6 +635,8 @@ class Session:
         if any(is_new_work(op) for op in ops) and (
             self.sm.capacity is not None and self.sm.capacity.level() is CapacityLevel.LIMITED
         ):
+            if any(_is_stop(op) for op in ops):
+                raise CapacityLimitedError(f"{NewWork.RUN.value}: {STOP_ALONE}")
             raise CapacityLimitedError(NewWork.RUN.value)
         # Under the gate lock, like a stop (C1 11.1).
         self.gate.stop(self.owner.sign(*ops))

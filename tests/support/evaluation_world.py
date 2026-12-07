@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 from agent_core.types import evaluation as e
@@ -56,6 +57,10 @@ def spec(**overrides: Any) -> e.ExperimentSpec:
     return e.ExperimentSpec(**values)
 
 
+# U11 (P120 #6): each trial's own journal position (one seq, one head).
+_SEQ = itertools.count(10)
+
+
 def trial(**overrides: Any) -> e.TrialRecord:
     run_id = b.new_id(RunId)
     values: dict[str, Any] = {
@@ -69,7 +74,7 @@ def trial(**overrides: Any) -> e.TrialRecord:
         "run_id": run_id,
         # U05 (C02 T13-F5): each trial's own run and journal position.
         "journal_ref": e.JournalRef(
-            home_id=HOME, tenant_seq=10, head_hash=b.digest(f"head-{run_id}")
+            home_id=HOME, tenant_seq=next(_SEQ), head_hash=b.digest(f"head-{run_id}")
         ),
         "started_at_ms": b.TS,
         "ended_at_ms": b.TS + 1_000,

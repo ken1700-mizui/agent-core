@@ -433,8 +433,8 @@ def verify_summary(
 ) -> None:
     """Refuses a summary whose claims name unknown sources, close a ProtectedFact,
     or speak as an instruction; and (U10, B1 5.2) one that contradicts the state:
-    success claimed while an error is open, or a decision other than those the
-    Journal records. Its acceptance gives it no authority (it is D4)."""
+    success claimed while an error is open, or a decision the Journal does not
+    record. Its acceptance gives it no authority (it is D4)."""
     fact_list = tuple(facts)
     known = {i.item_id for i in items}
     open_facts = {f.fact_id for f in fact_list if f.status is FactStatus.OPEN}
@@ -464,9 +464,10 @@ def verify_summary(
         ):
             if _SUCCESS.search(_plain(claim.text)):
                 raise SummaryRejectedError("a summary claims success while an error is open")
-    # 7b (iii): where the Journal records decisions, a summary's decisions are those
-    # (the same text once normalised); with none recorded there is nothing to differ.
-    for claim in summary.decisions if decided else ():
+    # 7b (iii), U11 (the design lead's strict form): a summary's decisions are those
+    # the Journal records (the same text once normalised); with none recorded, a
+    # summary that states a decision is refused. One that states none passes.
+    for claim in summary.decisions:
         if _plain(claim.text) not in decided:
             raise SummaryRejectedError("a summary states a decision the Journal does not record")
 

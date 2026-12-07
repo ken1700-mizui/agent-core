@@ -271,6 +271,8 @@ def classify(interval: Interval, *, delta_ni: float, delta_imp: float) -> Verdic
     low, est, high = interval.low, interval.estimate, interval.high
     if any(math.isnan(x) for x in (low, est, high, delta_ni, delta_imp)):
         return _UNDECIDED  # U05 (C02 T13-F2): a NaN decides nothing (fail closed)
+    if any(math.isinf(x) for x in (low, est, high)):
+        return _UNDECIDED  # U11 (P120 #11): an infinite interval decides nothing either
     direction = "BETTER" if low > 0 else "WORSE" if high < 0 else "UNDETERMINED"
     ni = "NI_MET" if low > -delta_ni else "NI_FAILED"
     # U05 (C02 T13-F1, C3-N1): every practical level needs low > 0 (D 8.4: an
@@ -490,6 +492,7 @@ def naive_task_interval(tasks: Sequence[TaskPair], *, level: float) -> float:
 # Monte Carlo cluster sign flip (WP2-07_PREREGISTRATION.md 2: all 2**C patterns
 # up to 16 clusters, otherwise 9,999 random ones).
 REGISTERED_SIGN_FLIP_PATTERNS: Final = 9_999
+REGISTERED_MIN_CLUSTERS_FOR_T: Final = 30  # U11 (P120 #3), WP2-07_PREREGISTRATION.md 2
 
 
 @dataclass(frozen=True)
@@ -526,6 +529,13 @@ class AnalysisPlan:
             raise ValueError("level is in (0, 1)")
         if type(self.min_clusters_for_t) is not int or self.min_clusters_for_t < 2:
             raise ValueError("min_clusters_for_t is at least 2")
+        # U11 (P120 #3): the threshold between the two methods is preregistered
+        # (WP2-07_PREREGISTRATION.md 2: 30 clusters) and fixed like the count.
+        if self.registered and self.min_clusters_for_t != REGISTERED_MIN_CLUSTERS_FOR_T:
+            raise ValueError(
+                "a registered plan uses the registered 30 clusters for the cluster t "
+                "(another threshold only with registered=False)"
+            )
 
 
 @dataclass(frozen=True)

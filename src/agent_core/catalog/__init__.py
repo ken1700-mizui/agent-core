@@ -130,6 +130,8 @@ def hidden_tests_digest(content: bytes) -> str:
     """The digest a HIDDEN_TESTS task's ``hidden_tests_ref`` names (U06)."""
     if type(content) is not bytes:
         raise CatalogError("hidden tests are bytes")
+    if not content:  # U11 (P120 #12): no hidden tests is not hidden tests
+        raise CatalogError("hidden tests are not empty")
     return "sha256:" + hashlib.sha256(_HIDDEN_DOMAIN + content).hexdigest()
 
 
@@ -140,6 +142,11 @@ def _check_hidden(
     content given is the one named; a task graded otherwise names none. Refused
     (``error``) otherwise."""
     given = {} if hidden_tests is None else hidden_tests
+    # U11 (P120 #7): the contents are given for exactly the HIDDEN_TESTS tasks.
+    wanted = {t.task_key for t in tasks if t.grading.method is GradingMethod.HIDDEN_TESTS}
+    extra = set(given) - wanted
+    if extra:
+        raise error("hidden tests are given for a task not graded by them")
     for t in tasks:
         if t.grading.method is not GradingMethod.HIDDEN_TESTS:
             if t.grading.hidden_tests_ref is not None:

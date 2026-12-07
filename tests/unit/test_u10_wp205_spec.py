@@ -341,6 +341,9 @@ def test_t14_f7_7b_another_decision_than_the_recorded_ones_is_refused() -> None:
         cp.verify_summary(_summary(decisions=(claim,)), cw.standard_items(), (DECISION, old))
 
 
-def test_t14_f7_7b_with_no_recorded_decision_there_is_nothing_to_differ() -> None:
+def test_t14_f7_7b_with_no_recorded_decision_a_stated_decision_is_refused() -> None:
+    """U11 (the design lead's strict form of 7b (iii))."""
     claim = cp.Claim(text="Use the long format.", sources=("tool.out",))
-    cp.verify_summary(_summary(decisions=(claim,)), cw.standard_items(), ())
+    with pytest.raises(cp.SummaryRejectedError, match="decision"):
+        cp.verify_summary(_summary(decisions=(claim,)), cw.standard_items(), ())
+    cp.verify_summary(_summary(), cw.standard_items(), ())  # no decision stated: passes

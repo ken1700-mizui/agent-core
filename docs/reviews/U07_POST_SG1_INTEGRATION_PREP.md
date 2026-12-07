@@ -30,7 +30,7 @@
   - 変えた file も重ならない：A が `c15d399` の後に変えた 18 file と、`dev/post-sg1` の 35 file の共通は 0。
   - 手元だけの merge の commit `367db5c` で、既定の試験の集合を両 UID で走らせた：両 UID で 6639 passed、141 deselected、rc 0。静的な検査もすべて rc 0。
 - **D121**：①の D121（②の判定器 `dev/w-c6-judge` の取り込み）は、まだ A に入っていない（A の STATUS の「次の作業」）。だから D121 の head での試しの merge はしていない。判定器の枝が `dfe1e09` の後に変えた 17 file と、`dev/post-sg1` の 35 file の共通は 0【確認済み】。
-- **WP2-12 の統合の条件**を 3 章にまとめた：20 項目。
+- **WP2-12 の統合の条件**を 3 章にまとめた：20 項目（U11 で、P120 の結果の 21〜25 を足した）。
   - 各条件について、守る今の試験の名を書いた。無いものは「WP2-12 で作る試験」と書いた。
   - 設計担当の指示にあった「置き場は、登録の計画で作った分析かを確かめられない」（U06b）も入れた（3 章の 18）。
 - **C02 の LOW**（Q04 の「WP2-12 の前」の 25 本）のうち、この範囲の WP にかかるもの（4 章）：
@@ -184,6 +184,11 @@ D20 の 9 項目（`WP2-08_COST_ENGINE.md` 6 章）と、U01〜U06b で足した
 | 18 | 正式の分析は既定の（登録の）`AnalysisPlan` で作る。`registered=False` の出力を `AnalysisResult` にしない。**置き場は、登録の計画で作った分析かを記録から確かめられない**（記録に回数と印の欄が無い） | U06b（決定 1）、設計担当の指示（U07） | `test_t13_f7_a_registered_plan_with_another_count_is_refused`、`test_no_decision_on_a_plan_that_is_not_registered`、`test_a_smaller_count_only_on_a_plan_marked_not_registered` | **WP2-12 で作る試験**：登録でない出力を置き場に書く道が無いこと |
 | 19 | `ExperimentSpec.analysis_plan_ref` を `Registration`・`AnalysisPlan` に結び付ける（今は不透明な digest） | U05 5 章・6 章の 2 | なし | **WP2-12 で作る試験**：分析が登録の digest の計画で作られたこと |
 | 20 | 採点は、`verify`（`TaskCatalog.load` の `hidden_tests=`）に渡した中身と同じ隠しテストを使い、使う前に `hidden_tests_digest` で参照と照らす。隠しテストの中身（`eval_secret`）を記録や Journal に書かない | U06 6 章 | `test_the_loader_verifies_the_hidden_tests`、`test_verify_checks_the_hidden_tests_after_the_freeze`、`test_experiment_task_refs_need_the_hidden_tests` | **WP2-12 で作る試験**：採点の Sandbox に入れる中身が照らした中身と同じこと。記録に中身が出ないこと |
+| 21 | 分析の種（`AnalysisPlan.seed`）は事前登録で決まっていないので、選べる。ただし、`ExperimentSpec.analysis_plan_ref` で計画の digest に結び、正式の分析はその計画で作る（19 と同じ道）。cluster t との境目（30 クラスタ）と sign-flip の回数（9,999）は登録の値で固定（U06b、U11） | U11（P120 #3） | `test_p120_3_a_registered_plan_keeps_the_registered_threshold` | **WP2-12 で作る試験**：計画の digest と種の結び付け |
+| 22 | 下限が 0 の近くにある時のモンテカルロの誤差（種で結論が変わりうる）の扱い：境目の幅を決めるか、回数を増やすか | U11（P120 #3） | なし | **WP2-12 で作る試験**（扱いが決まった後） |
+| 23 | 差の区間の下限が負の時の記録の形（`Ppm` は 0 以上なので、今は負の下限を書けない）。今の置き場は、ADOPT を `ci_low_ppm > 0` かつ `n_tasks > 0` の分析の上だけにする | U11（P120 #4） | `test_p120_4_adopt_needs_a_positive_lower_bound_and_tasks` | **WP2-12 で決める**（記録の形式） |
+| 24 | Benchmark Runner の道で、容量の制限（`LIMITED`）をどう扱うか。今の制限は CLI の `Session._owner_ops` にだけあり、`JournalExperimentHome.apply_owner` は渡された owner をそのまま呼ぶ | U11（P120 #9） | なし | **WP2-12 で作る試験** |
+| 25 | 判断は、分析の後に試行・精算・点数が足されていない時だけ（足されたら新しい分析が要る） | U11（P120 #2） | `test_p120_2_a_decision_needs_the_analysis_to_be_the_latest` | Runner の手順がこの順で書くこと |
 
 - 実 API の前の条件（D20）はそのまま残す：連鎖の全体の巻き戻しと、別の連鎖の作成に対する独立の証人。
 - Runner の全体の再現性（Q04 3 章「再現性」）も、WP2-12 で作る試験に入る。
