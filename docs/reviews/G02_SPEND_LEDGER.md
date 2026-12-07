@@ -227,12 +227,20 @@
 2. 月額の上限の置き場：E 34 に無いので `ENVELOPE_OPEN` の `monthly_cap` に置き、月の最小を使う（下げられるが上げられない）。G03 の `SpendApproval.monthly_cap` を正とするなら、取り込みの時に `ALLOCATE` を承認と結ぶ（G03 の 10 章）。
 3. `RELEASE` は 1 つの割り当てに 1 回（最終）とした。部分の解放を何度も許す設計にするか。
 
+### 9.1 設計担当の決定（2026-12-07、G04b の指示で受け取った）
+
+1. `MONTH_RESUME` は足さない。上限を超えた事実による止めは、再開の旗では解かない（④ の U02・Q06 と同じ）。止まった月は、月が替わるまで止まったまま。→ 今の実装のまま。
+2. 月額の上限は、封筒の `monthly_cap` と承認（G03）の `monthly_cap` の小さいほうが効く。`ALLOCATE` は両方を確かめる。取り込みの時に結ぶ。台帳が最後の守り。→ 10 章に足した。
+3. `RELEASE` は 1 つの割り当てに 1 回（最終）のまま。→ 今の実装のまま。
+
 ## 10. 取り込む時に要る変更
 
 - `pyproject.toml`：import-linter の契約 `spend-ledger-independent` を末尾に足した（別の commit）。既存の契約の行は変えていない。取り込む時に、`agent_core.spend` を既存の層の契約（`ports-and-adapters-layers`）のどこに置くかを決める（今は独立）。
 - 本物の `SpendLedgerStore`：`agent_core.adapters` に、Journal の db とは別の保存として作る。`append_conditional` は 1 つの transaction の中で「先頭の `seq` を確かめて追記」を行う。`spend` からは import しない（契約で禁止）。
 - `Signer`：暗号の依存が承認されたら Ed25519 の実装に替える。鍵の置き場と鍵の名（`key_id`）の切り替えは C2 の鍵の管理に従う。
 - `ALLOCATE` を Run の開始の前に書く結線（E 34.3）と、`CHARGE`・`RELEASE` を Run の終わりと照合で書く結線は作っていない（runtime を触らないため）。G03 の承認と結んでから行う。
+- `ALLOCATE` を書く前に、封筒の `monthly_cap` と承認（G03 の `SpendApproval.monthly_cap`）の両方を確かめ、小さいほうを効かせる（9.1 の 2）。台帳は封筒の上限で最後に守る。
+- 次の月の押さえの記録（`HOLD_NEXT_MONTH`・`HOLD_SETTLE`）は G04b で足した（`docs/reviews/G04B_NEXT_MONTH_HOLD.md`）。
 - `assess_restore` の結果（隔離）を Journal の `RECOVERING` に渡す結線は作っていない。
 - 試験の偽物は `tests/pre3a_support/` に置いた（`tests/support/` は守るため触らない）。取り込む時に置き場を決める。`pyproject.toml` の pytest の `pythonpath` に `tests` があるので、`pre3a_support` はそのまま import できる。
 - `docs/STATUS.md` は ① のものなので変えていない。

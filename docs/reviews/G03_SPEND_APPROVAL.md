@@ -211,9 +211,17 @@
 2. 承認の `monthly_cap` と G02 の封筒の `monthly_cap` のどちらを正とするか（G02 の 9 章の 2）。今は、承認の作成で各計画の `max_cost ≤ monthly_cap` だけを確かめ、月の和は G02 の台帳で守る。承認の計画の `max_cost` の和が `monthly_cap` を超えることは許している。
 3. 期限の後の再開を拒む（安全側）。長い Run が期限をまたぐ時の扱い（承認を取り直す）は、G04 の月の境と合わせて決める。
 
+### 9.1 設計担当の決定（2026-12-07、G04b の指示で受け取った）
+
+1. `RunPlan` に `model_id` と `config_hash` を持たせたままでよい。E 4.5 の形は取り込みの時に合わせる。→ 10 章に足した。
+2. G02 の 9.1 の 2 と同じ：封筒と承認の `monthly_cap` の小さいほうが効く。`ALLOCATE` は両方を確かめる（取り込みの時に結ぶ）。→ 10 章に足した。
+3. 期限の後の再開は拒む（今のまま）。期限をまたぐ長い Run は、承認を取り直す。→ 今の実装のまま。
+
 ## 10. 取り込む時に要る変更
 
 - 予約（Cost Engine）で `BindingBook.start` を呼び、受け入れたら `allocation_for` で G02 の `ALLOCATE` を書いてから Run を始める（E 34.3 の順）。今は結線していない。
+- E 4.5 の `RunPlan` の項目に `model_id`・`config_hash` を合わせる（E 30.2 の表にあり、4.5 に無い。9.1 の 1）。D5 の文案とも合わせる。
+- `allocation_for` で `ALLOCATE` を作る前に、承認の `monthly_cap` と、その月の封筒の `monthly_cap` の小さいほうで、月の使用額＋`max_cost` を確かめる（9.1 の 2）。
 - 結び付けの帳を Journal に保存する（`run_plan_id`・`run_id` の UNIQUE を db の制約でも守る）。
 - 承認の取り消し・予算の上限の引き下げを `revocation_gen` に入れる（E の失効の仕組み。G09）。
 - `approval_epoch` を、復元の世代（E.Z23）から渡す。

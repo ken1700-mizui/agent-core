@@ -153,9 +153,15 @@
 2. 2 つの時計の境の間（Winnipeg では UTC の 1 日 0 時〜6 時）は、予算の月を次の月とし、その間の呼び出しは両方の月に数える。どちらの時計で課金されても足りるので安全側だが、その間の呼び出しは前の月の使用額も押さえる。これでよいか。
 3. 両方の月に数える押さえを G02 の台帳に入れる形（今の `ALLOCATE` は 1 つの月だけを持つ。次の月の押さえの記録の種類を足すか、次の月の封筒に別の割り当てを書くか）。取り込みの前に決める必要がある（10 章）。
 
+### 9.1 設計担当の決定（2026-12-07、G04b の指示で受け取った）
+
+1. タイムゾーンと余裕の正式な値は owner の判断。今は仮の値（`America/Winnipeg`、30 分）のまま進める。
+2. 2 つの時計の境の間は、両方の月に数える。今のままでよい（安全側）。
+3. 次の月の押さえ：G02 に新しい記録の種類を足す。元の `ALLOCATE` を指し、次の月の上限に数える。次の月の封筒がまだ開いていない場合は、封筒を開く時に数える。→ G04b で作った（`docs/reviews/G04B_NEXT_MONTH_HOLD.md`）。
+
 ## 10. 取り込む時に要る変更
 
-- G02 の台帳に、またいだ呼び出しの次の月の押さえを書く記録が要る（9 章の 3）。今の `CallExposure` は記憶の中の計算だけ。
+- G02 の台帳に、またいだ呼び出しの次の月の押さえを書く記録が要る（9 章の 3）。→ G04b で `HOLD_NEXT_MONTH`・`HOLD_SETTLE` と、`CallExposure` の候補の月から本文を作る `next_month_holds` を足した。`CallExposure.reconcile` と `HOLD_SETTLE` を同じ照合で書く結線は、取り込みの時に作る。
 - Cost Engine の予約と Gateway の呼び出しの前に `CallGate.check` を呼び、拒まれたら Run を `PAUSED_BUDGET` で区切る結線（`latest_call_start` を使う）。今は作っていない。
 - G02 の `ALLOCATE` の `month` を `budget_month` から決める結線。
 - 設定の置き場（`BudgetMonthConfig.from_settings` に渡す settings をどこから読むか）。owner の値が決まったら `PROVISIONAL_BUDGET_MONTH` を置き換える。
