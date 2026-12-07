@@ -43,9 +43,9 @@ immutable ``bytes`` in this process) and without any cross-process part
     ACCEPTED; otherwise ``CLEANUP_INCOMPLETE`` and a refusal (no retry).
 
 All values (limits, deadlines, keys) are injected and synthetic: none is an
-approved production value (OD-87-10). A DS event ``p1_journal_head`` (still
-written by the synthetic fixtures; the DS layout is unchanged) is NOT read
-(D116, W3). Process-local object identity is not OS
+approved production value (OD-87-10). The DS writes no ``p1_journal_head``
+event (D117, the D116 decision 2: neither do the synthetic fixtures); one
+that the judged side writes is NOT read (D116, W3). Process-local object identity is not OS
 isolation: same-UID and in-process tampering are out of scope (N1-12).
 """
 
@@ -93,7 +93,6 @@ from prototypes.c6_foundation.foundation import (
 )
 from support import e6_launcher as launchers
 
-HEAD_EVENT: Final = "p1_journal_head"
 _HEX64: Final = re.compile(r"[0-9a-f]{64}")
 _HEAD_HASH: Final = re.compile(r"sha256:[0-9a-f]{64}")  # the journal's Digest form
 _MAC_DOMAIN: Final = b"agent-core/e6-c6-verified-evidence/v1\x00"
@@ -1100,7 +1099,7 @@ class Pipeline:
 
 
 __all__ = [
-    "HEAD_EVENT", "TRANSITIONS", "C6RefusedError", "Config", "DiagnosticQuery", "InventoryEntry",
+    "TRANSITIONS", "C6RefusedError", "Config", "DiagnosticQuery", "InventoryEntry",
     "JournalEntry", "Layout", "Lease", "Limits", "Outcome", "Pipeline", "RetainedInventory",
     "State", "VerifiedEvidence", "read_at",
 ]  # fmt: skip
