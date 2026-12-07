@@ -299,6 +299,7 @@ Python 3.12.3、Linux（cloud の container）。commit `501cf44` の git の cl
 
 - **UID 0 は、`privileged` の印の付いた試験も走らせた。** 指示の「特権の試験はしない」と、これまでの回帰の形（両 UID で `not privileged`）に反する。走ったのは container の中の一時のディレクトリでの `chown`・`mknod`（文字の装置）の試験で、VM・外部・課金にはかかわらない。2 回目の実行（上の表）は `not privileged` で走らせ直した。
 - 失敗はすべて環境によるものだった。UID 0（5754 passed、5 failed）：`secret_scan` の 3 件（git の repository でない）、`wp08`（上と同じ）、`wp10` の 1 件（並行して B の試験を走らせた CPU の競合による時間切れ）。UID 1000（5668 passed、84 failed）：66 件は写した venv の console script の shebang が元の venv（UID 1000 が読めない場所）を指していた（`lint-imports` の `PermissionError`）。約 12 件は `runuser` が PAM を通して fd の上限を 1024 にしたことによる `Too many open files` とその連鎖。3 件は `secret_scan`（git の repository でない）。
+  - 注記（W61）：この wp10 の失敗は、W60 で見つけた背景の job の SIGINT が無視される件と同じ原因だった見込みが高い（未確認）。W60 の 17 章（17.6）を参照。
 - どの失敗も判定器の訂正とは関係がない。2 回目の実行で、上の環境の原因を取り除いて確かめた。
 
 ## 11. 守ったこと、していないこと
