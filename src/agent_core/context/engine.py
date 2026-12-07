@@ -195,9 +195,10 @@ def _check_sizes(items: tuple[ContextInput, ...]) -> None:
             raise ContextInputError("CONTEXT_INPUT_TOO_LARGE")
 
 
-def _normal_text(text: str) -> str:
+def normal_text(text: str) -> str:
     """LF line ends (B1 6.2.1); NUL and text that is not valid Unicode are refused.
-    Nothing else is changed (no trimming, no Unicode normalization)."""
+    Nothing else is changed (no trimming, no Unicode normalization). U10 (C02
+    T14-F3): the approved-rule digest is taken over this same text."""
     if "\x00" in text:
         raise ContextInputError("TEXT_INVALID")
     try:
@@ -398,7 +399,7 @@ def _input_items(inputs: ContextInputs) -> list[_Placed]:
     placed: list[_Placed] = []
     latest = 0
     for item in sorted(inputs.items, key=lambda i: (i.seq, i.item_id)):
-        text = _normal_text(item.text)
+        text = normal_text(item.text)
         tier = _tier_of(item, text, inputs, known)
         known[item.item_id] = (tier, item.seq)
         channel = item.provenance.channel

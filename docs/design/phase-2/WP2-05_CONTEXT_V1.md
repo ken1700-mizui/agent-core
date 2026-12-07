@@ -10,12 +10,14 @@
 | B1.ST2 | 大きなデータの先頭と末尾を残し、エラーの行を先に出し、間を「N 文字を省略、handle」とする |
 | 必要な情報の選択 | 圧縮できるデータ（ツールの出力、外部の文書、記憶、モデルの出力）だけを、優先度と新しさで予算の内に選ぶ。**指示（タスク、プロジェクトの規則、ポリシー）、ユーザーのメッセージ、MUST、最新の入力は落とさない**（入らなければ WP-14 の組み立てが `CONTEXT_BUDGET_EXCEEDED`）。ツールの呼び出しと結果は一緒に残すか一緒に落とす |
 | 再取得（B1.ST6） | 置き換えた原文は `HandleStore` にあり、handle で取り直せる |
-| 構造化した要約（B1.ST4） | `StructuredSummary`（目的、決定、変更したファイル、未解決、次の作業。各主張に出典）。`verify_summary`：出典が文脈にない・ProtectedFact を閉じる・指示の口調、を拒否。置くときはモデルの出力（`MODEL_HYPOTHESIS`）で、出典から派生 → 組み立てで必ず D4 |
-| 作業の引き継ぎ（B1.ST5） | `make_handoff`：Journal からの権威ある事実（ID）と、権威のない要約を分ける。`reconstruct`：要約の出典、要約、最新の入力から次の文脈を作る（ProtectedFact は組み立てが Journal から必ず加える） |
-| ハッシュと provenance | `CompactionRecord`（戦略、方針の版、対象、handle）と `compaction_hash`（決定的）。組み立ての後の3つのハッシュは WP-14 のまま。圧縮した項目の provenance は元のまま（権威を得ない） |
+| 構造化した要約（B1.ST4） | `StructuredSummary`（目的、決定、変更したファイル、未解決、次の作業。各主張に出典）。`verify_summary`：出典が文脈にない・ProtectedFact を閉じる・指示の口調、を拒否。指示の口調の検査は、NFKC と書式・制御の字の除去の後の文で照らす補助の検査で、権限の守りは要約を D4 に置くことによる（U10、T14-F7 7a）。B1 5.2 の矛盾の検出（U10、7b）：開いた誤り（`OPEN_ERROR`）がある間、目的・決定・変更したファイル・次の作業の主張が成功を述べれば拒否（未解決の項目は除く）。Journal に判断（`KEY_DECISION`）がある時、要約の判断はそのどれか（正規化した文の一致）でなければ拒否。置くときはモデルの出力（`MODEL_HYPOTHESIS`）で、出典から派生 → 組み立てで必ず D4 |
+| 作業の引き継ぎ（B1.ST5） | `make_handoff`：Journal からの権威ある事実（ID）と、権威のない要約を分ける。`reconstruct`：運んだ項目（要約の出典、命令・規則・利用者の発言・MUST の全文、丸ごとの組。U08）、要約、最新の入力から次の文脈を作る（ProtectedFact は組み立てが Journal から必ず加える） |
+| ハッシュと provenance | `CompactionRecord`（戦略、方針の版、対象、handle。選択で落とした項目は `SELECT`。U08）と `compaction_hash`（決定的）。U10 から v2：残った項目の全体（正準の JSON：出どころ、優先度、種類、seq、組、文）と方針と記録を縛る。同点は `item_id` で決める。v1（項目 ID と文の hash だけ）は `check_compaction_hash` が v1 の規則で確かめ続ける（`CompactionResult.hash_version`）。組み立ての後の3つのハッシュは WP-14 のまま。圧縮した項目の provenance は元のまま（権威を得ない） |
 
 **守ったこと：** 下位の情報が要約で上位の権限を得ない（派生の規則と、要約は常に D4）。ProtectedFact、上位の指示、安全の条件、ツールの呼び出しと結果の対応は圧縮しない・崩さない。
 
 **試験：** `tests/unit/test_wp2_05_context_v1.py`（14件）と WP-14 の既存の試験。
 
 **未実装・未確認：** 要約の品質（実モデルは Phase 3C）、B1.ST3 の検索の取り込みの経路（Memory は Phase 5）、閾値の値は暫定。
+
+**Phase 3A の前の条件（U10、設計担当の決定）：** B1 5.2 の矛盾の検出の (ii)（変更したファイルの一覧と Journal のファイルの変更の照合）は、照合のもとになるファイルの変更の事実が ProtectedFact に無いので、事実を足してから。C2 のデータの分類のラベル（`ContextInput`・`ContextItem` の欄と、`derived_from`・要約を通した和集合）は、実データを文脈に入れる前に（記録の形式の変更）。

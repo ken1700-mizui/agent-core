@@ -44,7 +44,7 @@
 |---|---|---|
 | （エンジン自身） | I0 | `SYSTEM_RULES`。呼び出し側からは渡せない |
 | （Policy） | I1 | 信頼する `Policy` から、エンジンが文面を作る。`SAFETY_POLICY` の経路は予約で、拒否する |
-| `PROJECT_RULES` | I2 | `approved_rules` に、パスと内容の digest が一致する場合だけ。それ以外は D2 |
+| `PROJECT_RULES` | I2 | `approved_rules` に、パスと内容の digest が一致する場合だけ。それ以外は D2。内容の digest は、改行を LF にそろえた文（`normal_text`）で取る。承認の側と照合の側で同じ関数を使う（U10、C02 T14-F3） |
 | `TASK_SPEC`、`USER_MESSAGE` | I3 | I0〜I2 を広げられない（I0 に明記。実際の権限は Safety Engine） |
 | `RUNTIME_OBSERVATION` | I4 | 出どころが `RUNTIME_OBSERVED` の場合。モデルの計画（`MODEL_PLAN`）が Journal の経路で来ても D4 |
 | `TOOL_OUTPUT` / `EXTERNAL_DOCUMENT` / `MEMORY` / `MODEL_OUTPUT` | D1 / D2 / D3 / D4 | 命令の位置に置かない |

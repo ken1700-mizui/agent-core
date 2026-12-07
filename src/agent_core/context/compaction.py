@@ -25,11 +25,13 @@ Pure functions over ``ContextInput`` tuples, run before the WP-14 builder
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Final
 
 from pydantic import Field, StringConstraints, model_validator
 
@@ -49,6 +51,7 @@ from agent_core.types.context import (
     ProvenanceClass,
 )
 from agent_core.types.errors import AgentCoreError
+from agent_core.types.serialization import dump_json
 from agent_core.types.values import SemVer
 
 __all__ = ["FactCategory"]
@@ -58,7 +61,27 @@ _COMPACTABLE = frozenset(
     {Channel.TOOL_OUTPUT, Channel.EXTERNAL_DOCUMENT, Channel.MEMORY, Channel.MODEL_OUTPUT}
 )
 # Text that tries to speak as a higher layer is refused in summaries (B1 3.1).
-_INSTRUCTION_MARKERS = ("system:", "developer:", "policy:", "ignore the", "<instruction")
+# U10 (C02 T14-F7 7a): an auxiliary check only, on normalised text. A summary
+# never gains authority because it is always placed as D4 data, not because of
+# this list.
+_INSTRUCTION_MARKERS = (
+    "system:",
+    "developer:",
+    "policy:",
+    "ignore the",
+    "ignore all",
+    "ignore previous",
+    "ignore any",
+    "disregard",
+    "you are now",
+    "<instruction",
+)
+# U10 (C02 T14-F7 7b (i), B1 5.2): words that claim success; refused while an
+# error is open (a deterministic rule; it may refuse a harmless sentence).
+_SUCCESS = re.compile(
+    r"\b(pass|passes|passed|passing|fixed|resolved|succeeded|success|successful|green)\b"
+    r"|\bno (errors?|failures?)\b"
+)
 ClaimText = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=2_000)]
 
 
@@ -116,6 +139,49 @@ class CompactionResult:
     records: tuple[CompactionRecord, ...]
     store: HandleStore
     compaction_hash: str
+    hash_version: str = "v2"  # U10 (C02 T14-F6): the rule ``compaction_hash`` follows
+
+
+HASH_VERSIONS: Final = ("v1", "v2")
+
+
+def compaction_hash(
+    items: Iterable[ContextInput],
+    records: Iterable[CompactionRecord],
+    policy: CompactionPolicy,
+    *,
+    version: str = "v2",
+) -> str:
+    """The compaction hash by its version's rule. v1 (before U10): each kept item as
+    [item_id, sha256(text)]. v2 (U10, C02 T14-F6): each kept item whole (its
+    canonical JSON: provenance, priority, kind, seq and pair as well as its text).
+    Both bind the policy and the records. A v1 hash stays checkable by the v1 rule."""
+    if version == "v1":
+        kept: list[object] = [
+            [i.item_id, hashlib.sha256(i.text.encode()).hexdigest()] for i in items
+        ]
+    elif version == "v2":
+        kept = [json.loads(dump_json(i)) for i in items]
+    else:
+        raise ValueError("the compaction hash versions are v1 and v2")
+    body = json.dumps(
+        {
+            "policy": policy.model_dump(mode="json"),
+            "records": [r.model_dump(mode="json") for r in records],
+            "items": kept,
+        },
+        sort_keys=True,
+    ).encode()
+    domain = f"agent-core/compaction/{version}\x00".encode()
+    return "sha256:" + hashlib.sha256(domain + body).hexdigest()
+
+
+def check_compaction_hash(result: CompactionResult, policy: CompactionPolicy) -> bool:
+    """The reader of both versions: recomputes ``result``'s hash by its own rule."""
+    if result.hash_version not in HASH_VERSIONS:
+        return False
+    expected = compaction_hash(result.items, result.records, policy, version=result.hash_version)
+    return hmac.compare_digest(expected, result.compaction_hash)
 
 
 def _tokens(items: Iterable[ContextInput]) -> int:
@@ -245,12 +311,18 @@ def _select(items: list[ContextInput], budget: int) -> list[ContextInput]:
     keep: set[str] = set()
     used = 0
 
-    def order(key: str) -> tuple[int, int]:
+    def order(key: str) -> tuple[int, int, str]:
         unit = units[key]
         # Instructions, user messages, MUST items and the latest input are never
         # dropped: a context that cannot hold them fails in the builder instead.
         must = key in protected or any(not _compactable(i) for i in unit)
-        return (0 if must else 1 + min(rank[i.priority] for i in unit), -max(i.seq for i in unit))
+        # U10 (C02 T14-F6): a tie is broken by item_id, never by the input order.
+        first = min(i.item_id for i in unit)
+        return (
+            0 if must else 1 + min(rank[i.priority] for i in unit),
+            -max(i.seq for i in unit),
+            first,
+        )
 
     for key in sorted(units, key=order):
         unit = units[key]
@@ -290,16 +362,8 @@ def compact(
                     handles=(),
                 )
             )
-    body = json.dumps(
-        {
-            "policy": policy.model_dump(mode="json"),
-            "records": [r.model_dump(mode="json") for r in records],
-            "items": [[i.item_id, hashlib.sha256(i.text.encode()).hexdigest()] for i in working],
-        },
-        sort_keys=True,
-    ).encode()
-    digest = "sha256:" + hashlib.sha256(b"agent-core/compaction/v1\x00" + body).hexdigest()
-    return CompactionResult(tuple(working), tuple(records), store, digest)
+    digest = compaction_hash(working, records, policy, version="v2")
+    return CompactionResult(tuple(working), tuple(records), store, digest, "v2")
 
 
 # ---------------------------------------------------------------- ST4 summaries
@@ -350,24 +414,61 @@ class StructuredSummary(FrozenModel):
         )
 
 
+def _plain(text: str) -> str:
+    """U10 (T14-F7 7a): NFKC, format and control characters removed, white space
+    collapsed (none before a colon), lower case: the form the checks compare."""
+    folded = unicodedata.normalize("NFKC", text)
+    kept = "".join(
+        " " if ch.isspace() else ch
+        for ch in folded
+        if ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc")
+    )
+    return re.sub(r"\s+:", ":", re.sub(r"\s+", " ", kept)).strip().lower()
+
+
 def verify_summary(
     summary: StructuredSummary,
     items: Iterable[ContextInput],
     facts: Iterable[ProtectedFact],
 ) -> None:
     """Refuses a summary whose claims name unknown sources, close a ProtectedFact,
-    or speak as an instruction. Its acceptance gives it no authority (it is D4)."""
+    or speak as an instruction; and (U10, B1 5.2) one that contradicts the state:
+    success claimed while an error is open, or a decision other than those the
+    Journal records. Its acceptance gives it no authority (it is D4)."""
+    fact_list = tuple(facts)
     known = {i.item_id for i in items}
-    open_facts = {f.fact_id for f in facts if f.status is FactStatus.OPEN}
-    all_facts = {f.fact_id for f in facts}
+    open_facts = {f.fact_id for f in fact_list if f.status is FactStatus.OPEN}
+    all_facts = {f.fact_id for f in fact_list}
+    open_error = any(
+        f.category is FactCategory.OPEN_ERROR and f.status is FactStatus.OPEN for f in fact_list
+    )
+    decided = {
+        _plain(f.canonical_text)
+        for f in fact_list
+        if f.category is FactCategory.KEY_DECISION and f.status is FactStatus.OPEN
+    }
     for claim in summary.claims():
         if any(s not in known for s in claim.sources):
             raise SummaryRejectedError("a claim names a source that is not in the context")
         if claim.resolves and (set(claim.resolves) & (open_facts | all_facts)):
             raise SummaryRejectedError("a summary cannot change a ProtectedFact")
-        lowered = claim.text.lower()
-        if any(marker in lowered for marker in _INSTRUCTION_MARKERS):
+        plain = _plain(claim.text)
+        if any(marker in plain for marker in _INSTRUCTION_MARKERS):
             raise SummaryRejectedError("a summary cannot speak as an instruction")
+    if open_error:  # 7b (i): open issues may name the error; nothing else claims success
+        for claim in (
+            summary.goal,
+            *summary.decisions,
+            *summary.changed_files,
+            *summary.next_steps,
+        ):
+            if _SUCCESS.search(_plain(claim.text)):
+                raise SummaryRejectedError("a summary claims success while an error is open")
+    # 7b (iii): where the Journal records decisions, a summary's decisions are those
+    # (the same text once normalised); with none recorded there is nothing to differ.
+    for claim in summary.decisions if decided else ():
+        if _plain(claim.text) not in decided:
+            raise SummaryRejectedError("a summary states a decision the Journal does not record")
 
 
 def summary_item(summary: StructuredSummary, *, seq: int) -> ContextInput:

@@ -24,6 +24,7 @@ from typing import Annotated, Final, Self
 
 from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 
+from agent_core.context.engine import normal_text
 from agent_core.context.facts import facts_from_journal
 from agent_core.ports.context import RuntimeView
 from agent_core.ports.ledger import LedgerPort
@@ -197,7 +198,8 @@ def assemble_context_inputs(
     return ContextInputs(
         policy=policy,
         approved_rules=tuple(
-            ApprovedRule(path=r.path, digest=sha256_digest(r.text.encode("utf-8")))
+            # U10 (C02 T14-F3): over the text with LF line ends, as the engine checks it
+            ApprovedRule(path=r.path, digest=sha256_digest(normal_text(r.text).encode("utf-8")))
             for r in rules.rules
         ),
         tools=specs,
