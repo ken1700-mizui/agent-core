@@ -1380,7 +1380,9 @@ def _protected_stores(
     mode lets it in; the harness first, as before). (I2) The owner's bits
     let the authority use them: ``r`` on the key, ``rwx`` on the store. The
     ACL rule is W56's: a mode that keeps them closed still needs the ACL
-    fact, without an extended ACL."""
+    fact, without an extended ACL.
+    W60 (designer decision 1): nor a set-user-ID, set-group-ID or sticky bit
+    (``mode & 0o7000 == 0``), named after the group and other bits."""
     stores = f.get("protected_stores")
     if not isinstance(stores, Mapping) or set(stores) != PROTECTED_STORES:
         return "the authority's store and the anchor key are not shown"
@@ -1421,6 +1423,8 @@ def _protected_stores(
         assert mode is not None  # a malformed mode is refused above
         if mode & 0o077:
             return f"the {what} gives its group or others a permission"
+        if mode & 0o7000:  # W60 (designer decision 1)
+            return f"the {what} has a set-user-ID, set-group-ID or sticky bit"
         if what == "anchor_key" and not mode & 0o400:
             return "the authority cannot read the anchor_key"
         if what == "authority_store" and mode & 0o700 != 0o700:
@@ -1507,10 +1511,20 @@ def _pf06(f: dict[str, Any], ctx: _Context) -> _Problem:
     by the DS UID that PF-07 shows (W53, P109 X1: never just ``>= 1``).
     W59 (W58 judgment 2; W51 item 14): the temporary container's image ID
     is shown, and an ID other than the approved ``work_image_id`` is a FAIL
-    (item 14 does not run it), named before the placement."""
-    image = f.get("image_id")
-    if not _image_id(image):
+    (item 14 does not run it), named before the placement.
+    W60 (designer decision 2): ``image_id: null`` says the work image is
+    absent: UNCONFIRMED (item 14 does not pull it, so no temporary container
+    ran and its placement is not judged). No ``image_id`` field, or one not
+    of the image ID's form, is a malformed fact: a FAIL."""
+    if "image_id" not in f:
         return "the image of the temporary container is not shown"
+    image = f["image_id"]
+    if image is None:
+        return Unconfirmed(
+            "no work image: item 14 does not pull it, the temporary container did not run"
+        )
+    if not _image_id(image):
+        return "the image ID of the temporary container is malformed"
     if ctx.expected is not None and image != ctx.expected.work_image_id:
         return "the temporary container's image is not the approved work image"
     owner = _count(f.get("parent_owner_uid"), minimum=0)

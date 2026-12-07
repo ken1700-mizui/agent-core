@@ -271,13 +271,12 @@ def test_k1_a_root_owned_key_is_not_the_authority_s() -> None:
     [
         ("anchor_key", "0600"),
         ("anchor_key", "0700"),
-        ("authority_store", "1700"),
-        ("authority_store", "2700"),
     ],
 )
-def test_k1_owner_bits_and_special_bits_alone_pass(what: str, mode: str) -> None:
-    """Only the group and other bits (0o077) are judged; the owner's own bits
-    and the set-ID and sticky bits give no role anything."""
+def test_k1_owner_bits_alone_pass(what: str, mode: str) -> None:
+    """The owner's own bits give no role anything. (W59 also passed the
+    store 1700 and 2700; W60 designer decision 1 makes a set-ID or sticky
+    bit a FAIL: ``test_w60_wc6_judge7.py``.)"""
     verdict = _stores_verdict(**{what: {"mode": mode}})
     assert verdict.result == e6.PASS, (mode, verdict.reasons)
 
@@ -506,11 +505,13 @@ def test_item14_the_image_is_named_before_the_placement() -> None:
     _fail(_pf06_verdict(facts), "the temporary container's image is not the approved work image")
 
 
+def test_item14_no_image_id_fails() -> None:
+    _fail(_pf06_verdict(_pf06(image_id=_DROP)), "the image of the temporary container is not shown")
+
+
 @pytest.mark.parametrize(
     "image",
     [
-        _DROP,
-        None,
         "",
         "busybox",
         "busybox@sha256:" + "6" * 64,
@@ -523,8 +524,12 @@ def test_item14_the_image_is_named_before_the_placement() -> None:
         ["sha256:" + "6" * 64],
     ],
 )
-def test_item14_an_image_id_not_shown_fails(image: Any) -> None:
-    _fail(_pf06_verdict(_pf06(image_id=image)), "the image of the temporary container is not shown")
+def test_item14_a_malformed_image_id_fails(image: Any) -> None:
+    """W60 (designer decision 2): a malformed ID has its own reason; an
+    ``image_id: null`` (no image) is UNCONFIRMED (``test_w60_wc6_judge7.py``)."""
+    _fail(
+        _pf06_verdict(_pf06(image_id=image)), "the image ID of the temporary container is malformed"
+    )
 
 
 def test_item14_without_an_approval_it_is_unconfirmed() -> None:
@@ -532,7 +537,7 @@ def test_item14_without_an_approval_it_is_unconfirmed() -> None:
     assert verdict.result == e6.UNCONFIRMED
     _fail(
         _pf06_verdict(_pf06(image_id="busybox"), approval=None),
-        "the image of the temporary container is not shown",
+        "the image ID of the temporary container is malformed",
     )
 
 
