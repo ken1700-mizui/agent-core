@@ -184,6 +184,20 @@ def test_pf05_shows_the_profile_line_and_daemon_json(
     assert any(why in r for r in verdict.reasons), verdict.reasons
 
 
+def test_pf05_a_daemon_json_key_given_twice_is_not_the_approved_file(tmp_path: Path) -> None:
+    """A key given twice is refused even when its last value would make the
+    approved file (JSON keeps the last: the approved one would be shown)."""
+    approved = dict(e6.REQUIRED_DAEMON_JSON)
+    first = next(iter(approved))
+    text = "{" + json.dumps(first) + ': "other", ' + json.dumps(approved)[1:]
+    assert json.loads(text) == approved
+    facts = _pf05(tmp_path, **{DAEMON: text})
+    assert "daemon_json" not in facts["PF-05"]
+    verdict = _judged(facts, "PF-05")
+    assert verdict.result == e6.FAIL
+    assert any("daemon.json is not the approved one" in r for r in verdict.reasons)
+
+
 def test_pf05_without_daemon_json_fails(tmp_path: Path) -> None:
     root = mw._root(tmp_path)
     (root / DAEMON).unlink()
@@ -366,6 +380,40 @@ def test_pf07_is_left_out_when_it_cannot_be_read(tmp_path: Path, edit: Any, kw: 
     w = _world(tmp_path)
     edit(w["root"])
     facts = _facts(w, **kw)
+    assert "PF-07" not in facts
+    assert _judged(facts, "PF-07").result == e6.UNCONFIRMED
+
+
+def _linked_key(root: Path) -> None:
+    key = root / EXPECTED.anchor_key_path[1:]
+    key.rename(key.with_name("real.key"))
+    key.symlink_to("real.key")  # a link to a key that would pass
+
+
+def _plain_socket(root: Path) -> None:
+    sock = root / "run/docker.sock"
+    stats = sock.stat()
+    sock.unlink()
+    sock.write_text("")  # a regular file where the socket is
+    os.chmod(sock, 0o060)
+    if ROOT_RUN:
+        os.chown(sock, stats.st_uid, stats.st_gid)
+
+
+def _two_cap_lines(root: Path) -> None:
+    (root / f"proc/{DS_PID}/status").write_text(f"CapEff:\t{CAP_ZERO}\nCapEff:\t{CAP_ZERO}\n")
+
+
+@pytest.mark.parametrize("edit", [_linked_key, _plain_socket, _two_cap_lines])
+def test_pf07_is_left_out_for_a_link_a_non_socket_or_two_cap_lines(
+    tmp_path: Path, edit: Any
+) -> None:
+    """A protected store that is a link (never followed), a Docker socket
+    that is not a socket, or a status with two ``CapEff`` lines: unknown,
+    never a fact (the item is left out)."""
+    w = _world(tmp_path)
+    edit(w["root"])
+    facts = _facts(w)
     assert "PF-07" not in facts
     assert _judged(facts, "PF-07").result == e6.UNCONFIRMED
 

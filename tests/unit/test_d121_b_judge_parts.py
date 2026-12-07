@@ -164,6 +164,19 @@ def test_the_replay_uses_the_record_the_authority_hands_in(tmp_path: Path) -> No
     assert found.problems == ()
 
 
+def test_the_replay_copies_the_record_handed_in(tmp_path: Path) -> None:
+    """The replay keeps its own copy of the out-of-VM record: a later
+    change of the caller's (nested) record is not seen in its evidence."""
+    c, _, out, digest = _exported(tmp_path)
+    record = json.loads(json.dumps(c.ledger))
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    found = _replay(c, out, digest, preflight_ledger=record, workdir=work)
+    assert found.evidence is not None
+    record["PF-10"]["manifest_sha256"] = "0" * 64  # the caller's later change
+    assert found.evidence.preflight_ledger == c.ledger
+
+
 @pytest.mark.parametrize(
     ("given", "why"),
     [
@@ -347,7 +360,9 @@ def test_saved_formats_equal_to_the_defaults_read_as_before(tmp_path: Path) -> N
 def test_the_replay_reads_with_the_exported_formats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    saved = dict(tf.DEFAULT_FORMATS)
+    # the defaults and one more event no window holds: read as before, and
+    # told apart from the defaults (a replay that read with them is seen)
+    saved = {**tf.DEFAULT_FORMATS, "sched:sched_wakeup": "comm=%s pid=%d"}
     c = fk.coordinated_run(tmp_path / "ds", sv03=True)
     c.facts["items"]["PF-01"]["formats"] = saved
     report = _run(c)
