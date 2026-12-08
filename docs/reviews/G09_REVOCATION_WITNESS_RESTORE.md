@@ -7,7 +7,14 @@
 
 ## 1. 要約
 
-（実装と試験の後に書く）
+- G01 の計画 6.2 の G09 として、3 つの新しい部品を作った。どれも新しい file で、既存の file と `pyproject.toml` は変えていない【確認：`83ef674..2c8d9fc` は足した file だけ。5.5】。
+  - 失効の 2 段階（`agent_core.safety.revocation`）：記録（`RECORDED`、世代を上げ、新しい発行を止める）と、全部の PEP の確かめの後の `ENFORCED`。Lease の期限切れだけでは `ENFORCED` にならない（E.Z29）。
+  - 証人の port と Fake（`agent_core.ports.witness`、`tests/pre3a_support/witness_fakes.py`）：seq・前の hash・署名で連なる追記だけの記録。
+  - 復元の関門の判定（`agent_core.runtime.restore_gate`）：証人を seq 1 から読み、連鎖・巻き戻り・分かれ・ポリシー・台帳を確かめ、月の使用の下限・新しい世代・無効にする承認を返す（E 24 の 2 つの行は 0 件で通った。5.2）。
+- 赤：両 UID とも、新しい module が無いので 3 file が import で落ちた（5.1）。直した後は G09 の 3 file で 87 passed。
+- 変異：56 件（V 24・H 4・R 28）が両 UID とも **56 KILLED**。SURVIVED・NOT APPLIED・ERROR は 0（5.3）。
+- 回帰：86 file を両 UID で **3881 passed**、rc=0。静的な検査・守るクラス 11 SAME・A との merge の衝突なし（5.4・5.5）。
+- 判断を仰ぐ点は 9 章（`close_failed` の ack、Lease の (b) を数えない、`GENERATION_FLOOR`、Store が証人より新しい時、台帳の巻き戻りを直す、`envelope_state`、範囲の形）。
 
 ## 2. 作るもの（設計）
 
@@ -217,15 +224,21 @@ V は `revocation.py`、H は `witness.py`、R は `restore_gate.py`。試験は
 
 ### 5.3 変異
 
-（走りの後に埋める。）
+- 試験の commit `477feb1` の離した checkout（`/tmp/g09-work/tree`）で、UID 1000 の後に UID 0 を、1 つずつ走らせた（`&` なし、`-x` なし）。作業の写しと basetemp は UID ごとの 0700 の folder（`/tmp/g09-work/u1000/mut`・`/tmp/g09-work/root/mut`）の下だけ。runner は SIGINT と SIGHUP を既定に戻す wrapper（`sigdfl.py`）から始めた。
+- `mut/muts_g09.py` の 56 件（4 章の 54 件のうち V18・R25 を書いた形に合わせ、V24・R28 を足したもの）：両 UID とも **56 KILLED**。各の変異で落ちた試験の名と数は両 UID で同じ【確認：`mut/muts_g09_uid1000.txt`・`_uid0.txt` を比べた】。
+- 落ちた数が多いもの：V01（世代を上げない）18、V02（待つ PEP が無い）15、V08（`>=` → `>`）13、R25（止めた時も直しの値を返す）11、V06（all → any）9。ほかは 1〜4。1 件だけで殺したもの（V07・V09・V11・V13・V16〜V24・R01〜R03・R06〜R08・R10・R20・R21・R26）もある。
+- 前の G の変異は走らせない（4 章の終わり。G09 は既存の file を変えていないので、前の変異の当たる行は同じ）。
+- SigIgn：各 log の 58 行（runner・mutate.py の始めと、56 の pytest）はすべて `0000000001001000`（SIGPIPE・SIGXFSZ だけ）。runner の bash は `0000000001001004`（SIGQUIT。前の G と同じ）。`/tmp` は始める前と各変異の後で 1777【確認：`mut/run_mut_sig.txt`・各 log の `/tmp 0o1777`】。
 
 ### 5.4 回帰
 
-（走りの後に埋める。）
+- 既定の集合（68 file）＋ G02〜G08b と G09 の試験（86 file）を、`477feb1` の離した checkout で走らせた。UID 1000・UID 0 とも **3881 passed**、rc=0（G08b の 3794 ＋ G09 の 87）。pytest の SigIgn `0000000001001000`。basetemp は `/tmp/g09-work/u1000/g09` と `/tmp/g09-work/root/g09`。`/tmp` は前・UID 1000 の後・UID 0 の後とも 1777。tzdata `2026e`【確認：`reglogs/`】。
 
 ### 5.5 静的な検査・守るもの・A との merge
 
-（走りの後に埋める。）
+- 静的な検査（`2c8d9fc`）：ruff・ruff format（454 files、`tools` を含む木の全体）・mypy（454 files）・lint-imports 13 kept 0 broken・守るクラス 11 SAME【確認：`logs/static_2c8d9fc.txt`】。
+- 守るもの：`83ef674..2c8d9fc` で `tests/support`・`tests/prototypes/c6_foundation`・`pyproject.toml` の差分なし。変えた既存の file も無い（足した file だけ）。A（`6f86c6b`）との merge-tree は rc=0、衝突なし【確認：同じ log】。
+- push：`83ef674 → 2c8d9fc` を `ls-remote` で前と後に確かめた。CI の走りは 0 件【確認：`logs/push1_*.txt`・`logs/ci.txt`】。この文書の仕上げは、G06f と G08c の commit の後に入る。その間の commit は G09 の file を変えていない【確認：`2c8d9fc..HEAD` の差分】。
 
 ## 6. 設計から決めたこと（実装の時）
 
