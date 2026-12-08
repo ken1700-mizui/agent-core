@@ -29,6 +29,7 @@ from typing import Any
 
 import pytest
 
+from agent_core.types.errors import SandboxUnavailableError
 from agent_core.types.ids import ReceiptId, RequestId
 from agent_core.types.sandbox import ReapRequest
 from agent_core.types.supervisor import DsRefusal
@@ -264,6 +265,43 @@ def test_d122_10_a_failed_removal_is_left_to_discard_and_refuses_starts(
     assert sandbox.created == {}
     assert m21._start(broker) == "answered"
     broker.close()
+
+
+def test_d122_10_an_accepted_never_started_container_whose_removal_fails_is_left(
+    tmp_path: Path,
+) -> None:
+    """The other leftover of a restart (D22): accepted and created, never
+    started (P2 died between the acceptance and the start). If its removal
+    fails at the recovery it is left to discard as well: no START until it
+    is gone (the D122 mutant S07 survived without this)."""
+    clock = bw.ManualMonotonic()
+    sandbox = _Docker(clock=clock)
+    first = bw.make_broker(tmp_path / "p2", clock=clock, sandbox=sandbox)
+    start = bw.start_request(program="hang")
+
+    def crash(receipt_id: ReceiptId) -> Any:  # P2 dies between the acceptance and the start
+        raise RuntimeError("P2 crashed before the start request")
+
+    sandbox.start_created = crash  # type: ignore[method-assign]
+    with pytest.raises(SandboxUnavailableError):
+        bw.make_client(first).start(start)
+    left = start.receipt_id
+    assert left in sandbox.created  # created, accepted, never started
+    first.close()
+    del sandbox.start_created
+    sandbox.reap_fails.add(left)
+    again = bw.make_broker(tmp_path / "p2", clock=clock, sandbox=sandbox)
+    done = again.recover_backend()
+    assert any(line.startswith(f"clean-up failed {left} (never started)") for line in done), done
+    assert again.discards_left == frozenset({left})
+    sandbox.costs[("discard", left)] = HANG_MS  # the request's own tick cannot remove it
+    assert m21._start(again) == m21.DEADLINE_UNAVAILABLE  # not until it is gone
+    del sandbox.costs[("discard", left)]
+    again.tick()  # the watchdog discards it
+    assert again.discards_left == frozenset()
+    assert left not in sandbox.created
+    assert m21._start(again) == "answered"
+    again.close()
 
 
 def test_d122_10_the_broker_serves_only_after_its_recovery() -> None:
