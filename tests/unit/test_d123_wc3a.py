@@ -188,23 +188,27 @@ def test_n1_2_the_retained_directory_replaced_during_the_use_and_before_the_next
     check (D-10) refuses it."""
     w = world(tmp_path, monkeypatch, form)
     bundle = w.verify()
-    d = retained(bundle)
-    moved = d.with_name(d.name + "-away")
 
-    def swap() -> None:
+    def swap(d: Path) -> None:
+        moved = d.with_name(d.name + "-away")
         os.rename(d, moved)
         d.mkdir(mode=0o700)
         for name in os.listdir(moved):
             (d / name).write_bytes((moved / name).read_bytes())
             os.chmod(d / name, 0o600)
 
-    at_use(monkeypatch, swap)
-    assert verdict(w.formal(bundle)) == CLEAN
+    with monkeypatch.context() as m:
+        at_use(m, lambda: swap(retained(bundle)))
+        assert verdict(w.formal(bundle)) == CLEAN
+    # a second bundle (the first is used once, D-8), replaced before its use
+    other = w.verify()
+    swap(retained(other))
     second = trust.formal_acceptance(
-        w.spec, bundle, anchor=w.launcher.anchor, collector=w.launch.collector,
+        w.spec, other, anchor=w.launcher.anchor, collector=w.launch.collector,
         ledger=w.launcher.ledger,
     )  # fmt: skip
     assert second.result == e6.FAIL
+    assert has(second, "the retained evidence"), second.reasons
 
 
 @pytest.mark.parametrize("form", FORMS)
@@ -381,10 +385,10 @@ def test_n1_11_a_bundle_is_formally_accepted_once(
     def overlap() -> None:
         inner.append(w.formal(bundle))
 
-    at_use(monkeypatch, overlap)
-    assert verdict(w.formal(bundle)) == CLEAN
+    with monkeypatch.context() as m:
+        at_use(m, overlap)
+        assert verdict(w.formal(bundle)) == CLEAN
     assert inner[0].result == e6.FAIL
-    monkeypatch.undo()
     again = trust.formal_acceptance(
         w.spec, bundle, anchor=w.launcher.anchor, collector=w.launch.collector,
         ledger=w.launcher.ledger,
@@ -408,7 +412,7 @@ def test_s_1_the_use_performs_no_operation_on_evidence_files(
     v = w.formal(bundle)
     tr.stop()
     assert verdict(v) == CLEAN
-    assert trace.ops("use"), "the use stage was not traced"
+    assert trace.entered("use") == 1, "the use stage was not traced"
     assert trace.evidence("use") == [], trace.counted("use")
     if form == "a1":  # U6 ran on C5
         assert ("sqlite3.connect", ":memory:") in trace.ops("use")
@@ -432,7 +436,7 @@ def test_s_2_the_formal_acceptance_opens_by_descriptor_only(
     assert absolute == [("os.lstat", bundle.evidence_dir)], absolute
     assert [t for _, t in ops if tr.kind(t) == "proc-fd"] == []
     opened = Counter(t for e, t in ops if e == "open" and tr.kind(t) == "descriptor-relative")
-    files = sorted(set(bundle.retained))
+    files = sorted(set(bundle.retained) - {fw.RECORD + ".lock"})
     assert opened == Counter({fw.RECORD + ".lock": 1, **{n: 2 for n in files}}), opened
 
 
@@ -716,19 +720,29 @@ def test_b_2_a_source_with_another_key_fails(
 def test_b_3_a_source_path_elsewhere_does_not_change_the_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B-3 (new, D-10): the DIAG-01 source naming another place (only its
-    path): the verdict does not change -- the formal path never reads it."""
+    """B-3 (new, D-10): the bundle's DIAG-01 source moved to another place
+    after retention (only its path; the evidence digest holds no path, so the
+    bundle still binds it): the verdict does not change -- the formal path
+    never reads it (the D85 "moved out of the bundle" case)."""
     w = world(tmp_path, monkeypatch, "b")
-
-    def elsewhere(ev: cases.RunEvidence) -> cases.RunEvidence:
-        return dataclasses.replace(ev, independents=tuple(
-            dataclasses.replace(i, evidence=dataclasses.replace(
-                i.evidence, record_path=tmp_path / "elsewhere" / fw.RECORD))
-            if isinstance(i.evidence, cases.DiagnosticSource) else i
-            for i in ev.independents))  # fmt: skip
-
-    w.state["change"] = elsewhere
-    assert verdict(w.formal(w.verify())) == CLEAN
+    bundle = w.verify()
+    moved = dataclasses.replace(
+        bundle.evidence,
+        independents=tuple(
+            dataclasses.replace(
+                i,
+                evidence=dataclasses.replace(
+                    i.evidence, record_path=tmp_path / "elsewhere" / fw.RECORD
+                ),
+            )
+            if isinstance(i.evidence, cases.DiagnosticSource)
+            else i
+            for i in bundle.evidence.independents
+        ),
+    )
+    assert moved != bundle.evidence
+    assert digest(moved) == bundle.evidence_digest
+    assert verdict(w.formal(dataclasses.replace(bundle, evidence=moved))) == CLEAN
 
 
 # ---------------------------------------------------------------- C (outcomes)
@@ -835,7 +849,13 @@ def test_c_2_a_cleanup_that_fails_is_a_fail_and_not_retried(
         return real_verify(self)
 
     monkeypatch.setattr(c6.Pipeline, "verify", counted)
-    monkeypatch.setattr(c6, "_released", lambda lock: False)
+    real_unlock = c6.Pipeline._unlock
+
+    def unconfirmed(self: Any) -> None:
+        real_unlock(self)  # released, then reported as not confirmed
+        raise OSError("the lock's release is not confirmed (synthetic)")
+
+    monkeypatch.setattr(c6.Pipeline, "_unlock", unconfirmed)
     v = w.formal(bundle)
     assert v.result == e6.FAIL
     assert has(v, "E6_C6_CLEANUP_INCOMPLETE"), v.reasons
