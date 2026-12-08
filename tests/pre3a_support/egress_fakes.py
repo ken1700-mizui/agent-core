@@ -8,11 +8,16 @@ context the test sets (``context``), so a test can count what was sent and when.
 
 Each opened connection takes the next script from ``write_scripts`` (or accepts
 everything). A script item is an ``int`` (accept at most that many bytes, 0
-allowed), ``"block"`` (raise ``TransportWouldBlockError``) or ``"fail"`` (raise
-``TransportFailedError``); when the script runs out, writes accept everything.
+allowed), ``"block"`` (raise ``TransportWouldBlockError``), ``"fail"`` (raise
+``TransportFailedError`` saying nothing was sent) or ``"fail_after_send"`` (take one
+byte, then raise ``TransportFailedError`` without saying nothing was sent: an adapter
+whose send went out before the error surfaced, G06c); when the script runs out,
+writes accept everything.
 ``open_faults`` holds the faults of the next opens (``"fail"``). Hooks
 (``on_open``, ``on_close``) run inside the call, so a test can interleave another
 thread at an exact point without waiting for time.
+
+``FakePepInstances`` is the PEP instance registry (G06c): an id is claimed once.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ from typing import Literal
 
 from agent_core_egress.transport import TransportFailedError, TransportWouldBlockError
 
-WriteAction = int | Literal["block", "fail"]
+WriteAction = int | Literal["block", "fail", "fail_after_send"]
 
 
 class FakeClock:
@@ -57,7 +62,10 @@ class FakeConnection:
         if action == "block":
             raise TransportWouldBlockError()
         if action == "fail":
-            raise TransportFailedError("FAKE_FAILURE")
+            raise TransportFailedError("FAKE_FAILURE", nothing_sent=True)
+        if action == "fail_after_send":
+            self.received += data[:1]
+            raise TransportFailedError("FAKE_FAILURE_AFTER_SEND")
         accepted = min(action, len(data))
         self.received += data[:accepted]
         return accepted
@@ -91,3 +99,18 @@ class FakeTransport:
         conn = FakeConnection(self, destination_id, script)
         self.connections.append(conn)
         return conn
+
+
+class FakePepInstances:
+    """The PEP instance registry: ``claim`` is True only the first time for an id."""
+
+    def __init__(self, used: tuple[str, ...] = ()) -> None:
+        self.used: set[str] = set(used)
+        self.calls: list[str] = []
+
+    def claim(self, pep_instance_id: str) -> bool:
+        self.calls.append(pep_instance_id)
+        if pep_instance_id in self.used:
+            return False
+        self.used.add(pep_instance_id)
+        return True

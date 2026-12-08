@@ -111,6 +111,14 @@ def _refused(dest: Destination | None = None, **kw: Any) -> str:
     return _reason(exc)
 
 
+JSON = "application/json"
+
+
+def _jbody(text: str) -> bytes:
+    """A JSON body holding ``text`` (G06c: a body must be application/json)."""
+    return json.dumps({"t": text}).encode()
+
+
 # ------------------------------------------------------------------ destinations and data policy
 
 
@@ -425,12 +433,15 @@ def test_the_path_refusals(path: str, reason: str) -> None:
     assert _refused(path=path, method="GET") == reason
 
 
-def test_ambiguous_paths_pass_only_where_the_destination_allows_them() -> None:
-    dest = _dest(allow_ambiguous_path=True)
+def test_ambiguous_paths_are_refused_at_every_destination() -> None:
+    # G06c (P121 LOW): the strict path grammar always applies; no destination may
+    # register ``allow_ambiguous_path=True`` and every percent escape is refused.
+    with pytest.raises(ValidationError, match="AMBIGUOUS_PATH_NOT_ALLOWED"):
+        _dest(allow_ambiguous_path=True)
     for path in ("/v1/files/a/../b", "/v1/files//b", "/v1/files/a%2Fb", "/v1/files/%41"):
-        assert _req(dest, method="GET", path=path).path == path
-    assert _refused(dest, method="GET", path="/v1/files/a%2fb") == "AMBIGUOUS_ENCODING"
-    assert _req(method="GET", path="/v1/files/a%E2%82%AC").path == "/v1/files/a%E2%82%AC"
+        assert _refused(method="GET", path=path) == "AMBIGUOUS_PATH"
+    assert _refused(method="GET", path="/v1/files/a%2fb") == "AMBIGUOUS_ENCODING"
+    assert _refused(method="GET", path="/v1/files/a%E2%82%AC") == "AMBIGUOUS_PATH"
 
 
 # ------------------------------------------------------------------ refusal table: sizes
@@ -442,8 +453,8 @@ def test_the_size_limits() -> None:
     assert _refused(small, headers=headers) == "TOO_MANY_HEADERS"
     assert _refused(headers=(("accept", "a" * 300),)) == "HEADER_TOO_LARGE"
     assert _refused(query=(("q", "v" * 200),)) == "QUERY_TOO_LONG"
-    assert _refused(body=b"x" * 5000) == "REQUEST_TOO_LARGE"
-    big = _req(_dest(max_request_bytes=100_000), body=b"x" * 5000)
+    assert _refused(body=_jbody("x" * 5000), content_type=JSON) == "REQUEST_TOO_LARGE"
+    big = _req(_dest(max_request_bytes=100_000), body=_jbody("x" * 5000), content_type=JSON)
     with pytest.raises(EgressRefusedError) as exc:
         build_http11(_dest(), big, None)
     assert _reason(exc) == "REQUEST_TOO_LARGE"
@@ -623,9 +634,24 @@ def _found(req: CanonicalRequest) -> EgressRefusedError:
     return exc.value
 
 
+def _raw(dest: Destination, **kw: Any) -> CanonicalRequest:
+    """A CanonicalRequest made directly, without the structural checks: the inspector
+    is a supplement and must find what it looks for even in a request the structural
+    rules would refuse (G06c: percent escapes in the path are refused there)."""
+    base: dict[str, Any] = {
+        "destination_id": dest.destination_id,
+        "scheme": dest.scheme,
+        "host": dest.host,
+        "port": dest.port,
+        "method": "GET",
+        "path": "/v1/messages",
+    }
+    base.update(kw)
+    return CanonicalRequest(**base)
+
+
 def _loose() -> Destination:
     return _dest(
-        allow_ambiguous_path=True,
         max_header_bytes=4096,
         max_query_bytes=4096,
         allowed_headers=frozenset({"accept", "x-request-tag", "anthropic-version"}),
@@ -650,7 +676,7 @@ def test_canaries_are_found_in_every_part_of_the_request() -> None:
         "url": _req(d, method="GET", path=f"/v1/files/{CANARY}"),
         "query": _req(d, query=(("q", f"x{CANARY}y"),)),
         "header": _req(d, headers=(("x-request-tag", CANARY),)),
-        "body": _req(d, body=f"text {CANARY} text".encode()),
+        "body": _req(d, body=_jbody(f"text {CANARY} text"), content_type=JSON),
     }
     key_case = _req(d, query=((CANARY, "v"),))
     for where, req in cases.items():
@@ -659,7 +685,7 @@ def test_canaries_are_found_in_every_part_of_the_request() -> None:
 
 
 def test_a_percent_encoded_canary_in_the_path_is_found() -> None:
-    req = _req(_loose(), method="GET", path="/v1/files/%43ANARY-7f3a91c2")
+    req = _raw(_loose(), path="/v1/files/%43ANARY-7f3a91c2")
     assert _found(req).reason == "INSPECT:CANARY:url"
 
 
@@ -671,7 +697,8 @@ def test_a_json_escaped_canary_in_the_body_is_found() -> None:
 
 
 def test_known_secrets_are_found_by_their_keyed_fingerprint() -> None:
-    req = _req(_loose(), body=json.dumps({"note": f"the value {SECRET} again"}).encode())
+    body = json.dumps({"note": f"the value {SECRET} again"}).encode()
+    req = _req(_loose(), body=body, content_type=JSON)
     assert _found(req).reason == "INSPECT:FINGERPRINT:body"
     assert fingerprint(SECRET, KEY) != fingerprint(SECRET, OTHER_KEY)
     assert SECRET not in fingerprint(SECRET, KEY)
@@ -692,7 +719,7 @@ def test_known_secrets_are_found_by_their_keyed_fingerprint() -> None:
     ids=["anthropic", "aws", "private-key", "github", "slack", "openai", "jwt"],
 )
 def test_credential_shapes_are_found(value: str) -> None:
-    req = _req(_loose(), body=f"x {value} y".encode())
+    req = _req(_loose(), body=_jbody(f"x {value} y"), content_type=JSON)
     assert _found(req).reason == "INSPECT:CREDENTIAL_PATTERN:body"
 
 
@@ -705,14 +732,14 @@ def test_long_random_tokens_are_found_in_url_query_and_headers_only() -> None:
         _found(_req(d, headers=(("x-request-tag", token),))).reason == "INSPECT:HIGH_ENTROPY:header"
     )
     assert _found(_req(d, query=(("t", token),))).reason == "INSPECT:HIGH_ENTROPY:query"
-    _inspector().inspect(_req(d, body=token.encode()))
+    _inspector().inspect(_req(d, body=_jbody(token), content_type=JSON))
     _inspector().inspect(_req(d, headers=(("x-request-tag", "a" * 40),)))
 
 
 def test_the_refusal_never_carries_what_it_found() -> None:
     for req in (
         _req(_loose(), headers=(("x-request-tag", CANARY),)),
-        _req(_loose(), body=SECRET.encode()),
+        _req(_loose(), body=_jbody(SECRET), content_type=JSON),
     ):
         err = _found(req)
         text = str(err) + repr(err) + repr(err.args) + err.reason
@@ -736,7 +763,7 @@ def test_registered_canaries_are_always_found(seed: int) -> None:
         pad = "".join(rng.choice("abcxyz019") for _ in range(rng.randrange(0, 6)))
         if where == "url":
             enc = "".join(f"%{ord(c):02X}" if rng.random() < 0.4 else c for c in CANARY)
-            req = _req(d, method="GET", path=f"/v1/files/{pad}{enc}")
+            req = _raw(d, path=f"/v1/files/{pad}{enc}")
             expected = "url"
         elif where == "query-key":
             req, expected = _req(d, query=((pad + CANARY, "v"),)), "query"
@@ -745,7 +772,7 @@ def test_registered_canaries_are_always_found(seed: int) -> None:
         elif where == "header":
             req, expected = _req(d, headers=(("accept", pad + CANARY),)), "header"
         elif where == "body":
-            req, expected = _req(d, body=(pad + CANARY + pad).encode()), "body"
+            req, expected = _req(d, body=_jbody(pad + CANARY + pad), content_type=JSON), "body"
         else:
             esc = "".join(f"\\u{ord(c):04x}" if rng.random() < 0.5 else c for c in CANARY)
             body = ('{"m": ["' + pad + esc + '"]}').encode()

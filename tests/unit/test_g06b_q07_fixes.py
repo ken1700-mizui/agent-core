@@ -222,7 +222,7 @@ def test_a_hold_that_puts_the_month_over_its_cap_stops_it() -> None:
     _alloc(ledger, 2, 1000, month=JAN)
     _charge(ledger, 2, "c2", 0, 1000)
     assert not ledger.state().month_stopped(JAN)
-    ledger.hold_next_month(hold_id="h-1", alloc_id="alloc-1", month=JAN, amount=1)
+    ledger.hold_next_month(hold_id="h-1", alloc_id="alloc-1", month=JAN, call_id="call-1", amount=1)
     assert ledger.state().month_total(JAN) == 1001
     (stop,) = _stops(store, JAN)
     assert isinstance(stop.body, MonthStop)
@@ -398,10 +398,14 @@ def test_a_hold_beyond_the_integer_bound_is_refused_before_it_is_stored() -> Non
         alloc_id="alloc-0", run_plan_id="plan-0", run_id="run-0", env_id="env-a",
         month="2026-11", amount_max=big,
     )  # fmt: skip
-    ledger.hold_next_month(hold_id="h-1", alloc_id="alloc-1", month=JAN, amount=big)
+    ledger.hold_next_month(
+        hold_id="h-1", alloc_id="alloc-1", month=JAN, call_id="call-1", amount=big
+    )
     before = list(store.entries)
     with pytest.raises(SpendRefusedError) as exc:
-        ledger.hold_next_month(hold_id="h-0", alloc_id="alloc-0", month=JAN, amount=1)
+        ledger.hold_next_month(
+            hold_id="h-0", alloc_id="alloc-0", month=JAN, call_id="call-0", amount=1
+        )
     assert _reason(exc) == "AMOUNT_OVERFLOW"
     assert store.entries == before
     assert ledger.state().hold("h-0") is None

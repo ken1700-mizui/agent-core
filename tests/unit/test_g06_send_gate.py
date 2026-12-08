@@ -27,7 +27,7 @@ from agent_core_egress.gate import (
     SendGate,
     may_retry_automatically,
 )
-from pre3a_support.egress_fakes import FakeClock, FakeTransport
+from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
 
 PEP = "pep-1"
 DEST = "fake-model"
@@ -61,6 +61,7 @@ def _gate(**kw: Any) -> tuple[SendGate, FakeTransport, FakeClock]:
         "clock": clock,
         "transport": transport,
         "margin": MARGIN,
+        "instances": FakePepInstances(),  # G06c: a fresh PEP instance registry per gate
     }
     args.update(kw)
     gate = SendGate(**args)
@@ -164,7 +165,12 @@ def test_without_a_valid_lease_nothing_is_sent() -> None:
     transport = FakeTransport()
     clock = FakeClock()
     gate = SendGate(
-        pep_instance_id=PEP, revocation_gen=7, clock=clock, transport=transport, margin=MARGIN
+        pep_instance_id=PEP,
+        revocation_gen=7,
+        clock=clock,
+        transport=transport,
+        margin=MARGIN,
+        instances=FakePepInstances(),
     )
     assert _aborted(gate, transport, _receipt(1)) == "LEASE_EXPIRED"
     gate.grant_lease(3.0)

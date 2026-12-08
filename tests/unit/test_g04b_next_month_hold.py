@@ -13,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from agent_core.spend.chain import entry_hash, seal
-from agent_core.spend.errors import SpendIntegrityError, SpendRefusedError
+from agent_core.spend.errors import SpendConflictError, SpendIntegrityError, SpendRefusedError
 from agent_core.spend.ledger import SpendLedger
 from agent_core.spend.month import next_month_holds
 from agent_core.spend.signer import HmacSha256Signer
@@ -60,8 +60,23 @@ def _alloc(ledger: SpendLedger, n: int, amount_max: int, month: str = DEC) -> No
     )
 
 
-def _hold(ledger: SpendLedger, hold_id: str, alloc: str, month: str, amount: int) -> SignedEntry:
-    return ledger.hold_next_month(hold_id=hold_id, alloc_id=alloc, month=month, amount=amount)
+def _hold(
+    ledger: SpendLedger,
+    hold_id: str,
+    alloc: str,
+    month: str,
+    amount: int,
+    call_id: str | None = None,
+) -> SignedEntry:
+    # G06c (P121 MEDIUM 1): a hold belongs to one call; by default each hold id is its
+    # own call.
+    return ledger.hold_next_month(
+        hold_id=hold_id,
+        alloc_id=alloc,
+        month=month,
+        call_id=call_id or f"call-{hold_id}",
+        amount=amount,
+    )
 
 
 def _reason(exc: pytest.ExceptionInfo[SpendRefusedError]) -> str:
@@ -79,15 +94,22 @@ def _base() -> SpendLedger:
 
 
 def test_the_hold_records_are_strict_and_keyed_by_their_body() -> None:
-    h = HoldNextMonth(hold_id="h-1", alloc_id="alloc-1", month=JAN, amount=10)
+    h = HoldNextMonth(hold_id="h-1", alloc_id="alloc-1", month=JAN, call_id="call-1", amount=10)
     s = HoldSettle(hold_id="h-1", settle_id="s-1", kept=0)
-    assert idempotency_key(h) == "hold:h-1"
+    assert idempotency_key(h) == "hold:alloc-1:2027-01:call-1"
     assert idempotency_key(s) == "hold_settle:s-1"
     for bad in (
-        lambda: HoldNextMonth(hold_id="h-1", alloc_id="alloc-1", month="2027-13", amount=1),
-        lambda: HoldNextMonth(hold_id="h-1", alloc_id="alloc-1", month=JAN, amount=-1),
-        lambda: HoldNextMonth(hold_id="h-1", alloc_id="alloc-1", month=JAN, amount=True),
+        lambda: HoldNextMonth(
+            hold_id="h-1", alloc_id="alloc-1", call_id="call-1", month="2027-13", amount=1
+        ),
+        lambda: HoldNextMonth(
+            hold_id="h-1", alloc_id="alloc-1", call_id="call-1", month=JAN, amount=-1
+        ),
+        lambda: HoldNextMonth(
+            hold_id="h-1", alloc_id="alloc-1", call_id="call-1", month=JAN, amount=True
+        ),
         lambda: HoldSettle(hold_id="h-1", settle_id="s-1", kept=MAX_AMOUNT + 1),
+        lambda: HoldNextMonth(hold_id="h-1", alloc_id="alloc-1", month=JAN, amount=1),  # type: ignore[call-arg]
     ):
         with pytest.raises(ValidationError):
             bad()
@@ -188,14 +210,22 @@ def test_a_hold_is_at_most_the_allocation() -> None:
     _hold(ledger, "h-1", "alloc-1", JAN, 300)
 
 
-def test_one_hold_per_allocation_and_month() -> None:
+def test_one_hold_per_allocation_month_and_call() -> None:
+    # G06c (P121 MEDIUM 1): replaces "one hold per allocation and month". A second call
+    # of the same allocation writes its own hold; the same call writes one.
     ledger = _base()
-    _hold(ledger, "h-1", "alloc-1", JAN, 10)
+    _hold(ledger, "h-1", "alloc-1", JAN, 10, call_id="call-1")
+    _hold(ledger, "h-2", "alloc-1", JAN, 10, call_id="call-2")
+    assert ledger.state().month_usage(JAN) == 20
+    with pytest.raises(SpendConflictError):
+        _hold(ledger, "h-3", "alloc-1", JAN, 10, call_id="call-1")
     with pytest.raises(SpendRefusedError) as exc:
-        _hold(ledger, "h-2", "alloc-1", JAN, 10)
-    assert _reason(exc) == "HOLD_EXISTS"
-    _hold(ledger, "h-3", "alloc-1", FEB, 10)
-    assert _hold(ledger, "h-1", "alloc-1", JAN, 10).body.hold_id == "h-1"  # type: ignore[union-attr]
+        _hold(ledger, "h-1", "alloc-1", FEB, 10, call_id="call-1")
+    assert _reason(exc) == "HOLD_ID_EXISTS"
+    _hold(ledger, "h-4", "alloc-1", FEB, 10, call_id="call-1")
+    again = _hold(ledger, "h-1", "alloc-1", JAN, 10, call_id="call-1")
+    assert again.body.hold_id == "h-1"  # type: ignore[union-attr]
+    assert ledger.state().month_usage(JAN) == 20
 
 
 def test_hold_sums_beyond_the_integer_bound_are_refused() -> None:
@@ -269,7 +299,7 @@ def test_a_signed_hold_that_breaks_the_rules_is_refused_on_read() -> None:
     _open(ledger, DEC)
     _alloc(ledger, 1, 300)
     head = store.entries[-1]
-    bad = HoldNextMonth(hold_id="h-x", alloc_id="alloc-1", month=DEC, amount=1)
+    bad = HoldNextMonth(hold_id="h-x", alloc_id="alloc-1", month=DEC, call_id="c-x", amount=1)
     store.raw_append(seal(seq=3, prev_hash=entry_hash(head), body=bad, signer=_signer()))
     with pytest.raises(SpendIntegrityError) as exc:
         ledger.state()
@@ -299,6 +329,7 @@ def test_next_month_holds_cover_each_later_candidate_month() -> None:
         ("alloc-1", FEB, 90),
     ]
     assert len({h.hold_id for h in holds}) == 2
+    assert {h.call_id for h in holds} == {"call-7"}
     assert next_month_holds(alloc, call_id="call-7", months=(DEC,), max_cost=90) == ()
     again = next_month_holds(alloc, call_id="call-7", months=(DEC, JAN, FEB), max_cost=90)
     assert again == holds
@@ -319,7 +350,11 @@ def test_next_month_holds_go_into_the_ledger() -> None:
     )
     for h in next_month_holds(alloc, call_id="call-1", months=(DEC, JAN), max_cost=80):
         ledger.hold_next_month(
-            hold_id=h.hold_id, alloc_id=h.alloc_id, month=h.month, amount=h.amount
+            hold_id=h.hold_id,
+            alloc_id=h.alloc_id,
+            month=h.month,
+            call_id=h.call_id,
+            amount=h.amount,
         )
     assert ledger.state().month_usage(JAN) == 80
 
