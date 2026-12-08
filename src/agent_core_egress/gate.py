@@ -12,8 +12,16 @@ from entering, so it is not starved.
 
 States (E 3.1, 35.2): DISPATCH_STARTED is recorded before the first call that may
 start external communication (``Transport.open``); REQUEST_SENT_POSSIBLY once the
-OS has accepted one byte. A failure before that is FAILED_DEFINITE, after it
-OUTCOME_UNKNOWN. Nothing is retried automatically (30.3).
+OS has accepted one byte. A failure is FAILED_DEFINITE only when no byte can have
+left: a failed open, or a failed write before any accepted byte that the adapter
+says sent nothing (G06c). Every other failure, and any exception outside the
+transport's contract, is OUTCOME_UNKNOWN. Nothing is retried automatically (30.3).
+
+An attempt_id is unique in the gate (G06c): a second Receipt with one already
+accepted is refused. The gate keeps every started dispatch in a list, so a
+revocation closes each open connection and lists each attempt, one entry per
+dispatch. A PEP instance id is claimed once from the instance registry, so a
+restarted gate under the same id cannot send an old Receipt again.
 """
 
 from __future__ import annotations
@@ -47,6 +55,13 @@ class MonotonicClock(Protocol):
     """Seconds on a monotonic clock (G01 designer decision 6: injected)."""
 
     def now(self) -> float: ...
+
+
+class PepInstanceRegistry(Protocol):
+    """Where PEP instance ids are claimed (G06c). ``claim`` returns True only the first
+    time an id is claimed; its store must outlive the process (an integration item)."""
+
+    def claim(self, pep_instance_id: str) -> object: ...
 
 
 class ReceiptState(StrEnum):
@@ -96,7 +111,8 @@ class Receipt(BaseModel):
 class Ack:
     """The acknowledgement of a revocation. ``started_before`` lists the attempts
     that reached DISPATCH_STARTED under an older generation: they go to
-    reconciliation (E 3.2)."""
+    reconciliation (E 3.2). ``close_failed`` lists those whose connection did not
+    close. Both have one entry per started dispatch (G06c)."""
 
     revocation_gen: int
     started_before: tuple[str, ...]
@@ -182,6 +198,8 @@ class Dispatch:
         self.write_calls = 0
         self.connection: Connection | None = None
         self.close_failed = False
+        self.error: BaseException | None = None
+        self.close_error: BaseException | None = None
 
     @property
     def written(self) -> bool:
@@ -193,18 +211,24 @@ class Dispatch:
     def unfinished(self) -> bool:
         return self.state not in _TERMINAL and not self.written
 
-    def _end(self, reason: str) -> None:
-        """Classify, then close: no byte accepted is definite, any byte is unknown.
-        A failed close is recorded (``close_failed``), not hidden."""
-        self.state = (
-            AttemptState.OUTCOME_UNKNOWN if self.bytes_sent > 0 else AttemptState.FAILED_DEFINITE
-        )
+    def _end(self, reason: str, *, nothing_sent: bool = True) -> None:
+        """Classify, then close: definite only when no byte was accepted and nothing
+        else can have left (``nothing_sent``); otherwise unknown. A failed close of any
+        kind is recorded (``close_failed``, ``close_error``), not hidden."""
+        definite = self.bytes_sent == 0 and nothing_sent
+        self.state = AttemptState.FAILED_DEFINITE if definite else AttemptState.OUTCOME_UNKNOWN
         self.reason = reason
         if self.connection is not None:
             try:
                 self.connection.close()
-            except TransportFailedError:
+            except Exception as exc:  # noqa: BLE001 - any failed close is reported in the ack
                 self.close_failed = True
+                self.close_error = exc
+
+    def _transport_error(self, exc: BaseException) -> None:
+        """An exception outside the transport's contract: keep it, end as unknown."""
+        self.error = exc
+        self._end("TRANSPORT_ERROR", nothing_sent=False)
 
     def step(self) -> bool:
         """One write. True when the request is fully written or the attempt ended."""
@@ -224,9 +248,15 @@ class Dispatch:
                 accepted = connection.write(self._wire[self.bytes_sent :])
             except TransportWouldBlockError:
                 return False
-            except TransportFailedError:
-                self._end("WRITE_FAILED")
+            except TransportFailedError as exc:
+                self._end("WRITE_FAILED", nothing_sent=exc.nothing_sent is True)
                 return True
+            except Exception as exc:  # noqa: BLE001 - kept in ``error``; the attempt ends unknown
+                self._transport_error(exc)
+                return True
+            except BaseException as exc:
+                self._transport_error(exc)
+                raise
             if accepted > 0:
                 self.bytes_sent += accepted
                 self.state = AttemptState.REQUEST_SENT_POSSIBLY
@@ -253,12 +283,15 @@ class SendGate:
         clock: MonotonicClock,
         transport: Transport,
         margin: float,
+        instances: PepInstanceRegistry,
         max_write_calls: int = 64,
         on_read_wait: Callable[[], object] | None = None,
         on_write_wait: Callable[[], object] | None = None,
     ) -> None:
         if margin < 0:
             raise ValueError("NEGATIVE_MARGIN")
+        if instances.claim(pep_instance_id) is not True:
+            raise EgressRefusedError("PEP_INSTANCE_REUSED")
         self._pep = pep_instance_id
         self._gen = revocation_gen
         self._clock = clock
@@ -269,7 +302,9 @@ class SendGate:
         self._table = threading.Lock()  # the receipt table's CAS
         self._receipts: dict[str, Receipt] = {}
         self._states: dict[str, ReceiptState] = {}
-        self._dispatches: dict[str, Dispatch] = {}
+        self._attempts: set[str] = set()
+        self._started: list[Dispatch] = []  # every started dispatch, in order
+        self._by_attempt: dict[str, Dispatch] = {}
         self._lease_until: float | None = None
         self._stopped = False
 
@@ -283,6 +318,9 @@ class SendGate:
         with self._table:
             if receipt.receipt_id in self._receipts:
                 raise EgressRefusedError("RECEIPT_EXISTS")
+            if receipt.attempt_id in self._attempts:
+                raise EgressRefusedError("ATTEMPT_EXISTS")
+            self._attempts.add(receipt.attempt_id)
             self._receipts[receipt.receipt_id] = receipt
             self._states[receipt.receipt_id] = ReceiptState.ISSUED
 
@@ -290,7 +328,7 @@ class SendGate:
         return self._states[receipt_id]
 
     def dispatch(self, attempt_id: str) -> Dispatch:
-        return self._dispatches[attempt_id]
+        return self._by_attempt[attempt_id]
 
     def grant_lease(self, ttl: float) -> None:
         """Grant or renew the send Lease: valid until now + ttl (E 3.4)."""
@@ -312,13 +350,13 @@ class SendGate:
                     if state in (ReceiptState.ISSUED, ReceiptState.CLAIMED):
                         self._states[rid] = ReceiptState.REVOKED
             closed: list[Dispatch] = []
-            for d in self._dispatches.values():
+            for d in self._started:
                 if d.unfinished and d.connection is not None:
                     d._end("REVOKED")
                     closed.append(d)
             started = tuple(
                 d.attempt_id
-                for d in self._dispatches.values()
+                for d in self._started
                 if d.receipt is not None and d.receipt.revocation_gen < new_gen
             )
             failed = tuple(d.attempt_id for d in closed if d.close_failed)
@@ -369,12 +407,18 @@ class SendGate:
                 return d
             with self._table:
                 self._states[receipt_id] = ReceiptState.USED
-            self._dispatches[d.attempt_id] = d
+            self._started.append(d)
+            self._by_attempt.setdefault(d.attempt_id, d)
             d.state = AttemptState.DISPATCH_STARTED
             try:
                 d.connection = self._transport.open(destination_id)
             except TransportFailedError:
                 d.state, d.reason = AttemptState.FAILED_DEFINITE, "OPEN_FAILED"
+            except Exception as exc:  # noqa: BLE001 - kept in ``error``; the attempt ends unknown
+                d._transport_error(exc)
+            except BaseException as exc:
+                d._transport_error(exc)
+                raise
             return d
 
     def send(self, receipt_id: str, destination_id: str, wire: bytes) -> Dispatch:

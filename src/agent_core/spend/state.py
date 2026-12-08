@@ -125,6 +125,7 @@ class _Hold:
     hold_id: str
     alloc_id: str
     month: str
+    call_id: str
     amount: int
     settled: bool = False
     kept: int = 0
@@ -175,6 +176,7 @@ class HoldView:
     hold_id: str
     alloc_id: str
     month: str
+    call_id: str
     amount: int
     settled: bool
     kept: int
@@ -411,8 +413,10 @@ class SpendLedgerState:
             raise SpendRefusedError("HOLD_MONTH_NOT_LATER")
         if b.amount > a.amount_max:
             raise SpendRefusedError("HOLD_ABOVE_ALLOCATION")
+        if b.hold_id in self._holds:
+            raise SpendRefusedError("HOLD_ID_EXISTS")
         for h in self._holds.values():
-            if h.alloc_id == b.alloc_id and h.month == b.month:
+            if (h.alloc_id, h.month, h.call_id) == (b.alloc_id, b.month, b.call_id):
                 raise SpendRefusedError("HOLD_EXISTS")
         _add(self.month_usage(b.month), b.amount)
 
@@ -464,7 +468,11 @@ class SpendLedgerState:
         elif isinstance(b, HoldNextMonth):
             before_total = self.month_total(b.month)
             self._holds[b.hold_id] = _Hold(
-                hold_id=b.hold_id, alloc_id=b.alloc_id, month=b.month, amount=b.amount
+                hold_id=b.hold_id,
+                alloc_id=b.alloc_id,
+                month=b.month,
+                call_id=b.call_id,
+                amount=b.amount,
             )
             self._owe_stop(b.month, entry.seq, before_total, None)
         elif isinstance(b, HoldSettle):
@@ -508,6 +516,7 @@ def _hold_view(h: _Hold) -> HoldView:
         hold_id=h.hold_id,
         alloc_id=h.alloc_id,
         month=h.month,
+        call_id=h.call_id,
         amount=h.amount,
         settled=h.settled,
         kept=h.kept,

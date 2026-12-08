@@ -135,12 +135,15 @@ class SpendLedger:
         )
 
     def hold_next_month(
-        self, *, hold_id: str, alloc_id: str, month: str, amount: int
+        self, *, hold_id: str, alloc_id: str, month: str, call_id: str, amount: int
     ) -> SignedEntry:
-        """G04 decision 3: hold ``amount`` in the later ``month`` for a call of
-        ``alloc_id`` that may be billed there."""
+        """G04 decision 3: hold ``amount`` in the later ``month`` for the call ``call_id``
+        of ``alloc_id`` that may be billed there. One hold per call (G06c). If this
+        raises, the hold is not written and the call must not be sent."""
         return self._write_then_stops(
-            HoldNextMonth(hold_id=hold_id, alloc_id=alloc_id, month=month, amount=amount)
+            HoldNextMonth(
+                hold_id=hold_id, alloc_id=alloc_id, month=month, call_id=call_id, amount=amount
+            )
         )
 
     def settle_hold(self, *, hold_id: str, settle_id: str, kept: int) -> SignedEntry:

@@ -5,6 +5,11 @@ The Gateway builds the bytes itself from the CanonicalRequest; it never sends
 bytes it was handed (C2 5.6). Every consumer (``canonicalize``, ``build_http11``
 and EgressCheck) runs the same ``check_request``, so a CanonicalRequest made
 directly, without ``canonicalize``, is refused at the same rules.
+
+G06c: the path follows the strict grammar (``destination.path_problem``); only
+POST, PUT and PATCH carry a body; a body is ``application/json`` (exactly), valid
+UTF-8 JSON without NaN or Infinity, and not content-encoded (``identity`` only);
+the credential value is bounded and the request size counts it.
 """
 
 from __future__ import annotations
@@ -17,39 +22,23 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from agent_core_egress.destination import HEADER_NAME, DataLabel, Destination
+from agent_core_egress.destination import (
+    HEADER_NAME,
+    MAX_CREDENTIAL_BYTES,
+    RESERVED_HEADERS,
+    DataLabel,
+    Destination,
+    path_problem,
+)
 from agent_core_egress.errors import EgressRefusedError
 
 MIN_KEY_BYTES = 32
 _HASH_DOMAIN = b"agent-core/egress/request-hash/v1\n"
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-_HEX_UPPER = frozenset("0123456789ABCDEF")
-_HEX_ANY = frozenset("0123456789ABCDEFabcdef")
-# Bytes whose percent-encoded form is ambiguous in a path (C2 5.6), besides the
-# unreserved characters: ".", "/", "\" and "%".
-_AMBIGUOUS_BYTES = frozenset(b"./\\%")
 _FORBIDDEN_METHODS = frozenset({"CONNECT", "TRACE"})
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
-# Header names the caller may not set (C2 5.6, C1 9.5).
-_RESERVED_HEADERS = frozenset(
-    {
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "content-type",
-        "content-encoding",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "upgrade",
-        "proxy-authorization",
-        "proxy-authenticate",
-        "cookie",
-        "expect",
-    }
-)
+JSON_MEDIA_TYPE = "application/json"
+_IDENTITY = "identity"
 
 Hex64 = Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")]
 
@@ -177,33 +166,10 @@ def _check_method(dest: Destination, method: str) -> None:
         raise EgressRefusedError("METHOD_NOT_ALLOWED")
 
 
-def _escapes(path: str) -> list[int]:
-    """The bytes of the path's percent escapes, after checking their form."""
-    out = []
-    i = 0
-    while i < len(path):
-        if path[i] == "%":
-            pair = path[i + 1 : i + 3]
-            if len(pair) != 2 or not all(c in _HEX_ANY for c in pair):
-                raise EgressRefusedError("BAD_PERCENT")
-            if not all(c in _HEX_UPPER for c in pair):
-                raise EgressRefusedError("AMBIGUOUS_ENCODING")
-            out.append(int(pair, 16))
-            i += 3
-        else:
-            i += 1
-    return out
-
-
 def _check_path(dest: Destination, path: str) -> None:
-    if not path.startswith("/") or any(not ("!" <= c <= "~") or c in "?#\\" for c in path):
-        raise EgressRefusedError("BAD_PATH")
-    escaped = _escapes(path)
-    if not dest.allow_ambiguous_path:
-        if "//" in path or any(seg in (".", "..") for seg in path.split("/")):
-            raise EgressRefusedError("AMBIGUOUS_PATH")
-        if any(b in _AMBIGUOUS_BYTES or chr(b) in _UNRESERVED for b in escaped):
-            raise EgressRefusedError("AMBIGUOUS_PATH")
+    problem = path_problem(path)
+    if problem is not None:
+        raise EgressRefusedError(problem)
     for entry in dest.allowed_paths:
         if entry.endswith("/*"):
             prefix = entry[:-1]
@@ -222,7 +188,7 @@ def _check_headers(dest: Destination, headers: tuple[tuple[str, str], ...]) -> N
         if name in seen:
             raise EgressRefusedError("DUPLICATE_HEADER")
         seen.add(name)
-        if name in _RESERVED_HEADERS:
+        if name in RESERVED_HEADERS:
             raise EgressRefusedError("RESERVED_HEADER")
         if dest.credential_header is not None and name == dest.credential_header:
             raise EgressRefusedError("CREDENTIAL_HEADER_PRESENT")
@@ -233,6 +199,30 @@ def _check_headers(dest: Destination, headers: tuple[tuple[str, str], ...]) -> N
             raise EgressRefusedError("HEADER_TOO_LARGE")
     if len(headers) > dest.max_header_count:
         raise EgressRefusedError("TOO_MANY_HEADERS")
+
+
+def _reject_constant(name: str) -> object:
+    raise ValueError(name)
+
+
+def _check_body(req: CanonicalRequest) -> None:
+    """G06c: the body rules, after the body headers' values are checked."""
+    has_body_parts = req.body or req.content_type is not None or req.content_encoding is not None
+    if req.method not in _BODY_METHODS:
+        if has_body_parts:
+            raise EgressRefusedError("BODY_NOT_ALLOWED")
+        return
+    if req.content_encoding is not None and req.content_encoding != _IDENTITY:
+        raise EgressRefusedError("CONTENT_ENCODING_NOT_ALLOWED")
+    if req.content_type is not None and req.content_type != JSON_MEDIA_TYPE:
+        raise EgressRefusedError("CONTENT_TYPE_NOT_ALLOWED")
+    if req.body and req.content_type is None:
+        raise EgressRefusedError("CONTENT_TYPE_REQUIRED")
+    if req.content_type == JSON_MEDIA_TYPE:
+        try:
+            json.loads(req.body.decode("utf-8"), parse_constant=_reject_constant)
+        except ValueError as exc:  # UnicodeDecodeError and JSONDecodeError included
+            raise EgressRefusedError("BODY_NOT_JSON") from exc
 
 
 def _pct(text: str) -> str:
@@ -266,6 +256,7 @@ def check_request(dest: Destination, req: CanonicalRequest) -> None:
     for value in (req.content_type, req.content_encoding):
         if value is not None:
             _check_header_value(value)
+    _check_body(req)
     if len(_encode_query(req.query)) > dest.max_query_bytes:
         raise EgressRefusedError("QUERY_TOO_LONG")
     if len(_wire(dest, req, None)) > dest.max_request_bytes:
@@ -332,4 +323,9 @@ def build_http11(dest: Destination, req: CanonicalRequest, credential: Credentia
             raise EgressRefusedError("CREDENTIAL_MISMATCH")
         if not credential.value or _header_value_problem(credential.value) is not None:
             raise EgressRefusedError("BAD_CREDENTIAL_VALUE")
-    return _wire(dest, req, credential)
+        if len(credential.value.encode("ascii")) > MAX_CREDENTIAL_BYTES:
+            raise EgressRefusedError("BAD_CREDENTIAL_VALUE")
+    wire = _wire(dest, req, credential)
+    if len(wire) > dest.max_request_bytes:
+        raise EgressRefusedError("REQUEST_TOO_LARGE")
+    return wire

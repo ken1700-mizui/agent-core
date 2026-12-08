@@ -21,6 +21,10 @@ Amount = Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT)]
 Ident = Annotated[
     str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 ]
+# A call of an allocation (G06c): no ":", so the hold key reads back one way.
+CallId = Annotated[
+    str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,55}$")
+]
 # A budget month (the calendar month of the budget time zone; G04 decides which).
 Month = Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")]
 Hash = Annotated[str, StringConstraints(strict=True, pattern=r"^sha256:[0-9a-f]{64}$")]
@@ -85,13 +89,16 @@ class Release(_Frozen):
 
 
 class HoldNextMonth(_Frozen):
-    """A call of ``alloc_id`` may be billed to the later ``month``: hold ``amount`` there
-    (G04 decision 3). A record of what has happened: no cap refuses it."""
+    """The call ``call_id`` of ``alloc_id`` may be billed to the later ``month``: hold
+    ``amount`` there (G04 decision 3). One hold per allocation, month and call (G06c),
+    so a second call of the allocation writes its own. A record of what has happened:
+    no cap refuses it."""
 
     kind: Literal["HOLD_NEXT_MONTH"] = "HOLD_NEXT_MONTH"
     hold_id: Ident
     alloc_id: Ident
     month: Month
+    call_id: CallId
     amount: Amount
 
 
@@ -173,7 +180,7 @@ def idempotency_key(body: AnyBody) -> str:
     if isinstance(body, Charge):
         return f"charge:{body.charge_id}"
     if isinstance(body, HoldNextMonth):
-        return f"hold:{body.hold_id}"
+        return f"hold:{body.alloc_id}:{body.month}:{body.call_id}"
     if isinstance(body, HoldSettle):
         return f"hold_settle:{body.settle_id}"
     if isinstance(body, MonthStop):

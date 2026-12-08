@@ -6,7 +6,12 @@ no socket here (G01 designer decision 5). The real transport is an integration i
   ``TransportFailedError``.
 - ``Connection.write`` returns how many bytes the OS accepted (0 means none).
   ``TransportWouldBlockError`` means "try again later" (EAGAIN): nothing accepted.
-  ``TransportFailedError`` means the write failed.
+  ``TransportFailedError`` means the write failed. Its ``nothing_sent`` is True only
+  when the adapter knows that no byte of this call left (G06c); otherwise bytes may
+  have gone and the gate treats the outcome as unknown.
+
+Any other exception from the adapter is outside this contract: the gate ends the
+attempt as OUTCOME_UNKNOWN and keeps the exception (G06c).
 """
 
 from __future__ import annotations
@@ -23,7 +28,11 @@ class TransportWouldBlockError(TransportError):
 
 
 class TransportFailedError(TransportError):
-    """The call failed."""
+    """The call failed. ``nothing_sent`` says the adapter knows no byte of it left."""
+
+    def __init__(self, reason: str = "", *, nothing_sent: bool = False) -> None:
+        super().__init__(reason)
+        self.nothing_sent = nothing_sent
 
 
 class Connection(Protocol):

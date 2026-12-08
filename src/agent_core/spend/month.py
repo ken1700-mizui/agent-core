@@ -255,7 +255,11 @@ def next_month_holds(
     is idempotent."""
     return tuple(
         HoldNextMonth(
-            hold_id=f"hold-{call_id}-{month}", alloc_id=alloc.alloc_id, month=month, amount=max_cost
+            hold_id=f"hold-{call_id}-{month}",
+            alloc_id=alloc.alloc_id,
+            month=month,
+            call_id=call_id,
+            amount=max_cost,
         )
         for month in months
         if month > alloc.month

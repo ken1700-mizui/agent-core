@@ -3,6 +3,10 @@
 Only the owner can mark a data policy as verified, with a reference to the
 evidence and an expiry. A destination whose policy is unverified takes only
 ``public`` content (C2 5.1; the rule itself is applied by EgressCheck).
+
+G06c: the path grammar is strict and always on (``path_problem``); the allowed
+paths follow it and no destination may allow ambiguous paths. The credential header
+is one of an allow list and never a header of the HTTP frame.
 """
 
 from __future__ import annotations
@@ -27,6 +31,68 @@ _HOST = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})*$")
 HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9a-z]+$")
 _METHOD = re.compile(r"^[A-Z]+$")
 OWNER = "owner"
+# Header names the caller may not set and the credential may not use (C2 5.6, C1 9.5).
+RESERVED_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "content-type",
+        "content-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "cookie",
+        "expect",
+    }
+)
+# The header names a credential may be sent under (G06c).
+CREDENTIAL_HEADER_NAMES = frozenset({"authorization", "x-api-key", "api-key", "x-goog-api-key"})
+MAX_CREDENTIAL_BYTES = 512
+# A path segment's characters: the RFC 3986 unreserved set, nothing else (G06c).
+_PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_HEX_UPPER = frozenset("0123456789ABCDEF")
+_HEX_ANY = frozenset("0123456789ABCDEFabcdef")
+
+
+def _percent_problem(path: str) -> str:
+    """Every percent escape is refused; the reason says how (G06c)."""
+    i = 0
+    while i < len(path):
+        if path[i] == "%":
+            pair = path[i + 1 : i + 3]
+            if len(pair) != 2 or not all(c in _HEX_ANY for c in pair):
+                return "BAD_PERCENT"
+            if not all(c in _HEX_UPPER for c in pair):
+                return "AMBIGUOUS_ENCODING"
+            i += 3
+        else:
+            i += 1
+    return "AMBIGUOUS_PATH"
+
+
+def path_problem(path: str) -> str | None:
+    """The strict path grammar (G06c), or the reason the path breaks it: "/" then
+    non-empty segments of unreserved characters, none made of dots only, no escape."""
+    if not path.startswith("/") or any(not ("!" <= c <= "~") or c in "?#\\" for c in path):
+        return "BAD_PATH"
+    if "%" in path:
+        return _percent_problem(path)
+    segments = path[1:].split("/")
+    if any(not seg or seg.strip(".") == "" for seg in segments):
+        return "AMBIGUOUS_PATH"
+    if any(c not in _PATH_CHARS for seg in segments for c in seg):
+        return "PATH_CHAR_NOT_ALLOWED"
+    return None
+
+
+def _allowed_path_ok(entry: str) -> bool:
+    return path_problem(entry[:-2] if entry.endswith("/*") else entry) is None
 
 
 class _Frozen(BaseModel):
@@ -127,7 +193,7 @@ class Destination(_Frozen):
     allowed_labels: frozenset[DataLabel]
     credential_header: str | None
     data_policy: DataPolicy
-    allow_ambiguous_path: bool = False
+    allow_ambiguous_path: bool = False  # G06c: True is refused at registration
     max_request_bytes: Positive
     max_header_count: Positive
     max_header_bytes: Positive
@@ -139,7 +205,9 @@ class Destination(_Frozen):
             raise ValueError("BAD_HOST")
         if not all(_METHOD.match(m) for m in self.allowed_methods):
             raise ValueError("BAD_METHOD")
-        if not all(p.startswith("/") for p in self.allowed_paths):
+        if self.allow_ambiguous_path:
+            raise ValueError("AMBIGUOUS_PATH_NOT_ALLOWED")
+        if not all(_allowed_path_ok(p) for p in self.allowed_paths):
             raise ValueError("BAD_PATH")
         if not all(HEADER_NAME.match(h) for h in self.allowed_headers):
             raise ValueError("BAD_HEADER_NAME")
@@ -148,6 +216,10 @@ class Destination(_Frozen):
         if self.credential_header is not None:
             if not HEADER_NAME.match(self.credential_header):
                 raise ValueError("BAD_HEADER_NAME")
+            if self.credential_header in RESERVED_HEADERS:
+                raise ValueError("CREDENTIAL_HEADER_RESERVED")
+            if self.credential_header not in CREDENTIAL_HEADER_NAMES:
+                raise ValueError("CREDENTIAL_HEADER_NOT_ALLOWED")
             if self.credential_header in self.allowed_headers:
                 raise ValueError("CREDENTIAL_HEADER_ALLOWED")
         return self
