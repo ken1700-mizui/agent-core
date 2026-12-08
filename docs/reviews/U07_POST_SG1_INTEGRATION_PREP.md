@@ -29,7 +29,7 @@
 - **衝突なし**【確認済み】：`git merge-tree --write-tree` で、A `51b5fa9` と `dev/post-sg1` `e01ad30` の間に衝突は無い。
   - 変えた file も重ならない：A が `c15d399` の後に変えた 18 file と、`dev/post-sg1` の 35 file の共通は 0。
   - 手元だけの merge の commit `367db5c` で、既定の試験の集合を両 UID で走らせた：両 UID で 6639 passed、141 deselected、rc 0。静的な検査もすべて rc 0。
-- **D121**：①の D121（②の判定器 `dev/w-c6-judge` の取り込み）は、まだ A に入っていない（A の STATUS の「次の作業」）。だから D121 の head での試しの merge はしていない。判定器の枝が `dfe1e09` の後に変えた 17 file と、`dev/post-sg1` の 35 file の共通は 0【確認済み】。
+- **D121**：U07 の時点では、①の D121（②の判定器 `dev/w-c6-judge` の取り込み）はまだ A に入っていなかった（A の STATUS の「次の作業」）。だから U07 では、D121 の head での試しの merge はしていない。**U12 で、D121 の後の head でやり直した（10 章）**。判定器の枝が `dfe1e09` の後に変えた 17 file と、`dev/post-sg1` の 35 file の共通は 0【確認済み】。
 - **WP2-12 の統合の条件**を 3 章にまとめた：20 項目（U11 で、P120 の結果の 21〜25 を足した）。
   - 各条件について、守る今の試験の名を書いた。無いものは「WP2-12 で作る試験」と書いた。
   - 設計担当の指示にあった「置き場は、登録の計画で作った分析かを確かめられない」（U06b）も入れた（3 章の 18）。
@@ -157,6 +157,8 @@ U05・U06b で `classify` と分析の計画を変えたので、`simulation` �
 ### 2.4 D121 の head
 
 D121 は A に入っていない（A の head は D120 の `51b5fa9`）。D121 が A に入ったら、同じ手順（`merge-tree` → 手元の commit → `reg_all.sh`）でもう一度走らせる【提案：U08 以降か、①の取り込みの時】。
+
+- **U12 で済み**：D121 の後の A `9689597` と `dev/post-sg1` `19bb7b5` で、試しの merge をやり直した（10 章）。
 
 ## 3. WP2-12（Runner）の統合の条件
 
@@ -387,3 +389,105 @@ Q04 の `Q04_C02_LOW_REGISTER.md` 2.2 の 25 本を、この範囲の WP（WP2-0
   - B への取り込みの手順（cherry-pick か、file の写し）は①が決める【提案】。
 - 【未確認】`sandbox`・`privileged`・`e5`・`e6` の印の試験は走らせていない（いつもどおり）。
 - 【推測】範囲外とした試作の LOW 10 本の今の状態は、試作の枝を走らせていないので C02 の時点のまま。
+
+## 10. U12：D121 の後の試しの merge（追記、2026-12-08）
+
+> - 書いた者：Claude Code ④（post-sg1）。設計担当の D121 の合図による。
+> - 調べた先頭（`git ls-remote`）：
+>   - `dev/post-sg1` `19bb7b5`
+>   - A `9689597`
+>   - B `e42d5cd`
+>   - 判定器 `dev/w-c6-judge` `0e519df`（U07 の時と同じ）
+>   - `main` `d0b8635`
+> - A・B には push していない。試しの merge は手元だけの commit で、push していない。
+> - 記録は `claude/u12-evidence`。
+
+### 10.1 衝突の検査【確認済み】
+
+```
+git merge-tree --write-tree --messages 9689597 19bb7b5
+→ 3a2518301cfe496cb2fcd29d14465fe798decb9d（rc 0、衝突の知らせなし）
+```
+
+- 共通の祖先は `c15d399`（U07 と同じ）。
+- 手元だけの commit：
+  - `2bea82a2550ea9ba9a1a5c32edd0a84cc25cd55f`（木 `3a25183`、親 `9689597` と `19bb7b5`）。
+  - 手元の branch `local/u12-trial-merge` に置いた。push しない。
+- merge の木と A の差は、`dev/post-sg1` が `c15d399` の後に変えた 56 file と一致した。merge の木と `dev/post-sg1` の差は、A が `c15d399` の後に変えた 45 file と一致した。
+
+### 10.2 既定の集合と全体（両 UID）【実験】
+
+方法は 2.2・2.3 と同じ（`scripts/reg_all.sh`、`run_tests.sh`、`nohup setsid`）。`2bea82a` の git clone を使った。
+
+| 集合 | UID 0 | UID 1000 |
+|---|---|---|
+| 既定の集合 | 7553 passed、141 deselected、rc 0（464.60 s） | 7553 passed、141 deselected、rc 0（459.81 s） |
+| JUnit | tests 7553、failures 0、errors 0、skipped 0 | 同じ |
+| `-m simulation`（`tests/` の全体） | 34 passed、7660 deselected、rc 0（273.42 s） | 34 passed、7660 deselected、rc 0（271.28 s） |
+
+- **全体**：集めた 7694 件のうち、$0 で、root・Docker・VM・`AGENTCORE_E5/E6` なしに走る 7587 件（既定の 7553 と simulation の 34）を走らせた。すべて成功した。
+- **走らせていない 107 件**：privileged 7、sandbox 56、e5 41、e6 3。どれも作業の決まり（特権の試験と E-5/E-6 は走らせない）か、環境（E-1/E-2、適合した host）で走らない。
+  - 141 の deselected の内訳：privileged 7、sandbox 56、simulation 34、e5 41、e6 3【確認済み：`--collect-only` を印ごとに】。
+  - e5 は、`-m` で名指しても、適合した host でなければ conftest が外す。
+  - 141 は U07 の時（A `51b5fa9`）とも、`dev/post-sg1` `19bb7b5` とも同じ。D121 は印の付いた試験を足していない。
+- 静的な検査（UID 0 の clone）：すべて rc 0。
+  - ruff format --check：441 files already formatted。
+  - ruff check。
+  - mypy：441 source files。
+  - `lint-imports`：10 kept。
+  - `secret_scan` の worktree・index・commit。
+- 記録の先頭の `SigIgn` は `0000000001001001`（`nohup` で起こした）。
+
+**U07 の数（6639）との差**【確認済み：先頭ごとの `--collect-only` と、試験の file ごとの数】：
+
+7553 ＝ 6639 ＋ 752 ＋ 162。
+
+- **752 は D121 で A に入った試験**（A の既定の集合：`51b5fa9` で 6420 → `9689597` で 7172）。
+  - 判定器の取り込みで 681：`test_w53_wc6_judge` 135、`w55` 92、`w56` 37、`w57` 117、`w58` 47、`w59_wc6_judge6` 116、`w59_wc6_p116_survivors` 19、`w59_wc6_t17f5` 81、`w60` 37。
+  - D121 自身で 71：`test_d121_container_labels` 23、`ds_bounds` 19、`e6_no_cli_serve` 2、`preflight_records` 12、`start_cleanup` 14、`test_wp10_cli_process` に 1（1024 より上の descriptor）。
+- **162 は U08〜U11 で `dev/post-sg1` に足した試験**（`e01ad30` → `19bb7b5`、`dev/post-sg1` だけの既定の集合は 6476 → 6638）。
+  - `test_u08_catalog` 22、`u08_context_compaction` 23、`u08_q06_followups` 21、`u08_t25_tests` 25、`u10_wp205_spec` 43、`u11_p120_fixes` 28。
+- 検算：7553 ＝ 6257（`c15d399`）＋ 915（A：D120 の 163 と D121 の 752）＋ 381（`dev/post-sg1`：U01〜U06b の 219 と U08〜U11 の 162）。
+
+### 10.3 守るもの【確認済み】
+
+- merge の木と A `9689597` の間で、守る file（c6_foundation と、tests/support の e6 の 7 file）の差分は 0 行。守るクラスは AST で 11 SAME。
+- merge の木と `c15d399` の間でも、守るクラスは AST で 11 SAME。
+- `dev/post-sg1` は守る file を変えていない（`git diff c15d399 19bb7b5` が 0 行）。
+- tests/support の e6 の 7 file は、A が D120・D121 で変えた（`c15d399..9689597` で 7 file、1196 行の追加、102 行の削除）。merge の木はそれを A のまま持つ。
+
+### 10.4 file の重なり【確認済み】
+
+`dev/post-sg1` の 56 file（`c15d399..19bb7b5`）との共通：
+
+| 比べた集合 | file の数 | 共通 |
+|---|---|---|
+| A が `c15d399` の後に変えた file（`c15d399..9689597`） | 45 | 0 |
+| A の D121（`51b5fa9..9689597`。判定器の取り込み、P119 #1 の直しを含む） | 32 | 0 |
+| 判定器の枝が変えた file（`dfe1e09..0e519df`） | 17 | 0 |
+| B の D121（`433b323..e42d5cd`） | 64 | 0 |
+| A `9689597` と B `e42d5cd` の差 | 74 | 0 |
+
+- 判定器の 17 file は、A の D121 の 32 file にすべて入っている。A `9689597` での中身は `0e519df` と同じ（`git diff` が 0 行）。
+- A の D121 の残りの 15 file はどれも `dev/post-sg1` の外にある：
+  - `src/agent_core_broker/docker_backend.py`・`server.py`、`src/agent_core_supervisor/client.py`
+  - tests/support の `e6_launcher`・`e6_trust`・`slow_docker`
+  - `test_d121_*` の 5 file、`test_wp10_cli_process.py`
+  - `STATUS.md`、`OWNER_DECISIONS.md`、`D121_JUDGE_MERGE.md`
+- 近い所が 1 つある：
+  - D121 は `test_wp10_cli_process.py` に、1024 より上の descriptor で読む試験を足した。
+  - `dev/post-sg1` は `agent_core_cli/environment.py`（容量の制限、U04・U11）を変えた。
+  - 足した試験は `environment.py` を使わない。merge の木で、WP-10 の試験はどちらもすべて成功した（10.2）。
+
+### 10.5 B `e42d5cd`【確認済み】
+
+- `git merge-tree --write-tree e42d5cd 19bb7b5` は `refusing to merge unrelated histories` で止まる（rc 128）。`git merge-base` も共通の祖先を返さない（U07 と同じ）。
+- 指示どおり、file の重なりだけを確かめた（10.4 の表）：
+  - B の D121 の 64 file と、A・B の差の 74 file は、どちらも `dev/post-sg1` の 56 file と重ならない。
+  - だから `dev/post-sg1` が変えた file は、A `9689597` と B `e42d5cd` で、どちらも `c15d399` の中身のまま同じ。
+- B への取り込みの手順（cherry-pick か、file の写し）は、今も①が決める【提案】。
+
+### 10.6 確かめていないこと
+
+- 【未確認】privileged・sandbox・e5・e6 の 107 件は走らせていない（10.2）。
+- 【未確認】B と `dev/post-sg1` の merge の木での試験。共通の祖先が無いので、試しの merge をしていない。
