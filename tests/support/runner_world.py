@@ -44,7 +44,7 @@ from support import safety_world as s
 HIDDEN_MARKER = "synthetic-hidden-test-body-u15a"
 
 
-def _task(i: int) -> e.TaskSpec:
+def _task(i: int, clusters: int = 2) -> e.TaskSpec:
     return e.TaskSpec(
         task_key=f"dev_task_{i}",
         version="1.0.0",
@@ -52,24 +52,53 @@ def _task(i: int) -> e.TaskSpec:
         goal_ref=b.digest(f"goal-{i}"),
         done_criteria=(b.digest(f"criterion-{i}"),),
         grader_ref=b.digest("grader"),
-        repo_cluster=f"cluster_{i % 2}",
+        repo_cluster=f"cluster_{i % clusters}",
         stratum="small",
     )
 
 
-TASKS = tuple(_task(i) for i in range(3))
-HIDDEN = {t.task_key: f"def test_{t.task_key}():  # {HIDDEN_MARKER}\n".encode() for t in TASKS}
+def tasks(n: int = 3, clusters: int = 2) -> tuple[e.TaskSpec, ...]:
+    """U15b: ``n`` tasks over ``clusters`` repository clusters (the default is TASKS)."""
+    return tuple(_task(i, clusters) for i in range(n))
 
 
-def plan_doc(seed: int = 11, **plan: Any) -> AnalysisPlanDoc:
+def hidden_of(task_specs: tuple[e.TaskSpec, ...]) -> dict[str, bytes]:
+    return {
+        t.task_key: f"def test_{t.task_key}():  # {HIDDEN_MARKER}\n".encode() for t in task_specs
+    }
+
+
+TASKS = tasks()
+HIDDEN = hidden_of(TASKS)
+
+
+CONFIGS = tuple(sorted(b.digest(f"config-{i}") for i in range(2)))
+
+
+def plan_doc(
+    seed: int = 11,
+    *,
+    baseline: str = CONFIGS[0],
+    candidate: str = CONFIGS[1],
+    registration: Registration | None = None,
+    **plan: Any,
+) -> AnalysisPlanDoc:
+    """U15b: the baseline and candidate default to the spec's two configurations."""
     return AnalysisPlanDoc.of(
         AnalysisPlan(seed=seed, **plan),
-        Registration(rule=Rule.A, maintained=(Maintained("success", 0.1),)),
+        registration or Registration(rule=Rule.A, maintained=(Maintained("success", 0.1),)),
+        baseline_config=baseline,
+        candidate_config=candidate,
     )
 
 
 def spec(
-    doc: AnalysisPlanDoc, *, seed: int = 5, repeats: int = 1, **budget: Any
+    doc: AnalysisPlanDoc,
+    *,
+    seed: int = 5,
+    repeats: int = 1,
+    task_specs: tuple[e.TaskSpec, ...] | None = None,
+    **budget: Any,
 ) -> e.ExperimentSpec:
     values: dict[str, Any] = {
         "experiment_cap_xtu": 20_000,
@@ -82,8 +111,8 @@ def spec(
     values.update(budget)
     return e.ExperimentSpec(
         experiment_id=b.new_id(ExperimentId),
-        task_refs=tuple(sorted(t.task_ref() for t in TASKS)),
-        config_hashes=tuple(sorted(b.digest(f"config-{i}") for i in range(2))),
+        task_refs=tuple(sorted(t.task_ref() for t in (task_specs or TASKS))),
+        config_hashes=CONFIGS,
         repeats=repeats,
         seed=seed,
         eval_set_version="1.0.0",
@@ -255,11 +284,13 @@ class Grader:
     configs: tuple[str, ...] = ()
     crash: bool = False
     sandbox_inputs: list[bytes] = field(default_factory=list)
+    task_specs: tuple[e.TaskSpec, ...] | None = None
 
     def __post_init__(self) -> None:
-        self.keys = {t.task_ref(): t.task_key for t in TASKS}
+        named = self.task_specs or TASKS
+        self.keys = {t.task_ref(): t.task_key for t in named}
         # the frozen manifest's references (computed once, from the owner's contents)
-        self.refs = {k: hidden_tests_digest(v) for k, v in HIDDEN.items()}
+        self.refs = {k: hidden_tests_digest(v) for k, v in hidden_of(named).items()}
 
     def grade(self, request: e.GradingRequest) -> e.ScoreRecord:
         if self.crash:
@@ -306,12 +337,13 @@ class Capacity:
     """A home's P-2 admission (synthetic): ``limited`` makes it refuse new work."""
 
     limited: bool = False
+    trial_limited: bool = False  # U15b: only a new trial's events would reach the limit
 
     def level(self) -> CapacityLevel:
         return CapacityLevel.LIMITED if self.limited else CapacityLevel.NORMAL
 
     def admit(self, work: NewWork, *, extra_events: int = 0) -> CapacityLevel:
-        if self.limited:
+        if self.limited or (self.trial_limited and extra_events):
             raise CapacityLimitedError(work.value)
         return CapacityLevel.NORMAL
 
@@ -349,10 +381,15 @@ def world(
     doc: AnalysisPlanDoc | None = None,
     seed: int = 5,
     hidden: dict[str, bytes] | None = None,
+    task_specs: tuple[e.TaskSpec, ...] = TASKS,
+    switch_homes: bool = False,
+    repeats: int = 1,
     **budget: Any,
 ) -> World:
+    """U15b: ``task_specs`` (more tasks and clusters for an analysis),
+    ``switch_homes`` (the Controller opens successor homes), ``repeats``."""
     doc = plan_doc() if doc is None else doc
-    sp = spec(doc, seed=seed, **budget)
+    sp = spec(doc, seed=seed, task_specs=task_specs, repeats=repeats, **budget)
     chain = ew.chain(tmp_path)
     store = SqliteResultsStore.open(tmp_path / "results.db")
     h1 = ew.home(tmp_path, "h1")
@@ -364,8 +401,9 @@ def world(
     ports: dict[HomeId, ExperimentHomePort] = {}
     executor = Executor(homes, script or always(Behaviour()))
     grader = Grader(
-        HiddenStore(HIDDEN if hidden is None else hidden),
+        HiddenStore(hidden_of(task_specs) if hidden is None else hidden),
         configs=tuple(str(c) for c in sp.config_hashes),
+        task_specs=task_specs,
     )
     w = World(tmp_path, doc, sp, chain, store, homes, ports, executor, grader, capacity, None)  # type: ignore[arg-type]
     w.controller = Controller(
@@ -376,12 +414,21 @@ def world(
         homes=ports,
         scopes=lambda: ew.next_scopes(w.period),
         new_trial_id=lambda: b.new_id(TrialId),
+        open_home=(lambda hid: _open_home(w, hid)) if switch_homes else None,
     )
-    w.controller.start(sp, doc, TASKS, port)
+    w.controller.start(sp, doc, task_specs, port)
     return w
 
 
+def _open_home(w: World, home_id: HomeId) -> ExperimentHomePort:
+    """U15b: a successor home (its own Journal and ledger, the shared caps set)."""
+    h = ew.home(w.tmp, f"h{len(w.homes) + 1}", home_id=home_id)
+    w.homes[home_id] = h
+    return JournalExperimentHome(h.st.journal, home_id, b.TENANT, h.st.owner, capacity=Capacity())
+
+
 __all__ = [
+    "CONFIGS",
     "HIDDEN",
     "HIDDEN_MARKER",
     "TASKS",
@@ -392,7 +439,9 @@ __all__ = [
     "HiddenStore",
     "World",
     "always",
+    "hidden_of",
     "plan_doc",
     "spec",
+    "tasks",
     "world",
 ]

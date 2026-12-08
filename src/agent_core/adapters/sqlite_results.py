@@ -413,6 +413,18 @@ class SqliteResultsStore:
             raise ResultsStoreIntegrityError("the results head does not match its entries")
         return registry, head
 
+    def entries(self) -> tuple[tuple[int, str, str, str | None, BaseModel], ...]:
+        """U15b (U13 decision 7): every entry in its order, as (seq, kind, entry
+        hash, previous hash, record), for an outside check (read only; the chain
+        was verified when the store was opened)."""
+        rows = self._conn.execute(
+            "SELECT seq, kind, body, prev_hash, hash FROM entries ORDER BY seq"
+        ).fetchall()
+        return tuple(
+            (int(seq), str(kind), str(digest), prev, load_json(_KINDS[kind], body))
+            for seq, kind, body, prev, digest in rows
+        )
+
     def close(self) -> None:
         self._conn.close()
 
@@ -480,6 +492,17 @@ class SqliteResultsStore:
 
     def trials(self, experiment_id: ExperimentId) -> tuple[e.TrialRecord, ...]:
         return tuple(self._registry.experiment(experiment_id).trials.values())
+
+    def task(self, task_ref: str) -> e.TaskSpec:
+        """U15b: a registered task (read only); refused when it is not registered."""
+        found = self._registry.tasks.get(task_ref)
+        if found is None:
+            raise ResultsStoreRefusedError("the task is not registered")
+        return found
+
+    def scores(self, experiment_id: ExperimentId) -> tuple[e.ScoreRecord, ...]:
+        """U15b: the experiment's scores, in their order (read only)."""
+        return tuple(self._registry.experiment(experiment_id).scores)
 
     def reconciliations(self, experiment_id: ExperimentId) -> tuple[e.CostReconciliation, ...]:
         """U15a: the experiment's reconciliations, in their order (read only)."""

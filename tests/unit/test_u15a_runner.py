@@ -490,6 +490,8 @@ def test_19_a_plan_that_is_not_registered_is_refused() -> None:
     doc = AnalysisPlanDoc.of(
         AnalysisPlan(seed=1, sign_flip_patterns=99, registered=False),
         Registration(rule=Rule.A, maintained=(Maintained("success", 0.1),)),
+        baseline_config=rw.CONFIGS[0],
+        candidate_config=rw.CONFIGS[1],
     )
     spec = rw.spec(doc)
     assert spec.analysis_plan_ref == plan_ref(doc)

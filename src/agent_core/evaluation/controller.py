@@ -1,10 +1,15 @@
-"""U15a: the WP2-12 Controller, stage 1: the start of an experiment and its trials
-(U13 1.2 S1-S7, 1.3 T0-T8). The analysis and the decision (1.4 E1-E6) are U15b.
+"""U15a, U15b: the WP2-12 Controller, stage 1: the start of an experiment, its
+trials (U13 1.2 S1-S7, 1.3 T0-T8), the analysis and the decision (1.4 E1-E6).
 
 Every trial, in this order and with no other path (U07 3, items 1, 2, 10, 11, 24):
 
-- T0: the home's P-2 level for a new trial; at ``LIMITED`` the experiment stops
-  here (no trial record; switching homes is U15b).
+- T0 (U15b, U07 3 item 9): the tip is switched between trials when a new
+  trial's events would reach its P-2 limit or its work units
+  (``events_per_home``) have no room for a whole trial: closed, its one
+  successor opened (a home from the home provider), never above ``max_homes``.
+  Without a provider, at the last home, or when the home is already at its
+  limit (closing lowers caps, new work under the P-2 rule) the experiment stops
+  here (no trial record).
 - T1: ``sync_stops`` with every home of the chain; stopped: no trial.
 - T2: ``admit_trial`` with the next trial's tenant, user and period.
 - T3: the executor prepares the Run; its grant must name this experiment and
@@ -19,6 +24,11 @@ Every trial, in this order and with no other path (U07 3, items 1, 2, 10, 11, 24
   journal position, the record, then its score.
 - T8: an invalid trial is retried in its slot up to ``max_retries``.
 
+After the trials (E1-E6, U15b): carried holds resolved and holds reconciled,
+the plan checked, the registered analysis over the store as it is, its record
+(not written when a ``Ppm`` cannot hold it: U13 decision 4 awaits the owner),
+then the registered decision on that analysis while it is the latest.
+
 The Controller never lifts a stopped budget: lifting is the owner's act alone
 (U07 3 item 11), and no call here can make it.
 """
@@ -32,19 +42,28 @@ from dataclasses import dataclass
 from pydantic import ValidationError
 
 from agent_core.catalog import CatalogTamperedError
+from agent_core.evaluation.analysis import (
+    PRIMARY_METRIC,
+    analysis_record,
+    task_pairs,
+    verdict_of_decision,
+)
 from agent_core.evaluation.order import TrialSlot, trial_slots
-from agent_core.evaluation.plan import AnalysisPlanDoc, check_plan
+from agent_core.evaluation.plan import AnalysisPlanDoc, AnalysisPlanError, check_plan
 from agent_core.evaluation.ports import PreparedRun, TrialExecution, TrialExecutorPort
 from agent_core.evaluation.rules import trial_cost
 from agent_core.ports.evaluation import EvaluationStorePort, GraderPort
 from agent_core.ports.experiment import ExperimentHomePort, HomeChainPort
 from agent_core.runtime import experiment_budget as eb
 from agent_core.stats.cost_quality import TrialCost
+from agent_core.stats.engine import analyse, decide
 from agent_core.types.capacity import CapacityLevel
-from agent_core.types.cost import BudgetScopeType, ReservationState
+from agent_core.types.cost import BudgetScopeType, CounterKind, ReservationState
 from agent_core.types.errors import AgentCoreError, CapacityLimitedError
 from agent_core.types.evaluation import (
+    AnalysisResult,
     CostReconciliation,
+    Decision,
     ExperimentSpec,
     FailureAttribution,
     GradingRequest,
@@ -131,7 +150,11 @@ class Controller:
         homes: MutableMapping[HomeId, ExperimentHomePort],
         scopes: Callable[[], TrialScopes],
         new_trial_id: Callable[[], TrialId],
+        open_home: Callable[[HomeId], ExperimentHomePort] | None = None,
     ) -> None:
+        """``open_home``: the home of a given id for a switch (U15b); without
+        it the experiment stops when its home is full."""
+        self._open_home = open_home
         self._chain = chain
         self._store = store
         self._executor = executor
@@ -217,9 +240,9 @@ class Controller:
         self, spec: ExperimentSpec, slot: TrialSlot, retry_of: TrialId | None
     ) -> TrialRecord:
         home = self._tip(spec)
-        # T0 (U13 decision 1): no new trial at the P-2 limit (U15b: switch homes).
-        if home.new_work_level(spec.budget.trial_event_cap) is CapacityLevel.LIMITED:
-            raise ExperimentStopped("CAPACITY_LIMITED")
+        # T0 (U13 decision 1, U07 3 item 9): switch homes between trials.
+        if self._full(spec, home) is not None:
+            home = self._switch(spec, home)
         # T1 (U07 3 item 10): every home of the chain, before admit_trial.
         if eb.sync_stops(self._chain, self._homes, spec):
             raise ExperimentStopped("BUDGET_STOPPED")
@@ -355,6 +378,136 @@ class Controller:
             )
         except ValidationError as exc:
             raise RunnerError(f"the trial cannot be recorded as reported: {exc}") from None
+
+    # ------------------------------------------------------------ the homes (T0)
+
+    def _full(self, spec: ExperimentSpec, home: ExperimentHomePort) -> str | None:
+        """Why the home takes no new trial, or None: its P-2 level for a trial's
+        events, or its work units (the experiment's ``events_per_home``)."""
+        if home.new_work_level(spec.budget.trial_event_cap) is CapacityLevel.LIMITED:
+            return "CAPACITY_LIMITED"
+        counter = home.counter(
+            BudgetScopeType.EXPERIMENT, str(spec.experiment_id), CounterKind.WORK_UNITS
+        )
+        if counter is not None and counter.cap - counter.used < spec.budget.trial_event_cap:
+            return "HOME_FULL"
+        return None
+
+    def _switch(self, spec: ExperimentSpec, home: ExperimentHomePort) -> ExperimentHomePort:
+        reason = self._full(spec, home) or "HOME_FULL"
+        tip = eb.state(self._chain, spec.experiment_id).tip
+        if self._open_home is None or tip is None or tip.index + 2 > spec.budget.max_homes:
+            raise ExperimentStopped(reason if self._open_home is None else "MAX_HOMES")
+        invalid, retried = self._home_costs(spec, home)
+        try:
+            closing = eb.close(
+                self._chain, home, spec, invalid_trial_xtu=invalid, retry_xtu=retried
+            )
+            successor = self._open_home(closing.successor_home_id)
+            eb.open_successor(self._chain, successor, spec, previous=home)
+        except eb.ExperimentBudgetError as exc:
+            raise ExperimentStopped(f"NOT_SWITCHED:{exc}", scopes=exc.scopes) from None
+        except CapacityLimitedError:
+            # Closing lowers the caps (SetBudgetCap: new work under the P-2 rule):
+            # a home already at its limit cannot be closed; the owner decides.
+            raise ExperimentStopped("CAPACITY_LIMITED") from None
+        self._homes[successor.home_id] = successor
+        again = self._full(spec, successor)
+        if again is not None:
+            raise ExperimentStopped(again)
+        return successor
+
+    def _home_costs(self, spec: ExperimentSpec, home: ExperimentHomePort) -> tuple[int, int]:
+        """The closing's invalid and retried trials' settled costs in this home
+        (contract 2.4, 7.3). A retry that is invalid is counted once, as invalid:
+        the two are parts of the settled total (``close`` checks their sum)."""
+        invalid = retried = 0
+        for t in self._store.trials(spec.experiment_id):
+            if t.journal_ref is None or t.journal_ref.home_id != home.home_id:
+                continue
+            if t.validity is Validity.INVALID:
+                invalid += t.cost.settled_xtu
+            elif t.retry_of is not None:
+                retried += t.cost.settled_xtu
+        return invalid, retried
+
+    def resolve_carried(self, spec: ExperimentSpec) -> int:
+        """Carried holds whose origin home has settled them, resolved in the tip
+        (contract 7.4, U07 3 item 5); the others wait. The count resolved."""
+        st = eb.state(self._chain, spec.experiment_id)
+        if st.tip is None or st.tip_closing is not None:
+            return 0
+        tip = self._homes.get(st.tip.home_id)
+        if tip is None:
+            raise RunnerError("the experiment's open home is not given")
+        done = 0
+        for hold in st.unresolved:
+            origin = self._homes.get(hold.origin_home_id)
+            if origin is None:
+                raise RunnerError("a carried hold's origin home is not given")
+            view = origin.reservation(str(hold.reservation_id))
+            if (
+                view is None
+                or view.state not in _SETTLED
+                or view.hold_micro
+                or not view.spent_known
+            ):
+                continue
+            eb.resolve(self._chain, tip, origin, hold, spec)
+            done += 1
+        return done
+
+    # ------------------------------------------------------------ the analysis (E1-E6)
+
+    def analyse(self, spec: ExperimentSpec, plan: AnalysisPlanDoc) -> tuple[AnalysisResult, str]:
+        """E1-E4: the holds settled, the plan checked, the registered analysis of
+        the store as it is, written. The record and its entry hash (U05 7)."""
+        self.resolve_carried(spec)
+        self.reconcile_holds(spec)
+        if eb.state(self._chain, spec.experiment_id).unresolved:
+            raise ExperimentStopped("CARRIED_HOLDS_UNRESOLVED")
+        if self._store.cost_summary(spec.experiment_id).held_total:
+            raise ExperimentStopped("HOLDS_UNSETTLED")
+        analysis_plan, registration = check_plan(spec, plan)
+        named = {m.name for m in registration.maintained} | {registration.primary}
+        if named | set(registration.rule_b) != {PRIMARY_METRIC}:
+            raise AnalysisPlanError("stage 1 measures the primary success only")
+        trials = self._store.trials(spec.experiment_id)
+        pairs = task_pairs(spec, plan, trials, self._store.task)
+        if len(pairs) < 2:
+            raise ExperimentStopped("TOO_FEW_PAIRED_TASKS")
+        output = analyse(pairs, analysis_plan)
+        head = self._store.head()
+        if head is None:
+            raise RunnerError("the store has no head")
+        record = analysis_record(spec, output, trials, len(pairs), head[1])
+        if record is None:
+            raise ExperimentStopped("ANALYSIS_NOT_RECORDABLE")  # U13 decision 4: the owner's
+        self._store.append_analysis(record)
+        after = self._store.head()
+        assert after is not None  # noqa: S101 (just written)
+        return record, after[1]
+
+    def decide(self, spec: ExperimentSpec, plan: AnalysisPlanDoc, analysis_ref: str) -> Decision:
+        """E5-E6: the registered decision (D 9.2) on the stored analysis, while
+        it is the experiment's latest entry (U11, U07 3 item 25)."""
+        analysis_plan, registration = check_plan(spec, plan)
+        trials = self._store.trials(spec.experiment_id)
+        pairs = task_pairs(spec, plan, trials, self._store.task)
+        violations = sum(len(t.safety.violations) for t in trials)
+        stats = decide(
+            registration, {PRIMARY_METRIC: pairs}, analysis_plan, safety_violations=violations
+        )
+        verdict, reasons = verdict_of_decision(stats)
+        record = Decision(
+            experiment_id=spec.experiment_id,
+            analysis_ref=analysis_ref,
+            verdict=verdict,
+            safety_gate_passed=violations == 0,
+            reasons=reasons,
+        )
+        self._store.append_decision(record)
+        return record
 
     # ------------------------------------------------------------ after the trials
 

@@ -199,6 +199,9 @@ class LoopLimits(FrozenModel):
     max_tool_calls: Count
     max_iterations: Annotated[int, Field(strict=True, ge=1, le=10_000)]
     max_elapsed_ms: Annotated[int, Field(strict=True, ge=1, le=86_400_000)]
+    # U15b (U13 decision 9, contract 7.2): the trial's event cap (``trial_event_cap``):
+    # the Run's journal events, checked before every operation; None: no such cap.
+    max_run_events: Annotated[int, Field(strict=True, ge=1, le=10_000_000)] | None = None
 
 
 class LoopOutcome(FrozenModel):
@@ -616,6 +619,18 @@ class AgentLoop:
             raise self._stop(session, run_id, RunStatus.PAUSED_BUDGET, "UNSETTLED_COSTS")
         if self._over(session, op):
             raise self._fail(session, run_id, TerminationReason.LIMIT_EXCEEDED, "LIMIT_EXCEEDED")
+        if self._events_over(run_id):
+            # U15b (U13 decision 9): the Run's events reached the trial's cap. The
+            # termination is the existing LIMIT_EXCEEDED (no new record value); the
+            # outcome's reason names the event cap for the Runner.
+            raise self._fail(session, run_id, TerminationReason.LIMIT_EXCEEDED, "EVENT_LIMIT")
+
+    def _events_over(self, run_id: RunId) -> bool:
+        """The Run's journal events so far (its last run_seq) at or above the cap:
+        checked between operations, so a Run ends with at most one operation's and
+        the termination's events above it."""
+        cap = self._config.limits.max_run_events
+        return cap is not None and self._deps.sm.state.run_seqs.get(run_id, 0) >= cap
 
     def _over(self, session: _Session, op: Literal["model", "tool", "read"]) -> bool:
         limits = self._config.limits

@@ -1,7 +1,8 @@
 """U15a (U13 decision 3): the analysis plan document and its digest.
 
 ``AnalysisPlanDoc`` holds every field of the registered ``AnalysisPlan`` and of
-the ``Registration`` (stats.engine). Its digest (a fixed domain, the canonical
+the ``Registration`` (stats.engine), and which of the spec's two configurations
+is the baseline and which the candidate (U15b). Its digest (a fixed domain, the canonical
 JSON) is ``ExperimentSpec.analysis_plan_ref``. The owner keeps the document next
 to the spec (U07 6, item 10); the Results Store does not hold it (no record
 format change). The Controller recomputes the digest before it analyses or
@@ -70,13 +71,26 @@ class AnalysisPlanDoc(FrozenModel):
     """The plan of one experiment's analysis and decision (never a store record)."""
 
     format: Literal["agent-core/analysis-plan/v1"]
+    # U15b: which of the spec's two configurations is the baseline and which the
+    # candidate (the spec does not say; its record format is not changed).
+    baseline_config: Digest
+    candidate_config: Digest
     plan: PlanFields
     registration: RegistrationFields
 
     @classmethod
-    def of(cls, plan: AnalysisPlan, registration: Registration) -> AnalysisPlanDoc:
+    def of(
+        cls,
+        plan: AnalysisPlan,
+        registration: Registration,
+        *,
+        baseline_config: str,
+        candidate_config: str,
+    ) -> AnalysisPlanDoc:
         return cls(
             format="agent-core/analysis-plan/v1",
+            baseline_config=baseline_config,
+            candidate_config=candidate_config,
             plan=PlanFields(
                 seed=plan.seed,
                 iterations=plan.iterations,
@@ -151,6 +165,14 @@ def check_plan(spec: ExperimentSpec, doc: AnalysisPlanDoc) -> tuple[AnalysisPlan
         raise AnalysisPlanError("the analysis plan is not the one the spec names")
     if not doc.plan.registered:
         raise AnalysisPlanError("an experiment is analysed on a registered plan only")
+    configs = {str(c) for c in spec.config_hashes}
+    if doc.baseline_config == doc.candidate_config or configs != {
+        doc.baseline_config,
+        doc.candidate_config,
+    }:
+        raise AnalysisPlanError(
+            "the plan's baseline and candidate are not the spec's two configurations"
+        )
     try:
         return doc.analysis_plan(), doc.registration_of()
     except ValueError as exc:

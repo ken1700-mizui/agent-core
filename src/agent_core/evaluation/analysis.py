@@ -1,0 +1,123 @@
+"""U15b: the analysis and the decision from the store's records (U13 1.4, E3-E5).
+
+- ``task_pairs``: one ``TaskPair`` per task with a valid trial under both the
+  plan's baseline and candidate configurations (the store's paired tasks, U06b):
+  the success rates (the registered primary success, ``rules.succeeded``), the
+  task's repository cluster and stratum.
+- ``analysis_record``: the ``AnalysisResult`` of a registered analysis, or None
+  when it cannot be recorded: ``Ppm`` is 0 to 1,000,000, so a negative estimate
+  or bound (or an infinite one) has no record yet. **U13 decision 4 (a signed
+  ``AnalysisResult`` v2) waits for the owner's approval**; until then such an
+  analysis is not written and the experiment stops (the Controller says so).
+  The lower bound is rounded down and the upper bound up (never a narrower
+  record than the analysis); the estimate to the nearest.
+- ``verdict_of_decision``: D 9 (the three gates): the Safety Gate or a
+  maintained metric's non-inferiority failing is REJECT (不採用); an improvement
+  not shown is INCONCLUSIVE (分からないときは INCONCLUSIVE, D 1 rule 6).
+- **U13 decision 6 (the band near the boundary for 17-29 clusters) waits for
+  the owner's approval**: ``stats.engine.decide`` is used as it is.
+
+The same functions serve the Controller and the outside check (``tools/
+check_analysis.py``, U13 decision 7), so a recomputation is the same code.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Iterable, Sequence
+from statistics import fmean
+
+from agent_core.evaluation.plan import AnalysisPlanDoc
+from agent_core.evaluation.rules import succeeded
+from agent_core.stats.engine import AnalysisOutput, TaskPair
+from agent_core.stats.engine import Decision as StatsDecision
+from agent_core.types.evaluation import (
+    PPM,
+    AnalysisResult,
+    ExperimentSpec,
+    TaskSpec,
+    TrialRecord,
+    Validity,
+    Verdict,
+    safety_summary,
+    success_counts,
+)
+
+PRIMARY_METRIC = "success"
+
+
+def task_pairs(
+    spec: ExperimentSpec,
+    doc: AnalysisPlanDoc,
+    trials: Iterable[TrialRecord],
+    task_of: Callable[[str], TaskSpec],
+) -> tuple[TaskPair, ...]:
+    by_task: dict[str, dict[str, list[bool]]] = {}
+    for t in trials:
+        if t.validity is not Validity.VALID:
+            continue
+        by_task.setdefault(str(t.task_ref), {}).setdefault(str(t.config_hash), []).append(
+            succeeded(t, spec.classification)
+        )
+    pairs: list[TaskPair] = []
+    for task_ref in sorted(str(r) for r in spec.task_refs):
+        runs = by_task.get(task_ref, {})
+        base, cand = runs.get(doc.baseline_config), runs.get(doc.candidate_config)
+        if not base or not cand:
+            continue  # not paired: not in the analysis (U06b)
+        task = task_of(task_ref)
+        pairs.append(
+            TaskPair(
+                task=task_ref,
+                cluster=task.repo_cluster,
+                stratum=task.stratum,
+                baseline=fmean(1.0 if s else 0.0 for s in base),
+                candidate=fmean(1.0 if s else 0.0 for s in cand),
+            )
+        )
+    return tuple(pairs)
+
+
+def _ppm(value: float, rounding: Callable[[float], float]) -> int | None:
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        return None
+    return int(rounding(value * PPM))
+
+
+def analysis_record(
+    spec: ExperimentSpec,
+    output: AnalysisOutput,
+    trials: Sequence[TrialRecord],
+    n_tasks: int,
+    results_head: str,
+) -> AnalysisResult | None:
+    estimate = _ppm(output.estimate, round)
+    low = _ppm(output.low, math.floor)
+    high = _ppm(output.high, math.ceil)
+    if estimate is None or low is None or high is None:
+        return None  # U13 decision 4 (signed AnalysisResult v2): awaiting the owner
+    counts = success_counts(trials)
+    return AnalysisResult(
+        experiment_id=spec.experiment_id,
+        spec_hash=spec.spec_hash(),
+        metric=spec.classification.primary_metric,
+        method=output.method.lower(),  # the store's registered names (U05)
+        estimate_ppm=estimate,
+        ci_low_ppm=low,
+        ci_high_ppm=high,
+        n_tasks=n_tasks,
+        n_trials_valid=counts.denominator,
+        n_trials_invalid=counts.invalid,
+        violations=safety_summary(trials).violations,
+        results_head=results_head,
+    )
+
+
+def verdict_of_decision(decision: StatsDecision) -> tuple[Verdict, tuple[str, ...]]:
+    """The record's verdict and reasons (identifiers) of a stats decision."""
+    if decision.adopted:
+        return Verdict.ADOPT, ("improvement_shown",)
+    reasons = tuple(r.lower().replace(":", ".") for r in decision.reasons)
+    if any(r == "safety_violation" or r.startswith("ni_not_met") for r in reasons):
+        return Verdict.REJECT, reasons
+    return Verdict.INCONCLUSIVE, reasons

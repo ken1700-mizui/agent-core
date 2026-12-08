@@ -4,16 +4,19 @@ Controller. The open chain holds the experiment's lock for the Runner's life
 
 from __future__ import annotations
 
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from agent_core.adapters.sqlite_home_chain import HomeChainStore
 from agent_core.adapters.sqlite_results import SqliteResultsStore
+from agent_core.adapters.task_catalog_files import TaskCatalog
+from agent_core.catalog import experiment_task_refs
 from agent_core.evaluation.controller import Controller
 from agent_core.evaluation.ports import TrialExecutorPort
 from agent_core.ports.evaluation import GraderPort
 from agent_core.ports.experiment import ExperimentHomePort
+from agent_core.types.evaluation import TaskSource
 from agent_core.types.experiment_budget import TrialScopes
 from agent_core.types.ids import HomeId, TrialId
 
@@ -55,3 +58,15 @@ def compose(
         new_trial_id=new_trial_id,
     )
     return Runner(controller, chain, store)
+
+
+def catalog_task_refs(
+    root: Path, version: str, *, owner_key: bytes, hidden_tests: Mapping[str, bytes]
+) -> tuple[str, ...]:
+    """S2 (U15b): the task references an ``ExperimentSpec`` may use: only from a
+    frozen, verified dev set whose hidden tests are the named ones (U06). The
+    candidate set (0.1.0) is refused until the owner freezes it (U07 6)."""
+    loaded = TaskCatalog.load(
+        root, TaskSource.DEV, version, owner_key=owner_key, hidden_tests=hidden_tests
+    )
+    return experiment_task_refs(loaded, key=owner_key, hidden_tests=hidden_tests)
