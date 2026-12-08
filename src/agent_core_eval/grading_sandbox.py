@@ -159,9 +159,7 @@ def score_of_result(data: bytes, expected_tests: int) -> tuple[TaskOutcome, int,
     U27 (Q13 2-5): UTF-8 without a BOM, each key once, plain digits only."""
     if len(data) > MAX_RESULT_BYTES:
         raise GradingSandboxError("the result is too large")
-    if data.startswith(b"\xef\xbb\xbf"):
-        raise GradingSandboxError("the result is not plain UTF-8 JSON")
-    try:
+    try:  # a BOM is refused too: ``json.loads`` refuses a text that starts with one
         text = data.decode("utf-8", errors="strict")
         result = json.loads(
             text,

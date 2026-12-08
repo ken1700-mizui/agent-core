@@ -317,6 +317,24 @@ def test_q13_1_3_a_link_in_place_of_a_directory_is_refused(tmp_path: Path, sub: 
     assert list(elsewhere.iterdir()) == []
 
 
+def test_q13_1_3_a_directory_of_another_user_is_refused_at_open(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = tmp_path / "artifacts"
+    root.mkdir(mode=0o700)
+    (root / "blobs").mkdir(mode=0o700)
+    me = os.geteuid()
+    calls = {"n": 0}
+
+    def owner() -> int:  # the root is this user's; what is under it is not
+        calls["n"] += 1
+        return me if calls["n"] <= 2 else me + 1  # the root: checked twice
+
+    monkeypatch.setattr(art, "_me", owner)
+    with pytest.raises(art.ArtifactError, match="blobs"):
+        art.FileArtifactStore(root)
+
+
 def test_q13_1_3_loose_directories_of_this_user_are_made_private(tmp_path: Path) -> None:
     root = tmp_path / "artifacts"
     root.mkdir(mode=0o700)
