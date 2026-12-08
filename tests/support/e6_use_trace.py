@@ -174,7 +174,7 @@ def install(monkeypatch: pytest.MonkeyPatch) -> Trace:
         monkeypatch.setattr(c6.Pipeline, "consume", consume)
         wrapped = "e6_c6.Pipeline.consume(use)"
     else:
-        real_accept = trust._accept
+        real_accept = trust._accept  # type: ignore[attr-defined]  # the tree before W-C3 only
 
         def accept(*a: Any, **k: Any) -> Any:
             with stage("use"):

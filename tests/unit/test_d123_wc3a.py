@@ -100,7 +100,7 @@ def at_use(mp: pytest.MonkeyPatch, action: Any) -> list[Any]:
 
         mp.setattr(c6.Pipeline, "consume", consume)
     else:
-        real_accept = trust._accept
+        real_accept = trust._accept  # type: ignore[attr-defined]  # the tree before W-C3 only
 
         def accept(*a: Any, **k: Any) -> Any:
             seen.append(a[1])

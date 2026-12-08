@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from agent_core.types.ids import ReceiptId
 from agent_core_supervisor.supervisor import DsRefusedError
 from support import broker_world as bw
 from support import supervisor_world as dsw
@@ -48,7 +49,7 @@ def test_d123_6_a_failed_create_leaves_the_reservation_to_the_ds_start_window(
         held = sorted(real._reserved)
         assert len(held) == 1  # the DS keeps the reservation
         with pytest.raises(DsRefusedError, match="UNKNOWN_TARGET"):
-            real.release(held[0])  # no operation gives a reservation back
+            real.release(ReceiptId(held[0]))  # no operation gives a reservation back
         del sandbox.costs[("create", None)]
         ds.calls.clear()
         assert m21._start(broker) == "answered"  # another receipt is not held up
