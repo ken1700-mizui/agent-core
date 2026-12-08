@@ -51,7 +51,12 @@ from agent_core.evaluation.analysis import (
 )
 from agent_core.evaluation.order import TrialSlot, trial_slots
 from agent_core.evaluation.plan import AnalysisPlanDoc, AnalysisPlanError, check_plan
-from agent_core.evaluation.ports import PreparedRun, TrialExecution, TrialExecutorPort
+from agent_core.evaluation.ports import (
+    ArtifactStorePort,
+    PreparedRun,
+    TrialExecution,
+    TrialExecutorPort,
+)
 from agent_core.evaluation.rules import trial_cost
 from agent_core.ports.evaluation import EvaluationStorePort, GraderPort
 from agent_core.ports.experiment import ExperimentHomePort, HomeChainPort
@@ -175,6 +180,7 @@ class Controller:
         period: Callable[[], str],
         new_trial_id: Callable[[], TrialId],
         open_home: Callable[[HomeId], ExperimentHomePort] | None = None,
+        artifacts: ArtifactStorePort | None = None,
     ) -> None:
         """``open_home``: the home of a given id for a switch (U15b); without
         it the experiment stops when its home is full. U16 (P123 #9): the next
@@ -192,6 +198,8 @@ class Controller:
         self._homes = homes
         self._new_trial_id = new_trial_id
         self._unscored: dict[str, ScoreRecord] = {}
+        # U21: the trial artifacts (None: none kept; a lost score then stops).
+        self._artifacts = artifacts
 
     # ------------------------------------------------------------ the start (S1-S7)
 
@@ -252,8 +260,9 @@ class Controller:
     def _rescore(self, spec: ExperimentSpec) -> None:
         """U18 (Q11 #1.3): a score this Controller graded but could not write is
         written again (idempotent). A graded valid trial without a score that
-        cannot be written again (another process graded it) stops the experiment:
-        the artifact is not in the record, so it cannot be graded again here."""
+        cannot be written again (another process graded it) is graded again
+        from its bound artifact (U21, ``_regrade``); without an artifact store
+        the experiment stops (``SCORE_MISSING``)."""
         have = {str(x.trial_id) for x in self._store.scores(spec.experiment_id)}
         for trial in self._store.trials(spec.experiment_id):
             key = str(trial.trial_id)
@@ -261,10 +270,46 @@ class Controller:
                 continue
             pending = self._unscored.get(key)
             if pending is None:
-                raise ExperimentStopped("SCORE_MISSING")
+                pending = self._regrade(spec, trial)
             self._store.append_score(pending)
             have.add(key)
-            del self._unscored[key]
+            self._unscored.pop(key, None)
+
+    def _regrade(self, spec: ExperimentSpec, trial: TrialRecord) -> ScoreRecord:
+        """U21 (U18 2.3): grade again a trial whose score is lost, from its bound
+        artifact: the stored bytes are checked against the bound digest before
+        the grader sees the digest; the score must be the trial's grading and
+        give the recorded outcome. Anything else stops the experiment."""
+        if self._artifacts is None:
+            raise ExperimentStopped("SCORE_MISSING")
+        try:
+            digest = self._artifacts.bound(str(trial.trial_id))
+            if digest is None or not self._artifacts.has(digest):
+                raise ExperimentStopped("ARTIFACT_MISSING")
+            self._artifacts.get(digest)  # its bytes are the named ones
+        except ExperimentStopped:
+            raise
+        except Exception:  # noqa: BLE001 - a store that cannot give the checked bytes
+            raise ExperimentStopped("ARTIFACT_MISMATCH") from None
+        request = GradingRequest(
+            trial_id=trial.trial_id,
+            experiment_id=spec.experiment_id,
+            task_ref=trial.task_ref,
+            artifact_hash=digest,
+            grader_version=spec.grader_version,
+        )
+        try:
+            score = self._grader.grade(request)
+        except Exception:  # noqa: BLE001 - the grader's failure
+            raise ExperimentStopped("REGRADE_FAILED") from None
+        if (
+            score.trial_id != trial.trial_id
+            or score.experiment_id != spec.experiment_id
+            or score.grader_version != spec.grader_version
+            or score.task_outcome is not trial.task_outcome
+        ):
+            raise ExperimentStopped("REGRADE_MISMATCH")
+        return score
 
     def _recover(self, spec: ExperimentSpec) -> list[TrialRecord]:
         """U18 (U13 1.5, Q11 #1.2): a Run with the experiment's grant and no trial
@@ -419,6 +464,13 @@ class Controller:
             self._store.append_trial(self._stopped(spec, slot, home, prepared.run_id, retry_of))
             raise
         trial_id = self._new_trial_id()
+        # U21: a gradable artifact is bound to its trial before it is graded.
+        if self._artifacts is not None and execution.artifact_hash is not None:
+            try:
+                self._artifacts.bind(str(trial_id), execution.artifact_hash)
+            except Exception:  # noqa: BLE001 - the store's refusal: recorded, then refused
+                self._store.append_trial(self._stopped(spec, slot, home, prepared.run_id, retry_of))
+                raise RunnerError("the trial's artifact is not in the store") from None
         # T6
         graded = self._grade(spec, slot, execution, trial_id)
         if (

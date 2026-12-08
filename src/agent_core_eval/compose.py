@@ -14,7 +14,7 @@ from agent_core.adapters.sqlite_results import SqliteResultsStore
 from agent_core.adapters.task_catalog_files import TaskCatalog
 from agent_core.catalog import experiment_task_refs
 from agent_core.evaluation.controller import Controller
-from agent_core.evaluation.ports import TrialExecutorPort
+from agent_core.evaluation.ports import ArtifactStorePort, TrialExecutorPort
 from agent_core.ports.evaluation import GraderPort
 from agent_core.ports.experiment import ExperimentHomePort
 from agent_core.types.evaluation import TaskSource
@@ -53,6 +53,7 @@ def compose(
     user_id: UserId,
     period: Callable[[], str],
     new_trial_id: Callable[[], TrialId],
+    artifacts: ArtifactStorePort | None = None,
 ) -> Runner:
     for home in homes.values():
         _require_capacity(home)
@@ -72,6 +73,7 @@ def compose(
         user_id=user_id,
         period=period,
         new_trial_id=new_trial_id,
+        artifacts=artifacts,
     )
     return Runner(controller, chain, store)
 

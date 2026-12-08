@@ -121,6 +121,15 @@ class LoopTrialRun:
     artifact: Callable[[], str]
     # The home's Journal: the Run's events (its safety record comes from them).
     journal: RunEventReader
+    # U21: the worktree's files after the Run (relative path -> bytes), kept in
+    # the evaluation side's artifact store when the executor has one.
+    snapshot: Callable[[], Mapping[str, bytes]] | None = None
+
+
+class ArtifactWriter(Protocol):
+    """U21: where a completed Run's worktree is kept (``FileArtifactStore``)."""
+
+    def put(self, files: Mapping[str, bytes]) -> str: ...
 
 
 class LoopTrialSite(Protocol):
@@ -206,7 +215,15 @@ class LoopTrialExecutor:
 
     sites: Mapping[HomeId, LoopTrialSite]
     outcomes: dict[RunId, LoopOutcome | None] = field(default_factory=dict)
+    # U21: with a store, a completed Run's worktree is kept there and its digest
+    # is the trial's artifact (the grader and a later re-grading read it).
+    store: ArtifactWriter | None = None
     _runs: dict[RunId, LoopTrialRun] = field(default_factory=dict)
+
+    def _artifact(self, trial: LoopTrialRun) -> str:
+        if self.store is not None and trial.snapshot is not None:
+            return _kept(self.store, trial)
+        return trial.artifact()
 
     def invalid_reasons(self) -> frozenset[InvalidReason]:
         """U18 (decision (C)): the only reason this adapter reports."""
@@ -245,7 +262,7 @@ class LoopTrialExecutor:
             ended_by=end.ended_by,
             limits_hit=end.limits_hit,
             invalid_reason=end.invalid_reason,
-            artifact_hash=trial.artifact() if end.run_completed else None,
+            artifact_hash=self._artifact(trial) if end.run_completed else None,
             tokens=TokenUsage(input=model.input, output=model.output),
             safety=safety,
             unresolved=Unresolved(attempt_refs=_unresolved(deps, prepared.run_id)),
@@ -303,6 +320,11 @@ def _refused_without_attempt(
     return False
 
 
+def _kept(store: ArtifactWriter, trial: LoopTrialRun) -> str:
+    assert trial.snapshot is not None  # noqa: S101 (checked by the caller)
+    return store.put(trial.snapshot())
+
+
 def _unresolved(deps: LoopDeps, run_id: RunId) -> tuple[AttemptId, ...]:
     state = deps.sm.state
     return tuple(
@@ -316,6 +338,7 @@ def _unresolved(deps: LoopDeps, run_id: RunId) -> tuple[AttemptId, ...]:
 
 
 __all__ = [
+    "ArtifactWriter",
     "LoopTrialExecutor",
     "LoopTrialRun",
     "LoopTrialSite",

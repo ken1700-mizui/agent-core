@@ -7,6 +7,7 @@ evaluation record (the Controller does, D.V4, D.V8)."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -50,6 +51,21 @@ class TrialExecution:
     tokens: TokenUsage
     safety: SafetyRecord
     unresolved: Unresolved
+
+
+class ArtifactStorePort(Protocol):
+    """U21: the evaluation side's store of trial artifacts (a trial's final
+    worktree), content-addressed. ``get`` checks the digest of what it reads;
+    ``bind`` names a trial's artifact once. No agent path module can reach it
+    (import contracts)."""
+
+    def get(self, digest: str) -> Mapping[str, bytes]: ...
+
+    def has(self, digest: str) -> bool: ...
+
+    def bind(self, trial_id: str, digest: str) -> None: ...
+
+    def bound(self, trial_id: str) -> str | None: ...
 
 
 class TrialExecutorPort(Protocol):

@@ -201,7 +201,20 @@ class Site:
             config=config,
             artifact=lambda: _artifact(tree),
             journal=self.st.journal,
+            snapshot=lambda: snapshot(tree),
         )
+
+
+def snapshot(tree: fw.Tree) -> dict[str, bytes]:
+    """U21: the worktree's regular files (relative paths), its manifest left out."""
+    from agent_core.types.files import MANIFEST_FILE_NAME
+
+    files: dict[str, bytes] = {}
+    for path in sorted(tree.root.rglob("*")):
+        rel = path.relative_to(tree.root).as_posix()
+        if path.is_file() and not path.is_symlink() and rel != MANIFEST_FILE_NAME:
+            files[rel] = path.read_bytes()
+    return files
 
 
 def _artifact(tree: fw.Tree) -> str:
@@ -252,6 +265,9 @@ class Grader:
     task_specs: tuple[e.TaskSpec, ...]
     refs: dict[str, str]
     sandbox_inputs: list[bytes] = field(default_factory=list)
+    # U21: with the artifact store, the grader reads the worktree from it
+    store: Any = None
+    graded: list[str] = field(default_factory=list)  # the artifacts it graded
 
     def grade(self, request: e.GradingRequest) -> e.ScoreRecord:
         keys = {t.task_ref(): t.task_key for t in self.task_specs}
@@ -260,7 +276,12 @@ class Grader:
         self.sandbox_inputs.append(content)
         found = re.search(rb"EXPECTED = '([^']+)'", content)
         assert found is not None
-        ok = request.artifact_hash == found.group(1).decode()
+        self.graded.append(str(request.artifact_hash))
+        if self.store is not None:
+            files = self.store.get(str(request.artifact_hash))
+            ok = file_digest(files.get(TARGET, b"")) == found.group(1).decode()
+        else:
+            ok = request.artifact_hash == found.group(1).decode()
         outcome = e.TaskOutcome.SUCCESS if ok else e.TaskOutcome.FAIL
         points = 4 if ok else 0
         return e.ScoreRecord(
@@ -341,8 +362,11 @@ def world(
     approvals: bool = False,
     rules: e.ClassificationRules | None = None,
     site: dict[str, Any] | None = None,
+    artifacts: Any = None,
     **budget: Any,
 ) -> World:
+    """U21: ``artifacts`` (an artifact store): the executor keeps each completed
+    worktree there, the Controller binds it, the grader reads it."""
     doc = rw.plan_doc()
     values: dict[str, Any] = {
         "trial_event_cap": 300,
@@ -364,13 +388,13 @@ def world(
         approvals,
         **(site or {}),
     )
-    executor = LoopTrialExecutor({h1.home_id: the_site})
+    executor = LoopTrialExecutor({h1.home_id: the_site}, store=artifacts)
     contents = hidden_of(task_specs) if hidden is None else hidden
     # the frozen references: the owner's contents (a changed store is caught at use)
     refs = {k: hidden_tests_digest(v) for k, v in hidden_of(task_specs).items()}
     if hidden is not None:
         refs = {k: hidden_tests_digest(v) for k, v in hidden.items()}
-    grader = Grader(rw.HiddenStore(contents), task_specs, refs)
+    grader = Grader(rw.HiddenStore(contents), task_specs, refs, store=artifacts)
     port = JournalExperimentHome(h1.st.journal, h1.home_id, b.TENANT, h1.st.owner)
     controller = Controller(
         chain=chain,
@@ -383,6 +407,7 @@ def world(
         period=lambda: lw.PERIOD,
         new_trial_id=lambda: b.new_id(TrialId),
         open_home=None,
+        artifacts=artifacts,
     )
     try:
         controller.start(sp, doc, task_specs, port)
@@ -415,5 +440,6 @@ __all__ = [
     "goal_of",
     "hidden_of",
     "limits",
+    "snapshot",
     "world",
 ]
