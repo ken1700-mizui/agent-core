@@ -329,9 +329,16 @@ def test_formats_of_reads_what_pf01_saved() -> None:
     assert tf.formats_of({}) == {}
     for bad in (["x"], {"e": 1}, {1: "x"}, None, "comm=%s"):
         assert tf.formats_of({"items": {"PF-01": {"formats": bad}}}) == {}
-    copy = tf.formats_of({"items": {"PF-01": {"formats": saved}}})
-    copy.clear()  # a copy: the saved facts are never changed through it
-    assert tf.formats_of({"items": {"PF-01": {"formats": saved}}}) == saved
+    # D124 (P126 LOW #1): a copy -- the saved facts are never changed
+    # through it. The facts hold their own mapping and are read back
+    # directly (before D124 the check read them through ``formats_of``
+    # again, so a returned original emptied by ``clear`` still compared
+    # equal to the emptied ``saved``: the P126 mutant Y1 survived).
+    facts = {"items": {"PF-01": {"formats": dict(saved)}}}
+    copy = tf.formats_of(facts)
+    assert copy is not facts["items"]["PF-01"]["formats"]
+    copy.clear()
+    assert facts["items"]["PF-01"]["formats"] == saved
 
 
 @pytest.mark.parametrize(
