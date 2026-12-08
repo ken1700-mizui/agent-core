@@ -36,8 +36,6 @@ launcher's deployed separation (stage 3), which does not exist here.
 
 from __future__ import annotations
 
-import dataclasses
-import fcntl
 import hashlib
 import hmac
 import importlib
@@ -46,7 +44,6 @@ import os
 import re
 import shutil
 import stat
-import tempfile
 import threading
 import weakref
 from collections.abc import Callable, Mapping
@@ -56,7 +53,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_core_supervisor.record import lock_path as record_lock_path
-from support.e6_cases import DiagnosticSource, RunEvidence, _accept
+from support.e6_cases import DiagnosticSource, RunEvidence
 from support.e6_evidence import FAIL, PASS, UNCONFIRMED, RunSpec, Verdict
 from support.e6_identity import TrustAnchor
 from support.e6_observations import CollectorTrust, ObservationError, digest, encode
@@ -74,7 +71,7 @@ E6_NO_TRUSTED_LAUNCHER = (
 E6_ANCHOR_REFUSED = "E6_ANCHOR_REFUSED"
 _MAC_FORM = re.compile(r"[0-9a-f]{64}")  # D114: as D112/D113, before compare_digest
 _GRANT_DOMAIN = b"agent-core/e6-launch-grant/v2\n"
-_BUNDLE_DOMAIN = b"agent-core/e6-verified-run/v1\n"
+_BUNDLE_DOMAIN = b"agent-core/e6-verified-run/v2\n"  # D123 (W62 3.2): launch, sizes
 
 
 class TrustError(Exception):
@@ -402,6 +399,24 @@ def _contents(root: Path) -> dict[str, str]:
         os.close(top)
 
 
+def _sizes(root: Path, lock: set[str]) -> dict[str, int]:
+    """D123 (W62 3.2): the size of every retained regular file of the flat
+    retained directory but the lock (read through its descriptor)."""
+    top = os.open(root, _DIR_FLAGS)
+    try:
+        out: dict[str, int] = {}
+        for name in sorted(os.listdir(top)):
+            if name in lock:
+                continue
+            st = os.stat(name, dir_fd=top, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                raise TrustError(f"{name} is not a regular file in the retained evidence")
+            out[name] = st.st_size
+        return out
+    finally:
+        os.close(top)
+
+
 # D81 (D80-01): the retained-evidence protection model. Every retained file
 # is IMMUTABLE evidence (owner-read only, 0400) except ONE: the verification
 # lock of the main record, ``record_lock_path(evidence.record_path)`` (the
@@ -698,6 +713,13 @@ class SyntheticLauncher:
                 if path != lock:
                     os.chmod(path, EVIDENCE_MODE)  # owner-read only: never written again
         content = _contents(work)
+        sizes = _sizes(work, {lock.relative_to(work).as_posix()})
+        launch_id = ""
+        if anchor_kind(self._anchor) == "launcher":  # D123 (W62 3.2): the launch named
+            admitted = self._anchor._launcher._by_grant.get(grant.mac)  # type: ignore[union-attr]
+            if admitted is None:
+                raise TrustError("the grant is not of a launch the launcher admitted")
+            launch_id = admitted.launch_id
         try:
             bound = digest(evidence)
         except ObservationError as exc:
@@ -707,6 +729,8 @@ class SyntheticLauncher:
             "inputs": MappingProxyType(verified),
             "evidence_dir": str(work),
             "retained": MappingProxyType(content),
+            "launch_id": launch_id,
+            "sizes": MappingProxyType(sizes),
         }
         unsigned = VerifiedRun(*fields_, **extra)
         mac = hmac.new(self._anchor.key, _BUNDLE_DOMAIN + unsigned.body(), "sha256").hexdigest()
@@ -913,6 +937,12 @@ class VerifiedRun:
     # the bundle's lifetime, and the CONTENT of every retained file
     evidence_dir: str = ""
     retained: Mapping[str, str] = field(default_factory=dict)
+    # D123 (W62 3.2, v2): the launch the bundle is of (a launcher anchor's;
+    # "" under an owner anchor) and the SIZE of every retained file but the
+    # lock (C6's inventory needs it; a separate field, so ``retained`` keeps
+    # its form)
+    launch_id: str = ""
+    sizes: Mapping[str, int] = field(default_factory=dict)
 
     def body(self) -> bytes:
         return encode(
@@ -926,6 +956,8 @@ class VerifiedRun:
                 "replay": [self.replay.result, list(self.replay.reasons)],
                 "evidence_dir": self.evidence_dir,
                 "retained": dict(self.retained),
+                "launch_id": self.launch_id,
+                "sizes": dict(self.sizes),
             }
         )
 
@@ -1037,6 +1069,8 @@ class ExportLedger:
     # failed and is retried by a later disposal)
     _disposals: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     _mutex: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+    # D123 (W62 D-8): the bundles (by MAC) formally accepted once already
+    _accepted: set[str] = field(default_factory=set, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         weakref.finalize(self, _close_held, self._locks)
@@ -1115,6 +1149,19 @@ class ExportLedger:
                 return "the verification lock is not retained by the authority"
             self._leases.add(where)
             return held, kept
+
+    def _accept_once(self, mac: str) -> bool:
+        """D123 (W62 D-8, OD-87-9): a bundle is formally used once; False
+        when it already was."""
+        with self._mutex:
+            if mac in self._accepted:
+                return False
+            self._accepted.add(mac)
+            return True
+
+    def _accepted_before(self, mac: str) -> bool:
+        with self._mutex:
+            return mac in self._accepted
 
     def _end_lease(self, where: str) -> None:
         with self._mutex:
@@ -1269,22 +1316,20 @@ def formal_acceptance(
         return Verdict(
             UNCONFIRMED, ("the independent replay is not complete", *bundle.replay.reasons), values
         )
-    # D76 (D75C-02): the evidence used is the evidence verified -- still
-    # retained, unchanged in content, and the only thing it reads
-    problem = _retained_problem(bundle, ledger)
+    if kind == "synthetic":  # D123 (W62 D-1): an owner anchor never reaches the use
+        return Verdict(UNCONFIRMED, (E6_NO_TRUSTED_LAUNCHER,), values)
+    if ledger._accepted_before(bundle.mac):  # D123 (W62 D-8): once per bundle
+        return Verdict(FAIL, ("the bundle was already formally accepted",), values)
+    # D76 (D75C-02), D123 (W-C3): the evidence used is the evidence verified,
+    # through the C6 pipeline only
+    problem = _retained_problem(bundle)
     if problem:
         return Verdict(FAIL, (f"the retained evidence: {problem}",), values)
-    # D85-B (DR-1): acceptance uses ONLY the verified copy
-    used = _use_verified(bundle, ledger, lambda ev: _accept(spec, ev, collector, formal=True))
-    if isinstance(used, str):
-        return Verdict(FAIL, (f"the retained evidence: {used}",), values)
-    verdict = used
+    verdict = _formal_use(spec, bundle, cast("LauncherAnchor", anchor), collector, ledger)
     if verdict.result != PASS:
         return Verdict(verdict.result, verdict.reasons, values)
     if collector.provenance != "real":
         return Verdict(UNCONFIRMED, ("synthetic provenance never qualifies",), values)
-    if kind == "synthetic":  # an owner anchor is always synthetic
-        return Verdict(UNCONFIRMED, (E6_NO_TRUSTED_LAUNCHER,), values)
     # D114 (W49 L5, L7): the launcher's anchor -- only the collector it issued
     # for THIS launch, and only in its deployed separation (stage 3)
     from support import e6_launcher
@@ -1295,233 +1340,105 @@ def formal_acceptance(
     return Verdict(PASS, (), {**values, "qualifying": True})
 
 
-def _retained_problem(bundle: VerifiedRun, ledger: ExportLedger) -> str:
-    """Why the bundle's retained evidence cannot be used ("" when it can,
-    pending the verification pass of ``_use_verified``)."""
+def _retained_problem(bundle: VerifiedRun) -> str:
+    """Why the bundle retains nothing to use ("" when it does; the held
+    objects and the place are examined under the lease, ``_formal_use``)."""
     where: object = bundle.evidence_dir
     if not (isinstance(where, str) and where and bundle.retained):
         return "the bundle retains no evidence"
-    work = Path(where)
-    if work.is_symlink() or not work.is_dir():
-        return "unavailable (released or removed)"
-    try:
-        _inside(bundle.evidence, work)
-    except TrustError as exc:
-        return str(exc)
-    return ""  # D87-A: the held objects are examined inside the lease
+    return ""
 
 
-# D85-B (DR-1): the verification-to-use boundary. ``formal_acceptance``
-# takes the supervisor's exclusive record lock on the HELD lock object (a
-# supervisor contending for the record is refused, and cannot take it until
-# the use is over); then ONE pass through the HELD directory descriptor
-# reads every retained entry once, hashes it and writes the same bytes into
-# a new private directory acceptance creates and holds (``tempfile``,
-# 0700, the effective user's); the inventory, protection and lock identity
-# are checked in that pass. ``_accept`` then uses ONLY that copy, named
-# through its held descriptor (``/proc/self/fd/N/...``): renaming or
-# replacing any path after the pass does not change what it reads. After
-# the use the copy is inventoried again through the descriptor (a lasting
-# change while it was used is a FAIL), emptied and removed, and the lock
-# released -- on every path, a failure included; an exception from the use
-# propagates after the cleanup.
+# D123 (W-C3a, W62 2.1-2.4): the verification-to-use boundary is the C6
+# pipeline. Under the bundle's lease (D87-A) the authority examines the held
+# lock and directory objects and checks ONCE, with one lstat and nothing
+# opened, that the bundle's place still names the held directory (D-10);
+# then ``e6_launcher.acceptance_pipeline`` makes the pipeline from what the
+# authority holds (the held directory descriptor, the bundle's inventory, the
+# launch's confirmed P1 head, the record key, the approved query). Stages 1-9
+# read the retained files through the descriptor (C2) and verify them (C1,
+# C4, C5); the use (``e6_cases._accept_verified``) reads ONLY the lease of
+# the verified bytes; stage 12 reads the source again (the same inodes) and
+# stage 13 disposes. The D85-B private copy and ``/proc/self/fd`` are gone.
+# The C6 outcome maps to the verdict by the W62 2.4 table (``_c6_verdict``);
+# a ``BaseException`` propagates after the disposal.
 #
-# Not established: protection from unrestricted interference by the same
-# effective user (it can change the private copy while ``_accept`` reads it
-# and restore it before the final inventory), production adversaries, or
-# platforms without ``/proc/self/fd``. Content hashes are not identity:
-# identity is the HELD objects; the hashes bind the copied bytes to the
-# verified inventory.
+# Not established: protection from the same effective user changing a file
+# while it is used and restoring it before stage 12 (N1-12, N4), production
+# adversaries.
+
+_C6_REASON = "the retained evidence: "
+_C6_UNCONFIRMED = frozenset({"E6_C6_BUDGET", "E6_C6_DEADLINE"})
 
 
-@dataclass
-class _Copy:
-    """Acceptance's private copy: its path, held directory and identity."""
-
-    path: str
-    fd: int
-    dev: int
-    ino: int
-
-
-def _make_copy() -> _Copy:
-    try:
-        path = tempfile.mkdtemp(prefix="e6-accept-")
-    except OSError as exc:
-        raise TrustError(f"the verified copy cannot be made: {exc.strerror or exc}") from exc
-    try:
-        fd = os.open(path, _DIR_FLAGS)
-    except OSError as exc:
-        os.rmdir(path)
-        raise TrustError(f"the verified copy cannot be made: {exc.strerror}") from exc
-    try:
-        info = os.fstat(fd)
-        named = os.lstat(path)
-        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
-            raise TrustError("the verified copy cannot be made: its directory changed")
-        if stat.S_IMODE(info.st_mode) != 0o700:
-            raise TrustError("the verified copy cannot be made: its directory is not private")
-        if not os.path.isdir(f"/proc/self/fd/{fd}"):
-            raise TrustError("the verified copy cannot be used: no /proc/self/fd")
-    except BaseException:
-        os.close(fd)
-        os.rmdir(path)
-        raise
-    return _Copy(path, fd, info.st_dev, info.st_ino)
+def _c6_verdict(reason: str) -> Verdict:
+    """W62 2.4: a C6 refusal's verdict. A budget or a deadline that ran out,
+    or an incomplete collection (C4 at stage 8, D-6): UNCONFIRMED. Every
+    other refusal and any incomplete cleanup: FAIL."""
+    text = reason or "E6_C6_ERROR: no reason"
+    code = text.split(":", 1)[0]
+    if "E6_C6_CLEANUP_INCOMPLETE" in text:
+        result = FAIL
+    elif code in _C6_UNCONFIRMED or text.startswith("E6_C6_VERIFY: C4:"):
+        result = UNCONFIRMED
+    else:
+        result = FAIL
+    return Verdict(result, (_C6_REASON + text,))
 
 
-def _empty(fd: int) -> None:
-    """Remove everything below the open directory ``fd``, by descriptor."""
-    for name in os.listdir(fd):
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            sub = os.open(name, _DIR_FLAGS, dir_fd=fd)
-            try:
-                _empty(sub)
-            finally:
-                os.close(sub)
-            os.rmdir(name, dir_fd=fd)
-        else:
-            os.unlink(name, dir_fd=fd)
-
-
-def _remove_copy(copy: _Copy) -> str:
-    """Empty and remove the copy; a problem text when its directory is no
-    longer at its path (it is then left, empty, where it was moved)."""
-    try:
-        _empty(copy.fd)
-        named = os.lstat(copy.path)
-        if (named.st_dev, named.st_ino) != (copy.dev, copy.ino):
-            return "the verified copy changed while it was used"
-        os.rmdir(copy.path)
-        return ""
-    finally:
-        os.close(copy.fd)
-
-
-def _relocated(evidence: RunEvidence, work: Path, base: Path) -> RunEvidence:
-    """The evidence, every file it reads moved from ``work`` to ``base``:
-    the record, the P1 snapshots and every diagnostic source that IS the
-    run's record (an authorized relocation; any other source is left as it
-    is, and acceptance refuses it as an unauthorized location)."""
-
-    def moved(path: Any) -> Path:
-        return base / Path(path).relative_to(work)
-
-    record = moved(evidence.record_path)
-    own = os.path.abspath(evidence.record_path)
-
-    def source(value: Any) -> Any:
-        if isinstance(value, DiagnosticSource) and os.path.abspath(str(value.record_path)) == own:
-            return dataclasses.replace(value, record_path=record)
-        return value
-
-    return dataclasses.replace(
-        evidence,
-        record_path=record,
-        p1_snapshots=tuple(
-            dataclasses.replace(s, path=moved(s.path)) for s in evidence.p1_snapshots
-        ),
-        executions=tuple(
-            dataclasses.replace(x, diagnostic=source(x.diagnostic))
-            if isinstance(x.diagnostic, DiagnosticSource)
-            else x
-            for x in evidence.executions
-        ),
-        independents=tuple(
-            dataclasses.replace(ix, evidence=source(ix.evidence))
-            if isinstance(getattr(ix, "evidence", None), DiagnosticSource)
-            else ix
-            for ix in evidence.independents
-        ),
-    )
-
-
-def _verify_and_use(
+def _formal_use(
+    spec: RunSpec,
     bundle: VerifiedRun,
-    kept: _HeldLock,
-    held: _HeldLock,
-    copy: _Copy,
-    lock_rel: str,
-    work: Path,
-    use: Callable[[RunEvidence], Verdict],
-) -> Verdict | str:
-    """The locked pass, the use of the copy, and the check after it."""
-    try:
-        found = _walk(kept.fd, sink=copy.fd, lock_rel=lock_rel, held=held)
-    except TrustError as exc:
-        return str(exc)
-    if found.content != dict(bundle.retained):
-        return "its content is not the verified content"
-    if found.protection or found.identity:
-        return found.protection or found.identity
-    verdict = use(_relocated(bundle.evidence, work, Path(f"/proc/self/fd/{copy.fd}")))
-    try:
-        after = _walk(copy.fd).content
-    except TrustError as exc:
-        return f"the verified copy changed while it was used: {exc}"
-    if after != dict(bundle.retained):
-        return "the verified copy changed while it was used"
-    return verdict
+    anchor: LauncherAnchor,
+    collector: CollectorTrust,
+    ledger: ExportLedger,
+) -> Verdict:
+    """The lease, the place check, the C6 pipeline and its use (above)."""
+    from support import e6_c6, e6_cases, e6_launcher
 
-
-def _use_verified(
-    bundle: VerifiedRun, ledger: ExportLedger, use: Callable[[RunEvidence], Verdict]
-) -> Verdict | str:
-    """D85-B: verify the retained evidence and use the verified bytes
-    (see above). A problem text, or the use's verdict.
-
-    D87-A (D86): all of it runs under the bundle's verification LEASE. The
-    held lock is ONE open file description per bundle, and ``flock`` locks
-    belong to it: without the lease a second, overlapping verification
-    "took" the same lock again and the first call to finish released it for
-    both. The lease is taken before the held descriptors are examined and
-    ended after the copy is removed and the lock released; a second
-    verification is refused while it is held (never waiting), and the holds
-    are never ended under it (``release``/``close`` are refused)."""
     where = bundle.evidence_dir
     taken = ledger._take_lease(where)
     if isinstance(taken, str):
-        return taken
+        return Verdict(FAIL, (_C6_REASON + taken,))
     try:
         problem = ledger._held_problem(where)
         if problem:
-            return problem
+            return Verdict(FAIL, (_C6_REASON + problem,))
         held, kept = taken
-        return _locked_use(bundle, held, kept, use)
+        try:
+            made = e6_launcher.acceptance_pipeline(
+                anchor, bundle, spec, dir_fd=kept.fd, directory=(kept.dev, kept.ino),
+                lock=(held.dev, held.ino),
+            )  # fmt: skip
+        except (e6_launcher.RecordError, TypeError, ValueError) as exc:
+            return Verdict(FAIL, (f"{_C6_REASON}E6_C6_LAUNCH: {exc}",))
+        pipeline = made.pipeline
+        try:
+            evidence = pipeline.verify()
+        except e6_c6.C6RefusedError as exc:
+            return _c6_verdict(exc.outcome.reason if exc.outcome else str(exc))
+        if not ledger._accept_once(bundle.mac):  # D-8: marked once verified
+            pipeline.abandon()
+            return Verdict(FAIL, ("the bundle was already formally accepted",))
+        try:
+            outcome = pipeline.consume(
+                evidence,
+                lambda lease: e6_cases._accept_verified(
+                    spec,
+                    bundle.evidence,
+                    lease,
+                    collector,
+                    record_key=made.record_key,
+                    journal=made.journal,
+                ),
+            )
+        except e6_c6.C6RefusedError as exc:
+            return _c6_verdict(exc.outcome.reason if exc.outcome else str(exc))
+        if not outcome.accepted:
+            return _c6_verdict(outcome.reason)
+        result: object = outcome.result
+        if not isinstance(result, Verdict):
+            return Verdict(FAIL, (f"{_C6_REASON}the use gave no verdict",))
+        return result
     finally:
         ledger._end_lease(where)
-
-
-def _locked_use(
-    bundle: VerifiedRun, held: _HeldLock, kept: _HeldLock, use: Callable[[RunEvidence], Verdict]
-) -> Verdict | str:
-    """D85-B: under the lease -- the lock, the verified copy, the use, the
-    check after it, the copy's removal and the unlock."""
-    work = Path(bundle.evidence_dir)
-    lock_rel = verification_lock(bundle.evidence).relative_to(work).as_posix()
-    try:
-        fcntl.flock(held.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return "the record is held by another supervisor (SupervisorRecordBusyError)"
-    except OSError as exc:
-        return f"the verification lock cannot be taken: {exc.strerror}"
-    try:
-        try:
-            copy = _make_copy()
-        except TrustError as exc:
-            return str(exc)
-        try:
-            result = _verify_and_use(bundle, kept, held, copy, lock_rel, work, use)
-        except BaseException as exc:
-            try:
-                _remove_copy(copy)
-            except OSError as cleanup:
-                exc.add_note(f"removing the verified copy also failed: {cleanup!r}")
-            raise
-        removed = _remove_copy(copy)
-        if isinstance(result, str):
-            return f"{result}; {removed}" if removed else result
-        return removed or result
-    finally:
-        fcntl.flock(held.fd, fcntl.LOCK_UN)
