@@ -253,7 +253,7 @@ def test_hold_sums_beyond_the_integer_bound_are_refused() -> None:
 def test_settling_keeps_what_was_billed_to_the_later_month() -> None:
     ledger = _base()
     _hold(ledger, "h-1", "alloc-1", JAN, 200)
-    _hold(ledger, "h-2", "alloc-1", FEB, 200)
+    _hold(ledger, "h-2", "alloc-1", FEB, 100)  # G06d: the holds sum to at most amount_max 300
     ledger.settle_hold(hold_id="h-1", settle_id="s-1", kept=0)
     ledger.settle_hold(hold_id="h-2", settle_id="s-2", kept=60)
     state = ledger.state()

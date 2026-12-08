@@ -8,16 +8,33 @@
    The owed stop is written later by ``write_owed_stops``, by calling the same charge
    again, by the next write that owes stops, or by ``resume_month``.
 3. Tests for Q09's surviving mutants Z5, Z6, Z9 and Z10.
+
+The designer's later decisions, added to G06d:
+
+4. The holds of one allocation sum to at most its ``amount_max`` (G06c point 2).
+5. The send gate's stop takes the write lock and returns an ack, as revocation does
+   (G06 point 1).
+6. An exception inside ``_apply`` while folding is a ``SpendIntegrityError`` (G06b
+   point 6).
+7. P3 counts reads and appends apart; P1 keeps the records it read and asks only for
+   those after them (G07 point 3).
+8. A test that the two copies of the admin messages are the same (G07 point 6).
 """
 
 from __future__ import annotations
 
+import json
+import os
+import threading
+import typing
 from typing import Any
 
 import pytest
 
 import agent_core.spend.errors as spend_errors
-from agent_core.spend.chain import entry_hash, month_resume_message, seal
+from agent_core.spend import admin_client
+from agent_core.spend.admin_client import LedgerAdminStore
+from agent_core.spend.chain import GENESIS_HASH, entry_hash, month_resume_message, seal
 from agent_core.spend.errors import (
     SpendIntegrityError,
     SpendLedgerError,
@@ -26,15 +43,23 @@ from agent_core.spend.errors import (
 )
 from agent_core.spend.ledger import SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
-from agent_core.spend.state import fold
+from agent_core.spend.state import SpendLedgerState, fold
+from agent_core.spend.store import AppendStatus, StoreReadError
 from agent_core.spend.types import (
+    AnyBody,
     Charge,
+    EnvelopeOpen,
     HoldNextMonth,
     HoldSettle,
     MonthResume,
     MonthStop,
     SignedEntry,
 )
+from agent_core_egress import ledger_admin
+from agent_core_egress.gate import Ack, AttemptState, Dispatch, Receipt, ReceiptState, SendGate
+from agent_core_egress.ledger_admin import BackendReadError, LedgerAdminService, PeerCred
+from pre3a_support.admin_fakes import FakeAudit, FakeBackend, SocketPairLink
+from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
 from pre3a_support.spend_fakes import FakeSpendStore
 
 DEC = "2026-12"
@@ -516,3 +541,449 @@ def test_z10_an_old_resume_again_writes_the_new_owed_stop_and_lifts_nothing() ->
     assert [s.body.stop_no for s in stops] == [1, 2]  # type: ignore[union-attr]
     assert len(_resumes(store)) == 1
     assert ledger.state().month_stopped(DEC)
+
+
+# ------------------------------------------------------------------ 4. the sum of the holds
+
+FEB = "2027-02"
+
+
+def _hold(
+    ledger: SpendLedger, n: int, amount: int, month: str = JAN, alloc: int = 1
+) -> SignedEntry:
+    return ledger.hold_next_month(
+        hold_id=f"h{n}", alloc_id=f"alloc-{alloc}", month=month, call_id=f"call-{n}", amount=amount
+    )
+
+
+def _hold_ledger() -> tuple[SpendLedger, FakeSpendStore]:
+    ledger, store = _ledger()
+    _open(ledger, amount=10_000, cap=10_000)
+    _alloc(ledger, 1, 500)
+    return ledger, store
+
+
+def test_the_holds_of_an_allocation_fit_its_amount_max_in_every_month() -> None:
+    ledger, store = _hold_ledger()
+    _hold(ledger, 1, 300, JAN)
+    _hold(ledger, 2, 200, FEB)  # 500: equal to amount_max is inside
+    before = len(store.entries)
+    with pytest.raises(SpendRefusedError) as exc:
+        _hold(ledger, 3, 1, FEB)
+    assert _reason(exc) == "HOLDS_ABOVE_ALLOCATION"
+    assert len(store.entries) == before
+    assert ledger.state().hold("h3") is None
+
+
+def test_a_settle_that_keeps_less_frees_room_for_new_holds() -> None:
+    ledger, _ = _hold_ledger()
+    _hold(ledger, 1, 300)
+    _hold(ledger, 2, 200)
+    ledger.settle_hold(hold_id="h1", settle_id="s1", kept=100)
+    _hold(ledger, 3, 200)  # 100 + 200 + 200 = 500
+    with pytest.raises(SpendRefusedError) as exc:
+        _hold(ledger, 4, 1)
+    assert _reason(exc) == "HOLDS_ABOVE_ALLOCATION"
+
+
+def test_a_settle_above_its_hold_is_recorded_and_then_new_holds_are_refused() -> None:
+    ledger, _ = _hold_ledger()
+    _hold(ledger, 1, 400)
+    ledger.settle_hold(hold_id="h1", settle_id="s1", kept=600)  # a fact: never refused
+    hold = ledger.state().hold("h1")
+    assert hold is not None
+    assert hold.usage == 600
+    with pytest.raises(SpendRefusedError) as exc:
+        _hold(ledger, 2, 1)
+    assert _reason(exc) == "HOLDS_ABOVE_ALLOCATION"
+
+
+def test_the_holds_of_other_allocations_do_not_count() -> None:
+    ledger, _ = _hold_ledger()
+    _alloc(ledger, 2, 500)
+    _hold(ledger, 1, 500, alloc=1)
+    _hold(ledger, 2, 500, alloc=2)
+    assert len(ledger.state().holds()) == 2
+
+
+def test_fold_refuses_a_stored_hold_above_the_allocation() -> None:
+    ledger, store = _hold_ledger()
+    _hold(ledger, 1, 500)
+    _plant(
+        store,
+        HoldNextMonth(hold_id="h2", alloc_id="alloc-1", month=FEB, call_id="call-2", amount=1),
+    )
+    with pytest.raises(SpendIntegrityError) as exc:
+        fold(store.entries, _p1(), owner_verifier=_owner(), ledger_id=LEDGER_A)
+    assert exc.value.reason == "RULE:HOLDS_ABOVE_ALLOCATION"
+
+
+# ------------------------------------------------------------------ 5. the gate's stop
+
+
+PEP = "pep-1"
+DEST = "fake-model"
+WIRE = b"POST /v1/messages HTTP/1.1\r\nhost: fake.local.test:8443\r\n\r\n"
+WAIT = 10.0  # a safety bound on event waits only; no test logic depends on time
+AS = AttemptState
+
+
+def _receipt(n: int) -> Receipt:
+    return Receipt(
+        receipt_id=f"rcpt-{n}",
+        permit_id=f"permit-{n}",
+        attempt_id=f"att-{n}",
+        pep_instance_id=PEP,
+        revocation_gen=7,
+        expires_mono=1100.0,
+        approval_expires_mono=1200.0,
+    )
+
+
+def _gate(**kw: Any) -> tuple[SendGate, FakeTransport]:
+    transport = FakeTransport()
+    gate = SendGate(
+        pep_instance_id=PEP,
+        revocation_gen=7,
+        clock=FakeClock(),
+        transport=transport,
+        margin=0.5,
+        instances=FakePepInstances(),
+        **kw,
+    )
+    gate.grant_lease(3.0)
+    return gate, transport
+
+
+def _partial(gate: SendGate, transport: FakeTransport, n: int) -> Dispatch:
+    transport.write_scripts.append([3])
+    gate.accept_receipt(_receipt(n))
+    d = gate.begin(f"rcpt-{n}", DEST, WIRE)
+    assert d.step() is False
+    assert d.bytes_sent == 3
+    return d
+
+
+def test_stop_waits_for_a_send_inside_the_gate_and_nothing_starts_after_the_ack() -> None:
+    writer_waiting = threading.Event()
+    gate, transport = _gate(on_write_wait=writer_waiting.set)
+    gate.accept_receipt(_receipt(1))
+    gate.accept_receipt(_receipt(2))
+    acked = threading.Event()
+    acks: list[Ack] = []
+    observed: list[bool] = []
+
+    def stop() -> None:
+        acks.append(gate.stop())
+        acked.set()
+
+    def inside_open(_dest: str) -> None:
+        if transport.context == "att-1":
+            threading.Thread(target=stop).start()
+            assert writer_waiting.wait(WAIT)
+            observed.append(acked.is_set())
+
+    transport.on_open = inside_open
+    transport.context = "att-1"
+    d1 = gate.begin("rcpt-1", DEST, WIRE)
+    assert acked.wait(WAIT)
+    assert observed == [False]  # the stop waited for the send inside the gate
+    assert acks[0].started_before == ("att-1",)
+    assert (d1.state, d1.reason) == (AS.FAILED_DEFINITE, "STOPPED")
+    events_at_ack = len(transport.events)
+    assert d1.step() is True
+    transport.context = "att-2"
+    d2 = gate.begin("rcpt-2", DEST, WIRE)
+    assert (d2.state, d2.reason) == (AS.ABORTED_BEFORE_DISPATCH, "STOPPED")
+    assert gate.receipt_state("rcpt-2") is ReceiptState.NOT_DISPATCHED
+    assert len(transport.events) == events_at_ack
+    assert transport.writes_after_close == 0
+
+
+def test_stop_closes_the_unfinished_writes_and_acks_every_started_attempt() -> None:
+    gate, transport = _gate()
+    gate.accept_receipt(_receipt(1))
+    done = gate.send("rcpt-1", DEST, WIRE)
+    assert done.written
+    d2 = _partial(gate, transport, 2)
+    ack = gate.stop()
+    assert ack == Ack(revocation_gen=7, started_before=("att-1", "att-2"), close_failed=())
+    assert (d2.state, d2.reason) == (AS.OUTCOME_UNKNOWN, "STOPPED")
+    assert transport.connections[1].closed
+    assert not transport.connections[0].closed  # a written request is left to receive
+    assert done.state is AS.REQUEST_SENT_POSSIBLY
+    assert d2.step() is True
+    assert transport.writes_after_close == 0
+
+
+def test_stop_lists_a_connection_that_did_not_close() -> None:
+    gate, transport = _gate()
+    _partial(gate, transport, 1)
+
+    def fail_close(_conn: Any) -> None:
+        raise OSError("close failed")
+
+    transport.on_close = fail_close
+    ack = gate.stop()
+    assert ack.close_failed == ("att-1",)
+
+
+def test_a_stopped_gate_sends_again_only_after_resume() -> None:
+    gate, _ = _gate()
+    assert gate.stop() == Ack(revocation_gen=7, started_before=(), close_failed=())
+    gate.accept_receipt(_receipt(1))
+    d1 = gate.begin("rcpt-1", DEST, WIRE)
+    assert (d1.state, d1.reason) == (AS.ABORTED_BEFORE_DISPATCH, "STOPPED")
+    gate.resume()
+    gate.accept_receipt(_receipt(2))
+    assert gate.send("rcpt-2", DEST, WIRE).written
+    assert not hasattr(gate, "set_stopped")
+
+
+# ------------------------------------------------------------------ 6. exceptions of _apply in fold
+
+
+def _charged_store() -> FakeSpendStore:
+    ledger, store = _ledger()
+    _open(ledger, amount=10_000, cap=10_000)
+    _alloc(ledger, 1, 500)
+    _charge(ledger, 1, "c1", 100, 0)
+    return store
+
+
+def test_a_refusal_inside_apply_is_an_integrity_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _charged_store()
+
+    def overflow(*_args: Any) -> None:
+        raise SpendRefusedError("AMOUNT_OVERFLOW")
+
+    monkeypatch.setattr(SpendLedgerState, "_owe_stop", overflow)
+    with pytest.raises(SpendIntegrityError) as exc:
+        fold(store.entries, _p1())
+    assert exc.value.reason == "RULE:AMOUNT_OVERFLOW"
+    assert exc.value.seq == 3
+    assert isinstance(exc.value.__cause__, SpendRefusedError)
+
+
+def test_any_other_exception_inside_apply_is_an_integrity_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _charged_store()
+
+    def broken(*_args: Any) -> None:
+        raise KeyError("alloc-1")
+
+    monkeypatch.setattr(SpendLedgerState, "_owe_stop", broken)
+    with pytest.raises(SpendIntegrityError) as exc:
+        fold(store.entries, _p1())
+    assert exc.value.reason == "APPLY_ERROR"
+    assert exc.value.seq == 3
+    assert isinstance(exc.value.__cause__, KeyError)
+
+
+# ------------------------------------------------------------------ 7. the admin channel's counts
+
+
+class _AdminRig:
+    def __init__(self) -> None:
+        self.backend = FakeBackend()
+        self.service = LedgerAdminService(
+            backend=self.backend,
+            audit=FakeAudit(),
+            clock=FakeClock(),
+            p1_uid=P1_UID,
+            is_stopped=lambda: False,
+        )
+        self.link = SocketPairLink(self.service)
+        self.client = LedgerAdminStore(self.link)
+
+    @property
+    def store(self) -> FakeSpendStore:
+        return self.backend.store
+
+    def ask(self, request: bytes, *, uid: int = -1) -> dict[str, Any]:
+        peer = PeerCred(pid=4242, uid=P1_UID if uid == -1 else uid, gid=100)
+        decoded: dict[str, Any] = json.loads(self.service.handle(peer, request))
+        return decoded
+
+    def reads_from(self) -> list[int]:
+        return [n for op, n in self.backend.calls if op == "read"]
+
+
+P1_UID = os.getuid()
+ADMIN_PROTO = "agent-core/v1/ledger-admin"
+
+
+def _enc(obj: dict[str, Any]) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _read_req(from_seq: int = 1) -> bytes:
+    return _enc({"proto": ADMIN_PROTO, "op": "LEDGER_READ", "from_seq": from_seq})
+
+
+def _entries(n: int) -> list[SignedEntry]:
+    out: list[SignedEntry] = []
+    prev = GENESIS_HASH
+    for i in range(1, n + 1):
+        body = EnvelopeOpen(
+            envelope_id=f"env-{i}", env_id=f"e-{i}", month=DEC, amount=10, monthly_cap=100
+        )
+        e = seal(seq=i, prev_hash=prev, body=body, signer=_p1())
+        out.append(e)
+        prev = entry_hash(e)
+    return out
+
+
+def _append_req(entry: SignedEntry) -> bytes:
+    return _enc(
+        {
+            "proto": ADMIN_PROTO,
+            "op": "LEDGER_APPEND_CONDITIONAL",
+            "entry": entry.model_dump(mode="json"),
+            "expected_head_seq": entry.seq - 1,
+            "idempotency_key": entry.idempotency_key,
+        }
+    )
+
+
+def _refusal(answer: dict[str, Any]) -> str | None:
+    return answer.get("reason") if answer["answer"] == "REFUSED" else None
+
+
+def test_the_count_limits_are_provisional_and_apart() -> None:
+    assert ledger_admin.READ_RATE_LIMIT == 60
+    assert ledger_admin.APPEND_RATE_LIMIT == 60
+    assert ledger_admin.RATE_WINDOW_S == 3600.0
+    assert not hasattr(ledger_admin, "RATE_LIMIT")
+
+
+def test_reads_do_not_use_the_count_of_appends() -> None:
+    rig = _AdminRig()
+    for _ in range(60):
+        assert rig.ask(_read_req())["answer"] == "READ_RESULT"
+    assert _refusal(rig.ask(_read_req())) == "RATE_LIMITED"
+    (entry,) = _entries(1)
+    answer = rig.ask(_append_req(entry))
+    assert (answer["answer"], answer["status"]) == ("APPEND_RESULT", "APPENDED")
+
+
+def test_appends_do_not_use_the_count_of_reads() -> None:
+    rig = _AdminRig()
+    (entry,) = _entries(1)
+    for _ in range(60):
+        assert rig.ask(_append_req(entry))["answer"] == "APPEND_RESULT"
+    calls = len(rig.backend.calls)
+    assert _refusal(rig.ask(_append_req(entry))) == "RATE_LIMITED"
+    assert len(rig.backend.calls) == calls
+    assert rig.ask(_read_req())["answer"] == "READ_RESULT"
+
+
+@pytest.mark.parametrize(
+    "bad", [b"not json", b"x" * (64 * 1024 + 1)], ids=["malformed", "too-large"]
+)
+def test_a_request_of_unknown_op_counts_as_an_append(bad: bytes) -> None:
+    rig = _AdminRig()
+    for _ in range(60):
+        assert _refusal(rig.ask(bad)) in ("BAD_REQUEST", "TOO_LARGE")
+    assert _refusal(rig.ask(bad)) == "RATE_LIMITED"
+    (entry,) = _entries(1)
+    assert _refusal(rig.ask(_append_req(entry))) == "RATE_LIMITED"
+    assert rig.ask(_read_req())["answer"] == "READ_RESULT"
+
+
+def test_requests_of_other_peers_are_not_counted_on_either_side() -> None:
+    rig = _AdminRig()
+    (entry,) = _entries(1)
+    for _ in range(70):
+        assert _refusal(rig.ask(_read_req(), uid=P1_UID + 1)) == "PEER_NOT_P1"
+        assert _refusal(rig.ask(_append_req(entry), uid=P1_UID + 1)) == "PEER_NOT_P1"
+    assert rig.ask(_read_req())["answer"] == "READ_RESULT"
+    assert rig.ask(_append_req(entry))["answer"] == "APPEND_RESULT"
+
+
+# ------------------------------------------------------------------ 8. P1 keeps what it read
+
+
+def test_p1_reads_only_after_the_records_it_holds() -> None:
+    rig = _AdminRig()
+    entries = _entries(5)
+    for e in entries[:3]:
+        rig.store.raw_append(e)
+    assert rig.client.read(1) == tuple(entries[:3])
+    assert rig.client.read(1) == tuple(entries[:3])
+    for e in entries[3:]:
+        rig.store.raw_append(e)
+    assert rig.client.read(1) == tuple(entries)
+    assert rig.client.read(4) == tuple(entries[3:])
+    assert rig.reads_from() == [1, 4, 4, 6]
+
+
+def test_a_ledger_over_the_channel_reads_from_its_head() -> None:
+    rig = _AdminRig()
+    ledger = SpendLedger(store=rig.client, signer=_p1())
+    _open(ledger, amount=10_000, cap=10_000)
+    _alloc(ledger, 1, 500)
+    reads = rig.reads_from()
+    appended = [n for op, n in rig.backend.calls if op == "append"]
+    assert appended == [0, 1]
+    # Every read asks only for what follows the records P1 already holds.
+    assert reads[0] == 1
+    assert all(n in (1, 2, 3) for n in reads)
+    assert reads == sorted(reads)
+    # P1 held record 1 when it appended record 2, so the next read asks from 2, then 3.
+    assert ledger.state().head_seq == 2
+    assert rig.reads_from()[-1] == 2
+    assert ledger.state().head_seq == 2
+    assert rig.reads_from()[-1] == 3
+
+
+def test_a_read_that_fails_part_way_keeps_nothing() -> None:
+    rig = _AdminRig()
+    entries = _entries(300)
+    for e in entries:
+        rig.store.raw_append(e)
+
+    def fail() -> None:
+        raise BackendReadError("injected")
+
+    rig.backend.read_hooks.extend([lambda: None, fail])
+    with pytest.raises(StoreReadError):
+        rig.client.read(1)
+    assert rig.client.read(1) == tuple(entries)
+    assert rig.reads_from() == [1, 257, 1, 257]
+
+
+# ------------------------------------------------------------------ 9. the two message copies
+
+
+def test_the_two_copies_of_the_message_definitions_are_the_same() -> None:
+    for name in (
+        "PROTO",
+        "APPEND",
+        "READ",
+        "APPEND_FIELDS",
+        "READ_FIELDS",
+        "ANSWERS",
+        "APPEND_RESULT_FIELDS",
+        "READ_RESULT_FIELDS",
+        "APPEND_STATUSES",
+        "MAX_REQUEST_BYTES",
+        "MAX_ANSWER_BYTES",
+    ):
+        assert getattr(admin_client, name) == getattr(ledger_admin, name), name
+    assert frozenset(s.value for s in AppendStatus) == ledger_admin.APPEND_STATUSES
+    kinds = {model.model_fields["kind"].default for model in typing.get_args(AnyBody)}
+    assert kinds == set(ledger_admin.ENTRY_KINDS)
+
+
+def test_p3s_answers_have_the_fields_of_the_definitions() -> None:
+    rig = _AdminRig()
+    (entry,) = _entries(1)
+    assert set(rig.ask(_append_req(entry))) == ledger_admin.APPEND_RESULT_FIELDS
+    assert set(rig.ask(_read_req())) == ledger_admin.READ_RESULT_FIELDS
+    refused = rig.ask(_read_req(), uid=P1_UID + 1)
+    assert refused["answer"] in ledger_admin.ANSWERS
+    request = json.loads(_append_req(entry))
+    assert set(request) == admin_client.APPEND_FIELDS
+    assert set(json.loads(_read_req())) == admin_client.READ_FIELDS

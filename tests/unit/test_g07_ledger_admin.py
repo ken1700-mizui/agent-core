@@ -202,7 +202,8 @@ def test_the_two_sides_use_the_same_wire_constants() -> None:
     assert admin_client.MAX_REQUEST_BYTES == ledger_admin.MAX_REQUEST_BYTES == 64 * 1024
     assert admin_client.MAX_ANSWER_BYTES == ledger_admin.MAX_ANSWER_BYTES == 1024 * 1024
     assert ledger_admin.MAX_READ_ENTRIES == 256
-    assert ledger_admin.RATE_LIMIT == 60
+    assert ledger_admin.READ_RATE_LIMIT == 60  # G06d: reads and appends counted apart
+    assert ledger_admin.APPEND_RATE_LIMIT == 60
     assert ledger_admin.RATE_WINDOW_S == 3600.0
     assert ledger_admin.REQUEST_TIME_LIMIT_S == 10.0
 
@@ -355,7 +356,8 @@ def test_a_request_refused_after_the_count_still_counts() -> None:
     rig = Rig()
     for _ in range(60):
         assert _refusal(rig.ask(b"not json")) == "BAD_REQUEST"
-    assert _refusal(rig.ask(_read_req(1))) == "RATE_LIMITED"
+    # G06d: a request of no known op counts as an append (reads are counted apart).
+    assert _refusal(rig.ask(_append_req(_raw(1, kind="ENVELOPE_OPEN")))) == "RATE_LIMITED"
 
 
 # ------------------------------------------------------------------ the size limit
@@ -375,11 +377,13 @@ def test_the_client_does_not_send_a_request_over_the_limit(
 ) -> None:
     link = CallableLink(lambda _: b"")
     client = LedgerAdminStore(link)
-    monkeypatch.setattr(admin_client, "MAX_REQUEST_BYTES", 100)
+    # G06d: a read asks from the record after the kept ones (here seq 1), so the limit
+    # is set below the size of that read request.
+    monkeypatch.setattr(admin_client, "MAX_REQUEST_BYTES", 50)
     with pytest.raises(StoreWriteError, match="TOO_LARGE"):
         client.append_conditional(_opens(1)[0], 0)
     with pytest.raises(StoreReadError):
-        client.read(10**60)
+        client.read(1)
     assert link.requests == []
 
 

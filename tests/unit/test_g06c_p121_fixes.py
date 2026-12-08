@@ -468,7 +468,10 @@ def _random_run(seed: int, collide: bool) -> tuple[int, int, int, int, int]:
         elif op == "lease":
             gate.grant_lease(3.0)
         elif op == "stop":
-            gate.set_stopped(rnd.random() < 0.2)
+            if rnd.random() < 0.2:
+                gate.stop()
+            else:
+                gate.resume()
     opened: dict[str, int] = {}
     for d in live:
         opened[d.receipt_id] = opened.get(d.receipt_id, 0) + 1

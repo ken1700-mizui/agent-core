@@ -154,9 +154,9 @@ def test_the_deadline_needs_the_margin_on_both_expiries(
 
 def test_a_stopped_gate_sends_nothing() -> None:
     gate, transport, _ = _gate()
-    gate.set_stopped(True)
+    gate.stop()  # G06d: stop() and resume() replace set_stopped(bool)
     assert _aborted(gate, transport, _receipt(1)) == "STOPPED"
-    gate.set_stopped(False)
+    gate.resume()
     gate.accept_receipt(_receipt(2))
     assert gate.begin("rcpt-2", DEST, WIRE).state is S.DISPATCH_STARTED
 
@@ -296,7 +296,7 @@ def test_a_lost_lease_stops_the_writes() -> None:
 def test_a_stop_stops_the_writes() -> None:
     gate, transport, _ = _gate()
     d = _partial(gate, transport)
-    gate.set_stopped(True)
+    gate.stop()
     assert d.step() is True
     assert (d.state, d.reason) == (S.OUTCOME_UNKNOWN, "STOPPED")
     assert transport.connections[0].closed
@@ -561,7 +561,10 @@ def test_random_interleavings_never_send_after_an_ack_or_reuse_a_receipt(seed: i
             if rng.random() < 0.7:
                 gate.grant_lease(3.0)
         else:
-            gate.set_stopped(rng.random() < 0.3)
+            if rng.random() < 0.3:
+                gate.stop()
+            else:
+                gate.resume()
         for kind, ctx, _n in transport.events[last_seen:]:
             if kind in ("open", "write") and gens[str(ctx)] < acked_gen:
                 after_ack.append((kind, ctx))
