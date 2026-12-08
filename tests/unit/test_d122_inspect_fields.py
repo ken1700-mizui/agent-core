@@ -76,9 +76,7 @@ CASES: dict[str, dict[str, Any]] = {
 
 
 @pytest.mark.parametrize("name", list(CASES))
-def test_p119_7_a_container_that_differs_is_refused_and_removed(
-    tmp_path: Path, name: str
-) -> None:
+def test_p119_7_a_container_that_differs_is_refused_and_removed(tmp_path: Path, name: str) -> None:
     sandbox, api = m20._sandbox(tmp_path)
     api.inspect_patch = CASES[name]
     with pytest.raises(DockerError, match="differs from the profile"):
@@ -120,9 +118,7 @@ PASSES: dict[str, dict[str, Any]] = {
 
 
 @pytest.mark.parametrize("name", list(PASSES))
-def test_p119_7_what_a_daemon_reports_for_an_unset_field_passes(
-    tmp_path: Path, name: str
-) -> None:
+def test_p119_7_what_a_daemon_reports_for_an_unset_field_passes(tmp_path: Path, name: str) -> None:
     sandbox, api = m20._sandbox(tmp_path)
     api.inspect_patch = PASSES[name]
     assert m20._create(sandbox) in api.containers
