@@ -1208,6 +1208,28 @@ D67_UPDATES: dict[str, dict[str, str]] = {
 }
 
 
+# D125 (W-C4, W49 3.2 item 5; T17-F6 LOW): DIAG-01 traced to the requirement it
+# evidences -- DR-2 of D78 6 (a path-free diagnostic evidence identity)
+DIAGNOSTIC = [
+    R(
+        "DR-2",
+        "diagnostic",
+        "D78 6 (DR-2), W49 3.1-3.3",
+        "DIAG-01: the diagnostic collection is evidence by its path-free identity and "
+        "authenticated content: a replay at another place agrees; changed content, a "
+        "substituted identity or collection, or another key does not",
+        "case",
+        ("DIAG-01",),
+        "V",
+        "test_d72_a_diag.py, test_d85_b_diag_codec.py, test_d123_wc3a.py (B-1..B-3, D-1)",
+        "C4 verify_diagnostic_bytes at C6 stage 8 over the retained bytes (D123); the export "
+        "codec binds the source to the replayed record (e6_replay)",
+        "the replay of a real diagnostic collection (N2-8, stage 3)",
+        "the diagnostic record (.diag, .diag.head) in the retained evidence",
+        VM,
+    ),
+]
+
 _INDEPENDENT = frozenset(
     {"IB-01", "ISO-CAP", "ISO-NNP", "ISO-SECCOMP", "ISO-SOCKET", "ISO-NET", "ISO-HOST"}
     | {"RES-PIDS", "RES-MEM", "RES-CPU", "DIAG-01"}
@@ -1302,6 +1324,7 @@ REQUIREMENTS: tuple[Requirement, ...] = _d72(
                 *RESOURCES,
                 *OUTPUTS,
                 *QUALIFICATION,
+                *DIAGNOSTIC,
             )
         )
     )
@@ -1323,6 +1346,7 @@ SOURCE_COUNTS = {
     "output limits": 5,
     "preflight": 15,
     "timing": 3,
+    "diagnostic": 1,  # DR-2 (D78 6; D125, T17-F6)
 }
 
 # case groups of e6_cases that are NOT fault/supervisor/population cases:
@@ -1339,6 +1363,7 @@ JUDGE_CASES = frozenset(
         "RES-PIDS",
         "RES-MEM",
         "RES-CPU",  # D67 (D66-10 C): e6_judged.judge_cpu, the evidence contract
+        "DIAG-01",  # D125 (T17-F6): e6_judged / e6_independent, the diagnostic collection
     }
 )
 
@@ -1356,6 +1381,10 @@ KNOWN_AMBIGUITIES = (
     "(inbox, isolation, resource, diagnostic, DQ-8); FC-08, admission slots and judged cases are "
     "reconciled by accept_e6 itself. Their real adapters remain environment-dependent.",
     "ISO-X: the independent escape-search procedure has no author yet.",
+    "T17-F6 (LOW; D125, W-C4): DIAG-01 now traces to DR-2. The rest of the finding is "
+    "recorded, not changed in D125 (W-C4 is limited to DIAG-01): DQ-8-TMPFS, DQ-8-NOEXEC and "
+    "IB-01 (named IB in this inventory) map to no requirement row, and the RES-4 and DQ-8 rows "
+    "list no case.",
 )
 
 

@@ -45,3 +45,11 @@ def test_every_row_says_what_it_needs() -> None:
 
 def test_the_traceability_document_is_the_rendered_inventory() -> None:
     assert DOC.read_text() == req.render_markdown()
+
+
+def test_diag_01_traces_to_the_requirement_it_evidences() -> None:
+    """D125 (W-C4, T17-F6): DIAG-01, a receipt-independent case judged by
+    accept_e6 (no CaseDef), traces to DR-2 (D78 6), and the rest of T17-F6
+    is recorded as a known gap."""
+    assert [r.rid for r in req.rows_for("DIAG-01")] == ["DR-2"]
+    assert any(a.startswith("T17-F6") for a in req.KNOWN_AMBIGUITIES)

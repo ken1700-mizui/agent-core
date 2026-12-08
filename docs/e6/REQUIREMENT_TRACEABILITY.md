@@ -107,6 +107,7 @@
 | J1 | timing | D57 6.5 | T_term (or empty observation) <= H | judge | J-01 | V | D59-D65 J1 tests | judge_j1 (D65) + fake T-01/T-02 scenarios (test_d67_b_i2.py, D67) | VM execution with trace | record, trace | approved E-6 VM; RunSpec approved | — | environment_dependent |
 | J2 | timing | D57 6.5 | confirmation within confirm_ms of the first attempt | judge | J-01 | V | D61-D65 J2 tests | judge_j2 (D65) + fake T-01/T-02 scenarios (test_d67_b_i2.py, D67) | VM execution | record | approved E-6 VM; RunSpec approved | — | environment_dependent |
 | J3 | timing | D57 6.5 | historical E-5 compatibility only | judge | — | L | classify_j3 tests | classify_j3 | none | historical record | none | — | synthetic_validator |
+| DR-2 | diagnostic | D78 6 (DR-2), W49 3.1-3.3 | DIAG-01: the diagnostic collection is evidence by its path-free identity and authenticated content: a replay at another place agrees; changed content, a substituted identity or collection, or another key does not | case | DIAG-01 | V | test_d72_a_diag.py, test_d85_b_diag_codec.py, test_d123_wc3a.py (B-1..B-3, D-1) | C4 verify_diagnostic_bytes at C6 stage 8 over the retained bytes (D123); the export codec binds the source to the replayed record (e6_replay) + receipt-independent instance in accept_e6 (D68) + trusted observation binding (D70) | the replay of a real diagnostic collection (N2-8, stage 3) | the diagnostic record (.diag, .diag.head) in the retained evidence | approved E-6 VM; RunSpec approved | — | environment_dependent |
 
 ## 行の状態の集計(D67。行の数で、試験の数ではない)
 
@@ -117,10 +118,10 @@
 | owner_decision | 1 |
 | unverified | 1 |
 | missing | 0 |
-| environment_dependent | 80 |
+| environment_dependent | 81 |
 | fake_product | 14 |
 | synthetic_validator | 5 |
-| 合計 | 101 |
+| 合計 | 102 |
 
 ## あいまいな点(阻害として記録)
 
@@ -129,3 +130,4 @@
 - P5-C: D70 identified the requirement (WP2-04_P5.md item C) and tests its three parts apart (heartbeat overwrite, old journal compatibility, the monitor on real Phase 1 journals); D71 independently resolved it within that local requirement (D72 records it). P5-D, P5-G and OL-2 are mapped (D67).
 - D68 (owner decision): the population is fixed, dynamic (FC-08) or receipt-independent (inbox, isolation, resource, diagnostic, DQ-8); FC-08, admission slots and judged cases are reconciled by accept_e6 itself. Their real adapters remain environment-dependent.
 - ISO-X: the independent escape-search procedure has no author yet.
+- T17-F6 (LOW; D125, W-C4): DIAG-01 now traces to DR-2. The rest of the finding is recorded, not changed in D125 (W-C4 is limited to DIAG-01): DQ-8-TMPFS, DQ-8-NOEXEC and IB-01 (named IB in this inventory) map to no requirement row, and the RES-4 and DQ-8 rows list no case.
