@@ -503,7 +503,23 @@ def authority(tmp_path: Path, stub_replay: dict[str, Any]) -> dict[str, Any]:
             "export": export, "root": root, "evidence": evidence}  # fmt: skip
 
 
+@pytest.fixture
+def launcher_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """D123 (W-C3a, W62 D-1): the authority over the TRUSTED LAUNCHER, for
+    the tests below that observe the retained evidence through a formal
+    acceptance (with the synthetic owner anchor it ends at
+    ``E6_NO_TRUSTED_LAUNCHER`` before the evidence is used). The D76 dict
+    shape (``e6_formal_authority``); ``_verify``/``_formal`` take it too."""
+    from support import e6_formal_authority as fa
+
+    return fa.make_authority(tmp_path, monkeypatch, {})
+
+
 def _verify(a: dict[str, Any], **kw: Any) -> trust.VerifiedRun:
+    if "world" in a:  # D123: the launcher authority
+        from support import e6_formal_authority as fa
+
+        return fa.verify(a, **kw)
     bundle: trust.VerifiedRun = a["launcher"].verify_run(
         kw.pop("grant", a["grant"]), run_id=a["spec"].run_id, input_root=a["inputs"],
         export_dir=a["export"], **kw,
@@ -512,6 +528,10 @@ def _verify(a: dict[str, Any], **kw: Any) -> trust.VerifiedRun:
 
 
 def _formal(a: dict[str, Any], bundle: Any) -> e6.Verdict:
+    if "world" in a:  # D123: the launcher authority
+        from support import e6_formal_authority as fa
+
+        return fa.formal(a, bundle)
     return trust.formal_acceptance(
         a["spec"], bundle, anchor=ANCHOR, collector=harness.SYNTHETIC_TRUST,
         ledger=a["launcher"].ledger,
@@ -550,10 +570,15 @@ def test_d76_evidence_of_another_spec_is_refused(authority: Any, stub_replay: An
         _verify(a)
 
 
-def test_d76_verified_evidence_is_retained_and_bound_by_content(authority: Any) -> None:
+def test_d76_verified_evidence_is_retained_and_bound_by_content(
+    launcher_authority: Any,
+) -> None:
     """D75C-02 counterexample: the replay's directory was deleted when the
-    bundle was returned, and the same path with other bytes still matched."""
-    a = authority
+    bundle was returned, and the same path with other bytes still matched.
+    D123: over the trusted launcher (W62 D-1); a bundle is accepted once
+    (D-8), so the same path with other bytes is shown on a second bundle
+    (it was the first one, accepted again)."""
+    a = launcher_authority
     bundle = _verify(a)
     record = Path(bundle.evidence.record_path)
     assert record.is_file()
@@ -563,6 +588,8 @@ def test_d76_verified_evidence_is_retained_and_bound_by_content(authority: Any) 
     verdict = _formal(a, bundle)
     assert verdict.result == e6.UNCONFIRMED, verdict.reasons  # the evidence accepted, then:
     assert verdict.reasons == ("synthetic provenance never qualifies",)
+    bundle = _verify(a)
+    record = Path(bundle.evidence.record_path)
     os.chmod(record, 0o644)
     data = bytearray(record.read_bytes())
     data[-2] ^= 0x01
@@ -572,8 +599,8 @@ def test_d76_verified_evidence_is_retained_and_bound_by_content(authority: Any) 
     assert "retained evidence" in changed.reasons[0]
 
 
-def test_d76_missing_or_released_evidence_is_never_accepted(authority: Any) -> None:
-    a = authority
+def test_d76_missing_or_released_evidence_is_never_accepted(launcher_authority: Any) -> None:
+    a = launcher_authority  # D123: over the trusted launcher (W62 D-1)
     bundle = _verify(a)
     os.remove(bundle.evidence.record_path)
     assert _formal(a, bundle).result == e6.FAIL
@@ -586,8 +613,8 @@ def test_d76_missing_or_released_evidence_is_never_accepted(authority: Any) -> N
     assert a["launcher"].release(second) is False
 
 
-def test_d76_the_retained_evidence_has_a_bounded_lifetime(authority: Any) -> None:
-    a = authority
+def test_d76_the_retained_evidence_has_a_bounded_lifetime(launcher_authority: Any) -> None:
+    a = launcher_authority  # D123: over the trusted launcher (W62 D-1)
     first, _ = _verify(a), _verify(a)
     with pytest.raises(trust.TrustError, match="retains"):
         _verify(a)  # max_retained=2: release before verifying more

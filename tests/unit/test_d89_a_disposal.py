@@ -210,7 +210,8 @@ def test_d89_a_disposal_during_a_verification_is_refused_by_the_lease(
     assigns nothing -- while a verification of the bundle is in progress."""
     a = verifying_replay
     bundle = _verify(a)
-    with _d87.paused_in(monkeypatch, "_accept", lambda: _formal(a, bundle)) as (pause, first):
+    # D123: the use is the C6 pipeline's (``e6_cases._accept_verified``; it was ``_accept``)
+    with _d87.paused_in(monkeypatch, "use", lambda: _formal(a, bundle)) as (pause, first):
         for how in ("release", "close"):
             with bounded(), pytest.raises(trust.BundleInUseError, match="being verified"):
                 _dispose(a, how, bundle)

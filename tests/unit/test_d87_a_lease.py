@@ -29,13 +29,23 @@ post-use check, the copy's removal and the unlock. Defined behavior
 Overlap is made deterministic with ``threading.Event`` handshakes (no
 sleeps); every wait and join is bounded, and main-thread blocks run under
 the D83 hard alarm.
+
+D123 (W-C3a): the lease is unchanged; what it covers is now the C6 pipeline
+(the lock, stages 1-9, the use, stage 12, the disposal) instead of the
+private copy. Two things the tests now say: the pause points are the C6
+ones (``Pipeline._stage5`` inside the verification, ``_accept_verified`` the
+use, ``Pipeline._dispose`` the cleanup); and a bundle is formally accepted
+once (W62 D-8), marked as soon as it is verified, so a second acceptance of
+the SAME bundle that overlaps its use or cleanup -- or follows it -- is
+refused by D-8 before it reaches the lease (``ACCEPTED_ONCE``), and only one
+that overlaps the verification meets the lease (``IN_PROGRESS``). In every
+case the second call never releases the first one's lock (D86).
 """
 
 from __future__ import annotations
 
 import importlib
 import os
-import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -45,7 +55,11 @@ from typing import Any
 import pytest
 
 from agent_core_supervisor import record as sr
+from support import e6_c6 as c6
+from support import e6_cases as cases
 from support import e6_evidence as e6
+from support import e6_formal_authority as fa
+from support import e6_launcher as lm
 from support import e6_trust as trust
 
 _d83: Any = importlib.import_module("test_d83_a_shared")
@@ -104,14 +118,23 @@ class Pause:
         return paused
 
 
+# D123: the pause points of the formal path (owner, attribute)
+POINTS: dict[str, tuple[Any, str]] = {
+    "verification": (c6.Pipeline, "_stage5"),  # inside the C6 lock, before D-8's mark
+    "use": (cases, "_accept_verified"),
+    "cleanup": (c6.Pipeline, "_dispose"),
+}
+
+
 @contextmanager
 def paused_in(
     monkeypatch: pytest.MonkeyPatch, name: str, call: Callable[[], Any]
 ) -> Iterator[tuple[Pause, Worker]]:
-    """Run ``call`` in a worker paused at ``trust.<name>``; always let it go
-    on and join it."""
+    """Run ``call`` in a worker paused at the point ``name`` (``POINTS``);
+    always let it go on and join it."""
     pause = Pause()
-    monkeypatch.setattr(trust, name, pause.wrap(getattr(trust, name)))
+    owner, attr = POINTS[name]
+    monkeypatch.setattr(owner, attr, pause.wrap(getattr(owner, attr)))
     worker = Worker(call)
     try:
         assert pause.reached.wait(LIMIT), f"the verification never reached {name}"
@@ -140,14 +163,20 @@ def test_d87_a_the_effective_uid_is_recorded() -> None:
     assert os.geteuid() == os.getuid()
 
 
-@pytest.mark.parametrize("point", ["_accept", "_remove_copy"], ids=["during-use", "at-cleanup"])
+@pytest.mark.parametrize(
+    ("point", "refusal"),
+    [("verification", IN_PROGRESS), ("use", fa.ACCEPTED_ONCE), ("cleanup", fa.ACCEPTED_ONCE)],
+    ids=["during-verification", "during-use", "at-cleanup"],
+)
 def test_d87_a_an_overlapping_verification_is_refused_and_the_lock_stays_held(
-    verifying_replay: Any, monkeypatch: pytest.MonkeyPatch, point: str
+    verifying_replay: Any, monkeypatch: pytest.MonkeyPatch, point: str, refusal: Any
 ) -> None:
     """The D86 scenario through the whole formal path: while one
-    verification is inside its lease (using the copy, or removing it after
-    the post-use check), a second verification of the same bundle must not
-    take -- and then release -- the same lock."""
+    verification is inside its lease (verifying, using the lease, or
+    disposing after stage 12), a second verification of the same bundle must
+    not take -- and then release -- the same lock. D123: the refusal is the
+    lease's during the verification and D-8's once the bundle is verified
+    (it was the lease's at the use and the copy's removal)."""
     a = verifying_replay
     bundle = _verify(a)
     with paused_in(monkeypatch, point, lambda: _formal(a, bundle)) as (pause, first):
@@ -158,7 +187,7 @@ def test_d87_a_an_overlapping_verification_is_refused_and_the_lock_stays_held(
         assert _independent_lock_is_held(bundle), (
             "an independent supervisor could take the lock during the first verification"
         )
-        assert (second.result, second.reasons) == (e6.FAIL, IN_PROGRESS)
+        assert (second.result, second.reasons) == (e6.FAIL, refusal)
         pause.go.set()
         verdict = first.join()
     assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
@@ -168,27 +197,39 @@ def test_d87_a_an_overlapping_verification_is_refused_and_the_lock_stays_held(
 def test_d87_a_a_verification_re_entered_from_a_consumer_is_refused(
     verifying_replay: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Same thread, no deadlock: a consumer that starts another verification
-    of the same bundle is refused, and the outer lock stays held."""
+    """Same thread, no deadlock: another verification of the same bundle
+    started from inside the verification (C6 stage 5) is refused by the
+    lease, and from inside the consumer (the use) by D-8 (D123: it was the
+    lease's); the outer lock stays held."""
     a = verifying_replay
     bundle = _verify(a)
-    real: Callable[..., Any] = getattr(trust, "_accept")  # noqa: B009
-    started: list[bool] = []
+    real5: Callable[..., Any] = c6.Pipeline._stage5
+    real: Callable[..., Any] = cases._accept_verified
     inner: list[e6.Verdict] = []
     held_after_inner: list[bool] = []
 
-    def consumer(spec: Any, evidence: Any, collector: Any, *, formal: bool) -> Any:
-        if not started:
-            started.append(True)  # before the call: the inner call must not re-enter here
-            inner.append(_formal(a, bundle))
+    def reenter() -> None:
+        if len(inner) < 2:
+            inner.append(e6.Verdict(e6.UNCONFIRMED, ("pending",)))  # not re-entered below
+            inner[-1] = _formal(a, bundle)
             held_after_inner.append(_independent_lock_is_held(bundle))
-        return real(spec, evidence, collector, formal=formal)
 
-    monkeypatch.setattr(trust, "_accept", consumer)
+    def stage5(self: Any) -> Any:
+        reenter()
+        return real5(self)
+
+    def consumer(*args: Any, **kwargs: Any) -> Any:
+        reenter()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(c6.Pipeline, "_stage5", stage5)
+    monkeypatch.setattr(cases, "_accept_verified", consumer)
     with bounded():
         verdict = _formal(a, bundle)
-    assert (inner[0].result, inner[0].reasons) == (e6.FAIL, IN_PROGRESS)
-    assert held_after_inner == [True]
+    assert [(v.result, v.reasons) for v in inner] == [
+        (e6.FAIL, IN_PROGRESS), (e6.FAIL, fa.ACCEPTED_ONCE),
+    ]  # fmt: skip
+    assert held_after_inner == [True, True]
     assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
     assert not _independent_lock_is_held(bundle)
 
@@ -201,7 +242,7 @@ def test_d87_a_release_during_a_verification_is_refused_until_it_ends(
     ledger = a["launcher"].ledger
     where = bundle.evidence_dir
     lock_fd, dir_fd = ledger._locks[where].fd, ledger._dirs[where].fd
-    with paused_in(monkeypatch, "_accept", lambda: _formal(a, bundle)) as (pause, first):
+    with paused_in(monkeypatch, "use", lambda: _formal(a, bundle)) as (pause, first):
         with bounded(), pytest.raises(trust.TrustError, match="being verified"):
             a["launcher"].release(bundle)
         # nothing was changed: the descriptors are open, the evidence retained
@@ -223,7 +264,7 @@ def test_d87_a_close_during_a_verification_releases_the_others_then_refuses(
 ) -> None:
     a = verifying_replay
     busy, idle = _verify(a), _verify(a)
-    with paused_in(monkeypatch, "_accept", lambda: _formal(a, busy)) as (pause, first):
+    with paused_in(monkeypatch, "use", lambda: _formal(a, busy)) as (pause, first):
         with bounded(), pytest.raises(trust.TrustError, match="being verified"):
             a["launcher"].close()
         assert not Path(idle.evidence_dir).exists()  # the idle bundle was released
@@ -268,38 +309,49 @@ def test_d87_a_the_lease_covers_the_held_descriptor_references(
 def test_d87_a_an_exception_in_a_consumer_ends_the_lease(
     verifying_replay: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """D123 (W62 2.4): changed expectation -- an ``Exception`` in the
+    consumer is C6's refusal ``E6_C6_USE`` (FAIL, after the disposal; it
+    propagated before). The lease ends: the lock is free and the bundle can
+    be released (it is refused while leased)."""
     a = verifying_replay
     bundle = _verify(a)
 
     def failing(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("synthetic consumer failure")
 
-    monkeypatch.setattr(trust, "_accept", failing)
-    with bounded(), pytest.raises(RuntimeError, match="synthetic consumer failure"):
-        _formal(a, bundle)
+    with monkeypatch.context() as mp:
+        mp.setattr(cases, "_accept_verified", failing)
+        with bounded():
+            failed = _formal(a, bundle)
+    assert (failed.result, failed.reasons) == (
+        e6.FAIL,
+        ("the retained evidence: E6_C6_USE: RuntimeError: synthetic consumer failure",),
+    )
     assert not _independent_lock_is_held(bundle)
-    monkeypatch.undo()
     with bounded():
-        verdict = _formal(a, bundle)
-    assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+        assert a["launcher"].release(bundle) is True
 
 
 def test_d87_a_a_partial_construction_failure_ends_the_lease(
     verifying_replay: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """D123: the partial construction is the C6 pipeline's (there is no copy
+    to make): ``acceptance_pipeline`` refusing ends the lease; the bundle is
+    not marked accepted, so the next acceptance is clean."""
     a = verifying_replay
     bundle = _verify(a)
 
-    def no_copy(*args: Any, **kwargs: Any) -> str:
-        raise PermissionError(13, "Permission denied")
+    def no_pipeline(*args: Any, **kwargs: Any) -> Any:
+        raise lm.RecordError("synthetic: no pipeline")
 
-    monkeypatch.setattr(tempfile, "mkdtemp", no_copy)
-    with bounded():
-        failed = _formal(a, bundle)
-    assert failed.result == e6.FAIL
-    assert "the verified copy cannot be made" in failed.reasons[0]
+    with monkeypatch.context() as mp:
+        mp.setattr(lm, "acceptance_pipeline", no_pipeline)
+        with bounded():
+            failed = _formal(a, bundle)
+    assert (failed.result, failed.reasons) == (
+        e6.FAIL, ("the retained evidence: E6_C6_LAUNCH: synthetic: no pipeline",),
+    )  # fmt: skip
     assert not _independent_lock_is_held(bundle)
-    monkeypatch.undo()
     with bounded():
         verdict = _formal(a, bundle)
     assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
@@ -308,16 +360,26 @@ def test_d87_a_a_partial_construction_failure_ends_the_lease(
 def test_d87_a_repeated_sequential_verifications_each_take_their_own_lease(
     verifying_replay: Any,
 ) -> None:
+    """D123 (W62 D-8): changed expectation -- the same bundle is accepted
+    once; the repeats are refused before any lease (it was clean three
+    times). Nothing accumulates: no lock held, no descriptor left, and the
+    next bundle takes and ends its own lease."""
     a = verifying_replay
     bundle = _verify(a)
     before = _fds()
-    for _ in range(3):
+    for n in range(3):
         with bounded():
             verdict = _formal(a, bundle)
-        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+        want = (e6.UNCONFIRMED, SYNTHETIC) if n == 0 else (e6.FAIL, fa.ACCEPTED_ONCE)
+        assert (verdict.result, verdict.reasons) == want
         assert not _independent_lock_is_held(bundle)
         assert _fds() == before
     assert a["launcher"].release(bundle) is True
+    other = _verify(a)
+    with bounded():
+        verdict = _formal(a, other)
+    assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    assert not _independent_lock_is_held(other)
 
 
 def test_d87_a_independent_lock_contention_fails_closed_and_ends_the_lease(
@@ -332,7 +394,8 @@ def test_d87_a_independent_lock_contention_fails_closed_and_ends_the_lease(
     finally:
         os.close(held)
     assert busy.result == e6.FAIL
-    assert "SupervisorRecordBusyError" in busy.reasons[0]
+    # D123 (W-C3a): C6 takes the lock at stage 3 (its code, not the record's)
+    assert busy.reasons == (fa.C6_BUSY,)
     with bounded():
         after = _formal(a, bundle)  # the refused call left no lease behind
     assert (after.result, after.reasons) == (e6.UNCONFIRMED, SYNTHETIC)

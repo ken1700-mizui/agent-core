@@ -11,6 +11,17 @@ inventory. Symbolic links and special files are still refused, and the
 entry bound still counts every entry (files and directories).
 
 Every case that could block runs under the D83 hard alarm.
+
+D123 (W-C3a, W62 2.1): the formal acceptance uses the retained evidence only
+through the C6 pipeline, whose layout is FLAT (the record files and the
+launch's P1 journal in one directory). The retention inventory is unchanged
+(directories are entries with their type, the entry bound counts them, a
+directory that cannot be listed is refused), but a bundle holding a
+directory is now refused at its use (``FLAT``) before anything in it is
+read: nested evidence is never accepted, so a change inside it is not
+reached. Each nested case below says so; the flat analogue of each property
+(an entry added, removed or of another type in the retained directory) is
+C6's inventory (``test_d123_wc3a`` N1-6, N1-9; D81, D83).
 """
 
 from __future__ import annotations
@@ -25,6 +36,7 @@ from typing import Any
 import pytest
 
 from support import e6_evidence as e6
+from support import e6_formal_authority as fa
 from support import e6_trust as trust
 
 _d83: Any = importlib.import_module("test_d83_a_shared")
@@ -69,16 +81,35 @@ def test_d85_a_directories_are_inventoried_with_their_type(nested: Any) -> None:
     assert retained["nested/deeper/item.txt"] != trust.DIRECTORY
 
 
-def test_d85_a_a_valid_nested_structure_is_accepted(nested: Any) -> None:
+def test_d85_a_a_valid_nested_structure_is_refused_at_its_use(nested: Any) -> None:
+    """D123 (W62 2.1): changed expectation -- a nested structure was accepted
+    (clean, twice); the C6 layout is flat, so a bundle holding a directory is
+    refused at its use, every time, with nothing marked accepted."""
     bundle = _verify(nested)
     for _ in range(2):
         with bounded():
             verdict = _formal(nested, bundle)
-        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+        assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
+
+
+def test_d85_a_an_unexpected_empty_directory_in_a_flat_bundle_is_rejected(
+    verifying_replay: Any,
+) -> None:
+    """D123: the flat case of the one below -- an empty directory added to
+    the retained directory after retention is an entry C6's inventory does
+    not hold."""
+    a = verifying_replay
+    bundle = _verify(a)
+    Path(bundle.evidence_dir, "unexpected").mkdir(mode=0o700)
+    with bounded():
+        verdict = _formal(a, bundle)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.c6_extra("unexpected"),))
 
 
 @pytest.mark.parametrize("where", ["top", "nested", "inside-empty"])
 def test_d85_a_an_unexpected_empty_directory_is_rejected(nested: Any, where: str) -> None:
+    """D123: changed reason -- the nested bundle is refused at its use before
+    the added directory is reached (FLAT); the flat case is the test above."""
     bundle = _verify(nested)
     work = Path(bundle.evidence_dir)
     target = {
@@ -89,15 +120,17 @@ def test_d85_a_an_unexpected_empty_directory_is_rejected(nested: Any, where: str
     target.mkdir(mode=0o700)
     with bounded():
         verdict = _formal(nested, bundle)
-    assert (verdict.result, verdict.reasons) == (e6.FAIL, CHANGED)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
 
 
 def test_d85_a_a_missing_retained_directory_is_rejected(nested: Any) -> None:
+    """D123: changed reason -- refused at its use as nested (FLAT); the
+    removal is not reached (the flat case: D81 deleted evidence)."""
     bundle = _verify(nested)
     os.rmdir(Path(bundle.evidence_dir, "nested", "empty"))
     with bounded():
         verdict = _formal(nested, bundle)
-    assert (verdict.result, verdict.reasons) == (e6.FAIL, CHANGED)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
 
 
 @pytest.mark.parametrize("change", ["directory-to-file", "file-to-directory"])
@@ -113,7 +146,9 @@ def test_d85_a_a_changed_entry_type_is_rejected(nested: Any, change: str) -> Non
         item.mkdir(mode=0o700)
     with bounded():
         verdict = _formal(nested, bundle)
-    assert (verdict.result, verdict.reasons) == (e6.FAIL, CHANGED)
+    # D123: changed reason -- refused at its use as nested (FLAT); the type
+    # change is not reached (the flat case: D83 a fifo in a file's place)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
 
 
 def test_d85_a_a_directory_symlink_is_still_refused(nested: Any) -> None:
@@ -123,8 +158,9 @@ def test_d85_a_a_directory_symlink_is_still_refused(nested: Any) -> None:
     (work / "nested" / "empty").symlink_to(work / "nested" / "deeper")
     with bounded():
         verdict = _formal(nested, bundle)
-    assert verdict.result == e6.FAIL
-    assert "symbolic link" in verdict.reasons[0]
+    # D123: changed reason -- refused at its use as nested (FLAT), nothing in
+    # it followed (the flat case: D83 a symlink is still refused)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
 
 
 def test_d85_a_a_fifo_in_a_nested_directory_is_still_refused(nested: Any) -> None:
@@ -132,8 +168,9 @@ def test_d85_a_a_fifo_in_a_nested_directory_is_still_refused(nested: Any) -> Non
     os.mkfifo(Path(bundle.evidence_dir, "nested", "empty", "pipe"), 0o600)
     with bounded():
         verdict = _formal(nested, bundle)
-    assert verdict.result == e6.FAIL
-    assert "not a regular file" in verdict.reasons[0]
+    # D123: changed reason -- refused at its use as nested (FLAT), without
+    # blocking (the flat case: D83 a fifo at reverification)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
 
 
 def test_d85_a_a_socket_in_a_nested_directory_is_still_refused(nested: Any) -> None:
@@ -144,8 +181,9 @@ def test_d85_a_a_socket_in_a_nested_directory_is_still_refused(nested: Any) -> N
     os.mknod(Path(bundle.evidence_dir, "nested", "empty", "sock"), stat.S_IFSOCK | 0o600)
     with bounded():
         verdict = _formal(nested, bundle)
-    assert verdict.result == e6.FAIL
-    assert "not a regular file" in verdict.reasons[0]
+    # D123: changed reason -- refused at its use as nested (FLAT), without
+    # blocking (the flat case: D83 a fifo at reverification)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
 
 
 def test_d85_a_directories_count_toward_the_entry_bound(
@@ -189,8 +227,16 @@ def test_d85_a_a_directory_that_cannot_be_listed_is_never_skipped(nested: Any) -
             verdict = _formal(nested, bundle)
     finally:
         os.chmod(deeper, 0o700)
-    if os.geteuid() == 0:
-        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
-    else:
-        assert verdict.result == e6.FAIL
-        assert "Permission denied" in verdict.reasons[0]  # refused, with the error
+    # D123: changed expectation -- refused at its use as nested (FLAT) under
+    # both UIDs (it was clean under UID 0); that the RETENTION walk never
+    # skips such a directory is checked on the walk itself
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.FLAT,))
+    os.chmod(deeper, 0)
+    try:
+        if os.geteuid() == 0:
+            assert "nested/deeper/item.txt" in trust._contents(Path(bundle.evidence_dir))
+        else:
+            with bounded(), pytest.raises(trust.TrustError, match="Permission denied"):
+                trust._contents(Path(bundle.evidence_dir))
+    finally:
+        os.chmod(deeper, 0o700)
