@@ -192,6 +192,7 @@ D20 の 9 項目（`WP2-08_COST_ENGINE.md` 6 章）と、U01〜U06b で足した
 | 24 | Benchmark Runner の道で、容量の制限（`LIMITED`）をどう扱うか。今の制限は CLI の `Session._owner_ops` にだけあり、`JournalExperimentHome.apply_owner` は渡された owner をそのまま呼ぶ | U11（P120 #9） | なし | **WP2-12 で作る試験** |
 | 25 | 判断は、分析の後に試行・精算・点数が足されていない時だけ（足されたら新しい分析が要る） | U11（P120 #2） | `test_p120_2_a_decision_needs_the_analysis_to_be_the_latest` | Runner の手順がこの順で書くこと |
 
+- **U15a で作った試験**（`tests/unit/test_u15a_runner.py`。WP2-12 の段 1、合成の世界）：1・2・3・10・11・12・13・20・24 と、19・21 の計画の照合。U15b で作る：8・9・15〜19・21（分析の道）・25。22・23 は決 4・決 6 の後（`docs/reviews/U15A_RUNNER_STAGE1.md` 3 章）。
 - 実 API の前の条件（D20）はそのまま残す：連鎖の全体の巻き戻しと、別の連鎖の作成に対する独立の証人。
 - Runner の全体の再現性（Q04 3 章「再現性」）も、WP2-12 で作る試験に入る。
 
