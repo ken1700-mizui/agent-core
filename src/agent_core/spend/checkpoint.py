@@ -14,11 +14,13 @@ I/O) and, after a restart, reads the ledger on from the mark instead of from seq
 ``read_checkpoint``:
 
 - A checkpoint that is not of this form (not JSON, other fields, another version, a
-  MAC of another form) is broken: ``None``, and the ledger reads from the start
-  (always safe: every record is verified again).
+  MAC of another form) is broken: ``SpendIntegrityError("CHECKPOINT_BROKEN")`` (G06f,
+  Q14 2-3). It is not read from the start: that would also drop the check that the
+  stored ledger is not shorter than the mark (``MARK_MISSING``).
 - A checkpoint of this form whose MAC does not verify was rewritten (or made with
-  another key): ``SpendIntegrityError("CHECKPOINT_SIGNATURE")``. Nothing is read
-  from the start instead: the owner decides (removing it makes P1 read from the start).
+  another key): ``SpendIntegrityError("CHECKPOINT_SIGNATURE")``.
+- In both cases nothing is read from the start instead: the owner decides (removing
+  the checkpoint makes P1 read from the start).
 - A verified checkpoint of another ledger id: ``CHECKPOINT_LEDGER``. One that does
   not hold together (its records' seq, chain, signatures and keys, one by one; its
   head; the parts against the records' kinds): ``CHECKPOINT_INVALID``.
@@ -95,24 +97,24 @@ def read_checkpoint(
     *,
     owner_verifier: Signer | None = None,
     ledger_id: str | None = None,
-) -> SpendLedgerState | None:
-    """The state a checkpoint holds; ``None`` when it is broken (see the module text)."""
+) -> SpendLedgerState:
+    """The state a checkpoint holds (see the module text for what is refused)."""
     try:
         doc = json.loads(
             data.decode("utf-8"),
             object_pairs_hook=_no_duplicate_keys,
             parse_constant=_no_constant,
         )
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return None
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise SpendIntegrityError("CHECKPOINT_BROKEN", 0) from exc
     if not isinstance(doc, dict) or set(doc) != _FIELDS:
-        return None
+        raise SpendIntegrityError("CHECKPOINT_BROKEN", 0)
     if type(doc["v"]) is not int or doc["v"] != VERSION or not isinstance(doc["body"], dict):
-        return None
+        raise SpendIntegrityError("CHECKPOINT_BROKEN", 0)
     try:
         mac = Signature.model_validate(doc["mac"])
-    except ValidationError:
-        return None
+    except ValidationError as exc:
+        raise SpendIntegrityError("CHECKPOINT_BROKEN", 0) from exc
     body = doc["body"]
     if not verifier.verify(checkpoint_message(body), mac):
         raise SpendIntegrityError("CHECKPOINT_SIGNATURE", 0)

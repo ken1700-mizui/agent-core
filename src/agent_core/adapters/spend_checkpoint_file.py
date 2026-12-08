@@ -9,8 +9,14 @@ P1's MAC):
 
 - the folder must exist, be a folder of the current effective UID that no other user
   may enter, read or write (no bit of ``0o077``); P1's deployment makes it;
-- the file is opened without following a symlink, must be a regular file of the
-  current effective UID with no bit of ``0o077``, and at most ``max_bytes`` long;
+- the folder holding that folder (followed if it is a symlink) must let no group or
+  other user write in it (no bit of ``0o022``) unless it is sticky, so no other user
+  can rename P1's folder away (G06f, Q14 2-6); the folders above it are not checked
+  (P1's deployment keeps them closed);
+- the file is opened without following a symlink and without waiting (``O_NONBLOCK``:
+  a FIFO in its place does not hang the load; G06f, Q14 2-5), must be a regular file
+  of the current effective UID with no bit of ``0o077`` and one link (``st_nlink`` 1;
+  G06f, Q14 2-6), and at most ``max_bytes`` long;
 - a save writes a new temporary file (``O_CREAT | O_EXCL | O_NOFOLLOW``, 0600),
   fsyncs it, renames it over the file and fsyncs the folder; a temporary file left
   by a failed save is removed first.
@@ -27,6 +33,7 @@ from pathlib import Path
 
 MAX_CHECKPOINT_BYTES = 256 * 1024 * 1024  # PROVISIONAL (G06e)
 _PRIVATE = 0o077
+_OTHERS_WRITE = 0o022
 
 
 class CheckpointFileError(Exception):
@@ -50,11 +57,18 @@ class SpendCheckpointFile:
             raise CheckpointFileError("DIR_UNAVAILABLE")
         if info.st_uid != os.geteuid() or info.st_mode & _PRIVATE:
             raise CheckpointFileError("DIR_NOT_PRIVATE")
+        try:
+            parent = os.stat(self.path.parent.parent)
+        except OSError as exc:
+            raise CheckpointFileError("DIR_UNAVAILABLE") from exc
+        if parent.st_mode & _OTHERS_WRITE and not parent.st_mode & stat.S_ISVTX:
+            raise CheckpointFileError("PARENT_NOT_PRIVATE")
 
     def load(self) -> bytes | None:
         self._check_dir()
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            fd = os.open(self.path, flags)
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -65,6 +79,8 @@ class SpendCheckpointFile:
                 raise CheckpointFileError("NOT_A_FILE")
             if info.st_uid != os.geteuid() or info.st_mode & _PRIVATE:
                 raise CheckpointFileError("NOT_PRIVATE")
+            if info.st_nlink != 1:
+                raise CheckpointFileError("LINKED")
             if info.st_size > self._max:
                 raise CheckpointFileError("TOO_LARGE")
             chunks: list[bytes] = []

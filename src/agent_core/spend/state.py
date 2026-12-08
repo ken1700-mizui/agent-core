@@ -51,7 +51,9 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
   toward the monthly cap of every later ``ALLOCATE`` and every ``ENVELOPE_OPEN`` of
   that month. It uses no envelope's room. A hold written while its month is stopped,
   with no ``MONTH_RESUME`` of that month since, is ``unsent`` (G06e): every answer to
-  its call was ``SpendHoldNotSendableError``, so the call was not sent.
+  its call was ``SpendHoldNotSendableError``, so the call was not sent. A
+  ``MONTH_RESUME`` leaves a settled hold's ``unsent`` as it is (G06f): a settled hold's
+  call is never answered again.
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
@@ -643,8 +645,9 @@ class SpendLedgerState:
         elif isinstance(b, MonthResume):
             self._months[b.month].resumes += 1
             for h in self._holds.values():
-                if h.month == b.month:
+                if h.month == b.month and not h.settled:
                     h.unsent = False  # its call may be answered and sent now (G06e)
+                # a settled hold stays as it is: its call is never answered (G06f)
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount

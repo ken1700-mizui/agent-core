@@ -29,11 +29,12 @@ when the stored ledger is shorter); only the records after it are folded
 (``fold_more``), on a copy, so a state given out never changes and a record that
 fails moves nothing (Q12 2.2). With a ``SpendCheckpointStore`` the mark is saved
 whenever it moves and loaded after a restart (``agent_core.spend.checkpoint``); a
-broken checkpoint is read from the start (``checkpoint_problem == "BROKEN"``), a
-rewritten one is refused. A read that fails part way still verifies and keeps the
-records it received (``StoreReadError.partial``) and saves the mark before it answers
-``UNAVAILABLE``, so a ledger of any size loads over enough read windows. A checkpoint
-that cannot be loaded or saved is ``SpendStoreError("CHECKPOINT_UNAVAILABLE")``.
+checkpoint that is not of its form is refused (``CHECKPOINT_BROKEN``, G06f), as a
+rewritten one is; neither is read from the start. A read that fails part way still
+verifies and keeps the records it received (``StoreReadError.partial``) and saves the
+mark before it answers ``UNAVAILABLE``, so a ledger of any size loads over enough read
+windows. A checkpoint that cannot be loaded or saved is
+``SpendStoreError("CHECKPOINT_UNAVAILABLE")``.
 
 ``settle_unsent_hold`` (G06e) settles, with ``kept=0``, a hold the ledger shows was
 not sent (``HoldView.unsent``); any other hold is ``HOLD_MAY_HAVE_BEEN_SENT``.
@@ -123,7 +124,6 @@ class SpendLedger:
         self._checkpoint = checkpoint
         self._mark: SpendLedgerState | None = None
         self._saved_head = -1
-        self.checkpoint_problem: str | None = None
 
     @property
     def ledger_id(self) -> str | None:
@@ -190,9 +190,6 @@ class SpendLedger:
         state = read_checkpoint(
             data, self._verifier, owner_verifier=self._owner, ledger_id=self._ledger_id
         )
-        if state is None:
-            self.checkpoint_problem = "BROKEN"  # read from the start, and saved again
-            return None
         self._saved_head = state.head_seq
         return state
 
@@ -273,13 +270,22 @@ class SpendLedger:
         left to write (``SpendStopPendingError``, ``HELD_STOP_PENDING``), or it is written
         and its month is stopped (``SpendHoldNotSendableError``, ``HOLD_MONTH_STOPPED``;
         a hold is a record and is never refused by a stop). Calling it again gives the
-        same answer while the month is stopped."""
+        same answer while the month is stopped.
+
+        A settled hold is not used again (G06f, Q14 3-1): when the hold found is settled
+        (``settle_unsent_hold`` or ``settle_hold``), ``SpendRefusedError("HOLD_SETTLED")``,
+        whether or not its month is stopped. The caller asks for a new hold with a new
+        ``call_id``, judged on the month's stop and cap as they are then."""
         entry = self._write_then_stops(
             HoldNextMonth(
                 hold_id=hold_id, alloc_id=alloc_id, month=month, call_id=call_id, amount=amount
             )
         )
-        if self.state().month_stopped(month):
+        state = self.state()
+        view = state.hold(hold_id)
+        if view is None or view.settled:
+            raise SpendRefusedError("HOLD_SETTLED")
+        if state.month_stopped(month):
             raise SpendHoldNotSendableError("HOLD_MONTH_STOPPED", entry=entry, month=month)
         return entry
 
