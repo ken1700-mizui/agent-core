@@ -13,6 +13,10 @@
   before it serves) removes the never-started container the record does not
   know. If that removal fails, the container is left to discard: no START is
   taken until the tick has removed it.
+- P122 #1: the tick's end enforces what fell due before it tries the left
+  clean-ups (a hanging one no longer spends the tick before a deadline).
+- P122 #2: a left discard that fails again never sets ``backend_unhealthy``
+  (D121 8.9); it refuses STARTs only by being left (decision 9).
 
 In-process broker and supervisor, virtual clock, the SlowSandbox.
 """
@@ -188,6 +192,88 @@ def test_d122_9_a_left_discard_refuses_a_start_of_any_receipt(tmp_path: Path) ->
     broker.tick()
     assert broker.discards_left == frozenset()
     assert m21._start(broker) == "answered"
+    broker.close()
+
+
+def test_p122_2_a_left_discard_that_keeps_failing_never_marks_the_backend(
+    tmp_path: Path,
+) -> None:
+    """P122 #2 (D121 8.9, kept by D122-1 decision 9): a left discard that
+    fails again in a tick is recorded and kept; it refuses new STARTs only
+    because it is left (``_left_to_discard``), never through
+    ``backend_unhealthy``. P2 serves a START and a tick one at a time (its
+    lock) and a complete tick sets ``backend_unhealthy`` afresh at its end,
+    so the flag is also read at the next call of the same tick (the release
+    left by a REAP, decision 8): it is None there as well."""
+    clock = bw.ManualMonotonic()
+    sandbox = SlowSandbox(clock=clock)
+    broker = bw.make_broker(tmp_path / "p2", clock=clock, sandbox=sandbox)
+    rel = _ReleaseDs(broker._supervisor, clock)
+    method, fail = m21.FAILS["register refused"]
+    ds = m21._Ds(rel, clock, "none", fail(), 0)
+    broker._supervisor = ds
+    done = bw.start_request()  # exit0: finishes at once
+    bw.make_client(broker).start(done)
+    _reap(broker, done)
+    assert broker.releases_left == frozenset({done.receipt_id})
+    ds._method = method  # the next START is refused after its create ...
+    sandbox.costs[("discard", None)] = 50  # ... and its discard fails, each try
+    assert m21._start(broker) == m21.DEADLINE_UNAVAILABLE
+    (left,) = sandbox.created
+    assert broker.discards_left == frozenset({left})
+    seen: list[str | None] = []
+
+    def release(receipt: ReceiptId) -> Any:
+        seen.append(broker.backend_unhealthy)
+        return rel._inner.release(receipt)
+
+    rel.release = release  # type: ignore[method-assign]
+    errors = len(broker.backend_errors)
+    broker.tick()
+    assert seen == [None]  # the left discard had just failed again
+    assert broker.releases_left == frozenset()
+    assert broker.discards_left == frozenset({left})
+    assert any(e.startswith(f"discard {left}:") for e in broker.backend_errors[errors:])
+    assert broker.backend_unhealthy is None
+    ds._method = "none"  # the supervisor would take it
+    assert m21._start(broker) == m21.DEADLINE_UNAVAILABLE  # refused: one is left
+    assert broker.backend_unhealthy is None
+    del sandbox.costs[("discard", None)]
+    broker.tick()
+    assert broker.discards_left == frozenset()
+    assert broker.backend_unhealthy is None
+    assert m21._start(broker) == "answered"
+    broker.close()
+
+
+def test_p122_1_a_deadline_due_during_the_tick_is_enforced_before_a_stuck_left_discard(
+    tmp_path: Path,
+) -> None:
+    """P122 #1: a running container's deadline falls due during a watchdog
+    tick (its observe takes 200 ms) while a left discard keeps hanging. The
+    tick's end enforces the deadlines before it tries the left discards, so
+    the container is stopped in this tick (before D122 it waited for the
+    next one: the hanging discard spent what was left of the tick)."""
+    broker, sandbox, ds, clock = m21._world(tmp_path)
+    ds._method = "none"
+    assert m21._start(broker, deadline_ms=10_000) == "answered"
+    [running] = list(sandbox.containers)
+    started_at = clock.now
+    ds._method = "register"  # the next START is refused after its create
+    sandbox.costs[("discard", None)] = HANG_MS
+    assert m21._start(broker) == m21.DEADLINE_UNAVAILABLE
+    (left,) = sandbox.created
+    assert broker.discards_left == frozenset({left})
+    assert clock.now < started_at + 9_900
+    clock.now = started_at + 9_900  # not due when the tick starts
+    sandbox.script[("observe", running)] = [(True, 200)]  # due during the tick
+    before = len(sandbox.log)
+    broker.tick()
+    log = [(m, r) for m, r, *_ in sandbox.log[before:]]
+    assert ("stop", running) in log, log
+    assert ("discard", left) in log, log
+    assert log.index(("stop", running)) < log.index(("discard", left))
+    assert broker.discards_left == frozenset({left})
     broker.close()
 
 

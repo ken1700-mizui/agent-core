@@ -1329,9 +1329,12 @@ class Broker:
                 else:
                     self._observe_failed_last.discard(receipt)
                 unhealthy = unhealthy or failed
+            # D122 (P122 #1): what fell due during the tick is enforced before
+            # the clean-ups left by earlier requests, so one that keeps hanging
+            # cannot spend the tick before a deadline (D121 had it after them).
+            self._enforce_due()  # what fell due during the tick
             self._discard_left()  # D121 (P119 #1): after the deadlines and observes
             self._release_left()  # D122 (D122-1 decision 8)
-            self._enforce_due()  # what fell due during the tick
             found = unhealthy or self._due_failure
             self.backend_unhealthy = found if complete else found or self.backend_unhealthy
         finally:
