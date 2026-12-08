@@ -62,10 +62,27 @@ class SpendStopPendingError(SpendLedgerError):
     ``CHARGED_STOP_PENDING`` (a ``CHARGE``), ``HELD_STOP_PENDING`` (a
     ``HOLD_NEXT_MONTH``), ``SETTLED_STOP_PENDING`` (a ``HOLD_SETTLE``).
     ``store_reason`` is the reason of the ``SpendStoreError`` that stopped the stop's
-    write (also the ``__cause__``)."""
+    write (also the ``__cause__``). After ``HELD_STOP_PENDING`` the call is not sent
+    (G06d part 4: an owed stop means a limit is exceeded)."""
 
     def __init__(self, reason: str, *, entry: SignedEntry, store_reason: str) -> None:
         super().__init__(f"{reason} ({store_reason})")
         self.reason = reason
         self.entry = entry
         self.store_reason = store_reason
+
+
+class SpendHoldNotSendableError(SpendLedgerError):
+    """The hold ``entry`` is written (a hold is a record, never refused), but its
+    ``month`` is stopped, by a written stop or an owed one, whatever the cause: the call
+    is not sent (G06d part 4, the owner's decision). Reason: ``HOLD_MONTH_STOPPED``.
+
+    Not a ``SpendRefusedError`` (the hold is written) and not a ``SpendStopPendingError``
+    (no stop is left to write). The same hold again gives the same answer while the
+    month is stopped; after the owner's ``MONTH_RESUME`` it is answered with its record."""
+
+    def __init__(self, reason: str, *, entry: SignedEntry, month: str) -> None:
+        super().__init__(f"{reason} ({month})")
+        self.reason = reason
+        self.entry = entry
+        self.month = month

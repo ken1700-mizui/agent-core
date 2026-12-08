@@ -18,6 +18,8 @@ append, ``UNAVAILABLE`` on read): the Run does not start. After a ``CHARGE``,
 record is stored but a stop it owes cannot be written, the answer is
 ``SpendStopPendingError`` (G06d), not a ``SpendStoreError``: the record is not
 written again, and the owed stop (which already stops its month) is written later.
+A hold whose month is stopped is written but answered with
+``SpendHoldNotSendableError``: its call is not sent (G06d part 4).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from __future__ import annotations
 from agent_core.spend.chain import entry_message, seal
 from agent_core.spend.errors import (
     SpendConflictError,
+    SpendHoldNotSendableError,
     SpendRefusedError,
     SpendStopPendingError,
     SpendStoreError,
@@ -165,15 +168,22 @@ class SpendLedger:
         self, *, hold_id: str, alloc_id: str, month: str, call_id: str, amount: int
     ) -> SignedEntry:
         """G04 decision 3: hold ``amount`` in the later ``month`` for the call ``call_id``
-        of ``alloc_id`` that may be billed there. One hold per call (G06c). If this
-        raises, the hold is not written and the call must not be sent, except
-        ``SpendStopPendingError`` (``HELD_STOP_PENDING``, G06d): the hold is written and
-        only the stop of its month is left to write (a hold is not refused by a stop)."""
-        return self._write_then_stops(
+        of ``alloc_id`` that may be billed there. One hold per call (G06c).
+
+        The call may be sent only when this returns (G06d part 4). Every exception means
+        it is not sent: the hold is not written, or it is written but its month stop is
+        left to write (``SpendStopPendingError``, ``HELD_STOP_PENDING``), or it is written
+        and its month is stopped (``SpendHoldNotSendableError``, ``HOLD_MONTH_STOPPED``;
+        a hold is a record and is never refused by a stop). Calling it again gives the
+        same answer while the month is stopped."""
+        entry = self._write_then_stops(
             HoldNextMonth(
                 hold_id=hold_id, alloc_id=alloc_id, month=month, call_id=call_id, amount=amount
             )
         )
+        if self.state().month_stopped(month):
+            raise SpendHoldNotSendableError("HOLD_MONTH_STOPPED", entry=entry, month=month)
+        return entry
 
     def settle_hold(self, *, hold_id: str, settle_id: str, kept: int) -> SignedEntry:
         return self._write_then_stops(HoldSettle(hold_id=hold_id, settle_id=settle_id, kept=kept))
