@@ -59,6 +59,9 @@ C02（`claude/agent-core-overnight-audit-2tye3n` のアーカイブ、`audit/rep
 
 - PF-06・PF-07 の実の VM の adapter（`docker image inspect` の text、一時の container の pid、DS の pid を渡すもの）は今は作らない。W-C11〜13 に進む前に作る（D122-1 の 7）。それまで能力の検出の PF-06・PF-07 は UNCONFIRMED（`NEEDS_ADAPTERS`）。
 - W-C11〜13 の中身はこの木の文書には書かれていない（D122 の指示文の表現のまま記録した）。
+- W-C11（VM の段）で確かめる：E-6 の実の道が P2 を `main` から開くこと（`require_bounded_supervisor` が True になるのは `main` だけ。D123-1 の 1）。
+- Python の版を 3.12 から上げる時は、C6 の段 13 の割り込みの試験の注入の模型（`with` の正常な出口の事象では割り込まない、D122 の 1.3）を見直す（D123-1 の 4）。
+- D123-1 の 3：D122 の #7 の推定の既定（`ShmSize` の上限、log driver、AppArmor）は 1.2 の表の「`docker inspect` の D122 の 17 の欄」の行に入っていることを確かめた。
 
 ## 2. 作業単位の進捗
 
