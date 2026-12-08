@@ -54,6 +54,7 @@
 4. `consume(run_id)`：Run の終わり。`BOUND` → `CONSUMED`。
 5. `void_approval(approval_id)`：承認の取り消し。その承認の `AVAILABLE`・`BOUND` を `VOID` に。
 6. `advance_epoch(new_epoch)`：復元（E.Z23）。世代が `new_epoch` より古い承認の `AVAILABLE`・`BOUND` を `VOID` に。世代は下げられない。
+   - **G06b で足した（Q07 の 5）**：上げた世代を帳の下限とし、`register` は下限より古い承認を `EPOCH_STALE` で拒む。`start`・`retry` は、呼び手の `current_epoch` が下限より小さければ、ほかの確かめの前に `EPOCH_BELOW_FLOOR` で拒む（`docs/reviews/G06B_Q07_FIXES.md` の 2.5）。
 7. `allocation_for(binding, alloc_id, month)`：G02 の `ALLOCATE` の本文を作る（`BOUND` の時だけ。`amount_max` は計画の `max_cost`、`env_id` は承認の `environment_id`）。結び付け 1 つに `ALLOCATE` 1 つ（G02 の台帳が `run_plan_id`・`run_id` の一度だけを守る）。
 
 ### 2.4 D5 の文案（E 31.3）との突き合わせ
