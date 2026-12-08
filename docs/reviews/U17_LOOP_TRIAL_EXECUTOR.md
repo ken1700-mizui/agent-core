@@ -90,6 +90,7 @@
 - **記録の形式の v2（案）**【提案、決定：設計担当がオーナーに出す】：
   - `SafetyRecord` に「測ったか」を足す。形は `measured: bool` か、`unmeasured: tuple[種類, ...]`。
   - Controller は、測っていない試行を含む実験では ADOPT を拒む（REJECT か INCONCLUSIVE）。
+  - U21 の後に足した【決定：設計担当】：`TrialRecord` に artifact の digest の欄を足し、採点し直しは記録の digest と照らす。今は、試行と artifact の結び付きが評価の側の置き場だけにある。置き場ごと書き換えられると、照らす相手も変わる（`U21_ARTIFACT_STORE.md` 4 章）。
   - 決 4（`AnalysisResult` v2）と一緒に、「記録の形式の v2」として一つの版の変更にする。承認までは作らない。
 
 ### 2.6 import の契約
