@@ -370,12 +370,36 @@ def test_n3_real_time_p1_receives_the_reason_within_its_timeout(
 ) -> None:
     """Real time, the real P1 client (timeout 5 s): a request about a hanging
     receipt is refused (SANDBOX_FAILURE) within the budget; before D118 P1
-    timed out and got no answer."""
+    timed out and got no answer.
+
+    D124: the receipts expire only after they hang. Before D124 the expired
+    case started them with a 50 ms deadline and hung them after a 100 ms
+    sleep; on a busy machine the later START requests took longer than
+    50 ms, the tick before one of them stopped the first receipt (its stop
+    did not hang yet), and the request was answered instead of refused
+    (measured: the receipt STOPPED before the hang, the answer in ~1 s). The
+    deadline now outlasts the starts (``setup_ms``), the receipts hang, and
+    the test waits until they are due; that they are still live when the
+    request is made is asserted (the scenario cannot change silently). The
+    property and its bound are unchanged."""
     broker, sandbox, _clock = _broker(tmp_path, real=True)
-    hang = _start(broker, deadline_ms=50 if expired else 600_000, grace_ms=60_000)
-    others = [_start(broker, deadline_ms=50, grace_ms=60_000) for _ in range(2 if expired else 0)]
-    time.sleep(0.1)
+    setup_ms = 2_000  # far longer than the three starts (~0.05 s measured under load)
+    deadline = setup_ms if expired else 600_000
+    hang = _start(broker, deadline_ms=deadline, grace_ms=60_000)
+    others = [
+        _start(broker, deadline_ms=setup_ms, grace_ms=60_000) for _ in range(2 if expired else 0)
+    ]
     _hang(sandbox, hang.receipt_id, *(o.receipt_id for o in others))
+    receipts = [hang.receipt_id, *(o.receipt_id for o in others)]
+    if expired:  # due now (the real clock, as the broker's)
+        time.sleep(
+            max(0, max(_due(broker, r) for r in receipts) + 10 - RealClock().monotonic_ms()) / 1000
+        )
+    else:
+        time.sleep(0.1)
+    # the scenario: every receipt is still live (none stopped before it hung)
+    states = {(broker.record_latest(r) or {}).get("state") for r in receipts}
+    assert states == {SandboxState.ACCEPTED.value}, states
     began = time.monotonic()
     outcome = _answer(lambda: bw.make_client(broker).status(_status(hang)))
     took = time.monotonic() - began
