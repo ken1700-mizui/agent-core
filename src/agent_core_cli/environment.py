@@ -69,7 +69,11 @@ from agent_core.safety.approval import OwnerApprovalChannel
 from agent_core.safety.workspace import manifest_digest, manifest_key
 from agent_core.tool.registry import ToolRegistry
 from agent_core.types.base import FrozenModel
+from agent_core.types.capacity import NEW_WORK_OWNER_OPS as NEW_WORK_OWNER_OPS
+from agent_core.types.capacity import STOP_ALONE as STOP_ALONE
 from agent_core.types.capacity import CapacityLevel, CapacityLimits, CapacityUsage, NewWork
+from agent_core.types.capacity import is_new_work as is_new_work
+from agent_core.types.capacity import is_stop as _is_stop
 from agent_core.types.context import SyntheticTexts
 from agent_core.types.cost import BudgetScopeType, CounterKind
 from agent_core.types.errors import (
@@ -96,7 +100,6 @@ from agent_core.types.ledger import (
     RecordApproval,
     ResumeScope,
     SetBudgetCap,
-    SetBudgetStop,
     SetCounterCap,
     SetRunWindow,
     SetStepCapDefault,
@@ -151,28 +154,6 @@ PROVISIONAL_LIMITS: Final = CapacityLimits(
 # P-2: the events a start writes before its loop runs (the Task, the Run and its
 # attachment, QUEUED, RUNNING); admitted together with the reserve.
 START_EVENTS = 4
-# P-2: owner operations that set up new work (a Run's grant and its limits).
-NEW_WORK_OWNER_OPS = (InstallRunGrant, SetBudgetCap, SetCounterCap, SetRunWindow, SetStepCapDefault)
-
-
-def is_new_work(op: LedgerOp) -> bool:
-    """P-2: an owner operation that lets new work start. U04: the owner's budget
-    resume (``SetBudgetStop``, ``stopped=False``) is new work too; the budget stop
-    is not (a stop-only batch passes at any limit). U11 (P120 #8): so is the
-    owner's scope resume (``ResumeScope``)."""
-    if isinstance(op, SetBudgetStop):
-        return not op.stopped
-    return isinstance(op, (*NEW_WORK_OWNER_OPS, ResumeScope))
-
-
-# U11 (P120 #5): a fixed note on a refused batch that holds a stop.
-STOP_ALONE = "a batch with new work is refused whole: send the stop alone"
-
-
-def _is_stop(op: LedgerOp) -> bool:
-    return isinstance(op, StopScope) or (isinstance(op, SetBudgetStop) and op.stopped)
-
-
 # P-6 compatibility: the fixed guidance for a stored format this version does not
 # support (no automatic migration; status, stop and recovery stay available).
 RULE_GUIDANCE = (

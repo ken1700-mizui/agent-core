@@ -9,9 +9,20 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from agent_core.types.capacity import CapacityUsage
+from agent_core.types.capacity import CapacityLevel, CapacityUsage, NewWork
 
 
 @runtime_checkable
 class CapacityProbe(Protocol):
     def capacity_usage(self) -> CapacityUsage: ...
+
+
+@runtime_checkable
+class CapacityAdmission(Protocol):
+    """U15a (U13 decision 1): the P-2 admission of new work, as
+    ``runtime.capacity.CapacityGate`` provides it: ``level`` now, ``admit`` the
+    level new work would reach (``CapacityLimitedError`` at ``LIMITED``)."""
+
+    def level(self) -> CapacityLevel: ...
+
+    def admit(self, work: NewWork, *, extra_events: int = 0) -> CapacityLevel: ...

@@ -481,6 +481,10 @@ class SqliteResultsStore:
     def trials(self, experiment_id: ExperimentId) -> tuple[e.TrialRecord, ...]:
         return tuple(self._registry.experiment(experiment_id).trials.values())
 
+    def reconciliations(self, experiment_id: ExperimentId) -> tuple[e.CostReconciliation, ...]:
+        """U15a: the experiment's reconciliations, in their order (read only)."""
+        return tuple(self._registry.experiment(experiment_id).reconciliations)
+
     def cost_summary(self, experiment_id: ExperimentId) -> e.CostSummary:
         exp = self._registry.experiment(experiment_id)
         return e.cost_summary(exp.trials.values(), exp.reconciliations)

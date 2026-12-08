@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from agent_core.adapters.sqlite_journal import SqliteJournal
+from agent_core.ports.capacity import CapacityAdmission
+from agent_core.types.capacity import STOP_ALONE, CapacityLevel, NewWork, is_new_work, is_stop
 from agent_core.types.cost import (
     BudgetScopeType,
     CounterKind,
@@ -13,6 +15,7 @@ from agent_core.types.cost import (
     ReservationView,
     ScopeUsage,
 )
+from agent_core.types.errors import CapacityLimitedError
 from agent_core.types.experiment_budget import TrialScopes
 from agent_core.types.ids import ExperimentId, HomeId, TenantId
 from agent_core.types.ledger import LedgerOp
@@ -20,7 +23,11 @@ from agent_core.types.ledger import LedgerOp
 
 class JournalExperimentHome:
     """``owner`` signs and applies owner ledger operations with the owner's key
-    (the Benchmark Runner acts for the owner); it is never the agent's path."""
+    (the Benchmark Runner acts for the owner); it is never the agent's path.
+    U15a (U13 decision 1): with ``capacity`` (the home's P-2 admission), owner
+    operations that set up new work are refused at ``LIMITED`` as the CLI refuses
+    them (``CapacityLimitedError``; a batch holding a stop names ``STOP_ALONE``);
+    a stop-only batch passes at any level."""
 
     def __init__(
         self,
@@ -28,11 +35,14 @@ class JournalExperimentHome:
         home_id: HomeId,
         tenant_id: TenantId,
         owner: Callable[..., None],
+        *,
+        capacity: CapacityAdmission | None = None,
     ) -> None:
         self._journal = journal
         self._home_id = home_id
         self._tenant_id = tenant_id
         self._owner = owner
+        self._capacity = capacity
 
     @property
     def home_id(self) -> HomeId:
@@ -72,4 +82,22 @@ class JournalExperimentHome:
         return (0, None) if head is None else (int(head.tenant_seq), str(head.head_hash))
 
     def apply_owner(self, *ops: LedgerOp) -> None:
+        if (
+            self._capacity is not None
+            and any(is_new_work(op) for op in ops)
+            and self._capacity.level() is CapacityLevel.LIMITED
+        ):
+            if any(is_stop(op) for op in ops):
+                raise CapacityLimitedError(f"{NewWork.RUN.value}: {STOP_ALONE}")
+            raise CapacityLimitedError(NewWork.RUN.value)
         self._owner(*ops)
+
+    def new_work_level(self, extra_events: int) -> CapacityLevel:
+        """U15a: the level a new trial (``extra_events`` more events) would reach;
+        ``NORMAL`` without a capacity admission (nothing to measure)."""
+        if self._capacity is None:
+            return CapacityLevel.NORMAL
+        try:
+            return self._capacity.admit(NewWork.RUN, extra_events=extra_events)
+        except CapacityLimitedError:
+            return CapacityLevel.LIMITED

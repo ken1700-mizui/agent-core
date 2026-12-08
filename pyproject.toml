@@ -287,3 +287,59 @@ forbidden_modules = [
     "pty",
     "ctypes",
 ]
+
+[[tool.importlinter.contracts]]
+id = "evaluation-side-off-the-agent-path"
+name = "U15a (U13 decision 8): no agent path module, adapter or the CLI imports the evaluation side (agent_core.evaluation, agent_core_eval)"
+type = "forbidden"
+# WP2-12: the Controller, its plan, rules and grading are the evaluation side;
+# agent_core_eval (its composition root) is not a root package here, so it is
+# checked as an external module.
+source_modules = [
+    "agent_core.runtime",
+    "agent_core.tool",
+    "agent_core.safety",
+    "agent_core.cost",
+    "agent_core.context",
+    "agent_core.identity",
+    "agent_core.observability",
+    "agent_core.planning",
+    "agent_core.catalog",
+    "agent_core.stats",
+    "agent_core.ports",
+    "agent_core.types",
+    "agent_core.adapters",
+    "agent_core_cli",
+]
+forbidden_modules = ["agent_core.evaluation", "agent_core_eval"]
+
+[[tool.importlinter.contracts]]
+id = "evaluation-is-pure"
+name = "U15a (U13 decision 8): agent_core.evaluation works over ports only (no adapter, SQLite, OS lock, CLI or other process)"
+type = "forbidden"
+source_modules = ["agent_core.evaluation"]
+forbidden_modules = [
+    "agent_core.adapters",
+    "sqlite3",
+    "fcntl",
+    "agent_core_cli",
+    "agent_core_eval",
+    "agent_core_broker",
+    "agent_core_supervisor",
+]
+
+[[tool.importlinter.contracts]]
+id = "experiment-runs-only-from-the-evaluation-side"
+name = "U15a (U07 3 item 2): the agent loop, the runtime service, tools and the CLI never reach the experiment budget (admit_trial, trial_ops)"
+type = "forbidden"
+source_modules = [
+    "agent_core_cli",
+    "agent_core.runtime.agent_loop",
+    "agent_core.runtime.service",
+    "agent_core.runtime.pipeline",
+    "agent_core.runtime.context_assembly",
+    "agent_core.tool",
+    "agent_core.context",
+    "agent_core.planning",
+]
+forbidden_modules = ["agent_core.runtime.experiment_budget"]

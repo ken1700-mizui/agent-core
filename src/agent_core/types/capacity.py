@@ -30,6 +30,17 @@ from typing import Self
 from pydantic import model_validator
 
 from agent_core.types.base import FrozenModel
+from agent_core.types.ledger import (
+    InstallRunGrant,
+    LedgerOp,
+    ResumeScope,
+    SetBudgetCap,
+    SetBudgetStop,
+    SetCounterCap,
+    SetRunWindow,
+    SetStepCapDefault,
+    StopScope,
+)
 from agent_core.types.values import Count
 
 
@@ -109,3 +120,30 @@ def capacity_level(
     ):
         return CapacityLevel.WARNING
     return CapacityLevel.NORMAL
+
+
+# ---------------------------------------------------------------- owner operations (P-2)
+
+# P-2: owner operations that set up new work (a Run's grant and its limits).
+# U15a (U13 decision 1): moved here from ``agent_core_cli.environment`` (which
+# uses these names unchanged) so every owner path applies the same rule: the CLI
+# session and the experiment home (``JournalExperimentHome.apply_owner``).
+NEW_WORK_OWNER_OPS = (InstallRunGrant, SetBudgetCap, SetCounterCap, SetRunWindow, SetStepCapDefault)
+
+
+def is_new_work(op: LedgerOp) -> bool:
+    """P-2: an owner operation that lets new work start. U04: the owner's budget
+    resume (``SetBudgetStop``, ``stopped=False``) is new work too; the budget stop
+    is not (a stop-only batch passes at any limit). U11 (P120 #8): so is the
+    owner's scope resume (``ResumeScope``)."""
+    if isinstance(op, SetBudgetStop):
+        return not op.stopped
+    return isinstance(op, (*NEW_WORK_OWNER_OPS, ResumeScope))
+
+
+# U11 (P120 #5): a fixed note on a refused batch that holds a stop.
+STOP_ALONE = "a batch with new work is refused whole: send the stop alone"
+
+
+def is_stop(op: LedgerOp) -> bool:
+    return isinstance(op, StopScope) or (isinstance(op, SetBudgetStop) and op.stopped)

@@ -1,0 +1,57 @@
+"""U15a: open the experiment's chain and the Results Store and build the
+Controller. The open chain holds the experiment's lock for the Runner's life
+(U07 3 item 3): ``close`` it when the Runner ends."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, MutableMapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from agent_core.adapters.sqlite_home_chain import HomeChainStore
+from agent_core.adapters.sqlite_results import SqliteResultsStore
+from agent_core.evaluation.controller import Controller
+from agent_core.evaluation.ports import TrialExecutorPort
+from agent_core.ports.evaluation import GraderPort
+from agent_core.ports.experiment import ExperimentHomePort
+from agent_core.types.experiment_budget import TrialScopes
+from agent_core.types.ids import HomeId, TrialId
+
+
+@dataclass
+class Runner:
+    controller: Controller
+    chain: HomeChainStore
+    store: SqliteResultsStore
+
+    def close(self) -> None:
+        self.chain.close()
+
+
+def compose(
+    *,
+    chain_path: Path,
+    chain_key: bytes,
+    results_path: Path,
+    executor: TrialExecutorPort,
+    grader: GraderPort,
+    homes: MutableMapping[HomeId, ExperimentHomePort],
+    scopes: Callable[[], TrialScopes],
+    new_trial_id: Callable[[], TrialId],
+) -> Runner:
+    chain = HomeChainStore.open(chain_path, key=chain_key)
+    try:
+        store = SqliteResultsStore.open(results_path)
+    except BaseException:
+        chain.close()
+        raise
+    controller = Controller(
+        chain=chain,
+        store=store,
+        executor=executor,
+        grader=grader,
+        homes=homes,
+        scopes=scopes,
+        new_trial_id=new_trial_id,
+    )
+    return Runner(controller, chain, store)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
+from agent_core.types.capacity import CapacityLevel
 from agent_core.types.cost import (
     BudgetScopeType,
     CounterKind,
@@ -58,6 +59,10 @@ class ExperimentHomePort(Protocol):
     def journal_head(self) -> tuple[int, str | None]: ...
 
     def apply_owner(self, *ops: LedgerOp) -> None: ...
+
+    def new_work_level(self, extra_events: int) -> CapacityLevel:
+        """U15a (U13 decision 1): the P-2 level a new trial would reach."""
+        ...
 
 
 @runtime_checkable
