@@ -2110,13 +2110,13 @@ def _judge(
     if not diag.complete:
         missing.append("diagnostic: " + "; ".join(diag.problems[:3]))
     if independents:
-        from support.e6_independent import judge_independent  # Type C (D68)
+        from support.e6_independent import _judge_independent  # Type C (D68)
 
         assert spec.population is not None
         provenance = trust.provenance if trust is not None else "unknown"
         for ix in independents:
             inst = spec.population.instances[ix.instance_id]
-            v = judge_independent(
+            v = _judge_independent(
                 ix,
                 inst.criteria,
                 run_id=spec.run_id,

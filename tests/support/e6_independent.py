@@ -233,10 +233,34 @@ def judge_independent(
     environment_id: str,
     diagnostic_binding: tuple[str, str] | None = None,
     provenance: str = "unknown",
-    diagnostic: Callable[[Any], Any],
 ) -> Verdict:
     """The verdict of one receipt-independent execution from its ORIGINAL
-    evidence; a supplied ``Verdict`` FAILS (it is a claim, not evidence)."""
+    evidence; a supplied ``Verdict`` FAILS (it is a claim, not evidence). A
+    DIAG-01 source is read by its path (``DiagnosticSource.verify``), as
+    before; the judgement gives its own reader (``_judge_independent``)."""
+    return _judge_independent(
+        x, criteria, run_id=run_id, environment_id=environment_id,
+        diagnostic_binding=diagnostic_binding, provenance=provenance,
+        diagnostic=_path_diagnostic,
+    )  # fmt: skip
+
+
+def _path_diagnostic(source: Any) -> Any:
+    return source.verify()
+
+
+def _judge_independent(
+    x: IndependentExecution,
+    criteria: Mapping[str, Any],
+    *,
+    run_id: str,
+    environment_id: str,
+    diagnostic_binding: tuple[str, str] | None = None,
+    provenance: str = "unknown",
+    diagnostic: Callable[[Any], Any],
+) -> Verdict:
+    """``judge_independent`` with the DIAG-01 reader given (D123, W62 U3:
+    the formal judgement gives its verified reader)."""
     e = x.evidence
     if isinstance(e, Verdict):
         return Verdict(FAIL, ("a verdict is not original evidence",))

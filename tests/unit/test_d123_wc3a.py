@@ -19,6 +19,7 @@ import ast
 import contextlib
 import dataclasses
 import fcntl
+import gc
 import hashlib
 import hmac
 import importlib
@@ -146,6 +147,10 @@ def append(data: bytes) -> Any:
 
 
 def fds() -> int:
+    """The open descriptors, after a collection: garbage an EARLIER test left
+    (a pipeline that kept its lock on purpose) is not counted for or against
+    this one; a descriptor still referenced is counted."""
+    gc.collect()
     return len(os.listdir("/proc/self/fd"))
 
 

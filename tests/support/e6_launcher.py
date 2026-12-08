@@ -634,6 +634,8 @@ def acceptance_pipeline(
     )
     lock_name = RECORD_NAME + ".lock"
     sizes, digests = dict(bundle.sizes), dict(bundle.retained)
+    if any(v == trust.DIRECTORY for v in digests.values()):
+        raise RecordError("the retained evidence holds a directory (the C6 layout is flat)")
     if set(sizes) != set(digests) - {lock_name}:
         raise RecordError("the bundle's sizes and contents name other files")
     inventory = c6.RetainedInventory(
