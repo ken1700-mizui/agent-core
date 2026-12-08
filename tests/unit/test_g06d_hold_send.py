@@ -203,14 +203,18 @@ def test_a_hold_inside_the_cap_is_answered_with_its_record() -> None:
     assert _hold(ledger, 300) == entry
 
 
-def test_after_the_owners_resume_the_same_call_again_may_be_sent() -> None:
+def test_after_the_owners_resume_a_settled_call_is_not_answered_again() -> None:
+    # G06f (Q14 3-1): a settled hold is not used again. In G06d this call was answered
+    # with its record after the resume (it may be sent), though its hold counted 0.
     ledger, store = _base()
-    err = _not_sendable(lambda: _hold(ledger, 400))
+    _not_sendable(lambda: _hold(ledger, 400))
     ledger.settle_hold(hold_id="h-1-call-1", settle_id="s1", kept=0)
     (stop,) = _stops(store)
     _resume(ledger, stop)
     assert not ledger.state().month_stopped(JAN)
-    assert _hold(ledger, 400) == err.entry
+    with pytest.raises(SpendRefusedError) as exc:
+        _hold(ledger, 400)
+    assert exc.value.reason == "HOLD_SETTLED"
 
 
 def test_the_new_error_is_its_own_kind() -> None:

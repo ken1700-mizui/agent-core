@@ -282,7 +282,6 @@ def test_the_mark_is_saved_and_a_restart_reads_only_what_follows() -> None:
     assert state.head_seq == 4
     assert _reads(store) == [3]  # the mark saved before ALLOCATE 3, then 4
     assert state.allocation("alloc-1") is not None
-    assert restarted.checkpoint_problem is None
 
 
 def test_a_restart_with_the_same_head_reads_one_record() -> None:
@@ -426,18 +425,15 @@ def test_a_signed_checkpoint_of_a_fork_is_refused() -> None:
      b'{"v":1,"body":{},"mac":{"key_id":"spend-test-1","value":"xyz"}}'],
     ids=["empty", "text", "list", "no-body", "version", "bytes", "mac-form"],
 )  # fmt: skip
-def test_a_broken_checkpoint_reads_from_the_start(data: bytes) -> None:
+def test_a_broken_checkpoint_is_refused(data: bytes) -> None:
+    # G06f (Q14 2-3): refused like a rewritten one; it read from the start in G06e.
     _, store, cp = _checkpointed()
     cp.data = data
     store.calls.clear()
     restarted, _ = _ledger(store, cp)
-    assert restarted.state().head_seq == 3
-    assert _reads(store) == [1]
-    assert restarted.checkpoint_problem == "BROKEN"
-    assert cp.data != data  # replaced by a good mark
-    again, _ = _ledger(store, cp)
-    assert again.state().head_seq == 3
-    assert again.checkpoint_problem is None
+    assert _integrity(restarted.state).reason == "CHECKPOINT_BROKEN"
+    assert _reads(store) == []
+    assert cp.data == data  # left for the owner
 
 
 def test_no_checkpoint_reads_from_the_start() -> None:
@@ -447,7 +443,6 @@ def test_no_checkpoint_reads_from_the_start() -> None:
     ledger, _ = _ledger(store, cp)
     assert ledger.state().head_seq == 3
     assert _reads(store) == [1]
-    assert ledger.checkpoint_problem is None
     assert cp.saves == 1
 
 
@@ -767,8 +762,9 @@ def test_a_symlink_is_refused(tmp_path: Path) -> None:
 def test_a_folder_or_other_file_type_is_refused(tmp_path: Path) -> None:
     d = _private_dir(tmp_path)
     (d / "mark.json").mkdir(mode=0o700)
-    with pytest.raises(CheckpointFileError):
+    with pytest.raises(CheckpointFileError) as exc:
         SpendCheckpointFile(d / "mark.json").load()
+    assert exc.value.reason == "NOT_A_FILE"  # G06f: the reason too
 
 
 def test_a_missing_folder_is_refused(tmp_path: Path) -> None:

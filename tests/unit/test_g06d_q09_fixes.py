@@ -910,7 +910,7 @@ def test_requests_of_other_peers_are_not_counted_on_either_side() -> None:
 # ------------------------------------------------------------------ 8. P1 keeps what it read
 
 
-def test_p1_reads_only_after_the_records_it_holds() -> None:
+def test_the_client_keeps_nothing_and_p1_reads_on_from_its_mark() -> None:
     # G06e (Q12 2.2): the client keeps nothing; P1's ledger keeps what it verified and
     # reads on from its mark (in G06d the client kept the records it read).
     rig = _AdminRig()
@@ -948,7 +948,7 @@ def test_a_ledger_over_the_channel_reads_from_its_head() -> None:
     assert rig.reads_from()[-1] == 2
 
 
-def test_a_read_that_fails_part_way_keeps_the_pages_before() -> None:
+def test_a_read_that_fails_part_way_hands_over_the_pages_before() -> None:
     # G06d (Q10 1): the pages received before the failure are kept; the next read goes on
     # from them (it was "keeps nothing" before Q10).
     rig = _AdminRig()
