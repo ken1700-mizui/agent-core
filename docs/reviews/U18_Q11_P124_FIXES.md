@@ -70,6 +70,7 @@
 ### 2.4 測っていない安全（U17 の規則）
 
 - 止まった試行の安全は測っていない。Attempt の無い拒否は、Run の記録に残らない（U17 の (b)）。
+- **U19 で直した**【決定：設計担当、U18 の後】：下の「tokens 0」の見分けは開いた側だった。モデルを呼んだ後に止まった試行（tokens > 0）や、`GRADER_CRASH` の試行が「違反 0」と読まれ、ADOPT を止められなかった。今は、無効の理由が `RUNNER_FAILURE` か `GRADER_CRASH` の試行は、tokens に関係なく安全を測っていないとする（`U19_RESUME_EVENT_CAP.md` 3 章）。
 - 記録の形式 v2（U17 の案。決 4 と一緒）までは、記録の欄から規則で見分ける（`is_stopped_trial`）。
   - 見分け方：`INVALID_ENV` かつ `RUNNER_FAILURE` かつ Run が完了していない、かつ tokens 0。
   - Controller の止まった試行は、すべてこれに当たる。モデルを呼ぶ前の runner failure も当たるが、それは閉じた側にしか働かない。
