@@ -938,7 +938,9 @@ def test_a_ledger_over_the_channel_reads_from_its_head() -> None:
     assert rig.reads_from()[-1] == 3
 
 
-def test_a_read_that_fails_part_way_keeps_nothing() -> None:
+def test_a_read_that_fails_part_way_keeps_the_pages_before() -> None:
+    # G06d (Q10 1): the pages received before the failure are kept; the next read goes on
+    # from them (it was "keeps nothing" before Q10).
     rig = _AdminRig()
     entries = _entries(300)
     for e in entries:
@@ -951,7 +953,7 @@ def test_a_read_that_fails_part_way_keeps_nothing() -> None:
     with pytest.raises(StoreReadError):
         rig.client.read(1)
     assert rig.client.read(1) == tuple(entries)
-    assert rig.reads_from() == [1, 257, 1, 257]
+    assert rig.reads_from() == [1, 257, 257]
 
 
 # ------------------------------------------------------------------ 9. the two message copies

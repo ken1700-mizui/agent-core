@@ -405,11 +405,13 @@ def test_while_stopped_records_that_are_not_safe_side_are_refused(kind: str) -> 
 def test_while_stopped_safe_side_records_are_appended(kind: str) -> None:
     rig = Rig()
     rig.stop.stopped = True
+    entry = _raw(1, kind=kind)
     rig.backend.append_hooks.append(_appended())
-    answer = rig.ask(_append_req(_raw(1, kind=kind)))
+    rig.backend.read_hooks.append(lambda: [entry])  # G06d (Q10 4): P3 reads the record back
+    answer = rig.ask(_append_req(entry))
     assert answer["answer"] == "APPEND_RESULT"
     assert answer["status"] == "APPENDED"
-    assert rig.backend.calls == [("append", 0)]
+    assert rig.backend.calls == [("append", 0), ("read", 1)]
 
 
 def test_while_stopped_reads_are_allowed() -> None:
@@ -570,6 +572,7 @@ def test_an_append_of_exactly_10_seconds_is_answered_and_a_slower_one_is_unknown
     rig = Rig()
     entry = _opens(1)[0].model_dump(mode="json")
     rig.backend.append_hooks.append(_slow_append(rig.clock, 10.0))
+    rig.backend.read_hooks.append(lambda: [entry])  # G06d (Q10 4): P3 reads the record back
     assert rig.ask(_append_req(entry))["status"] == "APPENDED"
     rig.backend.append_hooks.append(_slow_append(rig.clock, 10.001))
     answer = rig.ask(_append_req(entry))
