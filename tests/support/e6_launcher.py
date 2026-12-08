@@ -557,10 +557,15 @@ class _MonotonicMs:
 
 def acceptance_query(spec: e6.RunSpec) -> Any:
     """W62 D-5: the one diagnostic query, from the approved spec only."""
+    import dataclasses
+
     from support import e6_c6 as c6
 
+    # C4 (bytes) takes each observation's fields as a tuple; the approved
+    # spec, read from its JSON document, holds them as a list (same values)
+    required = tuple(dataclasses.replace(r, fields=tuple(r.fields)) for r in spec.diag_required)
     return c6.DiagnosticQuery(
-        scope=spec.diag_scope, required=tuple(spec.diag_required),
+        scope=spec.diag_scope, required=required,
         approved_empty=spec.diag_approved_empty, run_id=spec.run_id,
     )  # fmt: skip
 
@@ -580,6 +585,16 @@ def _acceptance_policy(clock: _MonotonicMs) -> Any:
     )
 
 
+@dataclass(frozen=True)
+class Acceptance:
+    """``acceptance_pipeline``'s result: the pipeline, and what the use reads
+    with it (the launch's confirmed P1 journal in the lease, the record key)."""
+
+    pipeline: Any
+    journal: str
+    record_key: bytes = field(repr=False)
+
+
 def acceptance_pipeline(
     anchor: LauncherAnchor,
     bundle: trust.VerifiedRun,
@@ -588,7 +603,7 @@ def acceptance_pipeline(
     dir_fd: int,
     directory: tuple[int, int],
     lock: tuple[int, int],
-) -> Any:
+) -> Acceptance:
     """D123 (W-C3a, W62 2.1): the C6 pipeline of one formal acceptance.
     Everything it is configured with comes from the authority: the launch
     (the one the launcher admitted for the bundle's grant, named by the
@@ -639,7 +654,8 @@ def acceptance_pipeline(
         record_key=key, diagnostic_key=key, query=acceptance_query(spec),
         acquisition=_acceptance_policy(clock), clock=clock, registry=launcher._registry,
     )  # fmt: skip
-    return c6.Pipeline(anchor, launch, dir_fd, inventory, layout, config)
+    pipeline = c6.Pipeline(anchor, launch, dir_fd, inventory, layout, config)
+    return Acceptance(pipeline, layout.journals[0].name, key)
 
 
 # ---------------------------------------------------------------- the record (L11)
