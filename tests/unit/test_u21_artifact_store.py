@@ -295,3 +295,27 @@ def test_the_agent_side_cannot_import_the_store(tmp_path: Path, statement: str, 
     )
     assert result.returncode == 1
     assert edge in result.stdout
+
+
+def test_the_bytes_are_checked_even_when_the_store_only_says_it_has_them(tmp_path: Path) -> None:
+    """The port's ``has`` may only look for the name; the Controller still reads
+    the bytes (``get``, which checks the digest) before it grades again."""
+    w, store = _world(tmp_path)
+    _lose_the_first_score(w)
+    (trial,) = w.store.trials(w.spec.experiment_id)
+    digest = store.bound(str(trial.trial_id))
+    assert digest is not None
+    blob = _blob(tmp_path / "artifacts", digest)
+    blob.chmod(0o600)
+    blob.write_bytes(blob.read_bytes() + b"x")
+
+    class _NameOnly:
+        def has(self, d: str) -> bool:
+            return _blob(tmp_path / "artifacts", d).exists()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(store, name)
+
+    w.controller._artifacts = _NameOnly()
+    assert w.run().stopped == "ARTIFACT_MISMATCH"
+    w.close()
