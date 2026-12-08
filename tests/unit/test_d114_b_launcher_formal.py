@@ -32,6 +32,7 @@ from support import e6_artifacts as art
 from support import e6_evidence as e6
 from support import e6_fakes as fk
 from support import e6_fc08 as f08
+from support import e6_real_world as rw
 from support import e6_trust as trust
 from support import supervisor_world as dsw
 from support.e6_coordinator import run_e6
@@ -40,10 +41,6 @@ from support.e6_identity import TrustAnchor
 from support.e6_observations import CollectorTrust
 
 V_SHA = "f" * 40
-NOW = 1_000_000_000_000
-HOUR = 3600 * 10**9
-OWNER_KEY = bytes(range(64, 96))
-HARNESS = 65534 if os.geteuid() != 65534 else 65533
 REAL = dataclasses.replace(SYNTHETIC_TRUST, provenance="real")  # a label, nothing more
 SYNTH = trust.OwnerAnchor("anchor-synthetic", b"synthetic-owner-anchor-key-d114-b")
 
@@ -134,42 +131,18 @@ def test_pin_a_synthetic_owner_anchor_ends_at_no_trusted_launcher(labelled: Any)
 # ---------------------------------------------------------------- the launcher's path
 
 
-def _store(root: Path) -> Path:
-    root.mkdir(mode=0o700)
-    path = root / "owner.key"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(fd, OWNER_KEY)
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o400)
-    return path
-
-
 def _launched(tmp: Path, mod: ModuleType) -> SimpleNamespace:
-    run = f08.fc08_run(tmp / "run", standalone=True)
-    inputs = _inputs(tmp, run.spec)
-    owner = mod.OwnerAuthority("anchor-d114-b", OWNER_KEY)
-    evidence = tmp / "evidence"
-    evidence.mkdir(mode=0o700)
-    launcher = mod.TrustedLauncher.open(
-        _store(tmp / "store"), anchor_id="anchor-d114-b", harness_uid=HARNESS,
-        identity=lambda anchor: None, is_revoked=owner.is_revoked, clock_ns=lambda: NOW,
-        record_key=dsw.DS_KEY, evidence_root=evidence,
-    )  # fmt: skip
-    permit = owner.authorize(
-        launch_id="launch-b-1", issued_ns=NOW - 10, not_after_ns=NOW + HOUR,
-        identity=TrustAnchor(V_SHA, run.spec.execution_sha, run.spec.digest),
-        collector_id=REAL.collector_id, provenance="real",
-        inputs={trust.RUNSPEC_INPUT: trust.runspec_input(run.spec)},
-    )  # fmt: skip
-    launch = launcher.launch(permit, inputs)
-    _, digest = _export(tmp, run, launch.collector)  # the collector the launcher issued
-    launcher.retain_export(launch, digest)
-    launcher.record_preflight(launch, run.ledger)  # D121 (D-13): out of the VM
-    bundle = launcher.verify(launch, tmp / "export")
+    """D124 (W-C3b, W62 D-2, D-3): the launcher's own path over the real
+    replay (``e6_real_world``): a permit (provenance "real"), a launch, the
+    run with the launch's collector, the P1 journal head confirmed by the
+    authority, the export digest computed and retained by the authority, the
+    preflight record, the authority's verified bundle. Before D124 the
+    launcher had no layout of the P1 homes, so no head was confirmed and C6
+    refused every bundle ("not exactly one p1_journal_head row")."""
+    w = rw.make_real_world(tmp, provenance="real")
+    bundle = w.verify()
     assert bundle.replay.result == e6.PASS
-    return SimpleNamespace(run=run, launcher=launcher, launch=launch, bundle=bundle)
+    return SimpleNamespace(run=w.run, launcher=w.launcher, launch=w.launch, bundle=bundle)
 
 
 def _accept(s: SimpleNamespace, **change: Any) -> e6.Verdict:
@@ -207,10 +180,15 @@ def test_in_its_deployed_separation_the_whole_path_qualifies(
         assert (verdict.result, verdict.reasons) == (e6.PASS, ())
         assert verdict.values["qualifying"] is True
         ops = [
-            e["op"] for e in lm.verify_record(s.launcher.record.export(), OWNER_KEY, sealed=False)
+            e["op"]
+            for e in lm.verify_record(s.launcher.record.export(), rw.OWNER_KEY, sealed=False)
         ]
-        # D121 (D-13): the out-of-VM preflight record is kept by the launcher too
-        assert ops == ["open", "launched", "retained", "preflight_recorded", "verified"]
+        # D121 (D-13): the out-of-VM preflight record is kept by the launcher too.
+        # D124 (W62 D-2): the P1 journal head of the launch is confirmed by the
+        # authority after the run (``p1_journal_head``), before the export
+        assert ops == [
+            "open", "launched", lm.JOURNAL_HEAD_OP, "retained", "preflight_recorded", "verified",
+        ]  # fmt: skip
     finally:
         s.launcher.close()
 

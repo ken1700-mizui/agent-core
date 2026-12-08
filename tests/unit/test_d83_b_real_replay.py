@@ -21,10 +21,10 @@ import pytest
 
 from agent_core_supervisor import record as sr
 from support import e6_evidence as e6
+from support import e6_formal_authority as fa
+from support import e6_real_world as rw
 from support import e6_replay as replay
 from support import e6_trust as trust
-from support.e6_harness import SYNTHETIC_TRUST
-from support.e6_identity import TrustAnchor
 
 _d76b: Any = importlib.import_module("test_d76_b_corrections")
 _d83: Any = importlib.import_module("test_d83_a_shared")
@@ -39,33 +39,17 @@ SYNTHETIC = ("synthetic provenance never qualifies",)
 
 
 @pytest.fixture
-def unverified(tmp_path: Path, passed: Any) -> dict[str, Any]:
-    """The D76 B authority with the export retained but no bundle made."""
-    run, report = passed
-    digest = _d76b._export(run, report, tmp_path / "export")
-    inputs = tmp_path / "inputs"
-    inputs.mkdir()
-    data = trust.runspec_input(run.spec)
-    (inputs / trust.RUNSPEC_INPUT).write_bytes(data)
-    os.chmod(inputs / trust.RUNSPEC_INPUT, 0o444)
-    root = tmp_path / "authority"
-    root.mkdir(mode=0o700)
-    launcher = trust.SyntheticLauncher(_d76b.ANCHOR, record_key=_d76b.dsw.DS_KEY,
-                                       evidence_root=root)  # fmt: skip
-    grant = launcher.grant(
-        TrustAnchor(_d76b.V_SHA, run.spec.execution_sha, run.spec.digest), SYNTHETIC_TRUST,
-        {trust.RUNSPEC_INPUT: data},
-    )  # fmt: skip
-    launcher.ledger.retain(run.spec.run_id, digest)
-    launcher.preflight.record(run.spec.run_id, run.ledger)  # D121 (D-13): out of the VM
-    return {"run": run, "launcher": launcher, "grant": grant, "inputs": inputs,
-            "export": tmp_path / "export", "root": root}  # fmt: skip
+def unverified(tmp_path: Path) -> dict[str, Any]:
+    """The D76 B authority with the export retained but no bundle made.
+    D124 (W-C3b, D-1): the authority the TRUSTED LAUNCHER drives
+    (``e6_real_world``); ``launcher`` is that authority, ``world`` the world."""
+    w = rw.make_real_world(tmp_path)
+    return {"run": w.run, "launcher": w.launcher._authority, "grant": w.launch.grant,
+            "inputs": w.inputs, "export": w.export, "root": w.root, "world": w}  # fmt: skip
 
 
 def _verify(u: dict[str, Any]) -> trust.VerifiedRun:
-    bundle: trust.VerifiedRun = u["launcher"].verify_run(
-        u["grant"], run_id=u["run"].spec.run_id, input_root=u["inputs"], export_dir=u["export"]
-    )
+    bundle: trust.VerifiedRun = u["world"].verify()
     return bundle
 
 
@@ -80,10 +64,15 @@ def test_d83_b_the_real_replay_lock_object_is_held(verified: Any) -> None:
     info = lock.lstat()
     held = verified["launcher"].ledger.retained_lock(bundle.evidence_dir)
     assert held == (info.st_dev, info.st_ino)
-    for _ in range(2):
-        with bounded():
-            verdict = _formal(verified, bundle)
-        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    with bounded():
+        verdict = _formal(verified, bundle)
+    assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    # D124 (W62 D-8, as A's D123): a bundle is formally accepted once; the
+    # second acceptance is refused as such, and the lock object is still held
+    with bounded():
+        again = _formal(verified, bundle)
+    assert (again.result, again.reasons) == (e6.FAIL, fa.ACCEPTED_ONCE)
+    assert verified["launcher"].ledger.retained_lock(bundle.evidence_dir) == held
 
 
 @pytest.mark.parametrize("rename", [False, True], ids=["recreated", "renamed-over"])
@@ -110,7 +99,8 @@ def test_d83_b_normal_lock_contention_is_unchanged(verified: Any) -> None:
     finally:
         os.close(held)
     assert busy.result == e6.FAIL
-    assert "SupervisorRecordBusyError" in " ".join(busy.reasons)
+    # D124 (W-C3b): C6 takes the lock at stage 3 (its code, not the record's)
+    assert busy.reasons == (fa.C6_BUSY,)
     with bounded():
         after = _formal(verified, bundle)
     assert (after.result, after.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
@@ -129,7 +119,11 @@ def test_d83_b_a_fifo_at_reverification_is_rejected_without_blocking(
     with bounded():
         verdict = _formal(verified, bundle)
     assert verdict.result == e6.FAIL
-    assert "not a regular file" in verdict.reasons[0]
+    assert verdict.reasons[0].startswith("the retained evidence: ")
+    if where == "extra":  # D124 (W-C3b): an entry not retained is C6's inventory's
+        assert verdict.reasons == (fa.c6_extra("extra.fifo"),)
+    else:
+        assert "not a regular file" in verdict.reasons[0]
 
 
 def test_d83_b_a_fifo_at_retention_is_rejected_without_blocking(

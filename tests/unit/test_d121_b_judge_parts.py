@@ -30,6 +30,7 @@ import pytest
 from support import e6_artifacts as art
 from support import e6_cases as cases
 from support import e6_evidence as e6
+from support import e6_real_world as rw
 from support import e6_replay as replay
 from support import e6_tracefs as tf
 from support import e6_trust as trust
@@ -210,33 +211,19 @@ def test_without_a_record_on_either_side_the_replay_is_unconfirmed(tmp_path: Pat
 # ---------------------------------------------------------------- FC-08: W62 (c)
 
 
-def _authority(tmp_path: Path, run: Any, digest: str) -> dict[str, Any]:
-    inputs = tmp_path / "inputs"
-    inputs.mkdir()
-    data = trust.runspec_input(run.spec)
-    (inputs / trust.RUNSPEC_INPUT).write_bytes(data)
-    (inputs / trust.RUNSPEC_INPUT).chmod(0o444)
-    root = tmp_path / "authority"
-    root.mkdir(mode=0o700)
-    launcher = trust.SyntheticLauncher(m76.ANCHOR, record_key=dsw.DS_KEY, evidence_root=root)
-    grant = launcher.grant(
-        m76.TrustAnchor(m76.V_SHA, run.spec.execution_sha, run.spec.digest), SYNTHETIC_TRUST,
-        {trust.RUNSPEC_INPUT: data},
-    )  # fmt: skip
-    launcher.ledger.retain(run.spec.run_id, digest)
-    return {"launcher": launcher, "grant": grant, "inputs": inputs}
+def _accepted_uses(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """D124 (W-C3b): the uses of the verified evidence -- since W-C3 the C6
+    pipeline's use ``e6_cases._accept_verified`` (formal only) on the lease;
+    it was ``e6_trust._accept`` with a ``formal`` flag (the flag is gone)."""
+    calls: list[str] = []
+    real = cases._accept_verified
 
-
-def _accepted_uses(monkeypatch: pytest.MonkeyPatch) -> list[tuple[bool, str]]:
-    calls: list[tuple[bool, str]] = []
-    real = cases._accept  # what e6_trust imported
-
-    def counted(spec: Any, evidence: Any, collector: Any, *, formal: bool) -> Any:
-        verdict = real(spec, evidence, collector, formal=formal)
-        calls.append((formal, verdict.result))
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        verdict = real(*args, **kwargs)
+        calls.append(verdict.result)
         return verdict
 
-    monkeypatch.setattr(trust, "_accept", counted)
+    monkeypatch.setattr(cases, "_accept_verified", counted)
     return calls
 
 
@@ -245,46 +232,33 @@ def test_fc08_real_replay_reaches_the_use_stage(
 ) -> None:
     """W62 measurement (c): the formal acceptance of FC-08's real replay is
     no longer stopped at stage e (the replay's verdict): it uses the
-    verified evidence (``_accept``, formal) and that use is PASS."""
-    run = f08.fc08_run(tmp_path / "run", standalone=True)
-    report = m76._run(run)
-    assert report.verdict == e6.PASS, report.as_dict()
-    digest = m76._export(run, report, tmp_path / "export")
-    a = _authority(tmp_path, run, digest)
-    a["launcher"].preflight.record(run.spec.run_id, run.ledger)
-    bundle = a["launcher"].verify_run(
-        a["grant"], run_id=run.spec.run_id, input_root=a["inputs"], export_dir=tmp_path / "export"
-    )
+    verified evidence and that use is PASS. D124 (W-C3b, D-1): under the
+    trusted launcher (``e6_real_world``), the use through C6."""
+    w = rw.make_real_world(tmp_path)
+    bundle = w.verify()
     assert bundle.replay.result == e6.PASS, bundle.replay.reasons
-    assert bundle.evidence.preflight_ledger == run.ledger
+    assert bundle.evidence.preflight_ledger == w.run.ledger
     uses = _accepted_uses(monkeypatch)
-    verdict = trust.formal_acceptance(
-        run.spec, bundle, anchor=m76.ANCHOR, collector=SYNTHETIC_TRUST,
-        ledger=a["launcher"].ledger,
-    )  # fmt: skip
-    assert uses == [(True, e6.PASS)]
-    # the synthetic anchor never qualifies: the stage after the use
+    verdict = w.formal(bundle)
+    assert uses == [e6.PASS]
+    # the synthetic provenance never qualifies: the stage after the use
     assert verdict.result == e6.UNCONFIRMED
     assert verdict.reasons == ("synthetic provenance never qualifies",)
-    assert a["launcher"].release(bundle)
-    a["launcher"].close()
+    assert w.launcher._authority.release(bundle)
+    w.launcher.close()
 
 
 def test_fc08_without_the_authoritys_record_never_reaches_the_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run = f08.fc08_run(tmp_path / "run", standalone=True)
-    report = m76._run(run)
-    digest = m76._export(run, report, tmp_path / "export")
-    a = _authority(tmp_path, run, digest)
+    """D124 (W-C3b, D-1): the authority the trusted launcher drives, with no
+    preflight record kept (``record_preflight`` not called)."""
+    w = rw.make_real_world(tmp_path, preflight=False)
     uses = _accepted_uses(monkeypatch)
     with pytest.raises(trust.TrustError, match="did not reconstruct the run"):
-        a["launcher"].verify_run(
-            a["grant"], run_id=run.spec.run_id, input_root=a["inputs"],
-            export_dir=tmp_path / "export",
-        )  # fmt: skip
+        w.verify()
     assert uses == []
-    a["launcher"].close()
+    w.launcher.close()
 
 
 def test_fc08_judged_without_any_record_stops_at_the_replay_stage(
@@ -292,27 +266,21 @@ def test_fc08_judged_without_any_record_stops_at_the_replay_stage(
 ) -> None:
     """Neither the run nor the authority holds a record: the replay is
     complete but UNCONFIRMED (PF-10, PF-11), and formal acceptance stops at
-    stage e without using the evidence (W62's JB state)."""
-    run = f08.fc08_run(tmp_path / "run", standalone=True)
-    report = m76._run(run, preflight_ledger=None)
-    assert report.verdict == e6.UNCONFIRMED
-    digest = m76._export(run, report, tmp_path / "export")
-    a = _authority(tmp_path, run, digest)
-    bundle = a["launcher"].verify_run(
-        a["grant"], run_id=run.spec.run_id, input_root=a["inputs"], export_dir=tmp_path / "export"
+    stage e without using the evidence (W62's JB state). D124 (W-C3b,
+    D-1): under the trusted launcher (``e6_real_world``)."""
+    w = rw.make_real_world(
+        tmp_path, preflight=False, run_kw={"preflight_ledger": None}, expect=e6.UNCONFIRMED
     )
+    bundle = w.verify()
     uses = _accepted_uses(monkeypatch)
-    verdict = trust.formal_acceptance(
-        run.spec, bundle, anchor=m76.ANCHOR, collector=SYNTHETIC_TRUST,
-        ledger=a["launcher"].ledger,
-    )  # fmt: skip
+    verdict = w.formal(bundle)
     assert uses == []
     assert verdict.result == e6.UNCONFIRMED
     assert verdict.reasons[0] == "the independent replay is not complete"
     assert PF10 in verdict.reasons
     assert PF11 in verdict.reasons
-    assert a["launcher"].release(bundle)
-    a["launcher"].close()
+    assert w.launcher._authority.release(bundle)
+    w.launcher.close()
 
 
 # ---------------------------------------------------------------- PF formats

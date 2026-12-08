@@ -34,6 +34,7 @@ from support import e6_artifacts as art
 from support import e6_evidence as e6
 from support import e6_fakes as fk
 from support import e6_fc08 as f08
+from support import e6_real_world as rw
 from support import e6_replay as replay
 from support import e6_trust as trust
 from support import supervisor_world as dsw
@@ -414,33 +415,20 @@ def _export(run: f08.FC08Run, report: RunReport, out: Path) -> str:
 
 
 @pytest.fixture
-def verified(tmp_path: Path, passed: Any) -> dict[str, Any]:
-    run, report = passed
-    digest = _export(run, report, tmp_path / "export")
-    inputs = tmp_path / "inputs"
-    inputs.mkdir()
-    data = trust.runspec_input(run.spec)
-    (inputs / trust.RUNSPEC_INPUT).write_bytes(data)
-    os.chmod(inputs / trust.RUNSPEC_INPUT, 0o444)
-    root = tmp_path / "authority"
-    root.mkdir(mode=0o700)
-    launcher = trust.SyntheticLauncher(ANCHOR, record_key=dsw.DS_KEY, evidence_root=root)
-    grant = launcher.grant(
-        TrustAnchor(V_SHA, run.spec.execution_sha, run.spec.digest), SYNTHETIC_TRUST,
-        {trust.RUNSPEC_INPUT: data},
-    )  # fmt: skip
-    launcher.ledger.retain(run.spec.run_id, digest)
-    launcher.preflight.record(run.spec.run_id, run.ledger)  # D121 (D-13): out of the VM
-    bundle = launcher.verify_run(grant, run_id=run.spec.run_id, input_root=inputs,
-                                 export_dir=tmp_path / "export")  # fmt: skip
-    return {"run": run, "launcher": launcher, "bundle": bundle, "root": root}
+def verified(tmp_path: Path) -> dict[str, Any]:
+    """D124 (W-C3b, D-1): the real replay's bundle made by the TRUSTED
+    LAUNCHER (``e6_real_world``): since W-C3 a formal acceptance with the
+    synthetic ``OwnerAnchor`` ends at ``E6_NO_TRUSTED_LAUNCHER`` before the
+    evidence is used. ``launcher`` is the authority the launcher drives."""
+    w = rw.make_real_world(tmp_path)
+    bundle = w.verify()
+    return {"run": w.run, "launcher": w.launcher._authority, "bundle": bundle, "root": w.root,
+            "world": w}  # fmt: skip
 
 
 def _formal(v: dict[str, Any], bundle: Any) -> e6.Verdict:
-    return trust.formal_acceptance(
-        v["run"].spec, bundle, anchor=ANCHOR, collector=SYNTHETIC_TRUST,
-        ledger=v["launcher"].ledger,
-    )  # fmt: skip
+    verdict: e6.Verdict = v["world"].formal(bundle)
+    return verdict
 
 
 def test_d75c_02_the_real_replay_evidence_is_retained_then_synthetic(verified: Any) -> None:

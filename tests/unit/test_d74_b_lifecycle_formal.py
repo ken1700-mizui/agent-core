@@ -21,6 +21,7 @@ from support import e6_artifacts as art
 from support import e6_evidence as e6
 from support import e6_fakes as fk
 from support import e6_fc08 as f08
+from support import e6_real_world as rw
 from support import e6_trust as trust
 from support import supervisor_world as dsw
 from support.e6_coordinator import RunReport, run_e6
@@ -242,14 +243,17 @@ def _verify(a: dict[str, Any], **change: Any) -> trust.VerifiedRun:
     return bundle
 
 
-def test_d73_05_the_bundle_comes_from_the_real_replay(authority: Any) -> None:
-    bundle = _verify(authority)
+def test_d73_05_the_bundle_comes_from_the_real_replay(tmp_path: Path) -> None:
+    """D124 (W-C3b, D-1): the formal acceptance runs under the TRUSTED
+    LAUNCHER (``e6_real_world``; a synthetic ``OwnerAnchor`` ends at
+    ``E6_NO_TRUSTED_LAUNCHER`` before the use since W-C3). The property is
+    unchanged: the bundle's evidence is the real replay's reconstruction, not
+    the run's report handed over, and synthetic provenance never qualifies."""
+    w = rw.make_real_world(tmp_path)
+    bundle = w.verify()
     assert bundle.replay.result == e6.PASS
-    assert bundle.evidence is not authority["report"].evidence  # reconstructed, not handed over
-    verdict = trust.formal_acceptance(
-        authority["run"].spec, bundle, anchor=ANCHOR, collector=SYNTHETIC_TRUST,
-        ledger=authority["ledger"],
-    )  # fmt: skip
+    assert bundle.evidence is not w.report.evidence  # reconstructed, not handed over
+    verdict = w.formal(bundle)
     assert verdict.result == e6.UNCONFIRMED
     assert "synthetic provenance never qualifies" in verdict.reasons
 
