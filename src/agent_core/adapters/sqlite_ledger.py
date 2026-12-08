@@ -1160,7 +1160,12 @@ def _budget_stop(cur: sqlite3.Cursor, op: SetBudgetStop, now_ms: int) -> None:
     the blocks of an overrun of a reservation, but not the blocks of a scope whose
     total is above its cap now (recomputed here; the stored reason does not tell
     the two apart): there it lifts only the owner's flag. The owner raises the cap
-    first, then resumes; or the period changes."""
+    first, then resumes; or the period changes.
+
+    U16 (P123 #6, the design lead's decision): the resume of an experiment's scope
+    also lifts, in this one transaction, the tenant, user and period blocks that
+    are all the experiment's own (``experiment_blocks``, read here): a block that
+    came in between (an owner's flag, another work's overrun) is never lifted."""
     scope = (op.scope_type.value, op.scope_id)
     if op.stopped:
         cur.execute(
@@ -1170,19 +1175,13 @@ def _budget_stop(cur: sqlite3.Cursor, op: SetBudgetStop, now_ms: int) -> None:
         )
         _revoke_in_scope(cur, op.scope_type, op.scope_id, now_ms)
     else:
-        found = cur.execute(
-            "SELECT 1 FROM budget_blocks WHERE scope_type = ? AND scope_id = ? LIMIT 1", scope
-        ).fetchone()
-        if found is None:
+        lifts = [(op.scope_type, op.scope_id)]
+        if op.scope_type is BudgetScopeType.EXPERIMENT:
+            lifts += [s for s in experiment_blocks(cur, op.scope_id) if s[0] is not op.scope_type]
+        if not any(_has_block(cur, kind, scope_id) for kind, scope_id in lifts):
             raise ReservationStateError("SCOPE_NOT_STOPPED")
-        cap = _effective_cap(cur, op.scope_type, op.scope_id)
-        if cap is not None and checked_sum(_totals(cur, op.scope_type, op.scope_id)) > cap:
-            cur.execute(
-                "DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ? AND reason = ?",
-                (*scope, _OWNER_STOP),
-            )
-        else:
-            cur.execute("DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ?", scope)
+        for kind, scope_id in lifts:
+            _lift_blocks(cur, kind, scope_id)
     _audit(
         cur,
         now_ms,
@@ -1193,6 +1192,27 @@ def _budget_stop(cur: sqlite3.Cursor, op: SetBudgetStop, now_ms: int) -> None:
         None,
         None,
     )
+
+
+def _has_block(cur: sqlite3.Cursor, kind: BudgetScopeType, scope_id: str) -> bool:
+    found = cur.execute(
+        "SELECT 1 FROM budget_blocks WHERE scope_type = ? AND scope_id = ? LIMIT 1",
+        (kind.value, scope_id),
+    ).fetchone()
+    return found is not None
+
+
+def _lift_blocks(cur: sqlite3.Cursor, kind: BudgetScopeType, scope_id: str) -> None:
+    """The resume of one scope (decision A): above its cap only the owner's flag."""
+    scope = (kind.value, scope_id)
+    cap = _effective_cap(cur, kind, scope_id)
+    if cap is not None and checked_sum(_totals(cur, kind, scope_id)) > cap:
+        cur.execute(
+            "DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ? AND reason = ?",
+            (*scope, _OWNER_STOP),
+        )
+    else:
+        cur.execute("DELETE FROM budget_blocks WHERE scope_type = ? AND scope_id = ?", scope)
 
 
 def _void(cur: sqlite3.Cursor, op: VoidAllocation, now_ms: int) -> None:

@@ -81,7 +81,7 @@ from agent_core.types.evaluation import (
     TrialCost as RecordCost,
 )
 from agent_core.types.experiment_budget import TrialScopes
-from agent_core.types.ids import HomeId, ReservationId, TrialId
+from agent_core.types.ids import HomeId, ReservationId, TenantId, TrialId, UserId
 from agent_core.types.ledger import (
     InstallRunGrant,
     LedgerOp,
@@ -92,6 +92,12 @@ from agent_core.types.ledger import (
 )
 
 RUN = BudgetScopeType.RUN
+# U16 (the design lead's decision on U15b): a home is switched while there is
+# room for the next trial and for its closing as well, so it is closed before its
+# P-2 limit (a closing lowers caps: new work under the P-2 rule). The closing
+# writes no journal event (measured); the room covers a trial's events above its
+# cap (13 at most, U15b decision 9) with slack.
+CLOSE_RESERVE_EVENTS = 16
 _RUN_SCOPES = frozenset({BudgetScopeType.RUN, BudgetScopeType.TASK, BudgetScopeType.STEP})
 _GRADED_OUTCOMES = frozenset({TaskOutcome.SUCCESS, TaskOutcome.PARTIAL, TaskOutcome.FAIL})
 _SETTLED = frozenset(
@@ -148,19 +154,26 @@ class Controller:
         executor: TrialExecutorPort,
         grader: GraderPort,
         homes: MutableMapping[HomeId, ExperimentHomePort],
-        scopes: Callable[[], TrialScopes],
+        tenant_id: TenantId,
+        user_id: UserId,
+        period: Callable[[], str],
         new_trial_id: Callable[[], TrialId],
         open_home: Callable[[HomeId], ExperimentHomePort] | None = None,
     ) -> None:
         """``open_home``: the home of a given id for a switch (U15b); without
-        it the experiment stops when its home is full."""
+        it the experiment stops when its home is full. U16 (P123 #9): the next
+        trial's scopes are made here from the Runner's settings (its tenant and
+        user, the owner's current period), never a value a caller passes per
+        trial; the grant must name the same (T3)."""
         self._open_home = open_home
+        self._tenant_id = tenant_id
+        self._user_id = user_id
+        self._period = period
         self._chain = chain
         self._store = store
         self._executor = executor
         self._grader = grader
         self._homes = homes
-        self._scopes = scopes
         self._new_trial_id = new_trial_id
 
     # ------------------------------------------------------------ the start (S1-S7)
@@ -246,8 +259,10 @@ class Controller:
         # T1 (U07 3 item 10): every home of the chain, before admit_trial.
         if eb.sync_stops(self._chain, self._homes, spec):
             raise ExperimentStopped("BUDGET_STOPPED")
-        # T2: the next trial's scopes (U14).
-        scopes = self._scopes()
+        # T2: the next trial's scopes (U14), from the settings (U16).
+        scopes = TrialScopes(
+            tenant_id=self._tenant_id, user_id=self._user_id, period_id=self._period()
+        )
         try:
             eb.admit_trial(self._chain, home, spec, scopes=scopes)
         except eb.ExperimentBudgetError as exc:
@@ -384,7 +399,8 @@ class Controller:
     def _full(self, spec: ExperimentSpec, home: ExperimentHomePort) -> str | None:
         """Why the home takes no new trial, or None: its P-2 level for a trial's
         events, or its work units (the experiment's ``events_per_home``)."""
-        if home.new_work_level(spec.budget.trial_event_cap) is CapacityLevel.LIMITED:
+        room = spec.budget.trial_event_cap + CLOSE_RESERVE_EVENTS  # U16: and its closing
+        if home.new_work_level(room) is CapacityLevel.LIMITED:
             return "CAPACITY_LIMITED"
         counter = home.counter(
             BudgetScopeType.EXPERIMENT, str(spec.experiment_id), CounterKind.WORK_UNITS

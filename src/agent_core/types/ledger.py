@@ -286,7 +286,10 @@ class SetBudgetStop(FrozenModel):
     (``stopped=False``) new reservations in one budget scope. A stop is a block
     like an OVERRUN's or an UNEXPLAINED's; a resume lifts every block of the
     scope, which only the owner may decide (after the investigation). The
-    evidence names what the decision rests on."""
+    evidence names what the decision rests on. U08: above the scope's cap a
+    resume lifts only the owner's flag. U16 (P123 #6): the resume of an
+    experiment's scope also lifts, in the same transaction, the tenant, user and
+    period blocks that are all the experiment's own (the record is unchanged)."""
 
     op: Literal["set_budget_stop"]
     scope_type: BudgetScopeType

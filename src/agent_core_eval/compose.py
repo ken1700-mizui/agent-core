@@ -17,8 +17,7 @@ from agent_core.evaluation.ports import TrialExecutorPort
 from agent_core.ports.evaluation import GraderPort
 from agent_core.ports.experiment import ExperimentHomePort
 from agent_core.types.evaluation import TaskSource
-from agent_core.types.experiment_budget import TrialScopes
-from agent_core.types.ids import HomeId, TrialId
+from agent_core.types.ids import HomeId, TenantId, TrialId, UserId
 
 
 @dataclass
@@ -39,7 +38,9 @@ def compose(
     executor: TrialExecutorPort,
     grader: GraderPort,
     homes: MutableMapping[HomeId, ExperimentHomePort],
-    scopes: Callable[[], TrialScopes],
+    tenant_id: TenantId,
+    user_id: UserId,
+    period: Callable[[], str],
     new_trial_id: Callable[[], TrialId],
 ) -> Runner:
     chain = HomeChainStore.open(chain_path, key=chain_key)
@@ -54,7 +55,9 @@ def compose(
         executor=executor,
         grader=grader,
         homes=homes,
-        scopes=scopes,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        period=period,
         new_trial_id=new_trial_id,
     )
     return Runner(controller, chain, store)

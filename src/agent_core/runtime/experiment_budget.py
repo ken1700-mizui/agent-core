@@ -303,7 +303,8 @@ def admit_trial(
     U14 (Q08 #1, #2): ``scopes`` are the tenant, user and period of the next
     trial's grant; their blocks, caps and room are checked too, so the ledger
     never refuses the next trial's reservations (up to ``trial_cap_xtu``) for a
-    block, a missing cap or a lack of room in a scope this call passed."""
+    block, a missing cap or a lack of room in a scope this call passed. U16
+    (P123 #5): nor for a counter cap the owner set on the experiment."""
     st = state(chain, spec.experiment_id)
     tip = _tip_of(st, home)
     if st.tip_closing is not None:
@@ -330,8 +331,36 @@ def admit_trial(
         raise _refuse("REMAINING_BELOW_TRIAL_CAP")
     if counter.cap - counter.used < spec.budget.trial_event_cap:
         raise _refuse("WORK_BELOW_TRIAL_EVENTS")
+    _check_experiment_counters(home, spec)
     _check_shared_room(home, spec, scopes)
     return Admission(home.home_id, cap, remaining)
+
+
+_OTHER_EXPERIMENT_COUNTERS: Final = (
+    CounterKind.MODEL_CALLS,
+    CounterKind.TOOL_CALLS,
+    CounterKind.RETRIES,
+)
+
+
+def _check_experiment_counters(home: ExperimentHomePort, spec: ExperimentSpec) -> None:
+    """U16 (P123 #5): the experiment's other counters the ledger checks where the
+    owner set a cap (model calls, tool calls, retries; ``_experiment_counters``).
+    Each reservation of a trial counts one of them at most once, and a trial has
+    at most ``trial_event_cap`` reservations (its work units), so each such cap
+    needs room for that many (the same rule as the work units)."""
+    exp = str(spec.experiment_id)
+    short = [
+        kind.value
+        for kind in _OTHER_EXPERIMENT_COUNTERS
+        if (found := home.counter(EXPERIMENT, exp, kind)) is not None
+        and found.cap - found.used < spec.budget.trial_event_cap
+    ]
+    if short:
+        raise ExperimentBudgetError(
+            "EXPERIMENT_COUNTER_BELOW_TRIAL_EVENTS",
+            scopes=tuple((EXPERIMENT.value, f"{exp}:{k}") for k in short),
+        )
 
 
 def _check_shared_room(home: ExperimentHomePort, spec: ExperimentSpec, scopes: TrialScopes) -> None:
@@ -603,16 +632,11 @@ def resume(
     st = state(chain, spec.experiment_id)
     _check_spec(st, spec)
     for home in _chain_homes(st, homes):
-        for kind, scope_id in home.experiment_blocks(spec.experiment_id):
-            home.apply_owner(
-                SetBudgetStop(
-                    op="set_budget_stop",
-                    scope_type=kind,
-                    scope_id=scope_id,
-                    stopped=False,
-                    evidence_ref=evidence_ref,
-                )
-            )
+        # U16 (P123 #6): one op per home; the ledger reads and lifts the
+        # experiment's own blocks in one transaction (the read here only says
+        # whether this home has any).
+        if home.experiment_blocks(spec.experiment_id):
+            home.apply_owner(_stop_op(spec.experiment_id, stopped=False, evidence_ref=evidence_ref))
     tip = st.tip
     if tip is not None and st.tip_closing is None:
         repair(chain, homes[tip.home_id], spec)

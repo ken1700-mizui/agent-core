@@ -309,8 +309,14 @@ def test_t14_f7_7b_success_is_not_claimed_while_an_error_is_open(section: str, t
 
 
 def test_t14_f7_7b_an_open_error_may_be_named_as_an_open_issue() -> None:
-    issue = cp.Claim(text="The check is not fixed yet.", sources=("tool.out",))
+    """U16 (P123 #2, the design lead's decision): open issues name the error but
+    claim no success either; a success word there is refused too (a word rule:
+    "not fixed yet" is refused, the closed side)."""
+    issue = cp.Claim(text="The synthetic check still fails.", sources=("tool.out",))
     cp.verify_summary(_summary(open_issues=(issue,)), cw.standard_items(), (ERROR,))
+    worded = cp.Claim(text="The check is not fixed yet.", sources=("tool.out",))
+    with pytest.raises(cp.SummaryRejectedError, match="claims success"):
+        cp.verify_summary(_summary(open_issues=(worded,)), cw.standard_items(), (ERROR,))
 
 
 def test_t14_f7_7b_success_may_be_claimed_without_an_open_error() -> None:

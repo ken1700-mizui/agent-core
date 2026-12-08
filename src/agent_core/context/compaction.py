@@ -83,6 +83,16 @@ _SUCCESS = re.compile(
     r"|\bno (errors?|failures?)\b"
 )
 ClaimText = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=2_000)]
+# U16 (P123 #1, the design lead's decision): a claim cannot hold a line that is a
+# section heading of the summary's text (it would open a section of its own).
+_SECTIONS = ("Goal", "Decisions", "Changed files", "Open issues", "Next steps")
+_HEADING = re.compile(r"^(?:goal|decisions|changed files|open issues|next steps):")
+# U16 (P123 #2): a claim outside the decisions that states a decision.
+_DECISION = re.compile(
+    r"\b(decide|decides|decided|deciding|decision|decisions|chose|chosen|choose|agreed)\b"
+)
+# U16 (P123 #3): invisible characters used between words count as word breaks.
+_WORD_BREAKS = frozenset({"\u200b", "\u00ad", "\u2060", "\ufeff", "\u180e"})
 
 
 class SummaryRejectedError(AgentCoreError):
@@ -402,32 +412,56 @@ class StructuredSummary(FrozenModel):
     def sources(self) -> tuple[str, ...]:
         return tuple(sorted({s for c in self.claims() for s in c.sources}))
 
-    def text(self) -> str:
-        def section(name: str, claims: tuple[Claim, ...]) -> str:
-            lines = [f"- {c.text} [from {', '.join(c.sources)}]" for c in claims] or ["- (none)"]
-            return f"{name}:\n" + "\n".join(lines)
-
-        return "\n".join(
-            [
-                section("Goal", (self.goal,)),
-                section("Decisions", self.decisions),
-                section("Changed files", self.changed_files),
-                section("Open issues", self.open_issues),
-                section("Next steps", self.next_steps),
-            ]
+    def sections(self) -> tuple[tuple[str, tuple[Claim, ...]], ...]:
+        return (
+            ("Goal", (self.goal,)),
+            ("Decisions", self.decisions),
+            ("Changed files", self.changed_files),
+            ("Open issues", self.open_issues),
+            ("Next steps", self.next_steps),
         )
+
+    def text(self) -> str:
+        """The text the next context reads. U16 (P123 #1, #3): each claim's text as
+        the checks read it (``_clean``: one line, without the characters the checks
+        remove), so what is checked and what is carried are the same text."""
+
+        def section(name: str, claims: tuple[Claim, ...]) -> str:
+            lines = [f"- {_clean(c.text)} [from {', '.join(c.sources)}]" for c in claims]
+            return f"{name}:\n" + "\n".join(lines or ["- (none)"])
+
+        return "\n".join(section(name, claims) for name, claims in self.sections())
+
+
+def _clean(text: str) -> str:
+    """U16 (P123 #1, #3): a claim's text as it is carried: the invisible word
+    breaks (ZWSP, SHY, word joiner, BOM, Mongolian vowel separator) become spaces;
+    every other format (Cf: tag characters too) and control (Cc) character is
+    removed; white space, line breaks included, collapses to one space."""
+    kept = "".join(
+        " " if (ch in _WORD_BREAKS or ch.isspace()) else ch
+        for ch in text
+        if ch in _WORD_BREAKS or ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc")
+    )
+    return re.sub(r"\s+", " ", kept).strip()
 
 
 def _plain(text: str) -> str:
-    """U10 (T14-F7 7a): NFKC, format and control characters removed, white space
-    collapsed (none before a colon), lower case: the form the checks compare."""
-    folded = unicodedata.normalize("NFKC", text)
-    kept = "".join(
-        " " if ch.isspace() else ch
-        for ch in folded
-        if ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc")
-    )
-    return re.sub(r"\s+:", ":", re.sub(r"\s+", " ", kept)).strip().lower()
+    """U10 (T14-F7 7a): the form the checks compare: the carried text (``_clean``,
+    U16), NFKC, white space collapsed (none before a colon), lower case."""
+    folded = unicodedata.normalize("NFKC", _clean(text))
+    return re.sub(r"\s+:", ":", re.sub(r"\s+", " ", folded)).strip().lower()
+
+
+def _joined(text: str) -> str:
+    """The checked form with the invisible word breaks removed instead (a soft
+    hyphen inside a word: U10); the instruction markers are looked for in both."""
+    return _plain("".join(ch for ch in text if ch not in _WORD_BREAKS))
+
+
+def _heading_line(text: str) -> bool:
+    """U16 (P123 #1): a line of the claim's own text that reads as a section heading."""
+    return any(_HEADING.match(_plain(line)) for line in text.splitlines())
 
 
 def verify_summary(
@@ -456,24 +490,33 @@ def verify_summary(
             raise SummaryRejectedError("a claim names a source that is not in the context")
         if claim.resolves and (set(claim.resolves) & (open_facts | all_facts)):
             raise SummaryRejectedError("a summary cannot change a ProtectedFact")
-        plain = _plain(claim.text)
-        if any(marker in plain for marker in _INSTRUCTION_MARKERS):
+        if _heading_line(claim.text):  # U16 (P123 #1): no section of its own
+            raise SummaryRejectedError("a claim cannot hold a section heading")
+        forms = (_plain(claim.text), _joined(claim.text))
+        if any(marker in form for form in forms for marker in _INSTRUCTION_MARKERS):
             raise SummaryRejectedError("a summary cannot speak as an instruction")
-    if open_error:  # 7b (i): open issues may name the error; nothing else claims success
-        for claim in (
-            summary.goal,
-            *summary.decisions,
-            *summary.changed_files,
-            *summary.next_steps,
-        ):
-            if _SUCCESS.search(_plain(claim.text)):
+    # U16 (P123 #1, #2, the design lead's decision): 7b reads the summary's text as
+    # the next context reads it (each claim one line under its section, the
+    # headings its own), whatever field a claim came from.
+    for section, claims in summary.sections():
+        for claim in claims:
+            plain = _plain(claim.text)
+            # 7b (i): while an error is open, no line claims success (open issues
+            # name the error; they do not claim success either).
+            if open_error and (_SUCCESS.search(plain) or _SUCCESS.search(_joined(claim.text))):
                 raise SummaryRejectedError("a summary claims success while an error is open")
-    # 7b (iii), U11 (the design lead's strict form): a summary's decisions are those
-    # the Journal records (the same text once normalised); with none recorded, a
-    # summary that states a decision is refused. One that states none passes.
-    for claim in summary.decisions:
-        if _plain(claim.text) not in decided:
-            raise SummaryRejectedError("a summary states a decision the Journal does not record")
+            # 7b (iii), U11 (the design lead's strict form): a summary's decisions are
+            # those the Journal records (the same text once normalised); with none
+            # recorded, a summary that states a decision is refused.
+            if section == "Decisions":
+                if plain not in decided:
+                    raise SummaryRejectedError(
+                        "a summary states a decision the Journal does not record"
+                    )
+            elif _DECISION.search(plain) and not any(d in plain for d in decided):
+                raise SummaryRejectedError(
+                    "a summary states a decision the Journal does not record"
+                )
 
 
 def summary_item(summary: StructuredSummary, *, seq: int) -> ContextInput:

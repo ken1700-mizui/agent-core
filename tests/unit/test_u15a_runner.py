@@ -522,7 +522,9 @@ def test_compose_opens_the_chain_for_the_runners_life(tmp_path: Path) -> None:
         executor=rw.Executor({}, rw.always(rw.Behaviour())),
         grader=rw.Grader(rw.HiddenStore(rw.HIDDEN)),
         homes={},
-        scopes=ew.next_scopes,
+        tenant_id=b.TENANT,
+        user_id=ew.next_scopes().user_id,
+        period=lambda: lw.PERIOD,
         new_trial_id=lambda: b.new_id(TrialId),
     )
     with pytest.raises(ChainBusyError):

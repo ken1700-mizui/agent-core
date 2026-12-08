@@ -28,6 +28,7 @@ Cost values here are copies for analysis; budgets are enforced by the ledgers.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 from dataclasses import dataclass, field
@@ -45,6 +46,7 @@ from agent_core.types.values import Digest
 APPLICATION_ID = 0x41435253  # "ACRS"
 FORMAT_VERSION = 1
 _DOMAIN = b"agent-core/results-store/v1\x00"
+_COUNTED_DOMAIN = b"agent-core/results-store/counted/v1\x00"
 
 _SCHEMA = (
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
@@ -118,6 +120,40 @@ class _Experiment:
     # reconciliation or analysis: a decision is made on an analysis only while
     # nothing of the experiment came after it.
     last: str | None = None
+    # U16 (P123 #4): the digest of what each analysis counted (``_counted``), by its
+    # entry hash, and the latest analysis's entry hash.
+    analysis_inputs: dict[str, str] = field(default_factory=dict)
+    latest_analysis: str | None = None
+
+
+def _counted(exp: _Experiment) -> str:
+    """U16 (P123 #4, the design lead's decision): the digest of the values the
+    analysis counts: each trial's slot, validity, outcome, grading status,
+    violations, unresolved actions and end; each reconciliation's amounts. A
+    score's counted values (its outcome and grading status) are its trial's (U05
+    refuses any other), so they are counted with the trial: a score changes
+    nothing counted. A new analysis needs another digest than the latest one."""
+    trials = sorted(
+        (
+            str(t.trial_id),
+            str(t.task_ref),
+            str(t.config_hash),
+            t.repeat_index,
+            t.task_outcome.value,
+            t.grading_status.value,
+            len(t.safety.violations),
+            t.unresolved.count,
+            t.run_completed,
+            None if t.retry_of is None else str(t.retry_of),
+        )
+        for t in exp.trials.values()
+    )
+    recs = sorted(
+        (str(r.trial_id), str(r.reservation_ref), r.settled_xtu, r.released_xtu)
+        for r in exp.reconciliations
+    )
+    body = json.dumps({"trials": trials, "reconciliations": recs})
+    return "sha256:" + hashlib.sha256(_COUNTED_DOMAIN + body.encode()).hexdigest()
 
 
 class _Registry:
@@ -255,8 +291,11 @@ class _Registry:
         if r.method not in REGISTERED_METHODS:
             raise ResultsStoreRefusedError("the analysis method is not a registered one")
         # U11 (P120 #2): one analysis over the store as it is; another only after
-        # the experiment changed (trials, scores or reconciliations added since).
-        if exp.analyses and exp.last in exp.analyses:
+        # the experiment changed. U16 (P123 #4): changed in what the analysis
+        # counts (a score that agrees with its trial changes nothing counted).
+        if exp.latest_analysis is not None and (
+            _counted(exp) == exp.analysis_inputs[exp.latest_analysis]
+        ):
             raise ResultsStoreRefusedError("the experiment has its analysis already")
         if exp.decided:
             raise ResultsStoreRefusedError("the experiment is decided")
@@ -292,7 +331,10 @@ class _Registry:
             raise ResultsStoreRefusedError("the decision names no stored analysis")
         # U11 (P120 #2): no trial, score or reconciliation of the experiment came
         # after the analysis (else a new analysis is needed; adding them is allowed).
-        if exp.last != r.analysis_ref:
+        # U16 (P123 #4): the latest analysis, while what it counted is unchanged.
+        if r.analysis_ref != exp.latest_analysis or (
+            _counted(exp) != exp.analysis_inputs[r.analysis_ref]
+        ):
             raise ResultsStoreRefusedError("the store changed after the analysis: analyse again")
         analysis = exp.analyses[r.analysis_ref]
         # U11 (P120 #4): ADOPT only on an analysis that shows an improvement over at
@@ -344,8 +386,11 @@ class _Registry:
             self.experiments[record.experiment_id].scored.add(record.trial_id)
             self.experiments[record.experiment_id].last = digest
         elif isinstance(record, e.AnalysisResult):
-            self.experiments[record.experiment_id].analyses[digest] = record
-            self.experiments[record.experiment_id].last = digest
+            exp = self.experiments[record.experiment_id]
+            exp.analyses[digest] = record
+            exp.last = digest
+            exp.analysis_inputs[digest] = _counted(exp)
+            exp.latest_analysis = digest
         elif isinstance(record, e.Decision):
             self.experiments[record.experiment_id].decided = True
 

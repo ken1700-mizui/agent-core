@@ -267,7 +267,11 @@ def test_p120_2_a_decision_names_only_the_latest_analysis(tmp_path: Path) -> Non
     store.close()
 
 
-def test_p120_2_a_score_after_the_analysis_also_needs_a_new_one(tmp_path: Path) -> None:
+def test_p120_2_a_score_after_the_analysis_changes_nothing_it_counted(tmp_path: Path) -> None:
+    """U16 (P123 #4, the design lead's decision): "the experiment changed" is a
+    change in what the analysis counts. A score agrees with its trial (U05), so
+    after it the analysis is still the latest: the decision on it is taken, and a
+    second analysis is refused (it would count the same)."""
     store, s, ref = _analysed(tmp_path)
     first = store.trials(s.experiment_id)[0]
     store.append_score(
@@ -282,8 +286,9 @@ def test_p120_2_a_score_after_the_analysis_also_needs_a_new_one(tmp_path: Path) 
             evidence_ref=b.digest("score"),
         )
     )
-    with pytest.raises(ResultsStoreRefusedError, match="analyse again"):
-        store.append_decision(_decision(s, ref))
+    with pytest.raises(ResultsStoreRefusedError, match="already"):
+        store.append_analysis(_analysis(store, s))
+    store.append_decision(_decision(s, ref))
     store.close()
 
 

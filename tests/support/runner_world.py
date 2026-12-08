@@ -338,12 +338,15 @@ class Capacity:
 
     limited: bool = False
     trial_limited: bool = False  # U15b: only a new trial's events would reach the limit
+    room: int | None = None  # U16: events left before the limit (None: no such count)
 
     def level(self) -> CapacityLevel:
-        return CapacityLevel.LIMITED if self.limited else CapacityLevel.NORMAL
+        out = self.limited or (self.room is not None and self.room <= 0)
+        return CapacityLevel.LIMITED if out else CapacityLevel.NORMAL
 
     def admit(self, work: NewWork, *, extra_events: int = 0) -> CapacityLevel:
-        if self.limited or (self.trial_limited and extra_events):
+        over_room = self.room is not None and extra_events > self.room
+        if self.limited or over_room or (self.trial_limited and extra_events):
             raise CapacityLimitedError(work.value)
         return CapacityLevel.NORMAL
 
@@ -412,7 +415,9 @@ def world(
         executor=executor,
         grader=grader,
         homes=ports,
-        scopes=lambda: ew.next_scopes(w.period),
+        tenant_id=b.TENANT,
+        user_id=s.OWNER,
+        period=lambda: lw.PERIOD if w.period is None else w.period,
         new_trial_id=lambda: b.new_id(TrialId),
         open_home=(lambda hid: _open_home(w, hid)) if switch_homes else None,
     )
