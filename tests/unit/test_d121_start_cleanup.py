@@ -197,7 +197,11 @@ def test_a_discard_that_still_hangs_stays_within_the_tick_and_is_kept(tmp_path: 
 
 def test_the_tick_before_a_request_tries_it_within_its_own_part(tmp_path: Path) -> None:
     """A request's own tick tries the left discard too, within REQUEST_TICK_MS,
-    and the request is still answered within its bound."""
+    and the request is still answered within its bound.
+
+    D122 (D122-1 decision 9): the answer is now DEADLINE_UNAVAILABLE (before
+    D122 "answered": a START of another receipt was taken while a discard
+    was left); nothing is created for it."""
     broker, sandbox, ds, clock = _world(tmp_path)
     sandbox.costs[("discard", None)] = HANG_MS
     assert _start(broker) == DEADLINE_UNAVAILABLE
@@ -205,7 +209,8 @@ def test_the_tick_before_a_request_tries_it_within_its_own_part(tmp_path: Path) 
     ds._method = "none"  # the supervisor takes the next one
     before = len(sandbox.calls("discard"))
     began = _now(clock)
-    assert _start(broker) == "answered"
+    assert _start(broker) == DEADLINE_UNAVAILABLE  # D122-1 decision 9 (was "answered")
+    assert list(sandbox.created) == [receipt]  # the second START created nothing
     assert _now(clock) - began <= REQ
     tried = sandbox.calls("discard")[before:]
     assert len(tried) >= 1
@@ -289,12 +294,21 @@ def test_a_tick_tries_no_discard_once_its_time_is_spent_and_they_take_turns(
     """Two discards are left; the first still hangs and takes what is left of
     the tick: the second is not asked of Docker in that tick (the record says
     why). The one that failed goes last, so the next tick tries the second
-    first (one that keeps hanging cannot keep the others waiting)."""
+    first (one that keeps hanging cannot keep the others waiting).
+
+    D122 (D122-1 decision 9): a second START is now refused before anything
+    is created while the first discard is left, so the second leftover is
+    another created container put in the list directly (as a restart's
+    never-started leftover is, decision 10); before D122 it came from a
+    second START."""
     broker, sandbox, ds, _clock = _world(tmp_path)
     sandbox.costs[("discard", None)] = HANG_MS
     assert _start(broker) == DEADLINE_UNAVAILABLE
-    assert _start(broker) == DEADLINE_UNAVAILABLE
-    first, second = list(sandbox.created)  # in the order of their START
+    assert _start(broker) == DEADLINE_UNAVAILABLE  # refused before any create (decision 9)
+    (first,) = sandbox.created
+    second = bw.start_request().receipt_id
+    sandbox.create(second, bw.fake_ref("hang"), 1_000)
+    broker._left_to_discard[second] = None
     assert broker.discards_left == frozenset({first, second})
     del sandbox.costs[("discard", None)]
     sandbox.costs[("discard", first)] = HANG_MS  # the first keeps hanging
@@ -316,7 +330,7 @@ def test_a_tick_tries_no_discard_once_its_time_is_spent_and_they_take_turns(
     broker.tick()
     assert broker.discards_left == frozenset()
     assert sandbox.created == {}
-    assert ds.calls.count("register") == 2
+    assert ds.calls.count("register") == 1
     broker.close()
 
 

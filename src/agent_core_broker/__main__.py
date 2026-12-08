@@ -106,6 +106,9 @@ def main(argv: list[str] | None = None) -> int:
         allowed_profiles=profiles,
         supervisor=supervisor,
         diagnostics_without_supervisor=args.diagnostics_without_supervisor,
+        # D122 (D122-1 decision 4): P2's own launch takes only a supervisor
+        # port its requests can bound (the socket client has ``time_limit``)
+        require_bounded_supervisor=True,
     )
     if broker.record_error is None:
         for line in broker.recover_backend():
