@@ -13,6 +13,8 @@ one place: a reservation in one home's ledger, or a number in an opening
   successor (a value derived from the closing itself).
 - ``CarriedHoldResolved``: a carried hold settled in its origin home, written
   once per (origin home, reservation) while a later home is the tip.
+- ``TrialScopes``: the tenant, user and period of the next trial's Run grant,
+  which ``admit_trial`` checks (U14, Q08 #1); not stored.
 """
 
 from __future__ import annotations
@@ -23,7 +25,8 @@ from typing import Annotated, Self
 from pydantic import Field, model_validator
 
 from agent_core.types.base import FrozenModel
-from agent_core.types.ids import ExperimentId, HomeId, ReservationId, SiteId
+from agent_core.types.cost import PeriodId
+from agent_core.types.ids import ExperimentId, HomeId, ReservationId, SiteId, TenantId, UserId
 from agent_core.types.serialization import dump_json
 from agent_core.types.values import MAX_INT64, Count, Digest
 
@@ -162,3 +165,14 @@ class CarriedHoldResolved(FrozenModel):
 
     def resolution_hash(self) -> str:
         return _hash("resolution", self)
+
+
+class TrialScopes(FrozenModel):
+    """U14 (Q08 #1): the scopes the next trial shares with earlier ones (its new
+    Run, Task and Step are its own): the tenant, the user and the period of the
+    Run grant the Runner is about to install. ``admit_trial`` checks their blocks,
+    caps and room, not those of an earlier grant (the period may have changed)."""
+
+    tenant_id: TenantId
+    user_id: UserId
+    period_id: PeriodId

@@ -72,9 +72,9 @@ def test_q06_2_resolve_stops_the_tip_one_micro_above_the_carried_hold(
     assert ew.usage(h2, sp).blocked is stops
     if stops:
         with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-            eb.admit_trial(chain, h2.home, sp)
+            eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     else:
-        eb.admit_trial(chain, h2.home, sp)
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     chain.close()
 
 
@@ -149,7 +149,7 @@ def _stop(h: ew.Home, kind: BudgetScopeType, scope_id: str, *, stopped: bool) ->
 def _admit(chain: Any, h: ew.Home, sp: Any) -> tuple[tuple[str, str], ...] | None:
     """None when admitted; the blocked scopes when refused as LEDGER_BLOCKED."""
     try:
-        eb.admit_trial(chain, h.home, sp)
+        eb.admit_trial(chain, h.home, sp, scopes=ew.next_scopes())
     except eb.ExperimentBudgetError as exc:
         reason, scopes = str(exc), exc.scopes
     else:
@@ -290,9 +290,14 @@ def test_q06_1_another_period_or_experiment_does_not_refuse(tmp_path: Path) -> N
     chain.close()
 
 
-def test_q06_1_without_a_grant_any_blocked_period_refuses(tmp_path: Path) -> None:
+def test_q06_1_without_a_grant_the_next_trials_period_decides(tmp_path: Path) -> None:
+    """U14 (Q08 #1, the design lead's decision): ``admit_trial`` takes the next
+    trial's period; with no grant yet, another period's block does not refuse
+    (U08 counted every blocked period then), the next trial's own period does."""
     chain, h1, sp = _open_tip(tmp_path)  # no trial yet: no grant names the experiment
     assert _admit(chain, h1, sp) is None
     _stop(h1, PERIOD, "synthetic-2026-10", stopped=True)
-    assert _admit(chain, h1, sp) == ((PERIOD.value, "synthetic-2026-10"),)
+    assert _admit(chain, h1, sp) is None
+    _stop(h1, PERIOD, lw.PERIOD, stopped=True)
+    assert _admit(chain, h1, sp) == ((PERIOD.value, lw.PERIOD),)
     chain.close()

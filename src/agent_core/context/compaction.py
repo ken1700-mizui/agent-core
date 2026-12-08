@@ -105,7 +105,7 @@ class CompactionPolicy(FrozenModel):
         # U08 (C02 T14-F5): ST2 keeps a head and a tail; they must be shorter
         # than what is truncated, or the text would grow.
         if self.truncate_over_chars <= 2 * self.truncate_keep_chars:
-            raise ValueError("truncate_over_chars is above twice truncate_keep_chars")
+            raise ValueError("truncate_over_chars must be above twice truncate_keep_chars")
         return self
 
 
@@ -210,7 +210,8 @@ def _is_stub(text: str) -> bool:
 def _protected_pairs(items: Iterable[ContextInput]) -> set[str]:
     """U08 (C02 T14-F1): WP14-R05 as the builder applies it. The current pair (the
     latest call) and every call still waiting for its result are protected: never
-    cleared, never dropped by selection, always carried by a handoff."""
+    cleared, never truncated (U14, Q08 #4), never dropped by selection, always
+    carried by a handoff."""
     calls: dict[str, ContextInput] = {}
     answered: set[str] = set()
     for item in items:
@@ -263,11 +264,14 @@ def _st1(
 def _st2(
     items: list[ContextInput], policy: CompactionPolicy, store: HandleStore
 ) -> CompactionRecord | None:
+    protected = _protected_pairs(items)
     ids, handles = [], []
     for item in list(items):
         if not _compactable(item) or len(item.text) <= policy.truncate_over_chars:
             continue
         if _is_stub(item.text):
+            continue
+        if item.pair_id in protected:  # U14 (Q08 #4): never the protected pairs either
             continue
         handle = store.put(item.text)
         keep = policy.truncate_keep_chars
@@ -510,6 +514,12 @@ def make_handoff(
     fact_list = tuple(facts)
     verify_summary(summary, pool, fact_list)
     needed = set(summary.sources())
+    # U14 (Q08 #5): the latest input is the next context's and is never carried;
+    # a summary citing it would name a source the next context does not have.
+    # The caller passes a previous latest input the next context needs as a
+    # user message of the history (WP2-05 2.2).
+    if any(i.kind is InputKind.LATEST and i.item_id in needed for i in pool):
+        raise SummaryRejectedError("a summary cannot cite the latest input: it is not carried")
     # U08 (C02 T14-F2, B1 5.2): instructions, project rules, user messages and MUST
     # items are carried in full, never only through the summary; a pair is carried
     # whole, and the protected pairs always. The latest input is the next one's.

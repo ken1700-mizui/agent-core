@@ -286,7 +286,7 @@ def test_an_experiment_counts_a_lower_bound_above_the_reservation(tmp_path: Path
     # What a closing would carry is the known 8,000, never the 5,000 reserved.
     assert h1.home.held(EXPERIMENT, str(sp.experiment_id)) == ((str(lw.rsv(a)), 8_000),)
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-        eb.admit_trial(chain, h1.home, sp)
+        eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes())
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
         eb.close(chain, h1.home, sp)
     assert len(eb.state(chain, sp.experiment_id).openings) == 1  # no successor
@@ -333,7 +333,7 @@ def test_a_blocked_home_is_not_closed(tmp_path: Path, how: str) -> None:
         eb.close(chain, h1.home, sp)
     assert eb.state(chain, sp.experiment_id).tip_closing is None
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-        eb.admit_trial(chain, h1.home, sp)
+        eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes())
     chain.close()
 
 
@@ -380,7 +380,7 @@ def test_an_overrun_settled_in_the_origin_stops_the_tip(tmp_path: Path) -> None:
     assert (record.carried_xtu, record.settled_xtu) == (1_000, 1_500)
     # U02: the stop is the owner's op in the tip's ledger (a block), not a chain value.
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-        eb.admit_trial(chain, h2.home, sp)
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     usage, work = ew.usage(h2, sp), ew.work(h2, sp)
     assert usage.blocked
     assert (usage.cap_micro, usage.hold_micro, usage.spent_micro) == (1_000, 1_000, 0)
@@ -403,7 +403,7 @@ def test_the_stop_reaches_a_later_successor(tmp_path: Path) -> None:
     ew.reconcile(h1, held, 1_001)
     eb.resolve(chain, h2.home, h1.home, eb.state(chain, sp.experiment_id).unresolved[0], sp)
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-        eb.admit_trial(chain, h2.home, sp)
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
         eb.close(chain, h2.home, sp)
     chain.close()
@@ -414,7 +414,7 @@ def test_a_carried_hold_settled_in_full_does_not_stop(tmp_path: Path) -> None:
     chain, h1, h2, held = _carried(tmp_path, sp)
     ew.reconcile(h1, held, 1_000)  # settled at exactly the carried hold
     eb.resolve(chain, h2.home, h1.home, eb.state(chain, sp.experiment_id).unresolved[0], sp)
-    assert eb.admit_trial(chain, h2.home, sp).remaining_xtu == 9_000
+    assert eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes()).remaining_xtu == 9_000
     eb.repair(chain, h2.home, sp)
     assert ew.usage(h2, sp).cap_micro == 9_000
     h3 = ew.home(tmp_path, "h3", home_id=eb.close(chain, h2.home, sp).successor_home_id)
@@ -436,7 +436,7 @@ def test_a_blocked_origin_without_an_overrun_stops_the_tip(tmp_path: Path) -> No
     assert ew.usage(h2, sp).blocked
     assert ew.usage(h2, sp).cap_micro == 0  # its use: the stopped tip's caps
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-        eb.admit_trial(chain, h2.home, sp)
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     check = eb.check_chain(chain, _homes(h1, h2), sp)
     assert not check.completable
     assert "EXPERIMENT_STOPPED" in check.mismatches
@@ -474,7 +474,7 @@ def test_a_copied_resolution_under_another_key_is_refused(tmp_path: Path) -> Non
     with pytest.raises(ChainIntegrityError):
         eb.repair(chain, h2.home, sp)
     with pytest.raises(ChainIntegrityError):
-        eb.admit_trial(chain, h2.home, sp)
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     assert ew.usage(h2, sp).cap_micro == 9_600  # never raised
     chain.close()
 
@@ -526,7 +526,9 @@ def test_a_record_relabelled_from_another_experiment_is_refused(tmp_path: Path, 
     db.close()
     with pytest.raises(ChainIntegrityError):
         eb.state(chain, other.experiment_id)
-    eb.admit_trial(chain, h2.home, sp)  # the genuine experiment's records are untouched
+    eb.admit_trial(
+        chain, h2.home, sp, scopes=ew.next_scopes()
+    )  # the genuine experiment's records are untouched
     chain.close()
 
 

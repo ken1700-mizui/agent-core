@@ -255,7 +255,7 @@ def _carried(tmp_path: Path, sp: Any) -> tuple[Any, ew.Home, ew.Home, Any]:
 def _assert_stopped(chain: Any, h: ew.Home, sp: Any) -> None:
     assert ew.usage(h, sp).blocked
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-        eb.admit_trial(chain, h.home, sp)
+        eb.admit_trial(chain, h.home, sp, scopes=ew.next_scopes())
     with pytest.raises(BudgetBlockedError, match="EXPERIMENT"):
         ew.trial(h, sp, reserve=1_000, cost=None)
 
@@ -264,7 +264,9 @@ def test_a_closed_home_stopped_later_stops_the_tip(tmp_path: Path) -> None:  # (
     sp = ew.spec()
     chain, h1, h2, done = _settled_then_switch(tmp_path, sp)
     _unexplained(h1, done, 50)  # the closed home is stopped; nothing is carried from it
-    assert eb.admit_trial(chain, h2.home, sp).remaining_xtu == 9_700  # not yet seen
+    assert (
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes()).remaining_xtu == 9_700
+    )  # not yet seen
     assert eb.sync_stops(chain, _homes(h1, h2), sp) is True
     _assert_stopped(chain, h2, sp)
     assert ew.usage(h2, sp).cap_micro == 0  # the stopped tip's caps: its use
@@ -353,7 +355,7 @@ def test_no_stop_without_a_block(tmp_path: Path) -> None:
     assert eb.sync_stops(chain, _homes(h1, h2), sp) is False
     eb.resolve(chain, h2.home, h1.home, eb.state(chain, sp.experiment_id).unresolved[0], sp)
     assert not ew.usage(h2, sp).blocked
-    assert eb.admit_trial(chain, h2.home, sp).remaining_xtu == 9_000
+    assert eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes()).remaining_xtu == 9_000
     chain.close()
 
 
@@ -388,7 +390,7 @@ def test_a_stopped_tip_has_no_successor_until_the_owner_resumes(tmp_path: Path) 
     eb.resume(chain, _homes(h1), sp, evidence_ref=EVIDENCE)
     h2 = _switch(tmp_path, chain, h1, sp, "h2")
     assert not ew.usage(h2, sp).blocked
-    assert eb.admit_trial(chain, h2.home, sp).remaining_xtu == 9_700
+    assert eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes()).remaining_xtu == 9_700
     chain.close()
 
 
@@ -417,7 +419,7 @@ def test_nothing_but_the_owners_resume_lifts_the_stop(tmp_path: Path) -> None:
     assert not ew.usage(h1, sp).blocked
     assert not ew.usage(h2, sp).blocked
     assert ew.usage(h2, sp).cap_micro == 8_500  # the chain's absolute value again
-    assert eb.admit_trial(chain, h2.home, sp).remaining_xtu == 8_500
+    assert eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes()).remaining_xtu == 8_500
     assert eb.sync_stops(chain, homes, sp) is False
     eb.resolve(chain, h2.home, h1.home, hold, sp)  # a later re-run does not stop again
     assert not ew.usage(h2, sp).blocked

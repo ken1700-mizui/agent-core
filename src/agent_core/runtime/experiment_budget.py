@@ -49,6 +49,7 @@ from agent_core.types.experiment_budget import (
     ClosingBody,
     ClosingStatement,
     OpeningStatement,
+    TrialScopes,
 )
 from agent_core.types.ids import ExperimentId, HomeId, ReservationId, RunId
 from agent_core.types.ledger import LedgerOp, SetBudgetCap, SetBudgetStop, SetCounterCap
@@ -290,9 +291,19 @@ class Admission:
     remaining_xtu: int
 
 
-def admit_trial(chain: HomeChainPort, home: ExperimentHomePort, spec: ExperimentSpec) -> Admission:
+def admit_trial(
+    chain: HomeChainPort,
+    home: ExperimentHomePort,
+    spec: ExperimentSpec,
+    *,
+    scopes: TrialScopes,
+) -> Admission:
     """Before each trial: the chain is intact, this home is its open tip, the
-    ledger has exactly the chain's caps, and the rest covers a whole trial."""
+    ledger has exactly the chain's caps, and the rest covers a whole trial.
+    U14 (Q08 #1, #2): ``scopes`` are the tenant, user and period of the next
+    trial's grant; their blocks, caps and room are checked too, so the ledger
+    never refuses the next trial's reservations (up to ``trial_cap_xtu``) for a
+    block, a missing cap or a lack of room in a scope this call passed."""
     st = state(chain, spec.experiment_id)
     tip = _tip_of(st, home)
     if st.tip_closing is not None:
@@ -303,8 +314,8 @@ def admit_trial(chain: HomeChainPort, home: ExperimentHomePort, spec: Experiment
     counter = home.counter(EXPERIMENT, str(spec.experiment_id), CounterKind.WORK_UNITS)
     # U02: first, so a stopped tip's lowered caps read as the stop. U08 (Q06-1):
     # every scope the ledger checks for the next trial and that the trials share
-    # (tenant, user, period, experiment), so the ledger never refuses what passes.
-    blocked = home.shared_blocks(spec.experiment_id)
+    # (tenant, user, period, experiment). U14 (Q08 #1): those of the next trial.
+    blocked = home.shared_blocks(spec.experiment_id, scopes)
     if blocked or usage.blocked:
         found = tuple((k.value, i) for k, i in blocked) or (
             (EXPERIMENT.value, str(spec.experiment_id)),
@@ -319,7 +330,31 @@ def admit_trial(chain: HomeChainPort, home: ExperimentHomePort, spec: Experiment
         raise _refuse("REMAINING_BELOW_TRIAL_CAP")
     if counter.cap - counter.used < spec.budget.trial_event_cap:
         raise _refuse("WORK_BELOW_TRIAL_EVENTS")
+    _check_shared_room(home, spec, scopes)
     return Admission(home.home_id, cap, remaining)
+
+
+def _check_shared_room(home: ExperimentHomePort, spec: ExperimentSpec, scopes: TrialScopes) -> None:
+    """U14 (Q08 #2): each shared scope (tenant, user, period) has the owner's cap
+    and room for a whole trial, as the ledger requires of every reservation
+    (``BudgetCapMissingError``, ``BudgetExceededError``)."""
+    shared = (
+        (BudgetScopeType.TENANT, str(scopes.tenant_id)),
+        (BudgetScopeType.USER, str(scopes.user_id)),
+        (BudgetScopeType.PERIOD, scopes.period_id),
+    )
+    missing: list[tuple[str, str]] = []
+    short: list[tuple[str, str]] = []
+    for kind, scope_id in shared:
+        use = home.scope_usage(kind, scope_id)
+        if use.cap_micro is None:
+            missing.append((kind.value, scope_id))
+        elif use.cap_micro - use.hold_micro - use.spent_micro < spec.budget.trial_cap_xtu:
+            short.append((kind.value, scope_id))
+    if missing:
+        raise ExperimentBudgetError("SHARED_CAP_MISSING", scopes=tuple(missing))
+    if short:
+        raise ExperimentBudgetError("SHARED_REMAINING_BELOW_TRIAL_CAP", scopes=tuple(short))
 
 
 def trial_ops(spec: ExperimentSpec, run_id: RunId) -> tuple[LedgerOp, ...]:
@@ -558,14 +593,17 @@ def resume(
 ) -> None:
     """U02: the owner's resume after the investigation: ``SetBudgetStop`` with
     ``stopped=False`` in every blocked home of the chain, then the open tip's caps
-    are the chain's values again. U08 (Q06-1): in each home, every blocked scope
-    the trials share (tenant, user, period, experiment); the ledger keeps the
-    blocks of a scope whose total is above its cap (raise the cap first). Old Run
-    and Task blocks stay: a new trial has its own Run and Task."""
+    are the chain's values again. U08 (Q06-1): the ledger keeps the blocks of a
+    scope whose total is above its cap (raise the cap first). Old Run and Task
+    blocks stay: a new trial has its own Run and Task. U14 (Q08 #3): in each
+    home, only the experiment's blocks: the experiment's scope, and a tenant,
+    user or period whose every block is an overrun of the experiment's
+    reservations. An owner's flag on a tenant, a user or a period (or another
+    work's block there) stays; the owner resumes that scope itself."""
     st = state(chain, spec.experiment_id)
     _check_spec(st, spec)
     for home in _chain_homes(st, homes):
-        for kind, scope_id in home.shared_blocks(spec.experiment_id):
+        for kind, scope_id in home.experiment_blocks(spec.experiment_id):
             home.apply_owner(
                 SetBudgetStop(
                     op="set_budget_stop",

@@ -65,7 +65,7 @@ def test_the_first_home_gets_the_experiment_cap(tmp_path: Path, sp: Any) -> None
     chain, h1 = _opened(tmp_path, sp)
     assert ew.usage(h1, sp).cap_micro == 10_000
     assert ew.work(h1, sp).cap == sp.budget.events_per_home
-    assert eb.admit_trial(chain, h1.home, sp).remaining_xtu == 10_000
+    assert eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes()).remaining_xtu == 10_000
     with pytest.raises(eb.ExperimentBudgetError):
         eb.start(chain, ew.home(tmp_path, "again").home, sp)  # one genesis per experiment
 
@@ -74,10 +74,12 @@ def test_the_experiment_cap_is_enforced_by_the_ledger(tmp_path: Path, sp: Any) -
     chain, h1 = _opened(tmp_path, sp)
     for _ in range(4):
         ew.trial(h1, sp, reserve=2_000, cost=None)  # 8,000 held
-    assert eb.admit_trial(chain, h1.home, sp).remaining_xtu == 2_000  # one whole trial left
+    assert (
+        eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes()).remaining_xtu == 2_000
+    )  # one whole trial left
     ew.trial(h1, sp, reserve=1_500, cost=None)  # 9,500 held
     with pytest.raises(eb.ExperimentBudgetError, match="REMAINING_BELOW_TRIAL_CAP"):
-        eb.admit_trial(chain, h1.home, sp)
+        eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes())
     ew.trial(h1, sp, reserve=500, cost=None)  # exactly 10,000 (the ledger allows it)
     with pytest.raises(BudgetExceededError, match="EXPERIMENT"):
         ew.trial(h1, sp, reserve=300, cost=None)  # the ledger refuses, admission or not
@@ -129,7 +131,7 @@ def test_closing_refuses_new_trials_even_at_zero_cost(tmp_path: Path, sp: Any) -
     with pytest.raises(CounterCapExceededError):
         ew.trial(h1, sp, reserve=0, cost=None)
     with pytest.raises(eb.ExperimentBudgetError, match="HOME_CLOSED"):
-        eb.admit_trial(chain, h1.home, sp)
+        eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes())
 
 
 def test_switching_homes_never_raises_the_experiment_cap(tmp_path: Path, sp: Any) -> None:
@@ -312,9 +314,9 @@ def test_a_crash_after_the_opening_record_is_repaired(
         with pytest.raises(_CrashError):
             eb.open_successor(chain, h2.home, sp, previous=h1.home)
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_CAP_MISMATCH"):
-        eb.admit_trial(chain, h2.home, sp)
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     eb.repair(chain, h2.home, sp)
-    assert eb.admit_trial(chain, h2.home, sp).remaining_xtu == 10_000
+    assert eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes()).remaining_xtu == 10_000
     eb.repair(chain, h2.home, sp)  # repeating changes nothing
     assert ew.usage(h2, sp).cap_micro == 10_000
 
@@ -331,7 +333,7 @@ def test_a_crash_after_the_resolution_record_is_repaired_once(
             eb.resolve(chain, h2.home, h1.home, hold, sp)
     assert ew.usage(h2, sp).cap_micro == 9_000
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_CAP_MISMATCH"):
-        eb.admit_trial(chain, h2.home, sp)
+        eb.admit_trial(chain, h2.home, sp, scopes=ew.next_scopes())
     eb.repair(chain, h2.home, sp)
     eb.resolve(chain, h2.home, h1.home, hold, sp)  # the re-run is a no-op
     eb.repair(chain, h2.home, sp)
@@ -345,7 +347,7 @@ def test_a_cap_raised_outside_the_chain_refuses_new_trials(tmp_path: Path, sp: A
     chain, h1 = _opened(tmp_path, sp)
     ew.raise_cap_directly(h1, sp, 50_000)
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_CAP_MISMATCH"):
-        eb.admit_trial(chain, h1.home, sp)
+        eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes())
     eb.repair(chain, h1.home, sp)  # lowered back to the chain's value
     assert ew.usage(h1, sp).cap_micro == 10_000
 
@@ -362,7 +364,7 @@ def test_a_raised_work_cap_is_detected(tmp_path: Path, sp: Any) -> None:
         )
     )
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_WORK_CAP_MISMATCH"):
-        eb.admit_trial(chain, h1.home, sp)
+        eb.admit_trial(chain, h1.home, sp, scopes=ew.next_scopes())
 
 
 def test_a_tampered_chain_refuses_new_trials(tmp_path: Path, sp: Any) -> None:
@@ -374,7 +376,7 @@ def test_a_tampered_chain_refuses_new_trials(tmp_path: Path, sp: Any) -> None:
     db.close()
     reopened = ew.chain(tmp_path)
     with pytest.raises(ChainIntegrityError):
-        eb.admit_trial(reopened, h1.home, sp)
+        eb.admit_trial(reopened, h1.home, sp, scopes=ew.next_scopes())
 
 
 def test_the_chain_has_one_runner(tmp_path: Path, sp: Any) -> None:

@@ -1351,36 +1351,57 @@ _SHARED_SCOPES: Final = (
 
 
 def shared_blocks(
+    cur: sqlite3.Cursor, experiment_id: str, tenant_id: str, user_id: str, period_id: str
+) -> tuple[tuple[BudgetScopeType, str], ...]:
+    """U08 (Q06-1), U14 (Q08 #1): the blocked scopes that the next trial of the
+    experiment shares with the earlier ones (a new trial has a new Run, Task and
+    Step): the tenant, user and period of the next trial's grant (given by the
+    caller, never read from an earlier grant: the period may have changed), and
+    the experiment."""
+    shared = (
+        (BudgetScopeType.TENANT, tenant_id),
+        (BudgetScopeType.USER, user_id),
+        (BudgetScopeType.PERIOD, period_id),
+        (BudgetScopeType.EXPERIMENT, experiment_id),
+    )
+    return tuple(
+        (kind, scope_id)
+        for kind, scope_id in shared
+        if cur.execute(
+            "SELECT 1 FROM budget_blocks WHERE scope_type = ? AND scope_id = ? LIMIT 1",
+            (kind.value, scope_id),
+        ).fetchone()
+    )
+
+
+def experiment_blocks(
     cur: sqlite3.Cursor, experiment_id: str
 ) -> tuple[tuple[BudgetScopeType, str], ...]:
-    """U08 (Q06-1): the blocked scopes that the next trial of the experiment shares
-    with the earlier ones (a new trial has a new Run, Task and Step): the tenant,
-    user and period of the latest Run grant naming the experiment, and the
-    experiment. Without such a grant, every blocked tenant, user and period counts
-    (fail closed)."""
-    latest: RunGrant | None = None
-    for (body,) in cur.execute("SELECT body FROM run_grants ORDER BY rowid DESC"):
-        grant = _stored_grant(body)
-        if grant.experiment_id is not None and str(grant.experiment_id) == experiment_id:
-            latest = grant
-            break
-    rows = cur.execute("SELECT DISTINCT scope_type, scope_id FROM budget_blocks").fetchall()
-    blocked = {(BudgetScopeType(t), str(i)) for t, i in rows}
-    if latest is not None:
-        shared = {
-            (BudgetScopeType.TENANT, str(latest.tenant_id)),
-            (BudgetScopeType.USER, str(latest.user_id)),
-            (BudgetScopeType.PERIOD, str(latest.period_id)),
-        }
-    else:
-        shared = {
-            (k, i)
-            for k, i in blocked
-            if k is not BudgetScopeType.EXPERIMENT and k in _SHARED_SCOPES
-        }
-    shared.add((BudgetScopeType.EXPERIMENT, experiment_id))
-    found = blocked & shared
-    return tuple(sorted(found, key=lambda s: (_SHARED_SCOPES.index(s[0]), s[1])))
+    """U14 (Q08 #3): the blocked scopes the experiment's resume may lift: the
+    experiment itself, and a tenant, user or period whose every block comes from
+    an overrun (or an unexplained difference) of a reservation of the experiment.
+    A scope with any other block (an owner's flag, another work's overrun) is not
+    the experiment's to lift: the owner resumes that scope itself."""
+    found: list[tuple[BudgetScopeType, str]] = []
+    rows = cur.execute(
+        "SELECT b.scope_type, b.scope_id, b.reason, r.experiment_id FROM budget_blocks b "
+        "LEFT JOIN reservations r ON r.reservation_id = b.reservation_id "
+        "ORDER BY b.scope_type, b.scope_id"
+    ).fetchall()
+    by_scope: dict[tuple[str, str], list[bool]] = {}
+    for kind, scope_id, reason, owner in rows:
+        mine = reason != _OWNER_STOP and owner is not None and str(owner) == experiment_id
+        by_scope.setdefault((str(kind), str(scope_id)), []).append(mine)
+    for kind in _SHARED_SCOPES:
+        for (k, scope_id), marks in by_scope.items():
+            if k != kind.value:
+                continue
+            if kind is BudgetScopeType.EXPERIMENT:
+                if scope_id == experiment_id:
+                    found.append((kind, scope_id))
+            elif all(marks):
+                found.append((kind, scope_id))
+    return tuple(found)
 
 
 def scope_usage(cur: sqlite3.Cursor, kind: BudgetScopeType, scope_id: str) -> ScopeUsage:

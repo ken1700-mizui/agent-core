@@ -16,6 +16,7 @@ from agent_core.types.experiment_budget import (
     CarriedHoldResolved,
     ClosingStatement,
     OpeningStatement,
+    TrialScopes,
 )
 from agent_core.types.ids import ExperimentId, HomeId
 from agent_core.types.ledger import LedgerOp
@@ -38,8 +39,17 @@ class ExperimentHomePort(Protocol):
     def held(self, scope_type: BudgetScopeType, scope_id: str) -> tuple[tuple[str, int], ...]: ...
 
     def shared_blocks(
+        self, experiment_id: ExperimentId, scopes: TrialScopes
+    ) -> tuple[tuple[BudgetScopeType, str], ...]:
+        """U14 (Q08 #1): the blocked scopes among the next trial's tenant, user and
+        period (``scopes``) and the experiment."""
+        ...
+
+    def experiment_blocks(
         self, experiment_id: ExperimentId
-    ) -> tuple[tuple[BudgetScopeType, str], ...]: ...
+    ) -> tuple[tuple[BudgetScopeType, str], ...]:
+        """U14 (Q08 #3): the blocked scopes the experiment's resume may lift."""
+        ...
 
     def reservation(self, reservation_id: str) -> ReservationView | None: ...
 

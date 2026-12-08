@@ -4,6 +4,8 @@ and Run whose grant names the experiment."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,10 +74,53 @@ class Home:
 
 
 def home(tmp_path: Path, name: str, home_id: HomeId | None = None) -> Home:
+    """A home whose tenant, user and current period have the owner's caps (100,000,
+    as every trial sets them): U14 (Q08 #2) ``admit_trial`` reads them."""
     (tmp_path / name).mkdir(mode=0o700, parents=True, exist_ok=True)
     st = lw.setup(tmp_path / name)
     hid = home_id if home_id is not None else b.new_id(HomeId)
-    return Home(st, JournalExperimentHome(st.journal, hid, b.TENANT, st.owner))
+    h = Home(st, JournalExperimentHome(st.journal, hid, b.TENANT, st.owner))
+    shared_caps(h)
+    return h
+
+
+def next_scopes(period: str | None = None) -> Any:
+    """U14 (Q08 #1): the tenant, user and period of the next trial's grant."""
+    from agent_core.types.experiment_budget import TrialScopes
+
+    return TrialScopes(
+        tenant_id=b.TENANT, user_id=s.OWNER, period_id=lw.PERIOD if period is None else period
+    )
+
+
+def shared_caps(h: Home, *, period: str | None = None, micro: int = 100_000) -> None:
+    """The owner's caps of the scopes a trial shares (tenant, user, period)."""
+    h.st.owner(
+        *(
+            SetBudgetCap(op="set_budget_cap", scope_type=kind, scope_id=sid, cap=lw.xtu(micro))
+            for kind, sid in (
+                (BudgetScopeType.TENANT, str(b.TENANT)),
+                (BudgetScopeType.USER, str(s.OWNER)),
+                (BudgetScopeType.PERIOD, lw.PERIOD if period is None else period),
+            )
+        )
+    )
+
+
+@contextmanager
+def in_period(period: str) -> Iterator[None]:
+    """The trials made inside have their grant and scopes in ``period``."""
+    old = (s.PERIOD, lw.PERIOD)
+    s.PERIOD = lw.PERIOD = period
+    try:
+        yield
+    finally:
+        s.PERIOD, lw.PERIOD = old
+
+
+def admit(chain: Any, h: Home, sp: ExperimentSpec, *, period: str | None = None) -> Any:
+    """``admit_trial`` for the next trial (its tenant, user and period)."""
+    return eb.admit_trial(chain, h.home, sp, scopes=next_scopes(period))
 
 
 def chain(tmp_path: Path) -> HomeChainStore:
@@ -101,16 +146,18 @@ def trial(
     reserve: int = 1_000,
     cost: int | None = 300,
     final: bool = True,
+    levels: dict[str, int] | None = None,
 ) -> Any:
     """One trial: a new Task and Run with the experiment's grant and trial caps,
     one costly Attempt reserving ``reserve``; ``cost`` is its reported usage
     (final or not: a non-final report leaves a hold), ``None`` stops at the
-    reservation (it stays held)."""
+    reservation (it stays held). ``levels`` keeps some caps as given (e.g.
+    ``{"tenant": 300}``) instead of 100,000 (U14)."""
     st = h.st
     run = lw.run_for_task(st)
     step = lw.step_in(st, run)
     scopes = lw.scopes_of(st.sm, step, experiment=sp.experiment_id)
-    lw.caps(st, scopes, micro=100_000, skip_experiment=True)
+    lw.caps(st, scopes, micro=100_000, skip_experiment=True, **(levels or {}))
     st.owner(*eb.trial_ops(sp, run.run_id))
     attempt = lw.fixed_attempt(st, step, scopes, costly=reserve > 0)
     attempt = lw.reserve(st, attempt, reserve)
@@ -157,4 +204,18 @@ def raise_cap_directly(h: Home, sp: ExperimentSpec, micro: int) -> None:
     )
 
 
-__all__ = ["CHAIN_KEY", "Home", "chain", "home", "reconcile", "s", "spec", "trial", "usage"]
+__all__ = [
+    "CHAIN_KEY",
+    "Home",
+    "admit",
+    "chain",
+    "home",
+    "in_period",
+    "next_scopes",
+    "reconcile",
+    "s",
+    "shared_caps",
+    "spec",
+    "trial",
+    "usage",
+]

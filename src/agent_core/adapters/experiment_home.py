@@ -13,6 +13,7 @@ from agent_core.types.cost import (
     ReservationView,
     ScopeUsage,
 )
+from agent_core.types.experiment_budget import TrialScopes
 from agent_core.types.ids import ExperimentId, HomeId, TenantId
 from agent_core.types.ledger import LedgerOp
 
@@ -48,8 +49,17 @@ class JournalExperimentHome:
     def held(self, scope_type: BudgetScopeType, scope_id: str) -> tuple[tuple[str, int], ...]:
         return self._journal.held_reservations(scope_type, scope_id)
 
-    def shared_blocks(self, experiment_id: ExperimentId) -> tuple[tuple[BudgetScopeType, str], ...]:
-        return self._journal.shared_blocks(str(experiment_id))
+    def shared_blocks(
+        self, experiment_id: ExperimentId, scopes: TrialScopes
+    ) -> tuple[tuple[BudgetScopeType, str], ...]:
+        return self._journal.shared_blocks(
+            str(experiment_id), str(scopes.tenant_id), str(scopes.user_id), scopes.period_id
+        )
+
+    def experiment_blocks(
+        self, experiment_id: ExperimentId
+    ) -> tuple[tuple[BudgetScopeType, str], ...]:
+        return self._journal.experiment_blocks(str(experiment_id))
 
     def reservation(self, reservation_id: str) -> ReservationView | None:
         return self._journal.reservation(reservation_id)

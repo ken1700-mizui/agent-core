@@ -150,7 +150,7 @@ def _switch(tmp_path: Path, chain: Any, h: ew.Home, sp: Any, name: str) -> ew.Ho
 def _assert_stopped(chain: Any, h: ew.Home, sp: Any) -> None:
     assert ew.usage(h, sp).blocked
     with pytest.raises(eb.ExperimentBudgetError, match="LEDGER_BLOCKED"):
-        eb.admit_trial(chain, h.home, sp)
+        eb.admit_trial(chain, h.home, sp, scopes=ew.next_scopes())
     with pytest.raises(BudgetBlockedError, match="EXPERIMENT"):
         ew.trial(h, sp, reserve=1_000, cost=None)
 
