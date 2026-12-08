@@ -174,7 +174,8 @@
 
 ### 5.1 commit と試験
 
-- `dev/pre-3a`：`f710b57` の上に、`94996ce` fix(spend,egress)、`d5a3b4a` test(g06e)、`0128125` test(g06e)（W10 のための場面を 1 つ足した。5.3）、この文書の docs の commit。
+- `dev/pre-3a`：`f710b57` の上に、`414f631` fix(spend,egress)、`ab9cc9c` test(g06e)、`88b15d8` test(g06e)（W10 のための場面を 1 つ足した。5.3）、`a249ed7` docs(g06e)（結果の前の DRAFT）、結果を足した docs の commit。
+- 署名の直し：`414f631`・`ab9cc9c` は、はじめ `git commit-tree` で作り直した（commit の文に書式の文字が入ったのを消すため）ので署名が無かった（`94996ce`・`d5a3b4a`）。push の前に、4 つの commit を `--amend --reset-author` で署名し直した。tree の hash は同じ（`94996ce`→`414f631`、`d5a3b4a`→`ab9cc9c`、`0128125`→`88b15d8`、`c414d54`→`a249ed7`）【確認：`logs/resign_before.txt`・`resign_after.txt`】。変異と回帰は、署名の前の commit（同じ tree）の離した checkout で走らせた。
 - 変えた src：`spend/state.py`・`spend/ledger.py`・`spend/admin_client.py`・`spend/store.py`・`agent_core_egress/request.py`、新しい `spend/checkpoint.py`・`adapters/spend_checkpoint_file.py`。
 - 新しい試験 `tests/unit/test_g06e_q12_fixes.py`：98 件（`d5a3b4a` で 97 件、`0128125` で 1 件足した）。
 - 前の試験で、直しの決定で期待が動いたもの（どれも決定どおりの動き。消した試験・飛ばした試験は無い）【確認】：
@@ -189,7 +190,23 @@
 
 ### 5.3 変異（両 UID、`-x` なし、1 つずつ）
 
-（走りの後に埋める。）
+- 木：`d5a3b4a`（= `ab9cc9c` と同じ tree）の離した checkout。UID 1000 の後に UID 0。作業場と basetemp は UID ごとの 0700 の folder（`/tmp/g06e-work/u1000/mut`・`/tmp/g06e-work/root/mut`）。mutate.py・pytest は sigdfl を通し、SigIgn はすべて `0000000001001000`。`/tmp` は各の変異の前と後で 1777【確認：`mut/`】。
+
+| 一覧 | UID | KILLED | SURVIVED | NOT APPLIED | ERROR |
+|---|---|---|---|---|---|
+| `muts_g06e.py`（W01〜W26） | 1000 | 25 | 1（W10） | 0 | 0 |
+| 同 | 0 | 25 | 1（W10） | 0 | 0 |
+| `muts_prev_g06e.py`（前の G の 280 件） | 1000 | 251 | 2（Z1・Z8） | 27 | 0 |
+| 同 | 0 | 251 | 2（Z1・Z8） | 27 | 0 |
+
+- 両 UID の判定は、名ごとにすべて同じ【確認：`mut_applicability/compare_uid0_vs_uid1000.txt`】。
+- **W10 が生き残った**（残す所の中の記録の署名を確かめない）。わけ：試験は 2 件目の記録の署名を書き換えていたが、署名は次の記録の `prev_hash` が覆う hash に入るので、鎖の確かめが先に見つけていた。最後の記録の署名を書き換え、`head_hash` を作り直す場面（`last_signature`）を足した（`0128125` = `88b15d8`）。その木（`/tmp/g06e-work/tree2`）で W10 だけを走らせ直し、両 UID とも KILLED（足した場面 1 件だけが落ちる）【確認：`mut_rerun/`】。
+- 前の G の 280 件を G06d の最後の判定と名ごとに比べた（UID 1000）：同じ 270、変わった 7、G06d に無い 3【確認：`mut_applicability/compare_uid1000_vs_g06d.txt`】。
+  - 変わった 7：V13・V14・V26a・M16・U01・U02 は G06e で当てはまらなくなった（6 章の 9）。V27（P1 が途中で失敗した読みの記録を持つ）は、G06d で SURVIVED、今は KILLED（G06e は持たないことを試験で確かめるため）。
+  - G06d に無い 3：V13a・V14a・M16a。3 つとも KILLED。
+  - NOT APPLIED の 27 は、21 が G06e の前（`f710b57`）から当てはまらないもの、6 が上の G06e で当てはまらなくなったもの【確認：`mut_applicability/prev_applicability.txt`】。
+  - Z1・Z8 は G06d でも SURVIVED（G06d の文書の判断どおり）。
+- 走りの途中で、この session の worker が起動し直し、UID 0 の前の G の一覧が 84 件目で切れた（77 KILLED・7 NOT APPLIED まで）。切れた出力は `mut/muts_prev_g06e_uid0_interrupted.txt` に残し、同じ木で初めから走らせ直した（上の表の数は走らせ直したもの）。
 
 ### 5.4 1 回の `fold` の時間（10,000 件）
 
@@ -204,7 +221,9 @@
 
 ### 5.5 回帰
 
-（走りの後に埋める。）
+- 木：`d5a3b4a`（= `ab9cc9c` と同じ tree）。既定の 68 file と G の 14 file（G06e を含む）。既定の印の除外（privileged・sandbox・simulation・e5・e6）。
+- UID 1000：**3746 passed**、rc=0（223.9 秒）。UID 0：**3746 passed**、rc=0（206.2 秒）。SigIgn は両方 `0000000001001000`。basetemp は `/tmp/g06e-work/u1000/g06e`・`/tmp/g06e-work/root/g06e`。`/tmp` は前も後も 1777【確認：`reglogs/`】。
+- G06d その 4 の 3649 件に、G06e の 97 件を足した数。足した 1 件（`0128125`）は 5.7 で走らせた。
 
 ### 5.6 静的な検査・守るもの・A との試しの merge
 
@@ -233,7 +252,7 @@
 4. **巻き戻し**：印より短い台帳は拒むようになった。印より後ろ（P1 がまだ読んでいない所）の巻き戻しは、今も見つけない（Q12 の指摘 2、G06d の 8 章の 5 のまま）。
 5. **`settle_unsent_hold` で外せるのは、台帳から送っていないことが確かなものだけ**。`MONTH_RESUME` の後の押さえや、月が止まる前に書いた押さえは、送ったかどうかが台帳から分からないので外せない（`HOLD_MAY_HAVE_BEEN_SENT`）。送りの門の記録（attempt）と照らして外す形は、統合の時の仕事。
 6. **符号化の戻しは 1 段ずつ、検査と同じ順**。二重の符号化は、前からの `DOUBLE_ENCODING` が拒む（2 章の表）。
-7. **Q12 の probe を、直した後の木では走らせていない**。probe は client が記録を持つこと（`_kept`）を前提に書かれているため。直した後の同じ場面は、新しい試験（`test_q12_*`、5.1）で確かめた。
+7. **Q12 の probe の「P1 の起動し直し」の場面は、残す所を渡さない**（`checkpoint` は G06e の新しい引数）。だから直した後の木でも、その場面は最初の 1 時間に通らない（5.7）。残す所を渡した起動し直しは、新しい試験（`test_q12_*`）で確かめた。取り込みで残す所を配線しないと、本番の起動し直しは G06d と同じく読み直しになる（9 章の 1）。
 
 ## 8. 判断を仰ぐ点
 
