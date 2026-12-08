@@ -151,6 +151,26 @@ def test_a_completed_run_the_hidden_tests_reject_is_a_graded_failure(tmp_path: P
     w.close()
 
 
+def test_only_a_completed_run_gives_an_artifact_to_grade(tmp_path: Path) -> None:
+    """``artifact_hash`` None: nothing to grade (the port's contract), whatever the
+    worktree holds after a Run that did not complete."""
+    script = lr.always(lp.write(), lp.done("Done."))
+    w = lr.world(tmp_path, script=script, loop_limits=lr.limits(max_iterations=1))
+    seen: list[Any] = []
+    execute = w.executor.execute
+
+    def spy(*args: Any) -> Any:
+        seen.append(execute(*args))
+        return seen[-1]
+
+    w.executor.execute = spy  # type: ignore[method-assign,assignment]
+    w.run()
+    assert seen
+    assert all(x.artifact_hash is None and not x.run_completed for x in seen)
+    assert all((w.site.used[i].root / lr.TARGET).exists() for i in range(len(seen)))
+    w.close()
+
+
 # ---------------------------------------------------------------- the budget
 
 
