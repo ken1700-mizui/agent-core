@@ -99,6 +99,12 @@ C02 と Q06 の script を、凍結の `20eb9e4` と直した木で、両 UID �
 
 **`resume`：** 連鎖のすべてのホームで、`shared_blocks` が返す範囲に `SetBudgetStop(stopped=False)` を当てる。古い Run・Task の止めはそのまま残る（次の試行は新しい Run・Task なので関係しない）。
 
+> **U14 で直した（Q08 #1〜#3、設計担当の決定）。** 上の `admit_trial` と `resume` の文は U08 の時点のもの。今は次のとおり（`docs/reviews/U14_Q08_FIXES.md`）。
+>
+> - `admit_trial` は次の試行の TENANT・USER・PERIOD を `scopes=TrialScopes(...)` で受け取り、それらの止めを見る。直近の grant からは読まない。grant が無い時に、止まっている範囲をすべて拒みに数えることもしない。期間が替われば、古い期間の止めは次の試行を止めない。
+> - `admit_trial` は、共有の範囲の上限の欠けと余り（`trial_cap_xtu` 以上）も見る。
+> - 実験の `resume` が解くのは、その実験の止めだけ：EXPERIMENT の範囲（旗と止め）と、止めがすべてその実験の予約の超過・説明のつかない差額である TENANT・USER・PERIOD。オーナーが TENANT・USER・PERIOD に付けた旗は、実験の `resume` では消えない。オーナーがその範囲を名指す `SetBudgetStop(stopped=False)` で解く。台帳の再開の op（下）は変えていない。
+
 **台帳の再開の op：** 範囲の止めを消す前に、その範囲の今の合計（確定＋保留）と実効の上限を計算し直す。
 
 - 合計が上限を超えていれば、オーナーの停止の旗（`OWNER_STOP`）だけを消し、ほかの止めは残す。
