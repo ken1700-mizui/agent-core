@@ -1,13 +1,19 @@
 # G06f：Q14 の直し（外した押さえの使い回し、印の file の確かめ、試験）
 
-> 文書の状態：**DRAFT**（2026-12-08 UTC。2〜4 章は実装の前に書き、1・5〜9 章は実装と試験の後に書く）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
+> 文書の状態：**DRAFT**（2026-12-08 UTC。2〜4 章は実装の前に書き、1・5〜9 章は実装と試験の後に書いた）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
 > 元：設計担当の指示「G06f：②の Q14（G06e の点検、木 `7d2b7c2`）の直し」。②の点検は `agent-core-evidence` `claude/q14-evidence` `fb628a4` の `reviews/q14/Q14_REPORT.md`。
 > 始めの木：`dev/pre-3a` `2c8d9fc`（G09 の文書の commit。G09 はここで止めて、G06f を先にする）。
 > 表記：**【確認】** は走らせて、または読んで確かめたこと。**【推測】** は確かめていない考え。**【提案】** は案。
 
 ## 1. 要約
 
-（実装と試験の後に書く）
+- 決定 1：外した（`settle_unsent_hold`）押さえ、と `kept` を残して閉じた押さえを、同じ呼び出しで聞き直すと `HOLD_SETTLED`（`SpendRefusedError`）で拒む。止めより先に見る。`MONTH_RESUME` は外した押さえの `unsent` を戻さない。Q14 の 3-1 の場面（外して再開すると同じ呼び出しが送れる）を閉じた。
+- 決定 2：形の壊れた印は `CHECKPOINT_BROKEN` で拒み、初めから読まない。決定 3：印の file を `O_NONBLOCK` で開き、FIFO では止まらずに `NOT_A_FILE`。決定 4：親の folder がほかの者に書ける（sticky 無し）なら `PARENT_NOT_PRIVATE`、印の file が hard link なら `LINKED`。
+- 変える file は `src/agent_core/spend/{state,ledger,checkpoint}.py` と `src/agent_core/adapters/spend_checkpoint_file.py`、試験 4 file、この文書。`pyproject.toml`・`tests/support`・守るクラスは変えていない【確認：`2c8d9fc..e996ef9` の差分。5.5】。
+- 赤：両 UID とも **29 failed・15 passed**（5.2）。直した後は新しい試験の file がすべて通る。
+- 変異：G06f の 19 件は両 UID とも **19 KILLED**。G06e の 26 件は **24 KILLED・2 NOT APPLIED**（W06・W12。W12 の写し W12a は KILLED）。前の G の 141 件は **119 KILLED・20 NOT APPLIED・2 SURVIVED**（Z1・Z8。G06d から知られた同値）。新しく NOT APPLIED になった 7 件（H01〜H04・H06〜H08）は G06f の行に写して走らせ、6 KILLED・H04a だけ SURVIVED。H04a は、試験の集合に G06e・G06f の試験を足すと KILLED（5.4）。
+- 回帰：87 file を両 UID で **3925 passed**、rc=0。静的な検査・守るクラス 11 SAME・A との merge の衝突なし（5.5）。
+- 判断を仰ぐ点は 8 章（`kept` で閉じた押さえも拒む、例外の型、`CHECKPOINT_BROKEN` の名、親の持ち主、`checkpoint_problem` を消したこと）。
 
 ## 2. 設計担当の決定と、Q14 の指摘
 
@@ -132,7 +138,60 @@
 
 ## 5. 結果
 
-（走りの後に埋める。）
+### 5.1 commit と試験
+
+- commit（`dev/pre-3a`、署名つき）：直し `582886a`、試験 `e996ef9`、文書の途中 `e8a1da9`、この文書の仕上げ（後の commit）。`e8a1da9` の push は `2c8d9fc → e8a1da9` を `ls-remote` で前と後に確かめた【確認：`logs/push1_*.txt`】。
+- この文書の仕上げは、G08c の commit（`f13fea4`・`cbabc84`・`9d9671f`）の後に入る。G08c は G06f の file を変えていない【確認：`e8a1da9..9d9671f` の差分に `src/agent_core/spend`・`adapters/spend_checkpoint_file.py`・`test_g06d`〜`test_g06f` の試験は無い。G08c が変えた前の試験は `test_g06c_p121_fixes.py`・`test_g08*` だけ】。
+- CI：`dev/pre-3a` の Actions の走りは 0 件（前の G と同じ）【確認：`logs/ci.txt`】。
+
+### 5.2 赤
+
+- 試験の file（`tests/unit/test_g06f_q14_fixes.py`）を `2c8d9fc` の離した checkout に置いて走らせた：両 UID とも **29 failed・15 passed**、rc=1。SigIgn は両方 `0000000001001000`。basetemp は UID ごとの 0700 の folder の下。`/tmp` は前も後も 1777【確認：`red/`】。
+- 落ちた 29 件は、決定 1 の試験（U1・U2・U4・U5・`kept`・再開の後の `unsent`）、決定 2 の壊れた印（15 件と Q14 の M3）、決定 3 の FIFO、決定 4 の親（5 つの mode）と hard link。通った 15 件は、今の作りで既に正しいもの（外していない押さえの答え、新しい `call_id` の取り直し、決定 5 の X01〜X06 の場面、sticky や閉じた親が通ること）【確認：`red/red_uid*.txt`】。
+
+### 5.3 （この G では測りなし）
+
+- 時間と誤検知を測る決定は無い。印の file の確かめは、開く時の `fstat` と親の `stat` の 1 回ずつ。
+
+### 5.4 変異
+
+- 試験の commit `e996ef9` の離した checkout で、UID 1000 の後に UID 0 を、1 つずつ走らせた（`&` なし、`-x` なし）。作業の写しと basetemp は UID ごとの 0700 の folder（`/tmp/g06f-work/u1000/mut`・`/tmp/g06f-work/root/mut`）の下だけ。runner は SIGINT と SIGHUP を既定に戻す wrapper（`sigdfl.py`）から始めた。
+- G06f の 19 件（4.2 の 17 件 ＋ 6 章の 9 の Y04b・Y06b。`mut/muts_g06f.py`）：両 UID とも **19 KILLED**【確認：`mut/muts_g06f_uid*.txt`】。
+
+| 名 | 落ちた数 | 落ちた試験（主なもの。`test_g06f_q14_fixes.py` のもの） |
+|---|---|---|
+| X01 | 1 | `test_a_mark_file_of_another_owner_is_refused` |
+| X02 | 1 | `test_a_mark_folder_of_another_owner_is_refused` |
+| X03 | 3 | `test_a_fifo_in_the_marks_place_is_refused_at_once` ほか（G06e の 1 件を含む） |
+| X04 | 1 | `test_a_file_in_the_folders_place_is_refused` |
+| X05 | 1 | `test_a_mark_file_above_the_limit_is_refused_before_any_read` |
+| X06 | 1 | `test_a_symlink_put_in_the_temporary_files_place_is_not_followed` |
+| Y01 | 6 | U1・U2・U4・U5・`kept` の試験、G06d の名前を変えた試験 |
+| Y02 | 1 | `test_q14_u2_a_settled_hold_asked_again_while_stopped_is_refused_as_settled` |
+| Y03 | 1 | `test_the_resume_leaves_a_settled_hold_unsent_and_lifts_the_others` |
+| Y04 | 23 | 壊れた印の試験すべて（G06e の 7 件を含む）と Q14 の M3 |
+| Y04b | 8 | 壊れた印（JSON でない形） |
+| Y05 | 5 | 壊れた印（MAC の形）と Q14 の M3 |
+| Y06 | 6 | 壊れた印（欄） |
+| Y06b | 4 | 壊れた印（版） |
+| Y07 | 1 | `test_a_fifo_in_the_marks_place_is_refused_at_once` |
+| Y08 | 5 | `test_a_parent_others_may_write_in_is_refused`（5 つの mode） |
+| Y09 | 2 | `test_a_sticky_or_closed_parent_is_taken`（1777・1770） |
+| Y10 | 3 | `test_a_parent_others_may_write_in_is_refused`（0770・0775・0720） |
+| Y11 | 1 | `test_a_mark_file_with_a_second_link_is_refused` |
+
+- G06e の変異 26 件（`mut/muts_g06e_again.py`）：両 UID とも **24 KILLED・2 NOT APPLIED**。NOT APPLIED は W06（今の作りそのもの）と W12（開く flags の行を 1 行にまとめた）。W12 を新しい行に写した W12a は両 UID とも **KILLED**（`test_g06e_q12_fixes.py::test_a_symlink_is_refused`）【確認：`mut/`・`mut2/muts_g06f_adapted_uid*.txt`】。
+- 前の G の変異 141 件（`mut/muts_prev_g06f.py`。G06d・その 3・その 4 の分と、その中の前の G の一覧）：両 UID とも **119 KILLED・20 NOT APPLIED・2 SURVIVED**【確認：`mut/muts_prev_g06f_uid*.txt`】。
+  - SURVIVED の Z1（月の上限で `grew` を見ない）と Z8（上限の無い月の再開を許す）は、G06d・G06e と同じ。同値の理由は `G06D_Q09_FIXES.md` の 5.3。
+  - NOT APPLIED の 20 件のうち 13 件（V13・V14・V26・V26a・C05a・M16・M20・Q08・T11・T23・C05・U01・U02）は、G06e の時点で既に NOT APPLIED（G06e の文書と同じ）。
+  - 新しく NOT APPLIED になった 7 件は、G06d その 4 の H01〜H04・H06〜H08（`hold_next_month` の止めの確かめ）。決定 1 で、確かめを書きの後に動かし、`settled` を先に見る形にしたので、行の形が変わった。同じ変異を G06f の行に写した H01a〜H08a（`mut2/muts_g06f_adapted_h.py`、H の元の試験の集合で走らせる）は、両 UID とも **6 KILLED・1 SURVIVED（H04a）**【確認：`mut2/muts_g06f_adapted_h_uid*.txt`】。
+  - **H04a**（再開した月も止まっていると数える）：元の H の試験の集合（G04b・G06b・G06d の q09 と hold_send）では殺せない。G06d の時に H04 を殺したのは `test_after_the_owners_resume_the_same_call_again_may_be_sent` だったが、決定 1 でこの試験は `HOLD_SETTLED` を期待する（6 章の 7）。外していない押さえの再開の後の答えを守るのは G06e の試験なので、集合に `test_g06e_q12_fixes.py` と `test_g06f_q14_fixes.py` を足して走らせ直した（`mut3/muts_h04a_wider.py`）。両 UID とも **KILLED**（3 件：`test_after_the_owners_resume_an_unsent_hold_may_have_been_sent`・U4・`test_a_new_call_id_takes_a_new_hold_judged_on_the_month_as_it_is_now`）【確認：`mut3/`】。回帰の集合にはどちらも入っているので、守りは欠けていない。
+- SigIgn：pytest はすべて `0000000001001000`（SIGPIPE・SIGXFSZ だけ）。runner の bash は `0000000001001004`（SIGQUIT。前の G と同じ）。`/tmp` は始める前と各変異の後で 1777【確認：`mut*/run_mut_sig.txt`・各 log の `/tmp 0o1777`】。
+
+### 5.5 回帰・静的な検査
+
+- 回帰：既定の集合（68 file）＋ G02〜G08b と G06f の試験（87 file）を、`e996ef9` の離した checkout で走らせた。UID 1000・UID 0 とも **3925 passed**、rc=0。pytest の SigIgn `0000000001001000`。basetemp は `/tmp/g06f-work/u1000/g06f` と `/tmp/g06f-work/root/g06f`。`/tmp` は前・UID 1000 の後・UID 0 の後とも 1777。tzdata `2026e`【確認：`reglogs/`】。
+- 静的な検査（`e996ef9`）：ruff・ruff format（448 files）・mypy（448 files）・lint-imports 13 kept 0 broken・守るクラス 11 SAME・守る path の差分なし・A（`6f86c6b`）との merge-tree rc=0【確認：`logs/static_e996ef9.txt`】。
 
 ## 6. 実装の時に決めたこと
 
