@@ -29,7 +29,7 @@ check "throttled time <= window" is removed (not generally valid).
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -233,6 +233,7 @@ def judge_independent(
     environment_id: str,
     diagnostic_binding: tuple[str, str] | None = None,
     provenance: str = "unknown",
+    diagnostic: Callable[[Any], Any],
 ) -> Verdict:
     """The verdict of one receipt-independent execution from its ORIGINAL
     evidence; a supplied ``Verdict`` FAILS (it is a claim, not evidence)."""
@@ -260,7 +261,7 @@ def judge_independent(
             return Verdict(FAIL, ("the diagnostic source is not the approved collection",))
         if e.run_id != run_id:
             return Verdict(FAIL, ("the diagnostic source is of another run",))
-        verdict = e.verify()
+        verdict = diagnostic(e)  # D123 (W62 U3): the judgement's own reader
         if verdict.complete:
             return Verdict(PASS)
         return Verdict(UNCONFIRMED, tuple(verdict.problems[:5]) or ("incomplete",))
