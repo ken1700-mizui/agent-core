@@ -363,6 +363,7 @@ def world(
     rules: e.ClassificationRules | None = None,
     site: dict[str, Any] | None = None,
     artifacts: Any = None,
+    grader: Any = None,
     **budget: Any,
 ) -> World:
     """U21: ``artifacts`` (an artifact store): the executor keeps each completed
@@ -394,7 +395,8 @@ def world(
     refs = {k: hidden_tests_digest(v) for k, v in hidden_of(task_specs).items()}
     if hidden is not None:
         refs = {k: hidden_tests_digest(v) for k, v in hidden.items()}
-    grader = Grader(rw.HiddenStore(contents), task_specs, refs, store=artifacts)
+    if grader is None:  # U22: a caller's grader (the grading sandbox's adapter)
+        grader = Grader(rw.HiddenStore(contents), task_specs, refs, store=artifacts)
     port = JournalExperimentHome(h1.st.journal, h1.home_id, b.TENANT, h1.st.owner)
     controller = Controller(
         chain=chain,
