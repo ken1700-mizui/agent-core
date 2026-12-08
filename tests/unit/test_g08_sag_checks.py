@@ -42,9 +42,12 @@ SECRET = "my-registered-secret-value-0001"  # noqa: S105 - a fake registered sec
 MARKER = "PERSONAL-MARKER-77c1"  # a registered marker inside personal data (C2 14.2)
 MAX_BYTES = 4096
 MAX_DAYS = 30
+RECORD_KEYS = frozenset({"run_id", "event"})  # G08c #5: the record shape live_smoke takes
 LIMITS = SagLimits(
     max_bytes={t: MAX_BYTES for t in Target},
     max_retention_days={t: MAX_DAYS for t in Target},
+    record_keys=RECORD_KEYS,
+    max_record_bytes=MAX_BYTES,
 )
 BLOB_TARGETS = (
     Target.CONTEXT_IR,
@@ -349,9 +352,11 @@ def test_a_too_large_write_is_refused_before_it_is_scanned() -> None:
     class Spy(CredentialScanner):
         calls = 0
 
-        def scan(self, data: bytes, audit_key: bytes) -> tuple[sag.Finding, ...]:
+        def scan(  # G08c #3: the form tells a RECORD's paths apart
+            self, data: bytes, audit_key: bytes, *, form: Form | None = None
+        ) -> tuple[sag.Finding, ...]:
             Spy.calls += 1
-            return super().scan(data, audit_key)
+            return super().scan(data, audit_key, form=form)
 
     spy = Spy(scan_key=SCAN_KEY, fingerprints=frozenset(), canaries=(CANARY,))
     big = (CANARY + " ").encode() * 1000
@@ -376,12 +381,14 @@ def test_the_retention_limit_is_inclusive(target: Target) -> None:
 def test_the_limits_name_every_target() -> None:
     partial: dict[Target, int] = {t: 1 for t in Target if t is not Target.BACKUP}
     with pytest.raises(SagRefusedError) as info:
-        SagLimits(max_bytes=partial, max_retention_days={t: 1 for t in Target})
+        SagLimits(max_bytes=partial, max_retention_days={t: 1 for t in Target},
+                  record_keys=RECORD_KEYS, max_record_bytes=1)  # fmt: skip
     assert info.value.reasons == ("BAD_LIMITS",)
     bads: tuple[Any, ...] = (-1, True, 1.5)  # wrong values on purpose
     for bad in bads:
         with pytest.raises(SagRefusedError):
-            SagLimits(max_bytes={t: bad for t in Target}, max_retention_days={t: 1 for t in Target})
+            SagLimits(max_bytes={t: bad for t in Target}, max_retention_days={t: 1 for t in Target},
+                      record_keys=RECORD_KEYS, max_record_bytes=1)  # fmt: skip
 
 
 # ================================================================== 6. live_smoke (E 36)
@@ -393,7 +400,8 @@ def test_live_smoke_stores_no_body_anywhere(target: Target) -> None:
     live = Profile.LIVE_SMOKE
     reasons = _reasons(target=target, form=Form.BODY, labels=labels, profile=live)
     assert reasons[-1] == "LIVE_SMOKE_BODY"
-    assert _reasons(target=target, form=Form.RECORD, labels=labels, profile=live) == ()
+    record = b'{"run_id": "run-1", "event": "done"}'  # G08c #5: in the owner's record shape
+    assert _reasons(target=target, form=Form.RECORD, data=record, labels=labels, profile=live) == ()
 
 
 def test_live_smoke_needs_a_task_marked_synthetic_true() -> None:

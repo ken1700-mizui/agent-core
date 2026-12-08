@@ -1057,6 +1057,7 @@ ALLOWED_FOR_EGRESS = frozenset(
         "datetime",
         "unicodedata",
         "html",
+        "base64",  # G08c: agent_core_textscan.text reads base64 runs (no I/O)
     }
 )
 # Names that reach other modules or run code without an import statement.
@@ -1070,6 +1071,7 @@ def _allowed(module: str) -> bool:
         module in ALLOWED_FOR_EGRESS
         or module == "agent_core_egress"
         or module.startswith("agent_core_egress.")
+        or module == "agent_core_textscan.text"  # G08c: the shared pure text rules
     )
 
 
@@ -1095,7 +1097,11 @@ def _import_problems(source: str) -> list[str]:
 def test_the_egress_package_imports_only_what_is_allowed() -> None:
     files = sorted((REPO_ROOT / "src" / "agent_core_egress").rglob("*.py"))
     assert any(f.name == "ledger_admin.py" for f in files)
-    found = {str(f.name): _import_problems(f.read_text()) for f in files}
+    # G08c: the shared text rules the egress package imports are held to the same list.
+    shared = sorted((REPO_ROOT / "src" / "agent_core_textscan").rglob("*.py"))
+    assert any(f.name == "text.py" for f in shared)
+    files += shared
+    found = {str(f.relative_to(REPO_ROOT)): _import_problems(f.read_text()) for f in files}
     assert {k: v for k, v in found.items() if v} == {}
 
 

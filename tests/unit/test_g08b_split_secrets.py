@@ -132,19 +132,32 @@ def test_a_secret_at_the_start_and_end_of_the_text_is_found() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "x" + PLAIN + "y",  # glued to other letters at both ends
-        "x" + PLAIN + " y",  # glued at the start
-        "x " + PLAIN + "y",  # glued at the end
         "pass+word+value01",  # split by a character that is not a separator
-        "xpass word value01",  # starts inside a piece
-        "pass word value01x",  # ends inside a piece
         "pass word value0",  # one character short
     ],
-    ids=["glued", "glued-start", "glued-end", "plus", "inside-start", "inside-end", "short"],
+    ids=["plus", "short"],
 )
 def test_what_is_not_the_secret_is_not_found(text: str) -> None:
     assert "FINGERPRINT" not in _g08_rules(text, PLAIN, SEMI)
     assert _g05_reason(_body(text), PLAIN, SEMI) != "INSPECT:FINGERPRINT:body"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x" + PLAIN + "y",  # glued to other letters at both ends
+        "x" + PLAIN + " y",  # glued at the start
+        "x " + PLAIN + "y",  # glued at the end
+        "xpass word value01",  # starts inside a piece
+        "pass word value01x",  # ends inside a piece
+    ],
+    ids=["glued", "glued-start", "glued-end", "inside-start", "inside-end"],
+)
+def test_g08c_a_secret_glued_to_other_letters_is_found(text: str) -> None:
+    """G08c (P129 #2): every window of the squeezed text is compared, so what stands
+    next to a secret no longer hides it (G08b did not find these)."""
+    assert "FINGERPRINT" in _g08_rules(text, PLAIN, SEMI)
+    assert _g05_reason(_body(text), PLAIN, SEMI) == "INSPECT:FINGERPRINT:body"
 
 
 # ------------------------------------------------------------------ other views
