@@ -128,6 +128,46 @@ READONLY_PATHS = frozenset(
     {"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"}
 )
 
+# D122 (P119 #7): settings the profile never asks for; the inspected
+# container must show each unset (a daemon reports an unset field as null,
+# empty, 0 or false). What a real daemon reports is unconfirmed (an E-6 VM
+# check item).
+_UNSET_HOST = (
+    "Capabilities", "GroupAdd", "Ulimits", "OomScoreAdj", "OomKillDisable", "Cgroup",
+    "CpusetCpus", "CpuShares", "Annotations", "PublishAllPorts",
+)  # fmt: skip
+_UNSET_CONFIG = ("Entrypoint", "Tty", "OpenStdin")
+DEFAULT_SHM_BYTES = 64 << 20  # the daemon's default /dev/shm size: never more
+LOCAL_LOG_DRIVERS = frozenset({"json-file", "local", "journald"})  # no network sink
+APPARMOR_PROFILES = frozenset({"docker-default", ""})  # "": a host without AppArmor
+
+
+def _unasked(inspected: dict[str, Any], cmd: list[str] | None) -> list[str]:
+    """D122 (P119 #7): the inspected fields that the profile never sets, and
+    the command and working directory that were sent (``cmd`` None: the
+    command is not compared -- no caller does that)."""
+    host = inspected.get("HostConfig") or {}
+    config = inspected.get("Config") or {}
+    problems = [name for name in _UNSET_HOST if host.get(name) not in (None, "", 0, False, [], {})]
+    problems += [
+        f"Config.{name}"
+        for name in _UNSET_CONFIG
+        if config.get(name) not in (None, "", 0, False, [], {})
+    ]
+    shm = host.get("ShmSize")
+    if shm is not None and (type(shm) is not int or not 0 <= shm <= DEFAULT_SHM_BYTES):
+        problems.append("ShmSize")
+    log = host.get("LogConfig")
+    if not isinstance(log, dict) or log.get("Type") not in LOCAL_LOG_DRIVERS:
+        problems.append("LogConfig")  # not reported, none, or a driver that sends elsewhere
+    if inspected.get("AppArmorProfile") not in (None, *APPARMOR_PROFILES):
+        problems.append("AppArmorProfile")
+    if cmd is not None and config.get("Cmd") != cmd:
+        problems.append("Config.Cmd")
+    if config.get("WorkingDir") != CONTAINER_TMP:
+        problems.append("Config.WorkingDir")
+    return problems
+
 
 def _expected_mounts(input_dir: Path | None) -> list[dict[str, Any]]:
     """D120 (T11-F3): the one mount a container may have: the approved
@@ -439,7 +479,12 @@ class DockerSandbox:
     # ------------------------------------------------------------ lifecycle
 
     def _verify(
-        self, inspected: dict[str, Any], input_dir: Path | None, cgroup_parent: str | None = None
+        self,
+        inspected: dict[str, Any],
+        input_dir: Path | None,
+        cgroup_parent: str | None = None,
+        *,
+        cmd: list[str] | None = None,
     ) -> list[str]:
         host = inspected.get("HostConfig") or {}
         config = inspected.get("Config") or {}
@@ -479,6 +524,7 @@ class DockerSandbox:
             paths = host.get(name)
             if not isinstance(paths, list) or not required <= set(paths):
                 problems.append(name)  # D120 (T11-F3): never looser than the default
+        problems.extend(_unasked(inspected, cmd))
         return problems
 
     def create(
@@ -504,9 +550,10 @@ class DockerSandbox:
             raise DockerError("the input is not a staged input of this area")
         if overrides:  # tests only: a container that differs from the profile
             host.update(overrides)
+        cmd = ["timeout", "-s", "KILL", str(seconds), "sh", "-c", script]
         body = {
             "Image": self.profile.image_id,
-            "Cmd": ["timeout", "-s", "KILL", str(seconds), "sh", "-c", script],
+            "Cmd": cmd,
             "User": self.profile.user,
             "Env": [f"PATH={_SAFE_PATH}"],
             "WorkingDir": CONTAINER_TMP,
@@ -526,7 +573,7 @@ class DockerSandbox:
         expected_parent = cgroup_parent
         if overrides and "CgroupParent" in overrides and cgroup_parent is None:
             expected_parent = overrides["CgroupParent"]  # tests only (E-5 A1 probe)
-        problems = self._verify(inspected, input_dir, expected_parent)
+        problems = self._verify(inspected, input_dir, expected_parent, cmd=cmd)
         labels = (inspected.get("Config") or {}).get("Labels") or {}
         if labels.get("agent_core.receipt_id") != str(receipt_id):
             problems.append("Labels")  # the container is bound to this Receipt
