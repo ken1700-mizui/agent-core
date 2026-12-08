@@ -371,7 +371,15 @@ def test_a_checkpoint_of_another_ledger_is_refused() -> None:
 
 
 @pytest.mark.parametrize(
-    "edit", ["drop_last_entry", "head_hash", "entry_signature", "entry_order", "head_seq"]
+    "edit",
+    [
+        "drop_last_entry",
+        "head_hash",
+        "entry_signature",
+        "last_signature",
+        "entry_order",
+        "head_seq",
+    ],
 )
 def test_a_p1_signed_checkpoint_that_does_not_hold_together_is_refused(edit: str) -> None:
     _, store, cp = _checkpointed()
@@ -382,6 +390,11 @@ def test_a_p1_signed_checkpoint_that_does_not_hold_together_is_refused(edit: str
         body["head_hash"] = "sha256:" + "0" * 64
     elif edit == "entry_signature":
         body["entries"][1]["signature"]["value"] = "0" * 64
+    elif edit == "last_signature":
+        # Only the signature check finds this one: the head is the last record, so no
+        # later link covers it, and the head hash is made again to match.
+        body["entries"][-1]["signature"]["value"] = "0" * 64
+        body["head_hash"] = entry_hash(SignedEntry.model_validate(body["entries"][-1]))
     elif edit == "entry_order":
         body["entries"][0], body["entries"][1] = body["entries"][1], body["entries"][0]
     else:
