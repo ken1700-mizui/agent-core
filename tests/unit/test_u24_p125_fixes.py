@@ -92,7 +92,8 @@ def test_p125_1_a_decision_with_a_filler_or_a_blank_is_refused_when_none_is_reco
 
 
 @pytest.mark.parametrize(
-    "ch", [*FILLERS, *BLANKS, *(chr(c) for c in (0x200B, 0xAD, 0x34F, 0xE0041))]
+    "ch",
+    [*FILLERS, *BLANKS, *(chr(c) for c in (0x200B, 0xAD, 0x34F, 0xE0041, 0xFFF9, 0x0600))],
 )
 def test_p125_1_the_carried_text_holds_plain_spaces_only(ch: str) -> None:
     summary = _summary(goal=_claim(f"Summarise{ch}report{ch}A."))
@@ -197,8 +198,8 @@ def _synthetic_world(path: Path) -> Any:
 # ---------------------------------------------------------------- INFO 7: the counted fields
 
 
-def _counted(*trials: e.TrialRecord) -> str:
-    exp = SimpleNamespace(trials={str(t.trial_id): t for t in trials}, reconciliations=())
+def _counted(*trials: e.TrialRecord, recs: tuple[Any, ...] = ()) -> str:
+    exp = SimpleNamespace(trials={str(t.trial_id): t for t in trials}, reconciliations=recs)
     return sr._counted(exp)  # type: ignore[arg-type]
 
 
@@ -255,9 +256,12 @@ def test_info7_the_counted_fields_are_fixed() -> None:
                     None if t.retry_of is None else str(t.retry_of),
                 ]
             ],
-            "reconciliations": [],
+            "reconciliations": [[str(t.trial_id), "res.1", 7, 3]],
         }
     )
     expected = "sha256:" + hashlib.sha256(sr._COUNTED_DOMAIN + body.encode()).hexdigest()
-    assert _counted(t) == expected
+    rec = SimpleNamespace(
+        trial_id=t.trial_id, reservation_ref="res.1", settled_xtu=7, released_xtu=3
+    )
+    assert _counted(t, recs=(rec,)) == expected
     assert b.new_id(TrialId) != t.trial_id
