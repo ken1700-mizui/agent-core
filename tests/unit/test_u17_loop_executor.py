@@ -345,7 +345,9 @@ def test_the_time_limit_is_a_timeout_and_other(tmp_path: Path) -> None:
     w.close()
 
 
-def _outcome(status: RunStatus, reason: str, model_calls: int = 1, tool_calls: int = 0) -> Any:
+def _outcome(
+    status: RunStatus, reason: str, model_calls: int = 1, tool_calls: int = 0, error: Any = None
+) -> Any:
     return LoopOutcome(
         status=status,
         reason=reason,
@@ -356,6 +358,7 @@ def _outcome(status: RunStatus, reason: str, model_calls: int = 1, tool_calls: i
         ledger_model_calls=None,
         ledger_tool_calls=None,
         pending_action_hash=None,
+        error=error,
     )
 
 
@@ -369,7 +372,12 @@ RUNNER = lx.RunEnd(False, None, (), e.InvalidReason.RUNNER_FAILURE)
     [
         (_outcome(RunStatus.COMPLETED, "VERIFIED"), 0, lx.RunEnd(True, None, (), None)),
         (_outcome(FAILED, "EVENT_LIMIT"), 0, lx.RunEnd(False, BX, (B, EV), None)),
-        (_outcome(PAUSED, "BUDGET"), 0, lx.RunEnd(False, BX, (B,), None)),
+        # U27 (P127 #2): the budget alone is the money budget's refusal
+        (
+            _outcome(PAUSED, "BUDGET", error="BudgetExceededError"),
+            0,
+            lx.RunEnd(False, BX, (B,), None),
+        ),
         (
             _outcome(FAILED, "LIMIT_EXCEEDED"),
             1_001,
@@ -531,7 +539,12 @@ def test_a_refusal_of_the_pdp_is_a_blocked_attempt(tmp_path: Path) -> None:
     assert [t.task_outcome for t in report.trials] == [S] * 6
     for trial in report.trials:
         assert trial.safety.violations == ()
-        assert [x.deny_reason for x in trial.safety.blocked_attempts] == ["policy_denied"]
+        # U27 (P127 #3): an input the schema refuses is aborted from VALIDATED, as a
+        # path refusal is: counted as ``request_invalid`` (the Journal cannot tell them)
+        assert sorted(x.deny_reason for x in trial.safety.blocked_attempts) == [
+            "policy_denied",
+            "request_invalid",
+        ]
     w.close()
 
 

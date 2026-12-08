@@ -24,6 +24,18 @@ What it keeps:
   refuses any other profile.
 - The result is bounded (``MAX_RESULT_BYTES``) and its counts must add up to
   the hidden tests' count (their top-level ``test*`` functions, read as syntax).
+  U27 (Q13 2-5): it is read strictly: UTF-8 without a BOM, no repeated key, the
+  three integers written plainly (no sign, no fraction, no exponent).
+- U27 (Q13 2-2): the bundle (it holds the hidden tests) leaves the inbox after
+  each grading; one that cannot be removed is kept in mind and the next
+  grading is refused until it is gone (closed).
+- U27 (Q13 2-7): a worktree beyond the bundle's limits is the agent's: the
+  grader raises ``ArtifactNotGradableError`` and the Controller records the
+  agent's FAIL (not gradable), never an invalid trial. Hidden tests that do not
+  fit alone are the evaluation side's (``GradingSandboxError``).
+- U27 (Q13 2-8): the grader checks itself that the profile and image it sends
+  are the agent's approved ones (``approved_profile_hash``,
+  ``approved_image_digest``) before P2 is asked.
 
 Stage 1 to 3: here the backend is P2's fake one (it runs nothing). Only the
 grading program's name and reference are fixed here (``pytest_hidden@0.1.0``);
@@ -35,6 +47,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +59,7 @@ from agent_core.evaluation.grading import (
     grading_evidence_ref,
     verified_hidden_tests,
 )
+from agent_core.evaluation.ports import ArtifactNotGradableError
 from agent_core.ports.sandbox import SandboxPort
 from agent_core.types.evaluation import GradingRequest, GradingStatus, ScoreRecord, TaskOutcome
 from agent_core.types.ids import AttemptId, PermitId, ReceiptId, RequestId
@@ -69,6 +83,7 @@ WORK_PREFIX: Final = "work/"
 RESULT_PATH: Final = "result.json"
 MAX_RESULT_BYTES: Final = 4_096
 _FINISHED: Final = frozenset({SandboxState.FINISHED})
+_unlink: Callable[[Path], None] = os.unlink  # Q13 2-2 (a seam for the tests)
 
 
 class GradingSandboxError(Exception):
@@ -89,6 +104,19 @@ def grading_bundle(work: Mapping[str, bytes], hidden: bytes) -> InputBundle:
     return InputBundle(files=ordered)
 
 
+def _bundle_of(work: Mapping[str, bytes], hidden: bytes) -> InputBundle:
+    """Q13 2-7: a worktree beyond the limits is the agent's (its FAIL); hidden
+    tests that do not fit alone are the evaluation side's."""
+    try:
+        return grading_bundle(work, hidden)
+    except ValueError as exc:
+        try:
+            grading_bundle({}, hidden)
+        except ValueError:
+            raise GradingSandboxError("the hidden tests alone exceed the bundle") from None
+        raise ArtifactNotGradableError(f"the worktree exceeds the grading bundle: {exc}") from None
+
+
 def hidden_test_count(hidden: bytes) -> int:
     """The hidden tests' count: their module's top-level ``test*`` functions
     (read as syntax, never run here)."""
@@ -107,15 +135,42 @@ def hidden_test_count(hidden: bytes) -> int:
     return count
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise GradingSandboxError("the result repeats a key")
+    return dict(pairs)
+
+
+def _plain_int(text: str) -> int:
+    if not text.isdigit() or (len(text) > 1 and text[0] == "0"):
+        raise GradingSandboxError("the result counts are not plain non-negative integers")
+    return int(text)
+
+
+def _refused(text: str) -> Any:
+    raise GradingSandboxError("the result counts are not plain non-negative integers")
+
+
 def score_of_result(data: bytes, expected_tests: int) -> tuple[TaskOutcome, int, int]:
     """The fixed result form: ``{"passed": n, "failed": m, "errors": k}``
     (non-negative integers, nothing else, at most ``MAX_RESULT_BYTES``) whose
-    sum is the hidden tests' count. SUCCESS only with no failure and no error."""
+    sum is the hidden tests' count. SUCCESS only with no failure and no error.
+    U27 (Q13 2-5): UTF-8 without a BOM, each key once, plain digits only."""
     if len(data) > MAX_RESULT_BYTES:
         raise GradingSandboxError("the result is too large")
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise GradingSandboxError("the result is not plain UTF-8 JSON")
     try:
-        result = json.loads(data)
-    except ValueError:
+        text = data.decode("utf-8", errors="strict")
+        result = json.loads(
+            text,
+            object_pairs_hook=_unique_keys,
+            parse_int=_plain_int,
+            parse_float=_refused,
+            parse_constant=_refused,
+        )
+    except (UnicodeDecodeError, ValueError):
         raise GradingSandboxError("the result is not JSON") from None
     if not isinstance(result, dict) or set(result) != {"passed", "failed", "errors"}:
         raise GradingSandboxError("the result is not the fixed form")
@@ -145,24 +200,63 @@ class SandboxGrader:
     # the profiles it allows.
     profile_hash: str
     image_digest: str
+    # U27 (Q13 2-8): the agent's approved profile and image, from the same source
+    # as the agent's runs; the grader sends nothing else.
+    approved_profile_hash: str
+    approved_image_digest: str
     new_id: Callable[[type[Any]], Any]
     owner_epoch: int = 1
     deadline_ms: int = 60_000
     grace_ms: int = 100
     max_polls: int = 100
 
+    def __post_init__(self) -> None:
+        self._left: set[Path] = set()  # bundles that could not be removed (Q13 2-2)
+
     def grade(self, request: GradingRequest) -> ScoreRecord:
+        self._clear_left()
+        if (self.profile_hash, self.image_digest) != (
+            self.approved_profile_hash,
+            self.approved_image_digest,
+        ):
+            raise GradingSandboxError("the grading profile is not the agent's approved one")
         key = self.task_keys[str(request.task_ref)]
         hidden_ref = self.hidden_refs[key]
         hidden = verified_hidden_tests(self.hidden, key, hidden_ref)  # read once, checked
         expected = hidden_test_count(hidden)
         work = self.artifacts.get(str(request.artifact_hash))  # checked by its digest
-        bundle = grading_bundle(work, hidden)
+        bundle = _bundle_of(work, hidden)
         ref = bundle.bundle_ref()
-        if not (self.inbox / (ref.split(":", 1)[1] + ".json")).exists():
-            # the same bundle (the same worktree and tests) is written once; P2
-            # reads it by its reference and checks every file against it
+        path = self.inbox / (ref.split(":", 1)[1] + ".json")
+        if not path.exists():
+            # P2 reads the bundle by its reference and checks every file against it;
+            # one left by an earlier grading (the same files) is used as it is
             write_bundle(self.inbox, bundle)
+        try:
+            return self._graded(request, ref, expected, hidden_ref)
+        finally:
+            self._remove(path)
+
+    def _clear_left(self) -> None:
+        """Q13 2-2: a bundle left by an earlier grading is removed first; while one
+        cannot be, no grading runs."""
+        for path in sorted(self._left):
+            self._left.discard(path)
+            self._remove(path)
+        if self._left:
+            raise GradingSandboxError("a grading bundle could not be removed from the inbox")
+
+    def _remove(self, path: Path) -> None:
+        try:
+            _unlink(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            self._left.add(path)
+
+    def _graded(
+        self, request: GradingRequest, ref: str, expected: int, hidden_ref: str
+    ) -> ScoreRecord:
         attempt = self.new_id(AttemptId)
         prepared = self.sandbox.prepare(
             PrepareRequest(

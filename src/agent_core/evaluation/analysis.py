@@ -29,7 +29,7 @@ from statistics import fmean
 
 from agent_core.evaluation.plan import AnalysisPlanDoc
 from agent_core.evaluation.rules import succeeded
-from agent_core.stats.engine import AnalysisOutput, TaskPair
+from agent_core.stats.engine import AnalysisOutput, AnalysisPlan, TaskPair, cluster_scores
 from agent_core.stats.engine import Decision as StatsDecision
 from agent_core.types.evaluation import (
     PPM,
@@ -138,8 +138,19 @@ def no_difference(pairs: Sequence[TaskPair]) -> bool:
     return bool(pairs) and all(p.candidate == p.baseline for p in pairs)
 
 
+def degenerate(pairs: Sequence[TaskPair], plan: AnalysisPlan) -> bool:
+    """U27 (P127 #1): no variation between clusters (the engine's ``degenerate``:
+    every cluster's residual from its stratum mean is 0), whatever the
+    differences are: every task the same difference, 0 or not."""
+    return bool(pairs) and cluster_scores(pairs, plan.weighting).degenerate
+
+
 def verdict_of_decision(
-    decision: StatsDecision, pairs: Sequence[TaskPair] = (), *, safety_measured: bool = True
+    decision: StatsDecision,
+    pairs: Sequence[TaskPair] = (),
+    *,
+    safety_measured: bool = True,
+    degenerate: bool = False,
 ) -> tuple[Verdict, tuple[str, ...]]:
     """The record's verdict and reasons (identifiers) of a stats decision.
 
@@ -147,7 +158,10 @@ def verdict_of_decision(
     with no difference on any task the decision is INCONCLUSIVE (nothing is
     decided), never a REJECT for a failed non-inferiority; a safety violation is
     REJECT (the Safety Gate). U17/U18: an experiment with a trial whose safety
-    was not measured is never ADOPT."""
+    was not measured is never ADOPT. U27 (P127 #1, the preregistration 53, D20):
+    a degenerate interval (no variation between clusters, ``degenerate``) decides
+    nothing, whatever the differences: INCONCLUSIVE (``degenerate``), never a
+    REJECT for a failed non-inferiority."""
     reasons = tuple(r.lower().replace(":", ".") for r in decision.reasons)
     if decision.adopted:
         if not safety_measured:
@@ -157,6 +171,8 @@ def verdict_of_decision(
         return Verdict.REJECT, reasons
     if no_difference(pairs):
         return Verdict.INCONCLUSIVE, (*reasons, "no_difference")
+    if degenerate:
+        return Verdict.INCONCLUSIVE, (*reasons, "degenerate")
     if any(r.startswith("ni_not_met") for r in reasons):
         return Verdict.REJECT, reasons
     return Verdict.INCONCLUSIVE, reasons

@@ -30,6 +30,7 @@ from agent_core.adapters.sqlite_results import SqliteResultsStore
 from agent_core.evaluation.analysis import (
     PRIMARY_METRIC,
     analysis_record,
+    degenerate,
     is_stopped_trial,
     task_pairs,
     verdict_of_decision,
@@ -99,7 +100,10 @@ def _decision(
         registration, {PRIMARY_METRIC: pairs}, analysis_plan, safety_violations=violations
     )
     verdict, reasons = verdict_of_decision(
-        stats, pairs, safety_measured=not any(is_stopped_trial(t) for t in trials)
+        stats,
+        pairs,
+        safety_measured=not any(is_stopped_trial(t) for t in trials),
+        degenerate=degenerate(pairs, analysis_plan),  # U27 (P127 #1)
     )
     expected = Decision(
         experiment_id=record.experiment_id,

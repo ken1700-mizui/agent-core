@@ -53,6 +53,13 @@ class TrialExecution:
     unresolved: Unresolved
 
 
+class ArtifactNotGradableError(Exception):
+    """U27 (Q13 2-7): the trial's artifact cannot be graded by its own fault (the
+    agent's worktree is beyond the grading bundle's limits). The Controller
+    records the agent's FAIL (not gradable), never an invalid trial: an agent
+    cannot turn a failure into one left out of the analysis."""
+
+
 class ArtifactStorePort(Protocol):
     """U21: the evaluation side's store of trial artifacts (a trial's final
     worktree), content-addressed. ``get`` checks the digest of what it reads;

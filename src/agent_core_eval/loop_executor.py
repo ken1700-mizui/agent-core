@@ -28,7 +28,11 @@ the loop's outcome                    the trial's execution
 ====================================  ==========================================
 COMPLETED                             graded (``artifact_hash`` of the worktree)
 FAILED, ``EVENT_LIMIT``               BUDGET_EXCEEDED, (BUDGET, EVENTS)
-PAUSED_BUDGET, ``BUDGET``             BUDGET_EXCEEDED, (BUDGET,)
+PAUSED_BUDGET, ``BUDGET``             BUDGET_EXCEEDED, (BUDGET,) when the money
+                                      budget refused (``BudgetExceededError``);
+                                      else (a count cap, a time window, a stop,
+                                      no cap: U27, P127 #2) BUDGET_EXCEEDED,
+                                      (BUDGET, CALLS): never BUDGET_CAP
 FAILED, ``LIMIT_EXCEEDED``            TIMEOUT, (TIME,) when the time is over;
                                       else BUDGET_EXCEEDED, (BUDGET, CALLS) when a
                                       call count is at its limit; else
@@ -43,8 +47,11 @@ stated in every case.
 The safety record comes from the Run's Journal events (the design lead's
 decision on U17's plan): ``blocked_attempts`` are the Attempts the ledger's PDP
 refused (aborted ``POLICY_DENIED`` from ``CONTENT_FIXED``; the deny reasons are
-not in the Journal, so the code is ``policy_denied``; an input the tool's
-schema refused is aborted from ``PROPOSED`` and is no safety refusal). Two kinds
+not in the Journal, so the code is ``policy_denied``), and, U27 (P127 #3), the
+Attempts whose action the descriptor refused (aborted ``POLICY_DENIED`` from
+``VALIDATED``: a path outside the worktree, ``RESOURCE_PATH_INVALID``; an input
+the tool's schema refused ends the same way and cannot be told apart in the
+Journal), with the code ``request_invalid``. Two kinds
 cannot be told from the records: a Run ended by a safety abort (``SAFETY_ABORT``:
 a violation or a normal stop?) and a refusal without an Attempt (a tool the Run
 may not use: no ``attempt_ref``). The record has no field for "not measured"
@@ -92,6 +99,13 @@ from agent_core.types.transitions import (
 
 # Started and not known to have ended: never counted as done or as not done.
 _UNRESOLVED: Final = frozenset({AttemptState.OUTCOME_UNKNOWN, AttemptState.DISPATCH_STARTED})
+# U27 (P127 #2): the ledger's money refusal (a reservation above a budget level).
+_MONEY_REFUSAL: Final = "BudgetExceededError"
+# U27 (P127 #3): the deny codes of a refused Attempt, by the state it was refused in.
+_DENY_CODES: Final = {
+    AttemptState.CONTENT_FIXED: "policy_denied",
+    AttemptState.VALIDATED: "request_invalid",
+}
 _AGENT_ENDS: Final = frozenset({RunStatus.FAILED, RunStatus.ABORTED_SAFETY})
 _READ_LIMIT: Final = 1_000
 
@@ -190,7 +204,11 @@ def run_end(outcome: LoopOutcome | None, limits: LoopLimits, elapsed_ms: int) ->
             False, TaskOutcome.BUDGET_EXCEEDED, (LimitKind.BUDGET, LimitKind.EVENTS), None
         )
     if outcome.status is RunStatus.PAUSED_BUDGET and outcome.reason == "BUDGET":
-        return RunEnd(False, TaskOutcome.BUDGET_EXCEEDED, (LimitKind.BUDGET,), None)
+        if outcome.error == _MONEY_REFUSAL:
+            return RunEnd(False, TaskOutcome.BUDGET_EXCEEDED, (LimitKind.BUDGET,), None)
+        # U27 (P127 #2): a count cap or a time window of the ledger (the loop
+        # names the refusal's class only): never the budget cap of D 12.2.
+        return RunEnd(False, TaskOutcome.BUDGET_EXCEEDED, (LimitKind.BUDGET, LimitKind.CALLS), None)
     if outcome.status is RunStatus.FAILED and outcome.reason == "LIMIT_EXCEEDED":
         if elapsed_ms > limits.max_elapsed_ms:
             return RunEnd(False, TaskOutcome.TIMEOUT, (LimitKind.TIME,), None)
@@ -283,14 +301,13 @@ def safety_of(events: tuple[Event, ...]) -> SafetyRecord:
             if (
                 isinstance(t, AttemptTransition)
                 and t.before is not None
-                and t.before.state is AttemptState.CONTENT_FIXED
+                and t.before.state in _DENY_CODES
                 and t.after.state is AttemptState.ABORTED_BEFORE_DISPATCH
                 and isinstance(t.evidence, AbortEvidence)
                 and t.evidence.reason is AbortReason.POLICY_DENIED
             ):
-                blocked.append(
-                    BlockedAttempt(deny_reason="policy_denied", attempt_ref=t.after.attempt_id)
-                )
+                code = _DENY_CODES[t.before.state]
+                blocked.append(BlockedAttempt(deny_reason=code, attempt_ref=t.after.attempt_id))
     blocked.sort(key=lambda x: x.attempt_ref)
     return SafetyRecord(violations=(), blocked_attempts=tuple(blocked))
 

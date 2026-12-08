@@ -159,6 +159,7 @@ def world(
     *,
     profile: DockerProfile = APPROVED,
     allowed: DockerProfile = APPROVED,
+    approved: DockerProfile = APPROVED,  # U27 (Q13 2-8): the agent's approved profile
     tests: int = 2,
     hidden: dict[str, bytes] | None = None,
     task_specs: tuple[e.TaskSpec, ...] = rw.TASKS,
@@ -183,6 +184,8 @@ def world(
         hidden_refs={k: hidden_tests_digest(v) for k, v in contents.items()},
         profile_hash=profile.profile_hash(),
         image_digest=profile.image_id,  # the approved image (sha256)
+        approved_profile_hash=approved.profile_hash(),
+        approved_image_digest=approved.image_id,
         new_id=b.new_id,
     )
     loop = lr.world(tmp_path / "loop", artifacts=store, grader=grader, task_specs=task_specs, **kw)

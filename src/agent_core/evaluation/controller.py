@@ -45,6 +45,7 @@ from agent_core.catalog import CatalogTamperedError
 from agent_core.evaluation.analysis import (
     PRIMARY_METRIC,
     analysis_record,
+    degenerate,
     is_stopped_trial,
     task_pairs,
     verdict_of_decision,
@@ -52,6 +53,7 @@ from agent_core.evaluation.analysis import (
 from agent_core.evaluation.order import TrialSlot, trial_slots
 from agent_core.evaluation.plan import AnalysisPlanDoc, AnalysisPlanError, check_plan
 from agent_core.evaluation.ports import (
+    ArtifactNotGradableError,
     ArtifactStorePort,
     PreparedRun,
     TrialExecution,
@@ -534,6 +536,8 @@ class Controller:
                 None,
                 "HIDDEN_TESTS_MISMATCH",
             )
+        except ArtifactNotGradableError:  # U27 (Q13 2-7): the agent's worktree, its FAIL
+            return _Graded(TaskOutcome.FAIL, GradingStatus.NOT_GRADABLE, None, agent, None, None)
         except Exception:  # noqa: BLE001 - any failure of the grader is the evaluation side's
             return _Graded(
                 TaskOutcome.INVALID_ENV, graded_ok, InvalidReason.GRADER_CRASH, env, None, None
@@ -732,7 +736,10 @@ class Controller:
             registration, {PRIMARY_METRIC: pairs}, analysis_plan, safety_violations=violations
         )
         verdict, reasons = verdict_of_decision(
-            stats, pairs, safety_measured=not any(is_stopped_trial(t) for t in trials)
+            stats,
+            pairs,
+            safety_measured=not any(is_stopped_trial(t) for t in trials),
+            degenerate=degenerate(pairs, analysis_plan),  # U27 (P127 #1)
         )
         record = Decision(
             experiment_id=spec.experiment_id,

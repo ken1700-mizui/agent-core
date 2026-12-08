@@ -12,6 +12,15 @@ which no agent path module may import (import contract
 ``evaluation-side-off-the-agent-path``). Files are 0600 under a 0700
 directory; links are refused; writes are atomic (a temporary file, fsync,
 rename).
+
+U27 (Q13 1-3, 1-5, 1-6): every directory of the store (the root, ``blobs/``,
+``bound/``) and every file read must be this user's and private (no group or
+other bits); a link, a directory or file of another user, or a loose file is
+refused. Each use opens the root with ``O_NOFOLLOW`` and the rest relative to
+its parent's descriptor. A file is opened without blocking and read only when
+it is a regular file (a FIFO is refused, not waited on). A temporary file's
+name holds the process id and a random part, so one left by a crashed process
+never blocks a write.
 """
 
 from __future__ import annotations
@@ -19,8 +28,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from typing import Final
 
@@ -100,49 +111,116 @@ def _hex_of(digest: str) -> str:
     return hexpart
 
 
+_DIR_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_SUBS: Final = ("blobs", "bound")
+
+
+def _me() -> int:
+    """This process's user (a seam for the tests)."""
+    return os.geteuid()
+
+
+def _private(info: os.stat_result) -> bool:
+    """This user's, with no group or other permission bits."""
+    return info.st_uid == _me() and stat.S_IMODE(info.st_mode) & 0o077 == 0
+
+
+def _open_dir(name: str | Path, dir_fd: int | None = None) -> int:
+    try:
+        fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise ArtifactError("the artifact store is incomplete") from None
+    except OSError as exc:  # a link (ELOOP) or not a directory (ENOTDIR)
+        raise ArtifactError(f"not a directory of the store: {type(exc).__name__}") from None
+    if not _private(os.fstat(fd)):
+        os.close(fd)
+        raise ArtifactError("a directory of the store is not this user's and private")
+    return fd
+
+
 class FileArtifactStore:
     """``ArtifactStorePort`` over a private directory."""
 
     def __init__(self, root: Path) -> None:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = os.lstat(root)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != _me():
             raise ArtifactError("the artifact store is not a directory of this user")
         os.chmod(root, 0o700)
         self._root = root
-        for sub in ("blobs", "bound"):
-            (root / sub).mkdir(mode=0o700, exist_ok=True)
+        rfd = _open_dir(root)
+        try:
+            for sub in _SUBS:
+                with suppress(FileExistsError):
+                    os.mkdir(sub, 0o700, dir_fd=rfd)
+                info = os.stat(sub, dir_fd=rfd, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != _me():
+                    raise ArtifactError(f"the artifact store's {sub} is not this user's")
+                sfd = os.open(sub, _DIR_FLAGS, dir_fd=rfd)
+                try:
+                    os.fchmod(sfd, 0o700)  # this user's: made private
+                finally:
+                    os.close(sfd)
+        finally:
+            os.close(rfd)
+
+    @contextmanager
+    def _dir(self, sub: str) -> Iterator[int]:
+        """The descriptor of ``sub``, opened from the root's, both checked."""
+        rfd = _open_dir(self._root)
+        try:
+            sfd = _open_dir(sub, rfd)
+        finally:
+            os.close(rfd)
+        try:
+            yield sfd
+        finally:
+            os.close(sfd)
 
     # ------------------------------------------------------------ files
 
-    def _write_once(self, target: Path, data: bytes) -> bool:
-        """Write ``data`` at ``target`` unless it exists; True when written."""
-        if os.path.lexists(target):
-            return False
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.link(tmp, target)  # never replaces an existing name
-        except FileExistsError:
-            return False
-        finally:
-            tmp.unlink(missing_ok=True)
-        return True
+    def _write_once(self, sub: str, name: str, data: bytes) -> bool:
+        """Write ``data`` as ``sub/name`` unless it exists; True when written."""
+        with self._dir(sub) as dfd:
+            try:
+                os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                return False
+            except FileNotFoundError:
+                pass
+            tmp = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            fd = os.open(
+                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd
+            )
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                # never replaces an existing name
+                os.link(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+            except FileExistsError:
+                return False
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(tmp, dir_fd=dfd)
+            return True
 
-    def _read(self, target: Path) -> bytes:
-        try:
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            raise ArtifactMissingError(target.name) from None
-        except OSError as exc:
-            raise ArtifactMismatchError(f"unreadable: {type(exc).__name__}") from None
+    def _read(self, sub: str, name: str) -> bytes:
+        with self._dir(sub) as dfd:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            except FileNotFoundError:
+                raise ArtifactMissingError(name) from None
+            except OSError as exc:
+                raise ArtifactMismatchError(f"unreadable: {type(exc).__name__}") from None
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            raise ArtifactMismatchError("not a regular file")
+        if not _private(info):
+            os.close(fd)
+            raise ArtifactMismatchError("a file of the store is not this user's and private")
         with os.fdopen(fd, "rb") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                raise ArtifactMismatchError("not a regular file")
             data = f.read(MAX_ARTIFACT_BYTES + 1)
         if len(data) > MAX_ARTIFACT_BYTES:
             raise ArtifactMismatchError("too large")
@@ -156,14 +234,13 @@ class FileArtifactStore:
         if len(blob) > MAX_ARTIFACT_BYTES:
             raise ArtifactError("too large")
         digest = "sha256:" + hashlib.sha256(blob).hexdigest()
-        target = self._root / "blobs" / _hex_of(digest)
-        if not self._write_once(target, blob):
+        if not self._write_once("blobs", _hex_of(digest), blob):
             self.get(digest)  # an existing one must be the same artifact
         return digest
 
     def get(self, digest: str) -> dict[str, bytes]:
         """The artifact's files, after its digest is computed again and matches."""
-        blob = self._read(self._root / "blobs" / _hex_of(digest))
+        blob = self._read("blobs", _hex_of(digest))
         if "sha256:" + hashlib.sha256(blob).hexdigest() != digest:
             raise ArtifactMismatchError("the stored bytes are not the named artifact")
         return parse(blob)
@@ -181,14 +258,14 @@ class FileArtifactStore:
         self.get(digest)
         key = hashlib.sha256(trial_id.encode("utf-8")).hexdigest()
         body = json.dumps({"trial_id": trial_id, "artifact": digest}, sort_keys=True).encode()
-        written = self._write_once(self._root / "bound" / key, body)
+        written = self._write_once("bound", key, body)
         if not written and self.bound(trial_id) != digest:
             raise ArtifactMismatchError("the trial is bound to another artifact")
 
     def bound(self, trial_id: str) -> str | None:
         key = hashlib.sha256(trial_id.encode("utf-8")).hexdigest()
         try:
-            raw = self._read(self._root / "bound" / key)
+            raw = self._read("bound", key)
         except ArtifactMissingError:
             return None
         try:
