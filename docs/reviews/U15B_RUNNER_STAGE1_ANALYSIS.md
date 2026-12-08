@@ -56,6 +56,7 @@
 - T0 の判断：
   - `new_work_level(trial_event_cap)` が LIMITED。新しい試行のイベントを足すと P-2 の限りに届く。
   - または、実験の作業単位の counter の余りが `trial_event_cap` より小さい。
+- **U16 で直した（設計担当の決定）**：次の試行の分に加えて、閉じる操作の分の余り（`CLOSE_RESERVE_EVENTS` = 16）が残っているうちに切り替え、限りに達する前に閉じる。閉じる操作は Journal のイベントを書かない（測った）。余りは、試行の上限を超える量（最大 13）と予備。それでも閉じられない時は、今のまま `CAPACITY_LIMITED` で止まる。
 - 切り替え：
   - `close` → `open_home(後継の id)` → `open_successor`。
   - closing の `invalid_trial_xtu` と `retry_xtu` は、そのホームの試行から：無効な試行の確定、有効なやり直しの確定。
@@ -88,6 +89,7 @@
 - 検査は各操作の前（`_guard`）。比べるのは `sm.state.run_seqs[run_id]`（その Run の Journal の最後の位置）。
 - 終わりの記録は、既存の `TerminationReason.LIMIT_EXCEEDED`（記録の値を足さない）。`LoopOutcome.reason` は `EVENT_LIMIT`。
 - 試行の記録【決定：設計担当】：`BUDGET_EXCEEDED`、`limits_hit = (BUDGET, EVENTS)`、打ち切りの理由は `OTHER`。U13 の文書の決 9 の文を直した。
+- **上限の意味**【決定：設計担当、U15b の後】：「Run のイベントがこの数に達したら、次の操作の前に止める。超える量は最大 13（1 回の操作と終わりの記録の分。この台本で測った値）」。
 - 超える量【実験】：書く操作と終わりの台本で、上限を 3、9、40、60 にすると、終わりの時のイベントは 7、21、53、…。超える量は最大 13 で、1 回の操作と終わりの記録の分の内。上限なしでは 82 で COMPLETED。
 - 本物の Agent のループを試行の実行者につなぐ所（`TrialExecutorPort` の実装）は、まだ作っていない【未確認】。
   - U15a・U15b の実行者は、試験の世界の合成の gate。
