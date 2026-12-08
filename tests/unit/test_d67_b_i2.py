@@ -366,9 +366,11 @@ def test_t02_recovery_after_b_is_not_excused(tmp_path: Path) -> None:
 def test_d66_10_e_the_inventory_names_every_judged_case_and_each_row_once() -> None:
     from support import e6_requirements as req
 
-    assert set(JUDGED) <= req.JUDGE_CASES | {"IB-01", "DIAG-01"}
+    # D125 (T17-F6): DIAG-01 now traces to DR-2, so only IB-01 is outside
+    assert set(JUDGED) <= req.JUDGE_CASES | {"IB-01"}
     statuses = [req.status(r) for r in req.REQUIREMENTS]
-    assert len(statuses) == len(req.REQUIREMENTS) == 101  # rows, not tests
+    # rows, not tests; D125 (T17-F6) added DR-2 (DIAG-01): 101 -> 102
+    assert len(statuses) == len(req.REQUIREMENTS) == 102
     assert set(statuses) <= set(req.STATUSES)
     by_id = {r.rid: req.status(r) for r in req.REQUIREMENTS}
     # D72: D71 independently resolved P5-C within its local requirement
