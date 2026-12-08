@@ -46,6 +46,7 @@ DEC = "2026-12"
 JAN = "2027-01"
 P1_KEY_ID = "spend-test-1"
 OWNER_KEY_ID = "owner-1"
+LEDGER_ID = "ledger-1"  # G06d: the resume signature covers the ledger id
 
 
 def _p1() -> HmacSha256Signer:
@@ -61,7 +62,10 @@ def _ledger(
 ) -> tuple[SpendLedger, FakeSpendStore]:
     store = store if store is not None else FakeSpendStore()
     owner_verifier = owner if owner is not None else _owner()
-    return SpendLedger(store=store, signer=_p1(), owner_verifier=owner_verifier), store
+    ledger = SpendLedger(
+        store=store, signer=_p1(), owner_verifier=owner_verifier, ledger_id=LEDGER_ID
+    )
+    return ledger, store
 
 
 def _open(ledger: SpendLedger, month: str = DEC, *, amount: int, cap: int, env: str = "a") -> None:
@@ -108,7 +112,9 @@ def _resume(
     no = stop.body.stop_no if stop_no is None else stop_no
     digest = entry_hash(stop) if stop_hash is None else stop_hash
     sig = (signer or _owner()).sign(
-        month_resume_message(month=stop.body.month, stop_no=no, stop_hash=digest)
+        month_resume_message(
+            ledger_id=LEDGER_ID, month=stop.body.month, stop_no=no, stop_hash=digest
+        )
     )
     return ledger.resume_month(
         month=stop.body.month, stop_no=no, stop_hash=digest, owner_signature=sig
@@ -163,6 +169,7 @@ def test_a_resume_inside_the_cap_lifts_the_stop() -> None:
     (stop,) = _stops(store)
     resumed = _resume(ledger, stop)
     assert resumed.body == MonthResume(
+        ledger_id=LEDGER_ID,
         month=DEC,
         stop_no=1,
         stop_hash=entry_hash(stop),
@@ -278,7 +285,9 @@ def test_a_resume_of_a_month_that_is_not_stopped_is_refused() -> None:
     (stop,) = _stops(store)
     _charge(ledger, 1, "c2", 0, 0)
     _resume(ledger, stop)
-    sig = _owner().sign(month_resume_message(month=DEC, stop_no=2, stop_hash=entry_hash(stop)))
+    sig = _owner().sign(
+        month_resume_message(ledger_id=LEDGER_ID, month=DEC, stop_no=2, stop_hash=entry_hash(stop))
+    )
     with pytest.raises(SpendRefusedError) as exc:
         ledger.resume_month(month=DEC, stop_no=2, stop_hash=entry_hash(stop), owner_signature=sig)
     assert _reason(exc) == "NOT_STOPPED"
@@ -286,14 +295,14 @@ def test_a_resume_of_a_month_that_is_not_stopped_is_refused() -> None:
 
 def test_the_p1_key_cannot_be_the_owner_key() -> None:
     with pytest.raises(ValueError, match="OWNER_KEY_IS_P1"):
-        SpendLedger(store=FakeSpendStore(), signer=_p1(), owner_verifier=_p1())
+        SpendLedger(store=FakeSpendStore(), signer=_p1(), owner_verifier=_p1(), ledger_id=LEDGER_ID)
     ledger, store = _overrun_by_pending()
     _charge(ledger, 1, "c2", 0, 0)
     (stop,) = _stops(store)
     _resume(ledger, stop)
     # Read with the P1 key as the owner verifier: the resume must not be trusted.
     with pytest.raises(SpendIntegrityError) as exc:
-        fold(store.entries, _p1(), owner_verifier=_p1())
+        fold(store.entries, _p1(), owner_verifier=_p1(), ledger_id=LEDGER_ID)
     assert exc.value.reason == "RULE:OWNER_KEY_IS_P1"
 
 
@@ -306,11 +315,15 @@ def test_a_resume_signed_with_the_p1_key_is_refused_even_by_a_p1_keyed_reader() 
     _charge(ledger, 1, "c2", 0, 0)
     (stop,) = _stops(store)
     head = store.entries[-1]
-    sig = _p1().sign(month_resume_message(month=DEC, stop_no=1, stop_hash=entry_hash(stop)))
-    body = MonthResume(month=DEC, stop_no=1, stop_hash=entry_hash(stop), owner_signature=sig)
+    sig = _p1().sign(
+        month_resume_message(ledger_id=LEDGER_ID, month=DEC, stop_no=1, stop_hash=entry_hash(stop))
+    )
+    body = MonthResume(
+        ledger_id=LEDGER_ID, month=DEC, stop_no=1, stop_hash=entry_hash(stop), owner_signature=sig
+    )
     store.raw_append(seal(seq=head.seq + 1, prev_hash=entry_hash(head), body=body, signer=_p1()))
     with pytest.raises(SpendIntegrityError) as exc:
-        fold(store.entries, _p1(), owner_verifier=_p1())
+        fold(store.entries, _p1(), owner_verifier=_p1(), ledger_id=LEDGER_ID)
     assert exc.value.reason == "RULE:OWNER_KEY_IS_P1"
 
 
@@ -319,7 +332,7 @@ def test_a_resume_cannot_be_read_without_the_owner_verifier() -> None:
     _charge(ledger, 1, "c2", 0, 0)
     (stop,) = _stops(store)
     _resume(ledger, stop)
-    fold(store.entries, _p1(), owner_verifier=_owner())
+    fold(store.entries, _p1(), owner_verifier=_owner(), ledger_id=LEDGER_ID)
     with pytest.raises(SpendIntegrityError) as exc:
         fold(store.entries, _p1())
     assert exc.value.reason == "RULE:OWNER_UNVERIFIABLE"
