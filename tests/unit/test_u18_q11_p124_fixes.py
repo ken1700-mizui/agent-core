@@ -185,6 +185,38 @@ def test_a_trial_record_that_could_not_be_written_is_recorded_first_at_the_resta
     w.close()
 
 
+def test_a_stopped_retry_is_recorded_as_the_retry_of_the_slots_last_trial(tmp_path: Path) -> None:
+    """The slot's first trial is invalid (an allowed reason); its retry's record
+    could not be written: at the restart the stopped retry names that trial."""
+
+    def script(slot: Any, n: int) -> rw.Behaviour:
+        if slot.order_index == 0 and n == 0:
+            return rw.Behaviour(invalid=e.InvalidReason.SANDBOX_HOST_FAILURE)
+        return rw.Behaviour()
+
+    w = rw.world(tmp_path, script=script)
+    real = w.store.append_trial
+    calls = {"n": 0}
+
+    def second_fails(record: e.TrialRecord) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("synthetic store failure")
+        real(record)
+
+    w.store.append_trial = second_fails  # type: ignore[method-assign]
+    with pytest.raises(OSError, match="store failure"):
+        w.controller.run(w.spec, w.doc)
+    (first,) = w.store.trials(w.spec.experiment_id)
+    report = w.controller.run(w.spec, w.doc)
+    stopped = report.trials[0]
+    assert is_stopped_trial(stopped)
+    assert stopped.retry_of == first.trial_id
+    assert report.trials[1].retry_of == stopped.trial_id
+    _ledger_matches(w)
+    w.close()
+
+
 def test_a_grader_crash_the_spec_allows_is_recorded_and_the_totals_match(tmp_path: Path) -> None:
     w = rw.world(tmp_path)
     w.grader.crash = True
