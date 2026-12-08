@@ -4,6 +4,7 @@
 > 元：② の Q10（`agent-core-evidence` `claude/q10-evidence` `8c5810a` の `reviews/q10/Q10_REPORT.md`、点検の木 `f5454f6`）と、設計担当の決定 1〜5（`instruction/G06d_instruction_3.md`）。
 > 始めの木：`dev/pre-3a` `1197626`（G06d の Q09 の直しの文書の commit。`docs/reviews/G06D_Q09_FIXES.md`）。
 > 表記：**【確認】** は走らせて、または読んで確かめたこと。**【実験】** は測った値。**【推測】** は確かめていない考え。**【提案】** は案。
+> G06e の注（2026-12-08）：決定 1 の「P1 の client が読んだ記録を持つ」形（2 章・6 章の 1・8 章の 3）は、Q12 の 2.1・2.2 への決定で変わった。今は client は何も持たず、P1 の `SpendLedger` が確かめ終えた印を持ち、印から読む（`docs/reviews/G06E_Q12_FIXES.md`）。8 章の 2（2 乗の `fold`）と 4（符号化された書式の文字）も、同じ文書で直した。この文書のほかの所は書いた時のまま。
 
 ## 1. 要約
 
