@@ -761,6 +761,103 @@ def assess_export(
     )
 
 
+@dataclass(frozen=True)
+class ComputedExport:
+    """D124 (W-C3b, W62 4.2, T17-F7): the export digest the AUTHORITY
+    computed from the bytes it read (``digest``), and what the writer's
+    manifest names as its digest (``claimed``: recorded, never used)."""
+
+    digest: str
+    claimed: object
+    files: int
+    size: int
+
+
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _read_tree(
+    fd: int, prefix: PurePosixPath, out: dict[str, bytes], left: list[int], depth: int
+) -> None:
+    """Every file under the directory ``fd``, read once through descriptors
+    (each name opened relative to its directory, never through a link, a
+    special file never read), within the bounds ``left`` = [files, bytes]."""
+    if depth > 8:
+        raise ExportError(f"{prefix}: the export is nested too deeply")
+    for name in sorted(os.listdir(fd)):
+        rel = prefix / name
+        try:
+            child = os.open(name, _FILE_FLAGS, dir_fd=fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ExportError(f"{rel}: a link") from exc
+            raise ExportError(f"{rel}: cannot be opened: {type(exc).__name__}") from exc
+        try:
+            before = os.fstat(child)
+            if stat.S_ISDIR(before.st_mode):
+                _read_tree(child, rel, out, left, depth + 1)
+                continue
+            if not stat.S_ISREG(before.st_mode):
+                raise ExportError(f"{rel}: not a regular file")
+            if before.st_nlink != 1:
+                raise ExportError(f"{rel}: multiply linked")
+            left[0] -= 1
+            if left[0] < 0:
+                raise ExportError("the export holds more files than its bound")
+            chunks: list[bytes] = []
+            size = 0
+            while chunk := os.read(child, 1 << 20):
+                size += len(chunk)
+                if size > left[1]:
+                    raise ExportError("the export is larger than its bound")
+                chunks.append(chunk)
+            left[1] -= size
+            if not _same(before, os.fstat(child)) or size != before.st_size:
+                raise ExportError(f"{rel}: changed while it was read")
+            out[rel.as_posix()] = b"".join(chunks)
+        finally:
+            os.close(child)
+
+
+def compute_export_digest(
+    directory: Path, *, max_bytes: int = 256 << 20, max_files: int = 256
+) -> ComputedExport:
+    """D124 (W-C3b, W62 4.2, T17-F7): the export digest computed by the
+    AUTHORITY itself. The export directory is opened component by component
+    without following links and every file under it is read ONCE through
+    descriptors, bounded (``max_files``, ``max_bytes`` in all); the envelope's
+    manifest must list exactly the files read, each with the size and SHA-256
+    of the bytes read (the rules of ``build_manifest``), and the digest is
+    computed over that manifest (``sha256(canonical(manifest without
+    manifest_sha256))``). The digest the writer names in the manifest is
+    returned apart (``claimed``) and never used. Raises ``ExportError``."""
+    read: dict[str, bytes] = {}
+    with _dir_fd(directory) as root:
+        _read_tree(root, PurePosixPath(), read, [max_files, max_bytes], 0)
+    envelope_bytes = read.pop(EXPORT, None)
+    if envelope_bytes is None:
+        raise ExportError("the export holds no envelope")
+    try:
+        envelope = json.loads(envelope_bytes)
+    except ValueError as exc:
+        raise ExportError("the export envelope is not JSON") from exc
+    manifest = envelope.get("manifest") if isinstance(envelope, dict) else None
+    if not isinstance(manifest, dict):
+        raise ExportError("the export envelope holds no manifest")
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    if body.get("v") != MANIFEST_VERSION:
+        raise ExportError("the manifest is of another version")
+    files = [
+        {"path": n, "size": len(d), "sha256": hashlib.sha256(d).hexdigest()}
+        for n, d in sorted(read.items())
+    ]
+    if body.get("files") != files:
+        raise ExportError("the manifest does not list exactly the bytes the export holds")
+    digest = hashlib.sha256(canonical(body)).hexdigest()
+    total = len(envelope_bytes) + sum(len(d) for d in read.values())
+    return ComputedExport(digest, manifest.get("manifest_sha256"), len(files), total)
+
+
 def verify_export(
     spec: RunSpec, directory: Path, *, execution_sha: str, approval_commit: str
 ) -> list[str]:

@@ -45,6 +45,7 @@ from typing import Any
 import pytest
 
 from support import e6_evidence as e6
+from support import e6_formal_world as fw
 from support import e6_harness as harness
 from support import e6_trust as trust
 from support import supervisor_world as dsw
@@ -576,17 +577,30 @@ def test_each_launch_has_its_own_collector_key_and_session(w: Any, lm: ModuleTyp
 # ---------------------------------------------------------------- export digest, verification (L6)
 
 
+def _export_dir(w: Any, name: str = "export") -> tuple[Path, str]:
+    """D124 (W-C3b): an export directory (one file and its envelope) and the
+    digest of its manifest."""
+    export = w.tmp / name
+    export.mkdir()
+    (export / "a.txt").write_bytes(b"synthetic export content")
+    return export, fw.write_envelope(export, w.spec, ["a.txt"])
+
+
 def test_the_export_digest_is_retained_once_for_the_launch(w: Any, lm: ModuleType) -> None:
+    """D124 (W-C3b, W62 4.2): the authority computes the digest from the
+    export directory; a digest given by the caller is refused (before D124 a
+    malformed digest was refused and a well-formed one retained as given)."""
     launch = w.launcher.launch(w.permit, w.inputs)
-    with pytest.raises(lm.LaunchRefusedError, match="digest"):
-        w.launcher.retain_export(launch, "D" * 64)
-    w.launcher.retain_export(launch, "d" * 64)
-    assert w.launcher.ledger.check(w.spec.run_id, "d" * 64)
+    with pytest.raises(lm.LaunchRefusedError, match="never by a digest"):
+        w.launcher.retain_export(launch, "d" * 64)
+    export, digest = _export_dir(w)
+    w.launcher.retain_export(launch, export)
+    assert w.launcher.ledger.check(w.spec.run_id, digest)
     with pytest.raises(lm.LaunchRefusedError, match="already retained"):
-        w.launcher.retain_export(launch, "e" * 64)
+        w.launcher.retain_export(launch, export)
     foreign = dataclasses.replace(launch)
     with pytest.raises(lm.LaunchRefusedError, match="not a launch of this launcher"):
-        w.launcher.retain_export(foreign, "e" * 64)
+        w.launcher.retain_export(foreign, export)
 
 
 def test_without_the_replay_no_bundle_is_made_and_the_refusal_is_recorded(
@@ -596,7 +610,7 @@ def test_without_the_replay_no_bundle_is_made_and_the_refusal_is_recorded(
     launcher = _open(lm, w)
     try:
         launch = launcher.launch(w.permit, w.inputs)
-        launcher.retain_export(launch, "d" * 64)
+        launcher.retain_export(launch, _export_dir(w)[0])
         with pytest.raises(trust.TrustError, match="no independent replay implementation"):
             launcher.verify(launch, w.tmp / "export")
         ops = [e["op"] for e in lm.verify_record(launcher.record.export(), OWNER_KEY, sealed=False)]
@@ -611,7 +625,7 @@ def test_without_the_replay_no_bundle_is_made_and_the_refusal_is_recorded(
 def test_every_operation_and_refusal_is_recorded_and_checkable(w: Any, lm: ModuleType) -> None:
     _refused(lm, w, None, "E6_NO_PERMIT")
     launch = w.launcher.launch(w.permit, w.inputs)
-    w.launcher.retain_export(launch, "d" * 64)
+    w.launcher.retain_export(launch, _export_dir(w)[0])
     w.launcher.close()
     data = w.launcher.record.export()
     entries = lm.verify_record(data, OWNER_KEY)

@@ -1336,15 +1336,40 @@ class TrustedLauncher:
             raise LaunchRefusedError("not a launch of this launcher")
         return launch
 
-    def retain_export(self, launch: Launch, export_digest: str) -> None:
-        """L6: the export digest of the launch's run, retained once."""
+    def retain_export(self, launch: Launch, export_dir: Path) -> None:
+        """L6: the export digest of the launch's run, retained once.
+
+        D124 (W-C3b, W62 4.2, T17-F7): the authority computes the digest
+        ITSELF from the export directory (``e6_artifacts.compute_export_digest``:
+        every file read once through descriptors, bounded); no digest is
+        taken from the caller (a ``str`` is refused, never read as a path)
+        and the digest the writer names in its manifest is never used: when
+        it is not the computed one, both are recorded (``retain_refused``)
+        and the export is refused."""
+        from support import e6_artifacts as art  # it builds on the trust module too
+        from support.e6_export import ExportError
+
         try:
             own = self._own(launch)
-            given: object = export_digest
-            if not (isinstance(given, str) and _HEX64.fullmatch(given)):
-                raise LaunchRefusedError("the export digest is not a SHA-256")
+            given: object = export_dir
+            if not isinstance(given, os.PathLike):
+                raise LaunchRefusedError(
+                    "the export is named by its directory, never by a digest or a string"
+                )
             if own.launch_id in self._retained:
                 raise LaunchRefusedError("the export digest of this launch is already retained")
+            try:
+                computed = art.compute_export_digest(Path(given))
+            except ExportError as exc:
+                raise LaunchRefusedError(f"the export cannot be read: {exc}") from exc
+            if computed.claimed != computed.digest:
+                claimed = computed.claimed
+                shown = claimed if isinstance(claimed, str) and _HEX64.fullmatch(claimed) else "?"
+                raise LaunchRefusedError(
+                    f"the export names the digest {shown}, the authority computed "
+                    f"{computed.digest}: refused"
+                )
+            export_digest = computed.digest
             try:
                 self._authority.ledger.retain(own.spec.run_id, export_digest)
             except trust.TrustError as exc:
@@ -1359,6 +1384,8 @@ class TrustedLauncher:
             launch_id=own.launch_id,
             run_id=own.spec.run_id,
             export_digest=export_digest,
+            export_files=computed.files,
+            export_bytes=computed.size,
         )
 
     def record_preflight(self, launch: Launch, ledger: Mapping[str, Any]) -> None:
@@ -1393,9 +1420,12 @@ class TrustedLauncher:
         except Exception as exc:
             self._note("verify_refused", reason=_reason(exc))
             raise
+        # D124 (W-C3b, W62 4.2 item 2): the bundle BODY's digest too, so that
+        # the owner outside the VM rebuilds the MAC from the body it is given
         self._record.append(
             _MINT, "verified", launch_id=own.launch_id, run_id=own.spec.run_id,
             export_digest=bundle.export_digest, bundle_mac=bundle.mac,
+            bundle_body_sha256=hashlib.sha256(bundle.body()).hexdigest(),
         )  # fmt: skip
         return bundle
 

@@ -13,8 +13,9 @@ synthetic ``OwnerAnchor`` ends at ``E6_NO_TRUSTED_LAUNCHER`` before the use
 - the P1 journal of the launch in the launcher's layout of the P1 homes, and
   its head confirmed by the authority (``confirm_journal_head``; W62 D-2: a
   formal run has a P1 journal);
-- the export (the DS record, its head, the diagnostic and its head) and the
-  export digest retained once for the launch;
+- the export (the DS record, its head, the diagnostic and its head, and the
+  envelope with their manifest) and the export digest retained once for the
+  launch (D124, W-C3b: computed by the authority from the directory);
 - a STAND-IN for the independent replay (it lives on B): it copies the record
   files into the authority's directory, keeps the journal image the launcher
   computed the confirmed head on (on B, keeping that image is W-C3b, W62 3.3
@@ -29,6 +30,7 @@ Synthetic only: temporary directories, the real supervisor over fakes.
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import shutil
 import sqlite3
@@ -49,6 +51,7 @@ from support import e6_evidence as e6
 from support import e6_launcher as lm
 from support import e6_trust as trust
 from support import supervisor_world as dsw
+from support.e6_export import build_manifest
 from support.e6_identity import TrustAnchor
 from support.e6_observations import chain_next, chain_start, resign
 from support.fakes import append_next
@@ -184,6 +187,22 @@ def install_replay(
     monkeypatch.setattr(trust, "REPLAY_MODULE", module_name)
 
 
+def write_envelope(
+    export: Path, spec: e6.RunSpec, files: tuple[str, ...] | list[str] = RECORD_FILES
+) -> str:
+    """D124 (W-C3b, W62 4.2): the export envelope over ``files`` (the record
+    files by default; the form ``export_run`` writes), so that the authority computes the export
+    digest from the directory itself; returns the manifest's digest."""
+    manifest = build_manifest(
+        export, list(files), run_id=spec.run_id, spec_digest=spec.digest,
+        execution_sha=spec.execution_sha, collection_id=str(spec.evidence["collection_id"]),
+    )  # fmt: skip
+    envelope = {"status": "complete", "problems": [], "manifest": manifest,
+                "approval_commit": V_SHA}  # fmt: skip
+    (export / "export.json").write_bytes(json.dumps(envelope, sort_keys=True).encode())
+    return str(manifest["manifest_sha256"])
+
+
 def make_world(
     tmp: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -244,7 +263,8 @@ def make_world(
         launcher.confirm_journal_head(launch, journal=JOURNAL, tenant=tenant)
         image = lm.journal_head_image(launcher.anchor, launch)
     state.update(evidence=_resigned(evidence, launch.collector), image=image)
-    launcher.retain_export(launch, "d" * 64)
+    write_envelope(export, spec)
+    launcher.retain_export(launch, export)  # D124 (W-C3b): the authority computes the digest
     w = types.SimpleNamespace(
         tmp=tmp, spec=spec, launcher=launcher, launch=launch, export=export, inputs=inputs,
         root=root, homes=homes, state=state, tenant=tenant, image=image, owner=owner,

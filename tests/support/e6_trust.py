@@ -703,6 +703,7 @@ class SyntheticLauncher:
         if of != {(grant.spec_digest, run_id)}:
             raise TrustError("the evidence is not of the approved spec and run")
         _inside(evidence, work)
+        _keep_head_image(self._anchor, grant, evidence, work)
         lock = verification_lock(evidence)
         # D81: the one mutable file (see EVIDENCE_MODE); D83: held from here
         # until the bundle ends (a later failure ends it in ``_discard``)
@@ -897,6 +898,78 @@ def _inside(evidence: RunEvidence, work: Path) -> None:
             raise TrustError(
                 "a diagnostic source does not read the retained record (unauthorized location)"
             )
+
+
+def _keep_head_image(
+    anchor: OwnerAnchor | LauncherAnchor, grant: LaunchGrant, evidence: RunEvidence, work: Path
+) -> None:
+    """D124 (W-C3b, W62 3.3 problem 1, D-3 plan A): under a launcher anchor
+    the retained P1 journal is the very image the authority confirmed the
+    head on (``journal_head_image``), never the replay's own rebuild (whose
+    bytes differ from it, so C6 stage 8 would refuse every correct run).
+
+    Before the image takes the place of the replay's snapshot, three digests
+    must be one and the same (else ``TrustError``; no bundle is made):
+
+    1. the canonical dump of the image (read by C5, ``dump_verified``);
+    2. the exported P1 snapshot the replay rebuilt (``p1_snapshots``);
+    3. the ``snapshot_digest`` of the run's last final reading of P1.
+
+    This also shows that P1 wrote nothing after its last final reading (the
+    closed side). The evidence's one snapshot must be the confirmed journal
+    (its name in the retained directory). An owner anchor, a launch without
+    a confirmed head (the formal acceptance refuses it: W62 J-4) or evidence
+    without a P1 snapshot keep the replay's files unchanged."""
+    if anchor_kind(anchor) != "launcher":
+        return
+    from agent_core.adapters.sqlite_journal import SqliteJournal
+    from support import e6_launcher as lm
+    from support import e6_p1_journal as p1j
+
+    launcher = anchor._launcher  # type: ignore[union-attr]
+    launch = launcher._by_grant.get(grant.mac)
+    if launch is None:
+        raise TrustError("the grant is not of a launch the launcher admitted")
+    confirmed = launcher._heads.get(launch.launch_id)
+    if confirmed is None or not evidence.p1_snapshots:
+        return
+    try:
+        image = lm.journal_head_image(anchor, launch)  # type: ignore[arg-type]
+    except lm.RecordError as exc:
+        raise TrustError(f"the confirmed P1 journal image: {exc}") from exc
+    name = str(confirmed[0])
+    if len(evidence.p1_snapshots) != 1 or getattr(evidence.p1_snapshots[0], "path", None) != (
+        work / name
+    ):
+        raise TrustError("the evidence's P1 snapshot is not the confirmed P1 journal")
+    exported = str(getattr(evidence.p1_snapshots[0], "digest", ""))
+    finals = [
+        o for o in evidence.observations
+        if o.kind == "p1_outcome" and o.payload.get("final") is True
+    ]  # fmt: skip
+    if not finals:
+        raise TrustError("no final reading of P1's journal names its snapshot")
+    final = str(max(finals, key=lambda o: o.seq).payload.get("snapshot_digest"))
+    snap = SqliteJournal.open_verified_bytes(image, max_bytes=lm.MAX_JOURNAL_IMAGE)
+    try:
+        of_image = hashlib.sha256(p1j.dump_verified(snap)).hexdigest()
+    finally:
+        snap.close()
+    if not (hmac.compare_digest(of_image, exported) and hmac.compare_digest(of_image, final)):
+        raise TrustError(
+            "the confirmed P1 journal is not the exported snapshot the last final reading "
+            "names (P1 wrote after its last final reading, or another journal was confirmed)"
+        )
+    temporary = work / (name + ".image")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(image)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, work / name)
 
 
 # D74 (D73-05): the ONE independent replay implementation the authority runs
