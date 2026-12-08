@@ -41,16 +41,18 @@ import pytest
 
 from agent_core_supervisor import record as sr
 from support import e6_evidence as e6
+from support import e6_formal_authority as fa
 from support import e6_trust as trust
 from support import supervisor_world as dsw
 
-# the D76 authority fixtures (the stand-in replay, the authority) and helpers
+# the D76 authority fixtures (the stand-in replay, the authority) and helpers;
+# D123 (W-C3a, W62 D-1): over the trusted launcher (``e6_formal_authority``)
 _d76: Any = importlib.import_module("test_d76_a_shared")
-stub_replay = _d76.stub_replay
-authority = _d76.authority
+stub_replay = fa.stub_replay
+authority = fa.authority
 RECORD_FILES: tuple[str, ...] = _d76.RECORD_FILES
-_formal = _d76._formal
-_verify = _d76._verify
+_formal = fa.formal
+_verify = fa.verify
 
 EMPTY = hashlib.sha256(b"").hexdigest()
 SYNTHETIC = ("synthetic provenance never qualifies",)
@@ -107,8 +109,12 @@ def test_d81_valid_evidence_verifies_before_the_provenance_rejection(
     first = _formal(a, bundle)
     assert first.result == e6.UNCONFIRMED, first.reasons
     assert first.reasons == SYNTHETIC
-    again = _formal(a, bundle)  # verifying leaves the retained state unchanged
-    assert (again.result, again.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    # verifying leaves the retained state unchanged. D123 (W62 D-8): a bundle
+    # is formally accepted once, so the state is compared directly and the
+    # second acceptance is the D-8 refusal (it was the clean verdict again).
+    assert trust._contents(Path(bundle.evidence_dir)) == dict(bundle.retained)
+    again = _formal(a, bundle)
+    assert (again.result, again.reasons) == (e6.FAIL, fa.ACCEPTED_ONCE)
 
 
 def test_d81_a_lock_the_replay_did_not_create_is_made_at_retention(authority: Any) -> None:
@@ -118,9 +124,13 @@ def test_d81_a_lock_the_replay_did_not_create_is_made_at_retention(authority: An
     a = authority
     bundle = _verify(a)
     assert dict(bundle.retained)[_lock(bundle).name] == EMPTY
-    for _ in range(2):
-        verdict = _formal(a, bundle)
-        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    verdict = _formal(a, bundle)
+    assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    # D123 (W62 D-8): the second acceptance of the bundle is refused as such
+    # (it was clean again); that acceptance added no file is compared directly
+    assert trust._contents(Path(bundle.evidence_dir)) == dict(bundle.retained)
+    verdict = _formal(a, bundle)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, fa.ACCEPTED_ONCE)
 
 
 # ---------------------------------------------------------------- the protection model
@@ -158,7 +168,8 @@ def test_d81_modified_evidence_is_rejected(verifying_replay: Any, change: str) -
     os.chmod(path, 0o400)  # read-only again: the CONTENT is what differs
     verdict = _formal(a, bundle)
     assert verdict.result == e6.FAIL
-    assert verdict.reasons == ("the retained evidence: its content is not the verified content",)
+    # D123 (W-C3a): the content is C6's (stage 5), so the reason is C6's code
+    assert verdict.reasons == (fa.c6_digest(path.name),)
 
 
 @pytest.mark.parametrize("name", ["deadline-supervisor.log", "deadline-supervisor.log.head",
@@ -186,7 +197,8 @@ def test_d81_unexpected_files_are_rejected(verifying_replay: Any, extra: str) ->
     path.touch(mode=0o400)
     verdict = _formal(a, bundle)
     assert verdict.result == e6.FAIL
-    assert verdict.reasons == ("the retained evidence: its content is not the verified content",)
+    # D123 (W-C3a): C6's inventory of the flat directory names the extra entry
+    assert verdict.reasons == (fa.c6_extra(extra.split("/")[0]),)
 
 
 @pytest.mark.parametrize(
@@ -253,7 +265,8 @@ def test_d81_the_lock_still_excludes(verifying_replay: Any) -> None:
     finally:
         os.close(held)
     assert busy.result == e6.FAIL
-    assert "SupervisorRecordBusyError" in " ".join(busy.reasons)
+    # D123 (W-C3a): C6 takes the lock at stage 3 (its code, not the record's)
+    assert busy.reasons == (fa.C6_BUSY,)
     after = _formal(a, bundle)
     assert (after.result, after.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
 
@@ -266,7 +279,9 @@ def test_d81_released_evidence_is_never_accepted(verifying_replay: Any) -> None:
     assert not lock.exists()  # the lock ends with the bundle
     verdict = _formal(a, bundle)
     assert verdict.result == e6.FAIL
-    assert verdict.reasons == ("the retained evidence: unavailable (released or removed)",)
+    # D123 (W-C3a): the lease finds the held objects gone (the reason the
+    # retained-evidence check gave before is now the lease's)
+    assert verdict.reasons == (fa.NOT_HELD,)
 
 
 @pytest.mark.parametrize("state", ["written", "symlink"])

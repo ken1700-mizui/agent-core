@@ -42,6 +42,7 @@ import pytest
 
 from agent_core_supervisor import record as sr
 from support import e6_evidence as e6
+from support import e6_formal_authority as fa
 from support import e6_trust as trust
 from support.e6_observations import ObservationError
 
@@ -139,9 +140,14 @@ def test_d83_valid_evidence_is_still_accepted_then_synthetic(verifying_replay: A
     a = verifying_replay
     with bounded():
         bundle = _verify(a)
-        for _ in range(2):
-            verdict = _formal(a, bundle)
-            assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+        verdict = _formal(a, bundle)
+        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+        # D123 (W62 D-8): a bundle is formally accepted once (the second
+        # acceptance was clean again); a second bundle is accepted as before
+        verdict = _formal(a, bundle)
+        assert (verdict.result, verdict.reasons) == (e6.FAIL, fa.ACCEPTED_ONCE)
+        verdict = _formal(a, _verify(a))
+        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
 
 
 def test_d83_the_retained_lock_identity_is_established_and_held(verifying_replay: Any) -> None:
@@ -188,7 +194,8 @@ def test_d83_normal_lock_contention_is_unchanged(verifying_replay: Any) -> None:
     finally:
         os.close(held)
     assert busy.result == e6.FAIL
-    assert "SupervisorRecordBusyError" in " ".join(busy.reasons)
+    # D123 (W-C3a): C6 takes the lock at stage 3 (its code, not the record's)
+    assert busy.reasons == (fa.C6_BUSY,)
     with bounded():
         after = _formal(a, bundle)
     assert (after.result, after.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
@@ -218,7 +225,9 @@ def test_d83_released_evidence_is_never_accepted(verifying_replay: Any) -> None:
     assert a["launcher"].release(bundle) is True
     assert a["launcher"].ledger.retained_lock(bundle.evidence_dir) is None
     verdict = _formal(a, bundle)
-    assert verdict.reasons == ("the retained evidence: unavailable (released or removed)",)
+    # D123 (W-C3a): the lease finds the held objects gone (the reason the
+    # retained-evidence check gave before is now the lease's)
+    assert verdict.reasons == (fa.NOT_HELD,)
 
 
 # ---------------------------------------------------------------- D82-02: special files
@@ -260,7 +269,10 @@ def test_d83_a_fifo_at_reverification_is_rejected_without_blocking(
         verdict = _formal(a, bundle)
     assert verdict.result == e6.FAIL
     assert verdict.reasons[0].startswith("the retained evidence: ")
-    assert "not a regular file" in verdict.reasons[0]
+    if where == "extra":  # D123 (W-C3a): an entry not retained is C6's inventory's
+        assert verdict.reasons == (fa.c6_extra("extra.fifo"),)
+    else:
+        assert "not a regular file" in verdict.reasons[0]
 
 
 def test_d83_hashing_is_bounded_in_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -288,7 +300,9 @@ def test_d83_a_symlink_is_still_refused(verifying_replay: Any) -> None:
     with bounded():
         verdict = _formal(a, bundle)
     assert verdict.result == e6.FAIL
-    assert "symbolic link" in verdict.reasons[0]
+    # D123 (W-C3a): an entry not retained is refused by C6's inventory of the
+    # flat directory (it is never followed)
+    assert verdict.reasons == (fa.c6_extra("link"),)
 
 
 # ---------------------------------------------------------------- resource cleanup

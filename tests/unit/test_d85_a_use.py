@@ -1,32 +1,25 @@
 """D85-B: DR-1, verification-to-use consistency (target A first; shared).
 
-Before: ``formal_acceptance`` verified the retained evidence by PATH and
-then ran ``_accept`` on the bundle's evidence, which REOPENED the same
-paths. Whatever changed at those paths between the verification and the
-use -- a byte of the record, the whole directory -- was what acceptance
-used. Nothing held the supervisor's record lock between the two.
+Before D85: ``formal_acceptance`` verified the retained evidence by PATH and
+then ran ``_accept`` on the bundle's evidence, which REOPENED the same paths.
+D85-B made the boundary one locked pass through HELD objects into a private
+copy that ``_accept`` read through ``/proc/self/fd``.
 
-Now the boundary is one locked pass through HELD objects:
+D123 (W-C3a, W62 2.1-2.4; K: "drop the copy and ``/proc``, rewrite in the
+N1 form"): the boundary is now the C6 pipeline. Under the bundle's lease the
+authority checks the held lock and directory objects (D83, D85-B) and the
+retained files' protection (D81); the pipeline takes the supervisor's lock on
+the HELD lock object, reads every retained file ONCE through the HELD
+directory descriptor and verifies those bytes (stages 1-9); the use reads
+only the C6 ``Lease`` of the verified bytes (no file, no copy, no ``/proc``);
+stage 12 reads the files again (the same inodes) and a lasting change is a
+FAIL; stage 13 disposes -- also when anything fails part-way. What each test
+held before and holds now is said in it. The changes are injected at the use
+(``Pipeline.consume``), between the verification and the use.
 
-1. the retained directory and lock objects are the ones held since the
-   bundle was made (retention-to-verification identity, D83);
-2. with the supervisor's exclusive lock taken on the HELD lock object,
-   every entry is read once through the HELD directory descriptor, hashed
-   and written, from the same bytes, into a new private copy that
-   acceptance owns; the inventory, protection and lock identity are
-   checked in that same pass;
-3. ``_accept`` uses ONLY that copy, through its held directory descriptor
-   (``/proc/self/fd``), never the retained paths;
-4. afterwards the copy is checked again through its descriptor (a change
-   while it was used is a FAIL), removed, and the lock released -- also
-   when anything fails part-way.
-
-What is NOT claimed: protection against unrestricted interference by the
-same effective user (it can change the private copy while ``_accept``
-reads it and restore it before the final check), production adversaries,
-or anything beyond Linux local filesystems with ``/proc``. Changes are
-injected deterministically by wrapping ``_accept`` (between the
-verification and the use).
+What is NOT claimed: protection against the same effective user changing a
+file while it is used and restoring it before stage 12 (N1-12, N4),
+production adversaries.
 """
 
 from __future__ import annotations
@@ -44,7 +37,9 @@ from typing import Any
 import pytest
 
 from agent_core_supervisor import record as sr
+from support import e6_c6 as c6
 from support import e6_evidence as e6
+from support import e6_formal_authority as fa
 from support import e6_trust as trust
 from support.e6_observations import ObservationError
 
@@ -63,7 +58,7 @@ RECORD = "deadline-supervisor.log"
 
 @pytest.fixture
 def staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Where acceptance's private copies are made (observable here)."""
+    """Where a private copy would be made (observable here: none is, D123)."""
     root = tmp_path / "staging"
     root.mkdir(mode=0o700)
     monkeypatch.setattr(tempfile, "tempdir", str(root))
@@ -71,16 +66,21 @@ def staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _wrap(monkeypatch: pytest.MonkeyPatch, around: Callable[..., Any]) -> list[Any]:
-    """Wrap ``_accept``: ``around(use, evidence)``, where ``use(evidence)``
-    runs the real acceptance on that evidence."""
+    """D123: wrap the C6 pipeline's use: ``around(use, lease)``, where
+    ``use(lease)`` runs the real use (``e6_cases._accept_verified``) on the
+    lease. Returns the leases seen. (Before: ``e6_trust._accept`` and the
+    evidence of the private copy.)"""
     seen: list[Any] = []
-    real: Callable[..., Any] = getattr(trust, "_accept")  # noqa: B009
+    real: Callable[..., Any] = c6.Pipeline.consume
 
-    def wrapped(spec: Any, evidence: Any, collector: Any, *, formal: bool) -> Any:
-        seen.append(evidence)
-        return around(lambda ev: real(spec, ev, collector, formal=formal), evidence)
+    def consume(self: Any, evidence: object, use: Callable[[Any], Any]) -> Any:
+        def wrapped(lease: Any) -> Any:
+            seen.append(lease)
+            return around(use, lease)
 
-    monkeypatch.setattr(trust, "_accept", wrapped)
+        return real(self, evidence, wrapped)
+
+    monkeypatch.setattr(c6.Pipeline, "consume", consume)
     return seen
 
 
@@ -106,90 +106,95 @@ def _free(record: Path) -> bool:
     return True
 
 
+def _post(name: str) -> str:
+    return f"the retained evidence: E6_C6_POST_DIGEST: {name} changed after verification"
+
+
 def test_d85_b_the_effective_uid_is_recorded() -> None:
     print(f"\nD85-B euid={os.geteuid()} uid={os.getuid()}")
     assert os.geteuid() == os.getuid()
 
 
-def test_d85_b_acceptance_uses_a_private_copy_of_the_verified_bytes(
+def test_d85_b_acceptance_uses_the_verified_bytes_and_no_copy(
     verifying_replay: Any, staging: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Before: the use read a private copy (0700 directory, 0400 files) of
+    the verified bytes. Now (D123): it reads the lease of the verified bytes
+    -- the same digests as the bundle's inventory -- and no copy is made;
+    the retained files keep their protection. A bundle is accepted once
+    (W62 D-8: the second acceptance was clean again)."""
     a = verifying_replay
     bundle = _verify(a)
     work = Path(bundle.evidence_dir)
     used: dict[str, Any] = {}
 
-    def around(use: Callable[[Any], Any], evidence: Any) -> Any:
-        record = Path(evidence.record_path)
-        used["record_sha"] = _sha(record)
-        used["head_sha"] = _sha(record.with_name(RECORD + ".head"))
-        used["dir"] = os.stat(record.parent)
-        used["modes"] = {
-            p.name: (stat.S_IMODE(p.lstat().st_mode), p.lstat().st_uid)
-            for p in record.parent.iterdir()
-        }
-        return use(evidence)
+    def around(use: Callable[[Any], Any], lease: Any) -> Any:
+        used["digests"] = {n: lease.digest(n) for n in (RECORD, RECORD + ".head")}
+        used["active"] = lease.active
+        return use(lease)
 
     seen = _wrap(monkeypatch, around)
+    modes = {p.name: stat.S_IMODE(p.lstat().st_mode) for p in work.iterdir()}
     before = _fds()
-    for _ in range(2):
-        with bounded():
-            verdict = _formal(a, bundle)
-        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    with bounded():
+        verdict = _formal(a, bundle)
+    assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
     assert _fds() == before
-    record = Path(seen[0].record_path)
-    assert work not in record.parents  # never the retained path
-    assert used["record_sha"] == dict(bundle.retained)[RECORD]  # the verified bytes
-    assert used["head_sha"] == dict(bundle.retained)[RECORD + ".head"]
-    info = used["dir"]
-    assert (info.st_uid, stat.S_IMODE(info.st_mode)) == (os.geteuid(), 0o700)  # acceptance owns it
-    lock = RECORD + ".lock"
-    assert {n: m for n, (m, _) in used["modes"].items() if n != lock} == {
-        n: 0o400 for n in used["modes"] if n != lock
-    }
-    assert {u for _, u in used["modes"].values()} == {os.geteuid()}
-    assert list(staging.iterdir()) == []  # removed after use
-    for s in seen[0].p1_snapshots:  # every file the evidence reads is in the copy
-        assert Path(s.path).parent == record.parent
+    assert len(seen) == 1
+    assert used["active"] is True
+    assert not seen[0].active  # the lease ended with the acceptance
+    retained = dict(bundle.retained)
+    assert used["digests"] == {n: retained[n] for n in used["digests"]}  # the verified bytes
+    assert used["digests"][RECORD] == _sha(work / RECORD)
+    assert {p.name: stat.S_IMODE(p.lstat().st_mode) for p in work.iterdir()} == modes
+    assert list(staging.iterdir()) == []  # no copy
+    with bounded():
+        again = _formal(a, bundle)
+    assert (again.result, again.reasons) == (e6.FAIL, fa.ACCEPTED_ONCE)
+    assert len(seen) == 1  # not used again
 
 
-def test_d85_b_a_retained_change_after_verification_does_not_reach_the_use(
+def test_d85_b_a_retained_change_after_verification_is_found_at_stage_12(
     verifying_replay: Any, staging: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The retained record changed between the verification and the use:
-    acceptance uses the bytes it verified, not the changed file."""
+    """The retained record changed between the verification and the use.
+    Before: the use read the copy of the verified bytes (clean) and the NEXT
+    verification saw the change. Now (D123, N1-7): the use reads the
+    verified bytes (the lease) and stage 12, before the release, finds the
+    lasting change in THIS acceptance: FAIL."""
     a = verifying_replay
     bundle = _verify(a)
     retained = Path(bundle.evidence.record_path)
+    used: list[str] = []
 
-    def around(use: Callable[[Any], Any], evidence: Any) -> Any:
+    def around(use: Callable[[Any], Any], lease: Any) -> Any:
         _flip(retained)  # after the verification, before the use
-        return use(evidence)
+        used.append(lease.digest(RECORD))
+        return use(lease)
 
     _wrap(monkeypatch, around)
     with bounded():
         verdict = _formal(a, bundle)
-    assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
-    monkeypatch.undo()
-    with bounded():
-        again = _formal(a, bundle)  # the NEXT verification sees the change
-    assert again.reasons == ("the retained evidence: its content is not the verified content",)
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (_post(RECORD),))
+    assert used == [dict(bundle.retained)[RECORD]]  # the use had the verified bytes
 
 
 def test_d85_b_a_replaced_directory_after_verification_does_not_reach_the_use(
     verifying_replay: Any, staging: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Path reopening: the retained directory renamed away and replaced by
-    a copy with a changed record between the verification and the use."""
+    a copy with a changed record between the verification and the use. The
+    use reads the lease, and stage 12 reads the HELD directory (the one
+    renamed away, unchanged): clean, as before (then the copy was used)."""
     a = verifying_replay
     bundle = _verify(a)
     work = Path(bundle.evidence_dir)
 
-    def around(use: Callable[[Any], Any], evidence: Any) -> Any:
+    def around(use: Callable[[Any], Any], lease: Any) -> Any:
         os.rename(work, tmp_path / "moved-away")
         shutil.copytree(tmp_path / "moved-away", work)
         _flip(work / RECORD)
-        return use(evidence)
+        return use(lease)
 
     _wrap(monkeypatch, around)
     with bounded():
@@ -217,15 +222,22 @@ def test_d85_b_a_replaced_directory_at_verification_is_refused(
 
 
 @pytest.mark.parametrize("change", ["record", "added"])
-def test_d85_b_the_copy_changed_while_it_was_used_is_refused(
+def test_d85_b_a_change_while_it_was_used(
     verifying_replay: Any, staging: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
+    """Before: the PRIVATE COPY changed while it was used was a FAIL. There
+    is no copy now (D123). A lasting change of a retained file while it was
+    used is found by stage 12: FAIL. A file ADDED to the retained directory
+    while it was used is not evidence the use read (the use reads the lease
+    only) and stage 12 re-reads the files used: changed expectation, the
+    verdict is clean; the next verification's inventory refuses the
+    directory (C6 stage 2; D81 unexpected files)."""
     a = verifying_replay
     bundle = _verify(a)
 
-    def around(use: Callable[[Any], Any], evidence: Any) -> Any:
-        out = use(evidence)
-        record = Path(evidence.record_path)
+    def around(use: Callable[[Any], Any], lease: Any) -> Any:
+        out = use(lease)
+        record = Path(bundle.evidence.record_path)
         if change == "record":
             _flip(record)  # a lasting change while it was in use
         else:
@@ -236,10 +248,11 @@ def test_d85_b_the_copy_changed_while_it_was_used_is_refused(
     before = _fds()
     with bounded():
         verdict = _formal(a, bundle)
-    assert verdict.result == e6.FAIL
-    assert verdict.reasons == (
-        "the retained evidence: the verified copy changed while it was used",
-    )
+    if change == "record":
+        assert (verdict.result, verdict.reasons) == (e6.FAIL, (_post(RECORD),))
+    else:
+        assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+        assert "added" not in dict(bundle.retained)
     assert _fds() == before
     assert list(staging.iterdir()) == []
 
@@ -254,9 +267,9 @@ def test_d85_b_the_record_lock_is_held_from_verification_through_use(
     retained = Path(bundle.evidence.record_path)
     during: list[bool] = []
 
-    def around(use: Callable[[Any], Any], evidence: Any) -> Any:
+    def around(use: Callable[[Any], Any], lease: Any) -> Any:
         during.append(_free(retained))
-        return use(evidence)
+        return use(lease)
 
     _wrap(monkeypatch, around)
     with bounded():
@@ -279,7 +292,8 @@ def test_d85_b_normal_contention_is_a_failure_and_leaves_nothing(
     finally:
         os.close(held)
     assert busy.result == e6.FAIL
-    assert "SupervisorRecordBusyError" in " ".join(busy.reasons)
+    # D123 (W-C3a): C6 takes the lock at stage 3 (its code, not the record's)
+    assert busy.reasons == (fa.C6_BUSY,)
     assert _fds() == before
     assert list(staging.iterdir()) == []
     with bounded():
@@ -290,43 +304,54 @@ def test_d85_b_normal_contention_is_a_failure_and_leaves_nothing(
 def test_d85_b_a_refusal_part_way_through_the_pass_cleans_up(
     verifying_replay: Any, staging: Path
 ) -> None:
-    """A special file found part-way through the pass: refused without
-    blocking; the partial copy is removed and the lock released."""
+    """A special file found in the retained directory: refused without
+    blocking, the lock released, nothing left (D123: no partial copy exists;
+    the reason is C6's inventory of the flat directory -- it was "not a
+    regular file" from the copying pass)."""
     a = verifying_replay
     bundle = _verify(a)
     os.mkfifo(Path(bundle.evidence_dir, "zz-late.fifo"), 0o600)
     before = _fds()
     with bounded():
         verdict = _formal(a, bundle)
-    assert verdict.result == e6.FAIL
-    assert "not a regular file" in verdict.reasons[0]
+    assert (verdict.result, verdict.reasons) == (e6.FAIL, (fa.c6_extra("zz-late.fifo"),))
     assert _fds() == before
     assert list(staging.iterdir()) == []
     assert _free(Path(bundle.evidence.record_path))
 
 
-def test_d85_b_a_copy_that_cannot_be_made_fails_closed(
+def test_d85_b_no_private_copy_is_made(
     verifying_replay: Any, staging: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Before: a private copy that could not be made failed closed. D123:
+    changed expectation -- no copy is made (the use reads the lease), so a
+    refused ``mkdtemp`` is never reached and the verdict is clean."""
     a = verifying_replay
     bundle = _verify(a)
+    calls: list[Any] = []
 
     def refused(*args: Any, **kwargs: Any) -> str:
+        calls.append(args)
         raise PermissionError(13, "synthetic: no private copy")
 
     monkeypatch.setattr(tempfile, "mkdtemp", refused)
     before = _fds()
     with bounded():
         verdict = _formal(a, bundle)
-    assert verdict.result == e6.FAIL
-    assert verdict.reasons[0].startswith("the retained evidence: the verified copy cannot be made")
+    assert (verdict.result, verdict.reasons) == (e6.UNCONFIRMED, SYNTHETIC)
+    assert calls == []
     assert _fds() == before
     assert _free(Path(bundle.evidence.record_path))
 
 
-def test_d85_b_an_exception_during_use_propagates_and_cleans_up(
+def test_d85_b_an_exception_during_use_fails_and_cleans_up(
     verifying_replay: Any, staging: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Before: an exception in the use propagated. D123 (W62 2.4): changed
+    expectation -- an ``Exception`` in the use is C6's refusal
+    ``E6_C6_USE``, a FAIL after the disposal (a ``BaseException`` still
+    propagates after it: ``test_d123_wc3a`` C-3). Nothing is left, the lock
+    is free and the bundle is still retained."""
     a = verifying_replay
     bundle = _verify(a)
 
@@ -335,8 +360,12 @@ def test_d85_b_an_exception_during_use_propagates_and_cleans_up(
 
     _wrap(monkeypatch, around)
     before = _fds()
-    with bounded(), pytest.raises(RuntimeError, match="synthetic failure during use"):
-        _formal(a, bundle)
+    with bounded():
+        verdict = _formal(a, bundle)
+    assert (verdict.result, verdict.reasons) == (
+        e6.FAIL,
+        ("the retained evidence: E6_C6_USE: RuntimeError: synthetic failure during use",),
+    )
     assert _fds() == before
     assert list(staging.iterdir()) == []
     assert _free(Path(bundle.evidence.record_path))
@@ -348,7 +377,7 @@ def test_d85_b_released_and_unretained_evidence_is_never_used(
 ) -> None:
     a = verifying_replay
     bundle = _verify(a)
-    seen = _wrap(monkeypatch, lambda use, ev: use(ev))
+    seen = _wrap(monkeypatch, lambda use, lease: use(lease))
     assert a["launcher"].release(bundle) is True
     with bounded():
         verdict = _formal(a, bundle)

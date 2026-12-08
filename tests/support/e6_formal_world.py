@@ -149,8 +149,11 @@ def _resigned(evidence: cases.RunEvidence, collector: Any) -> cases.RunEvidence:
     return dataclasses.replace(evidence, observations=tuple(out))
 
 
-def install_replay(monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> None:
-    """The stand-in replay (see the module text). ``state`` holds the
+def install_replay(
+    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any], module_name: str = REPLAY
+) -> None:
+    """The stand-in replay (see the module text), registered as
+    ``module_name``. ``state`` holds the
     evidence (``evidence``), the record files' directory (``files``), the
     journal image to keep (``image``, or None for no journal), extra files to
     write into the retained directory (``extra``) and an optional change of
@@ -175,10 +178,10 @@ def install_replay(monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> No
             assessment=ok, verdict=e6.Verdict(e6.PASS, ()), evidence=evidence
         )
 
-    module = types.ModuleType(REPLAY)
+    module = types.ModuleType(module_name)
     module.replay_export = replay_export  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, REPLAY, module)
-    monkeypatch.setattr(trust, "REPLAY_MODULE", REPLAY)
+    monkeypatch.setitem(sys.modules, module_name, module)
+    monkeypatch.setattr(trust, "REPLAY_MODULE", module_name)
 
 
 def make_world(
@@ -190,12 +193,17 @@ def make_world(
     journal: tuple[Path, str] | None = None,
     confirm: bool = True,
     max_retained: int = 4,
+    replay: str = REPLAY,
+    state: dict[str, Any] | None = None,
 ) -> types.SimpleNamespace:
     """The world over one run (``spec``, ``evidence``). ``journal`` is P1's
     journal and tenant (a synthetic producer journal when None); without
-    ``confirm`` no head is confirmed and no journal is kept (W62 J-4)."""
-    state: dict[str, Any] = {"files": evidence.record_path.parent}
-    install_replay(monkeypatch, state)  # before the launcher: it fixes its replay when made
+    ``confirm`` no head is confirmed and no journal is kept (W62 J-4).
+    ``replay`` names the stand-in replay's module and ``state`` is its state
+    (a caller's dict, filled here; the D81-D91 fixtures share it)."""
+    state = {} if state is None else state
+    state["files"] = evidence.record_path.parent
+    install_replay(monkeypatch, state, replay)  # before the launcher: it fixes its replay
     inputs = tmp / "inputs"
     inputs.mkdir()
     files = {lm.RUNSPEC_INPUT: trust.runspec_input(spec)}
