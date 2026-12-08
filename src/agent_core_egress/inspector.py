@@ -14,6 +14,14 @@ characters removed). Canaries are compared after casefolding both sides; the oth
 checks see the decoded and normalised text without casefolding. What it still does
 not decode (base64 and other encodings, a value split over several fields, look-alike
 characters NFKC does not fold) is listed in docs/reviews/G06C_P121_FIXES.md.
+
+G06d (Q10): every format character (``request.is_format_char``: category Cf and its
+kind) is removed before decoding, after it and after NFKC. A URL, query, header or
+JSON-string value that is still encoded after one decoding of each kind (``%2541``,
+``&amp;#65;``) is refused (``INSPECT:DOUBLE_ENCODING:<where>``); the JSON body's own
+text is not, its ``\\uXXXX`` being how JSON writes a character. A JSON body nested
+deeper than ``request.MAX_JSON_DEPTH`` is refused (``BODY_TOO_DEEP``) before it is
+parsed, and its strings are walked without recursion.
 """
 
 from __future__ import annotations
@@ -29,7 +37,15 @@ from collections import Counter
 from collections.abc import Iterator
 
 from agent_core_egress.errors import EgressRefusedError
-from agent_core_egress.request import JSON_MEDIA_TYPE, MIN_KEY_BYTES, CanonicalRequest
+from agent_core_egress.request import (
+    JSON_MEDIA_TYPE,
+    MIN_KEY_BYTES,
+    CanonicalRequest,
+    JsonObject,
+    json_strings,
+    json_too_deep,
+    strip_format_chars,
+)
 
 MIN_CANARY_CHARS = 8
 _FP_DOMAIN = b"agent-core/egress/fingerprint/v1\n"
@@ -50,7 +66,6 @@ _PATTERNS = tuple(
 _TOKEN_SPLIT = re.compile(r"[\s\"'`{}\[\](),;&=<>|]+")
 _LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 _ENTROPY_BITS = 4.0
-_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u180e\u00ad"))
 _BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
 _PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
 
@@ -105,34 +120,30 @@ def _decoded(text: str) -> Iterator[str]:
                         yield form
 
 
+def _still_encoded(text: str) -> bool:
+    """G06d: after one decoding of each kind (format characters removed between the
+    steps), another decoding would still change the text."""
+    full = text
+    for decode in (_decode_percent, _decode_backslash_u, html.unescape, _decode_backslash_u):
+        full = strip_format_chars(decode(full))
+    again = (_decode_percent, _decode_backslash_u, html.unescape)
+    return any(decode(full) != full for decode in again)
+
+
 def _normal(text: str) -> str:
-    """NFKC with the zero-width characters removed (G06c)."""
-    return unicodedata.normalize("NFKC", text.translate(_ZERO_WIDTH)).translate(_ZERO_WIDTH)
+    """NFKC with the format characters removed (G06c: zero-width; G06d: all)."""
+    return strip_format_chars(unicodedata.normalize("NFKC", strip_format_chars(text)))
 
 
 def _folded(text: str) -> str:
     return unicodedata.normalize("NFKC", _normal(text).casefold())
 
 
-class _Pairs(list[tuple[str, object]]):
-    """A JSON object read with every pair kept, a repeated key included."""
-
-
-def _json_strings(value: object) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, _Pairs):
-        for k, v in value:
-            yield k
-            yield from _json_strings(v)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _json_strings(item)
-
-
 def _json_body(text: str) -> object:
+    if json_too_deep(text):
+        raise EgressRefusedError("BODY_TOO_DEEP")
     try:
-        return json.loads(text, object_pairs_hook=_Pairs)
+        return json.loads(text, object_pairs_hook=JsonObject)
     except ValueError:
         return None
 
@@ -150,27 +161,32 @@ class FinalEgressInspector:
         self._key = fingerprint_key
         self._fingerprints = fingerprints
 
-    def _fields(self, req: CanonicalRequest) -> Iterator[tuple[str, str]]:
-        yield "url", req.path
+    def _fields(self, req: CanonicalRequest) -> Iterator[tuple[str, str, bool]]:
+        """(where, text, whether a still-encoded text is refused)."""
+        yield "url", req.path, True
         for k, v in req.query:
-            yield "query", k
-            yield "query", v
+            yield "query", k, True
+            yield "query", v, True
         for _name, value in req.headers:
-            yield "header", value
+            yield "header", value, True
         for body_header in (req.content_type, req.content_encoding):
             if body_header is not None:
-                yield "header", body_header
+                yield "header", body_header, True
         text = req.body.decode("utf-8", "replace")
-        yield "body", text
-        if req.content_type == JSON_MEDIA_TYPE:
-            for s in _json_strings(_json_body(text)):
-                yield "body", s
+        is_json = req.content_type == JSON_MEDIA_TYPE
+        yield "body", text, not is_json  # a JSON text's own escapes are not a level
+        if is_json:
+            for s in json_strings(_json_body(text)):
+                yield "body", s, True
 
-    def _finding(self, where: str, text: str) -> str | None:
+    def _finding(self, where: str, text: str, single_encoding: bool) -> str | None:
+        text = strip_format_chars(text)
         for form in _decoded(text):
             kind = self._finding_in(where, form)
             if kind is not None:
                 return kind
+        if single_encoding and _still_encoded(text):
+            return "DOUBLE_ENCODING"
         return None
 
     def _finding_in(self, where: str, form: str) -> str | None:
@@ -190,7 +206,7 @@ class FinalEgressInspector:
         return None
 
     def inspect(self, req: CanonicalRequest) -> None:
-        for where, text in self._fields(req):
-            kind = self._finding(where, text)
+        for where, text, single_encoding in self._fields(req):
+            kind = self._finding(where, text, single_encoding)
             if kind is not None:
                 raise EgressRefusedError(f"INSPECT:{kind}:{where}")

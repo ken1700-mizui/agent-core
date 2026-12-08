@@ -17,8 +17,9 @@ here because neither side may import the other; the G07 tests run both sides
 together, and a G06d test checks the two copies of the definitions are the same.
 
 P1 keeps the records it has read (G06d): a read asks P3 only for the records after
-them (``head_seq + 1``) and returns them with the kept ones. Records of a read that
-fails part way are not kept. The G02 ledger still folds and verifies every record.
+them (``head_seq + 1``) and returns them with the kept ones. The records a read
+received before it failed part way are kept too (G06d, Q10 1). The G02 ledger still
+folds and verifies every record.
 
 No socket here: the AF_UNIX link (with the P3 peer check) comes at
 integration. Only P1's Run start and reconciliation may hold a link; the agent,
@@ -161,11 +162,11 @@ class LedgerAdminStore:
         except Exception as exc:  # outside the link's contract: the request may have gone
             raise StoreOutcomeUnknownError("LINK_ERROR") from exc
         try:
-            return self._append_result(answer)
+            return self._append_result(answer, entry)
         except _BadAnswerError as exc:
             raise StoreOutcomeUnknownError("BAD_ANSWER") from exc
 
-    def _append_result(self, answer: bytes) -> AppendResult:
+    def _append_result(self, answer: bytes, entry: SignedEntry) -> AppendResult:
         msg = _decode(answer, ANSWERS - {"READ_RESULT"})
         if msg["answer"] == "REFUSED":
             reason = msg.get("reason")
@@ -185,23 +186,32 @@ class LedgerAdminStore:
             return AppendResult(status=status, head_seq=head_seq, existing=_entry(msg["existing"]))
         if msg["existing"] is not None:
             raise _BadAnswerError("existing")
+        if status is AppendStatus.APPENDED and head_seq != entry.seq:
+            raise _BadAnswerError("head_seq")  # APPENDED names the record's seq (Q10 4)
         return AppendResult(status=status, head_seq=head_seq, existing=None)
 
     # ------------------------------------------------------------------ read
 
     def read(self, from_seq: int) -> tuple[SignedEntry, ...]:
         """The records from ``from_seq`` on: the kept ones and those P3 has after them.
-        The kept records are replaced only by a longer run read from seq 1 (several
-        handles may read at once; the ledger only grows)."""
-        kept = self._kept
-        found = kept + tuple(self._read_after(len(kept) + 1))
-        if len(found) > len(self._kept):
-            self._kept = found
-        return found[max(from_seq, 1) - 1 :]
 
-    def _read_after(self, first_seq: int) -> list[SignedEntry]:
-        found: list[SignedEntry] = []
-        next_seq = first_seq
+        The records received are kept even when the read fails part way (G06d, Q10 1):
+        the read still fails, and the next one goes on after them, so a ledger longer
+        than one window's reads loads over several windows. The kept records are
+        replaced only by a longer run read from seq 1 (several handles may read at
+        once; the ledger only grows)."""
+        found = list(self._kept)
+        try:
+            self._read_after(found)
+        finally:
+            if len(found) > len(self._kept):
+                self._kept = tuple(found)
+        return tuple(found[max(from_seq, 1) - 1 :])
+
+    def _read_after(self, found: list[SignedEntry]) -> None:
+        """Add to ``found`` the records after it, one page at a time; each record is
+        added only once it is known to follow the last."""
+        next_seq = len(found) + 1
         for _ in range(MAX_READ_PAGES):
             entries, complete = self._page(next_seq)
             for entry in entries:
@@ -210,7 +220,7 @@ class LedgerAdminStore:
                 found.append(entry)
                 next_seq += 1
             if complete:
-                return found
+                return
             if not entries:
                 raise StoreReadError("EMPTY_PAGE")
         raise StoreReadError("TOO_MANY_PAGES")

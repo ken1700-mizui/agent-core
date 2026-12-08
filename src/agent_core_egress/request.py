@@ -10,6 +10,15 @@ G06c: the path follows the strict grammar (``destination.path_problem``); only
 POST, PUT and PATCH carry a body; a body is ``application/json`` (exactly), valid
 UTF-8 JSON without NaN or Infinity, and not content-encoded (``identity`` only);
 the credential value is bounded and the request size counts it.
+
+G06d (Q10): JSON nesting deeper than ``MAX_JSON_DEPTH`` is refused
+(``BODY_TOO_DEEP``) before the body is parsed, counted in one pass without
+recursion. Unicode format characters (``is_format_char``: category Cf, variation
+selectors, the Mongolian selectors, the grapheme joiner and the Hangul fillers) are
+removed by ``canonicalize`` from the query and from the strings of a JSON body
+(written or as ``\\uXXXX``), so the request carried is the text the inspector
+checks; a request still holding one is refused (``FORMAT_CHAR_NOT_ALLOWED``).
+The path and header values are ASCII by their own rules.
 """
 
 from __future__ import annotations
@@ -17,6 +26,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
@@ -37,6 +48,118 @@ _HASH_DOMAIN = b"agent-core/egress/request-hash/v1\n"
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 _FORBIDDEN_METHODS = frozenset({"CONNECT", "TRACE"})
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+MAX_JSON_DEPTH = 64  # PROVISIONAL (G06d, Q10 3)
+# Format characters outside category Cf (G06d, Q10 2): variation selectors, the
+# Mongolian free variation selectors, the combining grapheme joiner, Hangul fillers.
+_FORMAT_EXTRA = (
+    frozenset(range(0xFE00, 0xFE10))
+    | frozenset(range(0xE0100, 0xE01F0))
+    | frozenset(range(0x180B, 0x1810))
+    | frozenset({0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0})
+)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def is_format_char(ch: str) -> bool:
+    """A Unicode format character, or one of its kind that is not category Cf."""
+    return unicodedata.category(ch) == "Cf" or ord(ch) in _FORMAT_EXTRA
+
+
+def strip_format_chars(text: str) -> str:
+    if text.isascii():
+        return text
+    return "".join(c for c in text if not is_format_char(c))
+
+
+def has_format_chars(text: str) -> bool:
+    return not text.isascii() and any(is_format_char(c) for c in text)
+
+
+def _hex4(text: str, at: int) -> bool:
+    return len(text) >= at + 4 and all(c in _HEX_DIGITS for c in text[at : at + 4])
+
+
+def strip_json_format_chars(text: str) -> str:
+    """The JSON text with the format characters removed from its strings, written or
+    as ``\\uXXXX`` (a surrogate pair is one character). Escapes are read in order,
+    so a written backslash (``\\\\``) is never the start of one. Text outside the
+    strings is left as it is."""
+    if text.isascii() and "\\u" not in text:
+        return text
+    out: list[str] = []
+    i, n, in_string = 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if not in_string:
+            in_string = ch == '"'
+            out.append(ch)
+            i += 1
+        elif ch == '"':
+            in_string = False
+            out.append(ch)
+            i += 1
+        elif ch == "\\" and text.startswith("u", i + 1) and _hex4(text, i + 2):
+            code, end = int(text[i + 2 : i + 6], 16), i + 6
+            if 0xD800 <= code < 0xDC00 and text.startswith("\\u", end) and _hex4(text, end + 2):
+                low = int(text[end + 2 : end + 6], 16)
+                if 0xDC00 <= low < 0xE000:
+                    code, end = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00), end + 6
+            if 0xD800 <= code < 0xE000 or not is_format_char(chr(code)):
+                out.append(text[i:end])
+            i = end
+        elif ch == "\\":
+            out.append(text[i : i + 2])  # any other escape, a written backslash included
+            i += 2
+        else:
+            if not is_format_char(ch):
+                out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def json_too_deep(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Whether arrays and objects nest deeper than ``limit``: one pass from the front,
+    no recursion; brackets inside strings are not counted."""
+    depth = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+class JsonObject(list[tuple[str, object]]):
+    """A JSON object read with every pair kept, a repeated key included."""
+
+
+def json_strings(value: object) -> Iterator[str]:
+    """Every key and string of a parsed JSON value, in order, without recursion."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, JsonObject):
+            for key, inner in reversed(item):
+                stack.append(inner)
+                stack.append(key)
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+
+
 JSON_MEDIA_TYPE = "application/json"
 _IDENTITY = "identity"
 
@@ -205,24 +328,42 @@ def _reject_constant(name: str) -> object:
     raise ValueError(name)
 
 
-def _check_body(req: CanonicalRequest) -> None:
-    """G06c: the body rules, after the body headers' values are checked."""
+def _check_body(req: CanonicalRequest) -> object:
+    """G06c: the body rules, after the body headers' values are checked. Returns the
+    parsed JSON body (None without one). G06d: the depth is counted before parsing."""
     has_body_parts = req.body or req.content_type is not None or req.content_encoding is not None
     if req.method not in _BODY_METHODS:
         if has_body_parts:
             raise EgressRefusedError("BODY_NOT_ALLOWED")
-        return
+        return None
     if req.content_encoding is not None and req.content_encoding != _IDENTITY:
         raise EgressRefusedError("CONTENT_ENCODING_NOT_ALLOWED")
     if req.content_type is not None and req.content_type != JSON_MEDIA_TYPE:
         raise EgressRefusedError("CONTENT_TYPE_NOT_ALLOWED")
     if req.body and req.content_type is None:
         raise EgressRefusedError("CONTENT_TYPE_REQUIRED")
-    if req.content_type == JSON_MEDIA_TYPE:
-        try:
-            json.loads(req.body.decode("utf-8"), parse_constant=_reject_constant)
-        except ValueError as exc:  # UnicodeDecodeError and JSONDecodeError included
-            raise EgressRefusedError("BODY_NOT_JSON") from exc
+    if req.content_type != JSON_MEDIA_TYPE:
+        return None
+    try:
+        text = req.body.decode("utf-8")
+    except ValueError as exc:  # UnicodeDecodeError
+        raise EgressRefusedError("BODY_NOT_JSON") from exc
+    if json_too_deep(text):
+        raise EgressRefusedError("BODY_TOO_DEEP")
+    try:
+        return json.loads(text, parse_constant=_reject_constant, object_pairs_hook=JsonObject)
+    except ValueError as exc:  # JSONDecodeError included
+        raise EgressRefusedError("BODY_NOT_JSON") from exc
+
+
+def _check_format_chars(req: CanonicalRequest, body: object) -> None:
+    """G06d: no format character in what is carried (``canonicalize`` removes them)."""
+    texts = [req.path, *(t for pair in req.query for t in pair), *(v for _, v in req.headers)]
+    texts += [v for v in (req.content_type, req.content_encoding) if v is not None]
+    if any(has_format_chars(t) for t in texts) or any(
+        has_format_chars(t) for t in json_strings(body)
+    ):
+        raise EgressRefusedError("FORMAT_CHAR_NOT_ALLOWED")
 
 
 def _pct(text: str) -> str:
@@ -256,7 +397,8 @@ def check_request(dest: Destination, req: CanonicalRequest) -> None:
     for value in (req.content_type, req.content_encoding):
         if value is not None:
             _check_header_value(value)
-    _check_body(req)
+    body = _check_body(req)
+    _check_format_chars(req, body)
     if len(_encode_query(req.query)) > dest.max_query_bytes:
         raise EgressRefusedError("QUERY_TOO_LONG")
     if len(_wire(dest, req, None)) > dest.max_request_bytes:
@@ -274,7 +416,19 @@ def canonicalize(
     content_type: str | None = None,
     content_encoding: str | None = None,
 ) -> CanonicalRequest:
-    """The CanonicalRequest for ``dest``: header names in lower case, order kept."""
+    """The CanonicalRequest for ``dest``: header names in lower case, order kept.
+    G06d: format characters are removed from the query and from the strings of a
+    JSON body (the body's bytes are kept when there is nothing to remove)."""
+    query = tuple((strip_format_chars(k), strip_format_chars(v)) for k, v in query)
+    if content_type == JSON_MEDIA_TYPE and body:
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None  # refused by the body rules below
+        if text is not None:
+            stripped = strip_json_format_chars(text)
+            if stripped != text:
+                body = stripped.encode("utf-8")
     req = CanonicalRequest(
         destination_id=dest.destination_id,
         scheme=dest.scheme,

@@ -9,13 +9,15 @@ written again under the same key. If the ledger cannot be read, the write is
 refused (E 34.5: fail closed; no ``ALLOCATE`` without a confirmed record).
 
 A ``DUPLICATE`` answer is used only when its record carries the written key and a
-valid P1 signature (G06b). An error outside the store's contract is a
-``SpendStoreError`` (``STORE_ERROR`` on append, ``UNAVAILABLE`` on read): the Run
-does not start. After a ``CHARGE``, ``HOLD_NEXT_MONTH`` or ``HOLD_SETTLE`` the writer
-records the month stops it owes (``MONTH_STOP``); ``resume_month`` records an owner's
-``MONTH_RESUME``. If the record is stored but a stop it owes cannot be written, the
-answer is ``SpendStopPendingError`` (G06d), not a ``SpendStoreError``: the record is
-not written again, and the owed stop (which already stops its month) is written later.
+valid P1 signature (G06b). An ``APPENDED`` answer is used only when it names the
+record's seq; otherwise the ledger is read again, as for an unknown outcome (G06d).
+An error outside the store's contract is a ``SpendStoreError`` (``STORE_ERROR`` on
+append, ``UNAVAILABLE`` on read): the Run does not start. After a ``CHARGE``,
+``HOLD_NEXT_MONTH`` or ``HOLD_SETTLE`` the writer records the month stops it owes
+(``MONTH_STOP``); ``resume_month`` records an owner's ``MONTH_RESUME``. If the
+record is stored but a stop it owes cannot be written, the answer is
+``SpendStopPendingError`` (G06d), not a ``SpendStoreError``: the record is not
+written again, and the owed stop (which already stops its month) is written later.
 """
 
 from __future__ import annotations
@@ -265,6 +267,8 @@ class SpendLedger:
             except Exception as exc:  # outside the store's contract: outcome unknown (G06b)
                 raise SpendStoreError("STORE_ERROR") from exc
             if result.status is AppendStatus.APPENDED:
+                if result.head_seq != entry.seq:
+                    continue  # an APPENDED for another seq is not trusted: read it back
                 return entry
             if result.status is AppendStatus.DUPLICATE:
                 if result.existing is None:

@@ -18,7 +18,11 @@ by the socket side with ``SO_PEERCRED``) and the request bytes:
    an append is answered as unknown, a read is refused). Audit records never
    hold the entry;
 8. the backend call takes at most ``REQUEST_TIME_LIMIT_S``; past it an append is
-   unknown and a read is refused.
+   unknown and a read is refused;
+9. the backend's ``APPENDED`` is relayed only when it names the entry's seq and the
+   record read back at that seq is the entry (G06d, Q10 4); otherwise the append is
+   unknown (``BAD_BACKEND_ANSWER``, ``NOT_STORED``, ``UNCONFIRMED``). The time limit
+   counts the read back.
 
 ``REFUSED`` always means nothing was written. ``OUTCOME_UNKNOWN`` means P1 must
 read the ledger again to find out. ``handle`` never raises.
@@ -231,6 +235,17 @@ def _answer(kind: str, **fields: Any) -> dict[str, Any]:
     return {"proto": PROTO, "answer": kind, **fields}
 
 
+def _canonical(record: Any) -> str | None:
+    """A record's JSON text with sorted keys, to compare two records; None if it is
+    not a JSON object."""
+    if not isinstance(record, Mapping):
+        return None
+    try:
+        return json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+
+
 def _good_append(result: Any) -> bool:
     if not isinstance(result, BackendAppendResult) or result.status not in APPEND_STATUSES:
         return False
@@ -361,9 +376,30 @@ class LedgerAdminService:
             return _answer("OUTCOME_UNKNOWN", reason="TIMEOUT")
         if not _good_append(result):
             return _answer("OUTCOME_UNKNOWN", reason="BAD_BACKEND_ANSWER")
+        if result.status == "APPENDED":
+            unconfirmed = self._unconfirmed(req.entry, result.head_seq)
+            if unconfirmed is not None:
+                return _answer("OUTCOME_UNKNOWN", reason=unconfirmed)
+            if self._clock.now() - start > REQUEST_TIME_LIMIT_S:  # the read back counts
+                return _answer("OUTCOME_UNKNOWN", reason="TIMEOUT")
         existing = None if result.existing is None else dict(result.existing)
         return _answer("APPEND_RESULT", status=result.status, head_seq=result.head_seq,
                        existing=existing)  # fmt: skip
+
+    def _unconfirmed(self, entry: Mapping[str, Any], head_seq: int) -> str | None:
+        """Why the backend's APPENDED cannot be relayed, or None: it must name the
+        entry's seq, and the record read back at that seq must be the entry (as a
+        DUPLICATE's record is compared by P1)."""
+        seq = entry["seq"]
+        if head_seq != seq:
+            return "BAD_BACKEND_ANSWER"
+        try:
+            back = list(self._backend.read(seq, 1))
+        except Exception:  # noqa: BLE001 - not read back: not confirmed
+            return "UNCONFIRMED"
+        if not back or _canonical(back[0]) != _canonical(entry):
+            return "NOT_STORED"
+        return None
 
     def _read(self, req: _Read) -> dict[str, Any]:
         start = self._clock.now()
