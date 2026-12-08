@@ -257,6 +257,7 @@ WP2-15 最終統合試験と Technical Gate・Safety Gate
 | 保守性 | Runner、Grader、Controller を分ける |
 | 必要な承認 | CLI の命令の追加 |
 | 変更予定のファイル | `src/agent_core/evaluation/runner.py`、`grader.py`、`controller.py`（新）、`src/agent_core_cli/`、`tests/sandbox/test_wp2_12_*.py` |
+| 計画の直し（U13 の決 8、U15a・U15b） | 評価の命令は新しい `agent_core_eval` の入口に置き、`agent_core_cli` は変えない（import の契約 `evaluation-records-off-the-agent-path`）。命令の入口はオーナーの承認の後。段 1 の実装は `src/agent_core/evaluation/`（`controller.py`・`plan.py`・`rules.py`・`order.py`・`grading.py`・`analysis.py`・`ports.py`）と `src/agent_core_eval/compose.py`、試験は `tests/unit/test_u15a_runner.py`・`test_u15b_runner.py`（`docs/reviews/U13_WP212_RUNNER_DESIGN.md` 決 8） |
 
 ### WP2-13 Baseline A・B と Fake のモデルの方針
 

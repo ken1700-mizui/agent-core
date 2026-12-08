@@ -45,7 +45,7 @@
 | 決 6 | 境目の近くのモンテカルロの誤差（P120 #3、#22） | 種は決 3 で固定する。17〜29 クラスタの道で、0 が誤差の帯の中なら `INCONCLUSIVE` にする（閉じた側）。帯の幅は事前登録に足す | 変えない（事前登録の改訂。オーナーの承認） |
 | 決 7 | 置き場が「登録の計画で作った分析か」を確かめる方法（U06b、#18） | Runner の道で守る【決定：U07 8.1 の 4】。加えて、置き場と計画の文書から分析を計算し直す外の検査を作る。決 4 で `AnalysisResult` を変えるなら、同じ版で `analysis_plan_ref` の欄を足し、置き場が spec と照らす | 決 4 と一緒の時だけ変える |
 | 決 8 | Runner の置き場と入口（import の契約） | 新しい `agent_core.evaluation`（純粋）と `agent_core_eval`（組み立ての根と入口）。今の CLI には入れない | import の契約を足す（外部の契約ではない） |
-| 決 9 | イベントの数の強制（#8） | Agent のループが各 Step の前に、その Run の Journal のイベントの数を `trial_event_cap` と比べ、`BUDGET_EXCEEDED`（`limits_hit = (EVENTS,)`）で終える | 変えない |
+| 決 9 | イベントの数の強制（#8） | Agent のループが各 Step の前に、その Run の Journal のイベントの数を `trial_event_cap` と比べ、`BUDGET_EXCEEDED`（`limits_hit = (BUDGET, EVENTS)`。U15b で直した：記録は `BUDGET_EXCEEDED` に BUDGET の印を要する）で終える | 変えない |
 
 - **既存の file**（4 章）：
   - 変えずに済む所：
@@ -145,7 +145,7 @@
 | 5 | 結果不明の Attempt を元のホームで照合してから `resolve`。照合の前に完了にしない | T0・E1 | 合成の世界で結果不明を作り、照合の前は `completable = False`、分析が拒まれること |
 | 6 | 鎖と台帳の不一致で拒む | T2 | 部品の試験で足りる。Runner は `ExperimentBudgetError` で止まり、試行の記録を作らないこと |
 | 7 | XTU が 0 の試行も、作業単位とイベントの上限で止まる | T2・T4 | 部品の試験で足りる。Runner の試験では XTU 0 の Fake で、上限で止まること |
-| **8** | イベントの数の強制 | T4（決 9） | 台本の Fake がイベントを出し続け、`trial_event_cap` で `BUDGET_EXCEEDED`、`limits_hit = (EVENTS,)` になること。上限を超えたイベントの数が、1 Step の上限の内であること |
+| **8** | イベントの数の強制 | T4（決 9） | 台本の Fake がイベントを出し続け、`trial_event_cap` で `BUDGET_EXCEEDED`、`limits_hit = (BUDGET, EVENTS)` になること（打ち切りの理由は `OTHER`。U15b）。上限を超えたイベントの数が、1 Step の上限の内であること |
 | **9** | ホームのイベント・バイト・起動の時間の上限で切り替える | T0（決 1） | ホームの上限を小さくした合成の世界で、試行と試行の間でだけ切り替わり、保留と確定が引き継がれ、実験の上限が増えないこと |
 | **10** | 試行の前に `sync_stops`。`True` なら始めない。呼び忘れが閉じた側 | T1 | 前のホームに止めを入れ、次の試行が始まらないこと。受入の試験：`sync_stops` を飛ばした Runner の変種（試験の中だけの差し替え）では `admit_trial` が `LEDGER_BLOCKED` で拒むこと |
 | 11 | 再開はオーナーの `SetBudgetStop(stopped=False)` だけ | T1 | Runner の口に止めを解く道が無いこと（`resume` を呼ばない。import の検査）。止まった実験の続きはオーナーの再開の後だけ |
@@ -312,7 +312,7 @@
 
 | 案 | 中身 | 記録の形式 |
 |---|---|---|
-| A | Agent のループが、各 Step の前に、その Run の Journal のイベントの数を `trial_event_cap` と比べ、超えそうなら `BUDGET_EXCEEDED`（`limits_hit = (EVENTS,)`）で終える。`LimitKind.EVENTS` は今ある | 変えない（runtime の変更） |
+| A | Agent のループが、各 Step の前に、その Run の Journal のイベントの数を `trial_event_cap` と比べ、超えそうなら `BUDGET_EXCEEDED`（`limits_hit = (BUDGET, EVENTS)`）で終える。`LimitKind.EVENTS` は今ある | 変えない（runtime の変更） |
 | B | 台帳に EVENTS の counter を足し、イベントの追記ごとに数える | 変える（台帳。Phase 1 の部品） |
 
 - **推奨：A**。
@@ -374,5 +374,5 @@
 | 決 6 | オーナーの承認待ち（事前登録の改訂）。承認までは作らない | — |
 | 決 7 | 外の検査の道具は作ってよい。v2 の欄は決 4 の後 | U15 |
 | 決 8 | 推奨どおり。計画の食い違いは、この文書に計画の直しとして書く | 決 8 の節に書いた |
-| 決 9 | 推奨どおり | U15 |
+| 決 9 | 推奨どおり。記録は `limits_hit = (BUDGET, EVENTS)`、打ち切りの理由は `OTHER`（Kaplan–Meier の予算の打ち切りに数えない）【決定：設計担当、U15a の知らせへの答え】。`TrialRecord` の検査が `BUDGET_EXCEEDED` に BUDGET の印を要するため、上の「`(EVENTS,)`」の文は U15b で直した | U15b（`LoopLimits.max_run_events`） |
 
