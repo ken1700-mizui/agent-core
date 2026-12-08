@@ -218,6 +218,7 @@ class Broker:
         diagnostics_without_supervisor: bool = False,
         boot: BootClock = system_boot_clock,
         inbox: Path | None = None,
+        require_bounded_supervisor: bool = False,
     ) -> None:
         # S-R04 (D21): where P1 places input bundles (named by workspace_ref).
         self._inbox = inbox
@@ -228,6 +229,16 @@ class Broker:
         # formal path, never untrusted code.
         self._supervisor = supervisor
         self._diagnostics_only = diagnostics_without_supervisor
+        # D122 (D122-1 decision 4): a supervisor port without ``time_limit``
+        # (an in-process supervisor: tests only) cannot be bounded by the
+        # request; where it is required (the E-6 path: P2's own launch,
+        # ``python -m agent_core_broker``), every START is refused with it,
+        # before anything is created or registered.
+        self._unbounded_supervisor = (
+            require_bounded_supervisor
+            and supervisor is not None
+            and not callable(getattr(supervisor, "time_limit", None))
+        )
         self._boot = boot
         self._record = record
         self._opened = record  # closed by ``close`` even after the record broke
@@ -274,7 +285,14 @@ class Broker:
         # not end within their START request: every tick tries them again
         # (within the tick), and a START of such a receipt is refused. In the
         # order of their last try (a failed one goes last: they take turns).
+        # D122 (D122-1 decision 9): while one is left, every new START is
+        # refused (any receipt). Decision 10: also the never-started leftovers
+        # of a restart whose removal failed (``recover_backend``).
         self._left_to_discard: dict[ReceiptId, None] = {}
+        # D122 (D122-1 decision 8): the supervisor's ``release`` the same way:
+        # within what is left of the request (or tick); one that cannot end
+        # there is left to the watchdog (every tick tries it again).
+        self._left_to_release: dict[ReceiptId, None] = {}
 
     @classmethod
     def open(
@@ -291,6 +309,7 @@ class Broker:
         diagnostics_without_supervisor: bool = False,
         boot: BootClock = system_boot_clock,
         inbox: Path | None = None,
+        require_bounded_supervisor: bool = False,
     ) -> Broker:
         """A broker whose record cannot be opened (missing, broken, held by another
         broker) still answers, refusing everything."""
@@ -312,6 +331,7 @@ class Broker:
             diagnostics_without_supervisor=diagnostics_without_supervisor,
             boot=boot,
             inbox=inbox,
+            require_bounded_supervisor=require_bounded_supervisor,
         )
 
     def _boot_now(self) -> tuple[str, int] | None:
@@ -337,6 +357,12 @@ class Broker:
         is left to the watchdog."""
         with self._lock:
             return frozenset(self._left_to_discard)
+
+    @property
+    def releases_left(self) -> frozenset[ReceiptId]:
+        """D122 (D122-1 decision 8): the supervisor releases left to the watchdog."""
+        with self._lock:
+            return frozenset(self._left_to_release)
 
     def start_watchdog(self, cycle_s: float) -> Watchdog:
         return Watchdog(self, cycle_s)
@@ -380,6 +406,12 @@ class Broker:
                     self.sandbox.reap(receipt)
                 except StagingCleanupError as exc:
                     done.append(f"clean-up failed {receipt}: {exc}")  # retried by a reap
+                    if state is SandboxState.NOT_SEEN:
+                        # D122 (D122-1 decision 10): a container the record does
+                        # not know was never accepted (a START's discard that a
+                        # restart cut short): left to discard, so no START is
+                        # taken until it is gone (decision 9)
+                        self._left_to_discard[receipt] = None
                     continue
                 self._release(receipt)
                 done.append(f"reaped {receipt} ({state.value})")
@@ -393,6 +425,7 @@ class Broker:
             self.sandbox.reap(receipt)
         except StagingCleanupError as exc:
             record.update(receipt, cleanup_error=type(exc).__name__)
+            self._left_to_discard[receipt] = None  # D122 (decision 10): never started
             return f"clean-up failed {receipt} ({why}): {exc}"
         record.reaped(receipt, reason="never-started-before-restart")
         self._release(receipt)
@@ -583,7 +616,8 @@ class Broker:
     def _ds(self, what: str, call: Callable[..., Any], *args: Any) -> Any:
         """D121 (D120 decision 1): one Deadline Supervisor call of the START
         path (``status``, ``reserve``, ``register``, ``confirm_start``,
-        ``started``), run within what is left of the request: the supervisor
+        ``started``; D122: ``release``, in a request or a tick), run within
+        what is left of the request (or tick): the supervisor
         client's ``time_limit`` cuts the call's own bound (5 s) to it. None
         starts once nothing is left: that is ``DsUnavailableError``, answered
         as any unavailable supervisor (before the acceptance
@@ -716,6 +750,14 @@ class Broker:
         if self.backend_unhealthy is not None:
             # D112 (T11-F1): the last tick could not enforce every deadline
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # before acceptance
+        if self._unbounded_supervisor:
+            # D122 (D122-1 decision 4): its calls could not be bounded
+            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # before acceptance
+        if self._left_to_discard:
+            # D122 (D122-1 decision 9): a created container (never started) is
+            # still to be discarded: no new START of any receipt until it is
+            # gone (D121 refused only that receipt's)
+            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # before acceptance
         boot = self._boot_now()
         if boot is None:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # before acceptance
@@ -774,9 +816,6 @@ class Broker:
         create = getattr(self.sandbox, "create", None)
         if create is None:
             raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)  # no supervised target
-        if body.receipt_id in self._left_to_discard:
-            # D121 (P119 #1): its created container is still to be discarded
-            raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
         try:
             if self._ds("status", ds.status).health is not DsHealth.OK:
                 raise _RefusedError(ipc.RefusalCode.DEADLINE_UNAVAILABLE)
@@ -835,8 +874,8 @@ class Broker:
         for the tick before one); none starts once nothing is left. Done ones
         are forgotten; a failed one is kept and goes last, so one that keeps
         hanging cannot keep the others from being tried. A created container
-        never started: nothing runs meanwhile, so a discard left over is
-        recorded but does not refuse new starts."""
+        never started: nothing runs meanwhile. D122 (D122-1 decision 9): while
+        any is left, every new START is refused (``_start``)."""
         for receipt in list(self._left_to_discard):
             if self._time_spent(f"discard {receipt}"):
                 return
@@ -879,8 +918,37 @@ class Broker:
         self._observe_failed_last.discard(receipt_id)
         if self._supervisor is None:
             return
-        with contextlib.suppress(DsRefusedError, DsUnavailableError):
-            self._supervisor.release(receipt_id)  # if refused, it stays enforced
+        self._release_or_leave(self._supervisor, receipt_id)
+
+    def _release_or_leave(self, ds: SupervisorPort, receipt_id: ReceiptId) -> None:
+        """D122 (D122-1 decision 8): the supervisor's ``release`` as the
+        discard (D121): within what is left of the request or tick (``_ds``);
+        when the supervisor cannot be reached, or nothing is left, it is
+        recorded and left to the watchdog. Refused: it stays enforced (as
+        before). Before D122 it was bounded by nothing but the supervisor
+        client's own bound (5 s)."""
+        try:
+            self._ds("release", ds.release, receipt_id)
+        except DsRefusedError:
+            self._left_to_release.pop(receipt_id, None)  # refused: it stays enforced
+        except DsUnavailableError as exc:
+            _keep(self.backend_errors, f"release {receipt_id}: {type(exc).__name__}: {exc}")
+            self._left_to_release[receipt_id] = None  # last: they take turns
+        else:
+            self._left_to_release.pop(receipt_id, None)
+
+    def _release_left(self) -> None:
+        """D122 (D122-1 decision 8): one try of each release left, within what
+        is left of the tick; none starts once nothing is left. A release left
+        over refuses nothing: the supervisor keeps enforcing that receipt's
+        deadline meanwhile."""
+        if self._supervisor is None:
+            return
+        for receipt in list(self._left_to_release):
+            if self._time_spent(f"release {receipt}"):
+                return
+            del self._left_to_release[receipt]
+            self._release_or_leave(self._supervisor, receipt)
 
     def _observe(self, receipt_id: ReceiptId, record: ExecutionRecord) -> SandboxState:
         """The record's state, completed with what the live backend reports."""
@@ -1262,6 +1330,7 @@ class Broker:
                     self._observe_failed_last.discard(receipt)
                 unhealthy = unhealthy or failed
             self._discard_left()  # D121 (P119 #1): after the deadlines and observes
+            self._release_left()  # D122 (D122-1 decision 8)
             self._enforce_due()  # what fell due during the tick
             found = unhealthy or self._due_failure
             self.backend_unhealthy = found if complete else found or self.backend_unhealthy
