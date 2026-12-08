@@ -512,12 +512,17 @@ def test_z6_a_settle_inside_the_cap_does_not_stop() -> None:
 def test_z10_resume_month_first_writes_the_stops_owed_in_other_months() -> None:
     ledger, store = _ledger()
     _open(ledger, JAN, amount=300, cap=300)
-    _overrun(ledger)
+    # As _overrun, with a second allocation for the hold: G06e counts an allocation's
+    # charges in its holds, so the overrun allocation itself takes none.
+    _open(ledger, amount=10_000, cap=10_000)
+    _alloc(ledger, 1, 500)
+    _alloc(ledger, 2, 500)
+    _charge(ledger, 1, "c1", 0, 600)
     (stop,) = _stops(store)
     # A hold that puts January over its cap, stored without its stop (a writer stopped).
     _plant(
         store,
-        HoldNextMonth(hold_id="h1", alloc_id="alloc-1", month=JAN, call_id="call-1", amount=400),
+        HoldNextMonth(hold_id="h1", alloc_id="alloc-2", month=JAN, call_id="call-1", amount=400),
     )
     assert _stops(store, JAN) == []
     resume = _resume(ledger, stop)
@@ -906,17 +911,21 @@ def test_requests_of_other_peers_are_not_counted_on_either_side() -> None:
 
 
 def test_p1_reads_only_after_the_records_it_holds() -> None:
+    # G06e (Q12 2.2): the client keeps nothing; P1's ledger keeps what it verified and
+    # reads on from its mark (in G06d the client kept the records it read).
     rig = _AdminRig()
     entries = _entries(5)
     for e in entries[:3]:
         rig.store.raw_append(e)
     assert rig.client.read(1) == tuple(entries[:3])
-    assert rig.client.read(1) == tuple(entries[:3])
+    assert rig.client.read(2) == tuple(entries[1:3])
+    ledger = SpendLedger(store=rig.client, signer=_p1())
+    assert ledger.state().head_seq == 3
     for e in entries[3:]:
         rig.store.raw_append(e)
-    assert rig.client.read(1) == tuple(entries)
-    assert rig.client.read(4) == tuple(entries[3:])
-    assert rig.reads_from() == [1, 4, 4, 6]
+    assert ledger.state().head_seq == 5
+    assert ledger.state().head_seq == 5
+    assert rig.reads_from() == [1, 2, 1, 3, 5]
 
 
 def test_a_ledger_over_the_channel_reads_from_its_head() -> None:
@@ -931,11 +940,12 @@ def test_a_ledger_over_the_channel_reads_from_its_head() -> None:
     assert reads[0] == 1
     assert all(n in (1, 2, 3) for n in reads)
     assert reads == sorted(reads)
-    # P1 held record 1 when it appended record 2, so the next read asks from 2, then 3.
+    # P1 held record 1 when it appended record 2, so the next read asks from 1, then 2
+    # (G06e: from the mark, its own record again first; in G06d from 2, then 3).
+    assert ledger.state().head_seq == 2
+    assert rig.reads_from()[-1] == 1
     assert ledger.state().head_seq == 2
     assert rig.reads_from()[-1] == 2
-    assert ledger.state().head_seq == 2
-    assert rig.reads_from()[-1] == 3
 
 
 def test_a_read_that_fails_part_way_keeps_the_pages_before() -> None:
@@ -950,10 +960,12 @@ def test_a_read_that_fails_part_way_keeps_the_pages_before() -> None:
         raise BackendReadError("injected")
 
     rig.backend.read_hooks.extend([lambda: None, fail])
-    with pytest.raises(StoreReadError):
+    with pytest.raises(StoreReadError) as exc:
         rig.client.read(1)
+    # G06e: the client gives them (``partial``) and keeps nothing; the ledger keeps them.
+    assert exc.value.partial == tuple(entries[:256])
     assert rig.client.read(1) == tuple(entries)
-    assert rig.reads_from() == [1, 257, 257]
+    assert rig.reads_from() == [1, 257, 1, 257]
 
 
 # ------------------------------------------------------------------ 9. the two message copies

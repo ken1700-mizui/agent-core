@@ -165,11 +165,12 @@ def test_a_ledger_of_15105_records_keeps_taking_allocates() -> None:
     assert rig.alloc(2) == ("SpendStoreError(UNAVAILABLE)", 1)
     rig.clock.advance(ledger_admin.RATE_WINDOW_S)
     assert [rig.alloc(n) for n in range(3, 8)] == [("ALLOCATE", 2)] * 5
-    # The backend's reads of that hour (P1's reads and P3's reads back) start past the
-    # records held: nothing is read again from the start.
+    # The backend's reads of that hour (P1's reads and P3's reads back) start at P1's
+    # mark: nothing is read again from the start. (G06e: P1's ledger reads on from its
+    # mark, the mark's own record first; in G06d the client read after its records.)
     first_hour = 60 + 1  # 60 pages, then P3 reads back ALLOCATE 1
     assert rig.reads_from()[:first_hour] == [1 + 256 * k for k in range(60)] + [15_106]
-    assert min(rig.reads_from()[first_hour:]) == 15_106
+    assert min(rig.reads_from()[first_hour:]) == 15_105
 
 
 def test_a_ledger_longer_than_one_hours_reads_loads_over_two_hours() -> None:
@@ -179,9 +180,10 @@ def test_a_ledger_longer_than_one_hours_reads_loads_over_two_hours() -> None:
     assert rig.alloc(1) == ("SpendStoreError(UNAVAILABLE)", 61)  # the 61st read is refused
     assert rig.reads_from() == [1 + 256 * k for k in range(60)]
     rig.clock.advance(ledger_admin.RATE_WINDOW_S)
-    # What came is kept: the next hour reads on from record 15,361 (19 pages), then appends.
+    # What came is kept (G06e: verified, as P1's mark): the next hour reads on from the
+    # mark's record 15,360 (19 pages), then appends.
     assert rig.alloc(2) == ("ALLOCATE", 20)
-    assert rig.reads_from()[60:] == [15_361 + 256 * k for k in range(19)] + [20_001]
+    assert rig.reads_from()[60:] == [15_360 + 256 * k for k in range(19)] + [20_001]
     assert [rig.alloc(n) for n in range(3, 6)] == [("ALLOCATE", 2)] * 3
 
 
@@ -206,10 +208,13 @@ def test_a_read_failing_part_way_goes_on_after_the_records_it_received() -> None
         raise BackendReadError("injected")
 
     rig.backend.read_hooks.extend([lambda: None, lambda: None, fail])
-    with pytest.raises(StoreReadError):
+    with pytest.raises(StoreReadError) as exc:
         rig.client.read(1)
+    # G06e: the client gives what it received (``partial``) and keeps nothing; P1's
+    # ledger verifies it and goes on from its mark (test_g06e_q12_fixes.py).
+    assert exc.value.partial == tuple(entries[:512])
     assert rig.client.read(600) == tuple(entries[599:])
-    assert rig.reads_from() == [1, 257, 513, 513]
+    assert rig.reads_from() == [1, 257, 513, 600]
 
 
 def test_a_page_that_breaks_the_run_keeps_only_the_records_before_the_break() -> None:
@@ -217,10 +222,11 @@ def test_a_page_that_breaks_the_run_keeps_only_the_records_before_the_break() ->
     entries = _fill(rig.store, 10)
     raw = [e.model_dump(mode="json") for e in entries]
     rig.backend.read_hooks.append(lambda: [raw[0], raw[1], raw[3]])  # seq 3 is missing
-    with pytest.raises(StoreReadError):
+    with pytest.raises(StoreReadError) as exc:
         rig.client.read(1)
+    assert exc.value.partial == tuple(entries[:2])  # G06e: given, not kept
     assert rig.client.read(1) == tuple(entries)
-    assert rig.reads_from() == [1, 3]
+    assert rig.reads_from() == [1, 1]
 
 
 # ================================================================== 2. format characters
@@ -332,10 +338,13 @@ def test_the_carried_request_is_the_checked_text() -> None:
 
 
 def test_canonicalize_keeps_a_written_backslash_and_other_characters() -> None:
-    text = '{"t":"a\\\\u200eb","u":"caf\\u00e9 \u65e5\u672c \U0001f600","v":1.50}'
+    text = '{"t":"a\\\\u0041b","u":"caf\\u00e9 \u65e5\u672c \U0001f600","v":1.50}'
     req = _post(text.encode())
     assert req.body == text.encode()  # nothing to remove: the bytes are left as they are
-    assert json.loads(req.body)["t"] == "a\\u200eb"
+    assert json.loads(req.body)["t"] == "a\\u0041b"
+    # G06e: a written "\u200e" is an encoded format character: refused, not carried.
+    encoded = '{"t":"a\\\\u200eb"}'
+    assert _refusal(partial(_post, encoded.encode())) == "FORMAT_CHAR_NOT_ALLOWED"
 
 
 def test_a_request_still_holding_format_characters_is_refused() -> None:

@@ -185,7 +185,9 @@ def test_a_hold_into_a_month_stopped_by_an_allocation_overrun_is_not_sent() -> N
 
 def test_only_the_month_of_the_hold_is_looked_at() -> None:
     ledger, store = _base(jan_cap=10_000)
-    ledger.charge(alloc_id="alloc-1", charge_id="c1", actual_confirmed=501, pending_unknown=0)
+    # G06e: another allocation overruns (a hold now counts its own allocation's charges).
+    _alloc(ledger, 2, 100)
+    ledger.charge(alloc_id="alloc-2", charge_id="c1", actual_confirmed=101, pending_unknown=0)
     assert ledger.state().month_stopped(DEC)
     entry = _hold(ledger, 400)  # December is stopped, January is not: sent
     assert isinstance(entry.body, HoldNextMonth)
