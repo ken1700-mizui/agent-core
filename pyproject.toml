@@ -349,5 +349,6 @@ source_modules = [
     "agent_core.adapters.fake_model",
     "agent_core.adapters.replay_model",
     "agent_core.adapters.sandbox_inbox",
+    "agent_core.adapters.file_broker",  # G06d (Q10 5): the tool's file operations
 ]
 forbidden_modules = ["agent_core.spend.admin_client"]
