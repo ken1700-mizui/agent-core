@@ -554,13 +554,20 @@ class Pipeline:
 
     # ------------------------------------------------------------ the table
 
-    def _move(self, target: State) -> None:
+    def _move(self, target: State, outcome: Outcome | None = None) -> None:
         if target not in TRANSITIONS.get(self._state, frozenset()):
             raise C6RefusedError("E6_C6_STATE", f"{self._state} -> {target} is not in the table")
         if target is State.ACCEPTED and not (
             self._post_ok and self._failure is None and State.POST_VERIFIED in self._history
         ):
             raise C6RefusedError("E6_C6_STATE", "ACCEPTED needs a successful stage 12")
+        if outcome is not None:
+            # D122 (P119 #3): the last move and the outcome in one statement
+            # (no line between them, no call): an interruption sees both or
+            # neither -- never ACCEPTED with no outcome (``_cut_short`` would
+            # make one not accepted).
+            self._state, self._history, self._outcome = target, [*self._history, target], outcome
+            return
         self._state = target
         self._history.append(target)
 
@@ -1108,7 +1115,14 @@ class Pipeline:
         interruption between its steps (outside ``step``) never leaves it
         without an outcome; ``_cut_short`` leaves CLEANUP_INCOMPLETE and
         returns the lock (kept only when the disposal authority was refused,
-        as before)."""
+        as before).
+
+        D122 (P119 #2): an interruption inside the disposal authority is not
+        a refusal (``authority`` stays None): the lock is returned, as
+        ``_cut_short`` does; an interruption inside the lock's release is
+        followed by one more release, checked anew. Either is still a
+        problem of the disposal (CLEANUP_INCOMPLETE, the claim not
+        released)."""
         problems: list[str] = []
         interrupted: list[BaseException] = []
         authority: bool | None = None  # None: not asked for (yet)
@@ -1133,9 +1147,15 @@ class Pipeline:
             _, held = step("the claim status", self._claim_held)
             if held or self._lock is not None:
                 token = self._token
+                before = len(interrupted)
                 authority, _ = step("the disposal is not authorized", self._authorize)
-                if authority and self._lock is not None:
+                if not authority and len(interrupted) > before:
+                    authority = None  # D122 (P119 #2): interrupted, not refused
+                if authority is not False and self._lock is not None:
+                    before = len(interrupted)
                     step("the lock", self._unlock)
+                    if len(interrupted) > before and not _released(self._lock):
+                        step("the lock (again)", self._unlock)  # D122 (P119 #2)
                 if authority and not problems and token is not None and self._claim_committed:
                     step("the claim", lambda: self._release_claim(token))
             self._move(State.CLEANUP_INCOMPLETE if problems else State.DISPOSED)
@@ -1189,16 +1209,19 @@ class Pipeline:
         self._trace.append("claim_released")
 
     def _finish(self, problems: list[str]) -> None:
+        """D122 (P119 #3): the outcome is made first, for the state it names;
+        ``_move`` then sets both at once."""
         accepted = self._state is State.DISPOSED and self._post_ok and self._failure is None
-        self._move(State.ACCEPTED if accepted else State.REJECTED)
+        target = State.ACCEPTED if accepted else State.REJECTED
         reasons = [] if accepted else [self._failure] if self._failure else []
         if problems:
             reasons.append("E6_C6_CLEANUP_INCOMPLETE: " + "; ".join(problems))
-        self._outcome = Outcome(
-            accepted=accepted, state=self._state or State.REJECTED,
+        outcome = Outcome(
+            accepted=accepted, state=target,
             reason="; ".join(r for r in reasons if r), result=self._result if accepted else None,
-            history=tuple(self._history), cleanup_confirmed=not problems,
+            history=(*self._history, target), cleanup_confirmed=not problems,
         )  # fmt: skip
+        self._move(target, outcome)
 
 
 __all__ = [

@@ -37,6 +37,7 @@ from support import e6_c6
 from support import e6_launcher as lm
 
 m15 = importlib.import_module("test_d115_c6_minimal")
+m22 = importlib.import_module("test_d122_c6_interrupt")
 
 # The D115 fixtures and helpers (pytest finds a fixture by its module-level name).
 c6, s = m15.c6, m15.s
@@ -127,20 +128,44 @@ def _consume(p: Any) -> str:
 
 @pytest.mark.parametrize(("where", "line"), CASES, ids=[f"{n}-L{i}" for n, i in CASES])
 def test_p118_5_an_interruption_on_any_line_leaves_an_outcome_and_no_lock(
-    c6: ModuleType, s: Any, where: str, line: int
+    c6: ModuleType, s: Any, where: str, line: int, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """A ``KeyboardInterrupt`` on any line of ``consume``, ``_use``,
     ``_dispose`` or ``_cut_short`` (its first run on that line): the
     pipeline always has an outcome, the lock is returned, the interruption
     goes on, and an accepted outcome is only one whose cleanup is
     confirmed. ``consume``'s last lines (its own ``finally``) are outside
-    any pipeline: there the outcome already exists."""
+    any pipeline: there the outcome already exists.
+
+    D122 (P119 #4): a line the success path does not reach no longer
+    passes unchecked: it is interrupted in the first D122 scenario that
+    reaches it (``test_d122_c6_interrupt``, the same invariants); a line no
+    scenario reaches without an interruption is one reached only after a
+    first interruption (``_cut_short``, ``consume``'s and ``_use``'s
+    disposal of an interruption: an interruption there is a second one,
+    P119 #6's class, recorded in the D122 document), or one D122 names with
+    its reason."""
     p = pipeline(c6, s)
     with LineMonitor(SWEPT[where].__code__, line, _raise(KeyboardInterrupt())) as m:
         how = _consume(p)
     o = p.outcome
     if m.calls == 0:  # a line this run does not reach (an error branch)
         assert how == "returned accepted=True"
+        code = SWEPT[where].__code__
+        name = m22.scenario_reaching(tmp_path_factory, code.co_qualname, line)
+        if name is None:
+            text = Path(e6_c6.__file__).read_text().splitlines()[line - 1].strip()
+            key = (code.co_qualname, line)
+            assert (
+                key in m22.after_interruption(tmp_path_factory)
+                or (code.co_qualname, text) in m22.NOT_REACHED
+            ), key
+            return
+        inj, bad, _ = m22.run(
+            tmp_path_factory.mktemp("d122"), name, lambda c, ln, n: c is code and ln == line
+        )
+        assert inj.where == f"{code.co_qualname}:L{line}"
+        assert bad == [], (name, bad)
         return
     if o is None:  # before the evidence was consumed: it can still be abandoned
         assert where == "consume"
