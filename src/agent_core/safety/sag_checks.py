@@ -19,6 +19,17 @@ entry points, the Audit Writer and the PDP to these checks is integration work.
 ``agent_core.safety`` cannot import the Egress Gateway (``agent_core_egress``), so
 the credential patterns and the decodings are written again here; the patterns are
 checked to be the G05 inspector's in tests/unit/test_g08_sag_checks.py.
+
+G08b (decision 6 on G08's judgement points): a known secret is registered by the
+keyed hash of its squeezed form (every ``SEPARATORS`` character and every white
+space removed) and that form's length, as ``"<length>:<hex>"``. Each view is cut
+into pieces at the separators; a run of whole pieces whose squeezed text has a
+registered length is hashed and compared, so a secret is found whatever separators
+stand between its parts, but only from the start of a piece to the end of one. The
+finding's place is the run's place in the view as written. A squeezed secret shorter
+than ``MIN_SECRET_CHARS`` is not registered; a registration in any other form is
+refused. The rules are the G05 inspector's; tests/unit/test_g08b_split_secrets.py
+keeps them equal.
 """
 
 from __future__ import annotations
@@ -42,9 +53,12 @@ RULES_VERSION = 1
 MIN_KEY_BYTES = 32
 MIN_CANARY_CHARS = 8
 MIN_TOKEN_CHARS = 32
+MIN_SECRET_CHARS = 8
+# G08b: the separators between the parts of a secret, besides every white space.
+SEPARATORS = " \t\n\r\f\v\"'`{}[](),;&=<>|-_./:"
 ENTROPY_BITS = 4.0
 MAX_FINDINGS = 32
-_FP_DOMAIN = b"agent-core/sag/fingerprint/v1\n"
+_FP_DOMAIN = b"agent-core/sag/fingerprint/v2\n"
 _DATA_DOMAIN = b"agent-core/sag/data/v1\n"
 _ACTION_DOMAIN = b"agent-core/sag/action/v1\n"
 _FINDING_DOMAIN = b"agent-core/sag/finding/v1\n"
@@ -63,10 +77,11 @@ PATTERNS = tuple(
         r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
     )
 )
-_TOKEN = re.compile(r"[^\s\"'`{}\[\](),;&=<>|]+")
+_PIECE = re.compile("[^\\s" + re.escape(SEPARATORS) + "]+")
+_SEPARATOR = re.compile("[\\s" + re.escape(SEPARATORS) + "]+")
 _LONG_TOKEN = re.compile(rf"[A-Za-z0-9+/=_-]{{{MIN_TOKEN_CHARS},}}")
 _HEX = re.compile(r"[0-9a-fA-F]+")
-_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+_REGISTRATION = re.compile(r"([1-9][0-9]{0,8}):([0-9a-f]{64})")
 _BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
 _PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
 # The format characters (G06d, Q10 2): category Cf, and the selectors and fillers
@@ -330,11 +345,51 @@ def _hmac(key: bytes, domain: bytes, data: bytes) -> str:
     return hmac.new(key, domain + data, hashlib.sha256).hexdigest()
 
 
+def _keyed(squeezed: str, key: bytes) -> str:
+    return _hmac(key, _FP_DOMAIN, squeezed.encode("utf-8", "surrogatepass"))
+
+
 def fingerprint(secret: str, key: bytes) -> str:
-    """The keyed fingerprint a known secret is registered by (C2 4.5, 6.2)."""
+    """The registration of a known secret (C2 4.5, 6.2; G08b): the length of its
+    squeezed form and that form's keyed hash, as ``"<length>:<hex>"``."""
     if type(key) is not bytes or len(key) < MIN_KEY_BYTES:
         raise SagRefusedError("KEY_TOO_SHORT")
-    return _hmac(key, _FP_DOMAIN, secret.encode("utf-8", "surrogatepass"))
+    squeezed = _SEPARATOR.sub("", secret)
+    if len(squeezed) < MIN_SECRET_CHARS:
+        raise SagRefusedError("SECRET_TOO_SHORT")
+    return f"{len(squeezed)}:{_keyed(squeezed, key)}"
+
+
+def _registered(fingerprints: Collection[object]) -> dict[int, frozenset[str]]:
+    """The registered hashes by the length of their squeezed form."""
+    by_length: dict[int, set[str]] = {}
+    for item in fingerprints:
+        m = _REGISTRATION.fullmatch(item) if type(item) is str else None
+        if m is None or int(m.group(1)) < MIN_SECRET_CHARS:
+            raise SagRefusedError("BAD_FINGERPRINT")
+        by_length.setdefault(int(m.group(1)), set()).add(m.group(2))
+    return {n: frozenset(h) for n, h in by_length.items()}
+
+
+def _squeezed_runs(text: str, lengths: frozenset[int]) -> Iterator[tuple[int, int, str]]:
+    """(start, end, squeezed): each run of whole pieces of ``text`` whose squeezed text
+    has one of ``lengths``; start and end are places in ``text``."""
+    if not lengths:
+        return
+    spans = [m.span() for m in _PIECE.finditer(text)]
+    squeezed = "".join(text[a:b] for a, b in spans)
+    starts: list[int] = []
+    ends: dict[int, int] = {}
+    at = 0
+    for i, (a, b) in enumerate(spans):
+        starts.append(at)
+        at += b - a
+        ends[at] = i
+    for i, at in enumerate(starts):
+        for n in lengths:
+            j = ends.get(at + n)
+            if j is not None:
+                yield spans[i][0], spans[j][1], squeezed[at : at + n]
 
 
 # ------------------------------------------------------------------ the scanner
@@ -351,10 +406,9 @@ class CredentialScanner:
             raise SagRefusedError("KEY_TOO_SHORT")
         if any(type(c) is not str or len(c) < MIN_CANARY_CHARS for c in canaries):
             raise SagRefusedError("CANARY_TOO_SHORT")
-        if any(type(f) is not str or not _FINGERPRINT.fullmatch(f) for f in fingerprints):
-            raise SagRefusedError("BAD_FINGERPRINT")
         self._key = scan_key
-        self._fingerprints = frozenset(fingerprints)
+        self._fingerprints = _registered(fingerprints)
+        self._lengths = frozenset(self._fingerprints)
         self._canaries = tuple(_fold(_normal(c)) for c in canaries)
 
     @property
@@ -376,9 +430,9 @@ class CredentialScanner:
                 at = folded.find(canary)
                 if at >= 0:
                     add("CANARY", view, at, at + len(canary), canary)
-            for m in _TOKEN.finditer(form):
-                if fingerprint(m.group(), self._key) in self._fingerprints:
-                    add("FINGERPRINT", view, m.start(), m.end(), m.group())
+            for start, end, run in _squeezed_runs(form, self._lengths):
+                if _keyed(run, self._key) in self._fingerprints[len(run)]:
+                    add("FINGERPRINT", view, start, end, form[start:end])
             for pattern in PATTERNS:
                 p = pattern.search(form)
                 if p is not None:

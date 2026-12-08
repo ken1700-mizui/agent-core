@@ -22,6 +22,16 @@ JSON-string value that is still encoded after one decoding of each kind (``%2541
 text is not, its ``\\uXXXX`` being how JSON writes a character. A JSON body nested
 deeper than ``request.MAX_JSON_DEPTH`` is refused (``BODY_TOO_DEEP``) before it is
 parsed, and its strings are walked without recursion.
+
+G08b (decision 6 on G08's judgement points): a known secret is registered by the
+keyed hash of its squeezed form (every ``SEPARATORS`` character and every white
+space removed) and that form's length, as ``"<length>:<hex>"``. A text is cut into
+pieces at the separators; a run of whole pieces whose squeezed text has a registered
+length is hashed and compared, so a secret is found whatever separators stand
+between its parts, but only from the start of a piece to the end of one (a secret
+glued to other letters is not found, as before). A squeezed secret shorter than
+``MIN_SECRET_CHARS`` is not registered; a registration in any other form is refused.
+The same rules are in ``agent_core.safety.sag_checks`` (G08); a test keeps them equal.
 """
 
 from __future__ import annotations
@@ -48,7 +58,13 @@ from agent_core_egress.request import (
 )
 
 MIN_CANARY_CHARS = 8
-_FP_DOMAIN = b"agent-core/egress/fingerprint/v1\n"
+MIN_SECRET_CHARS = 8
+# G08b: the separators between the parts of a secret, besides every white space.
+SEPARATORS = " \t\n\r\f\v\"'`{}[](),;&=<>|-_./:"
+_FP_DOMAIN = b"agent-core/egress/fingerprint/v2\n"
+_PIECE = re.compile("[^\\s" + re.escape(SEPARATORS) + "]+")
+_SEPARATOR = re.compile("[\\s" + re.escape(SEPARATORS) + "]+")
+_REGISTRATION = re.compile(r"([1-9][0-9]{0,8}):([0-9a-f]{64})")
 _PATTERNS = tuple(
     re.compile(p)
     for p in (
@@ -63,18 +79,57 @@ _PATTERNS = tuple(
         r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
     )
 )
-_TOKEN_SPLIT = re.compile(r"[\s\"'`{}\[\](),;&=<>|]+")
 _LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 _ENTROPY_BITS = 4.0
 _BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
 _PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
 
 
+def _keyed(squeezed: str, key: bytes) -> str:
+    return hmac.new(key, _FP_DOMAIN + squeezed.encode(), hashlib.sha256).hexdigest()
+
+
 def fingerprint(secret: str, key: bytes) -> str:
-    """The keyed fingerprint of a known secret (C2 4.1 (2), 5.3)."""
+    """The registration of a known secret (C2 4.1 (2), 5.3; G08b): the length of its
+    squeezed form and that form's keyed hash, as ``"<length>:<hex>"``."""
     if len(key) < MIN_KEY_BYTES:
         raise ValueError("KEY_TOO_SHORT")
-    return hmac.new(key, _FP_DOMAIN + secret.encode(), hashlib.sha256).hexdigest()
+    squeezed = _SEPARATOR.sub("", secret)
+    if len(squeezed) < MIN_SECRET_CHARS:
+        raise ValueError("SECRET_TOO_SHORT")
+    return f"{len(squeezed)}:{_keyed(squeezed, key)}"
+
+
+def _registered(fingerprints: frozenset[str]) -> dict[int, frozenset[str]]:
+    """The registered hashes by the length of their squeezed form."""
+    by_length: dict[int, set[str]] = {}
+    for item in fingerprints:
+        m = _REGISTRATION.fullmatch(item) if type(item) is str else None
+        if m is None or int(m.group(1)) < MIN_SECRET_CHARS:
+            raise ValueError("BAD_FINGERPRINT")
+        by_length.setdefault(int(m.group(1)), set()).add(m.group(2))
+    return {n: frozenset(h) for n, h in by_length.items()}
+
+
+def squeezed_runs(text: str, lengths: frozenset[int]) -> Iterator[tuple[int, int, str]]:
+    """(start, end, squeezed): each run of whole pieces of ``text`` whose squeezed text
+    has one of ``lengths``; start and end are places in ``text``."""
+    if not lengths:
+        return
+    spans = [m.span() for m in _PIECE.finditer(text)]
+    squeezed = "".join(text[a:b] for a, b in spans)
+    starts: list[int] = []
+    ends: dict[int, int] = {}
+    at = 0
+    for i, (a, b) in enumerate(spans):
+        starts.append(at)
+        at += b - a
+        ends[at] = i
+    for i, at in enumerate(starts):
+        for n in lengths:
+            j = ends.get(at + n)
+            if j is not None:
+                yield spans[i][0], spans[j][1], squeezed[at : at + n]
 
 
 def _entropy(token: str) -> float:
@@ -159,7 +214,8 @@ class FinalEgressInspector:
         self._canaries = canaries
         self._folded_canaries = tuple(_folded(c) for c in canaries)
         self._key = fingerprint_key
-        self._fingerprints = fingerprints
+        self._fingerprints = _registered(fingerprints)
+        self._lengths = frozenset(self._fingerprints)
 
     def _fields(self, req: CanonicalRequest) -> Iterator[tuple[str, str, bool]]:
         """(where, text, whether a still-encoded text is refused)."""
@@ -194,8 +250,8 @@ class FinalEgressInspector:
         if any(c in folded for c in self._folded_canaries):
             return "CANARY"
         for view in (form, _normal(form)):
-            for token in _TOKEN_SPLIT.split(view):
-                if token and fingerprint(token, self._key) in self._fingerprints:
+            for _, _, run in squeezed_runs(view, self._lengths):
+                if _keyed(run, self._key) in self._fingerprints[len(run)]:
                     return "FINGERPRINT"
             if any(p.search(view) for p in _PATTERNS):
                 return "CREDENTIAL_PATTERN"
