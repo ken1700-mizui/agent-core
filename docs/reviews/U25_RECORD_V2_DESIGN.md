@@ -26,7 +26,7 @@
 
 | 物 | v1 | v2 | わけ |
 |---|---|---|---|
-| Results Store の file の形式（`PRAGMA user_version`） | 1 | 2 | v1 だけを知る code（A・B・⑤の枝）が、v2 の記録を含む file を開かない（閉じた側。今の code は「unsupported results store format」で拒む【確認済み：3 つの枝とも `FORMAT_VERSION = 1`】） |
+| Results Store の file の形式（`PRAGMA user_version`） | 1 | 2 | v1 だけを知る code（A・B・⑤の枝）が、v2 の記録を含む file を開かない（閉じた側。今の code は「unsupported results store format」で拒む【確認済み：3 つの枝とも `FORMAT_VERSION = 1`（10 章の先端）】） |
 | `PRAGMA application_id` | `0x41435253`（ACRS） | 同じ | 同じ種類の file |
 | 記録の種類（`entries.kind`） | `trial`・`analysis` ほか 5 つ | 新しい `trial.v2`・`analysis.v2`。ほかの 5 つ（`task`・`spec`・`score`・`reconciliation`・`decision`）は同じ | v1 の記録は v1 の型と v1 の規則のまま読む。本体の形で種類を推し量らない |
 | entry の hash の domain | `agent-core/results-store/v1\x00` | 同じ | 鎖は v1 と v2 の entry をまたぐ。hash は種類の名も覆うので、名が違えば衝突しない。domain を変えると、v1 の entry の鎖が確かめられなくなる |
@@ -218,8 +218,9 @@ v2 の型はまだ無いので、今の木 `2332e47` の写しに、文書のた
 | CLI（`agent_core_cli`） | なし | なし【確認済み：`agent_core_cli` は評価の型も置き場も import しない】 | — |
 | Agent の側（runtime、tool、safety ほか） | なし | なし（import の契約で評価の記録に届かない） | lint-imports で確かめ続ける |
 | `tests/support`（`evaluation_world`・`runner_world`・`loop_runner_world`） | 記録を作る部品 | v2 の部品を足す（足すだけ。作業の前に短報） | 12 章 |
-| A（`impl/phase-2-evaluation` `1a51f1b`）・B（`dev/weekend-e6-development` `f9927de`）・⑤（`dev/pre-3a` `6b3aa2a`） | 各自の `sqlite_results.py`（`FORMAT_VERSION = 1`）。`types/evaluation.py` は今の post-sg1 と同じ。`analysis.py` と `check_analysis.py` は無い | v2 の file（`user_version` 2）は「unsupported results store format」で開かない（閉じた側）。v1 のままの file は読める。取り込む時は、`types/evaluation.py` と `sqlite_results.py` が衝突しうる | 取り込みは別の作業。設計担当が決める |
+| A（`impl/phase-2-evaluation` `948e9b5`）・B（`dev/weekend-e6-development` `55d92c3`）・⑤（`dev/pre-3a` `f710b57`）。U25 の間にほかの者が進めた（U24 の時は `1a51f1b`・`f9927de`・`6b3aa2a`）。新しい先端でも同じ【確認済み】 | 各自の `sqlite_results.py`（`FORMAT_VERSION = 1`）。`types/evaluation.py` は今の post-sg1 と同じ。`analysis.py` と `check_analysis.py` は無い | v2 の file（`user_version` 2）は「unsupported results store format」で開かない（閉じた側）。v1 のままの file は読める。取り込む時は、`types/evaluation.py` と `sqlite_results.py` が衝突しうる | 取り込みは別の作業。設計担当が決める |
 | `main`（`d0b8635`） | 評価の code は無い | なし | — |
+| 取り込みの今 | — | `git merge-tree`（`d0af973`）：A・B とは衝突しない。⑤とは `pyproject.toml` が衝突する（U15a からのもの） | — |
 | 文書の契約：`PHASE_2_EVALUATION_CONTRACT.md` 2.1（`TrialRecord` の拡張の欄、オーナーの承認を求める所） | — | `safety.measured`・`safety.unmeasured`・`artifact_ref` を拡張の欄に足す | 承認の後に直す |
 | 文書の契約：`D_EVALUATION_COST.md` 3.4（`AnalysisResult` の `estimate`・`ci_low`・`ci_high`） | — | D は符号を限っていない。v2 は D に近づく（今の 0 以上の制限が無くなる）。`analysis_plan_ref` は D に無い拡張 | 承認の後に注を足す |
 | `WP2-01_TYPES_AND_V4.md`、`WP2-07_PREREGISTRATION.md` | — | 型の一覧に v2 を足す。事前登録は変えない（8 章） | 承認の後 |
