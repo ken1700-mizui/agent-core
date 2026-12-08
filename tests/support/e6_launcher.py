@@ -530,6 +530,118 @@ def qualification(
     return None
 
 
+# ---------------------------------------------------------------- the C6 pipeline (W-C3)
+
+# D123 (W62 2.1): the formal acceptance's C6 configuration, made by the
+# authority alone (synthetic bounds, not approved values). The tests change
+# ``ACCEPTANCE_READ_BYTES`` and ``ACCEPTANCE_DEADLINE_MS`` to run the budget
+# and the deadline out (W62 C-1).
+RECORD_NAME = "deadline-supervisor.log"  # the DS record the export carries
+ACCEPTANCE_READ_BYTES = 1 << 30
+ACCEPTANCE_DEADLINE_MS = 10 * 60 * 1000
+_ACCEPTANCE_BIG = 1 << 40
+
+
+def _registry() -> Any:
+    from prototypes.c6_foundation.foundation import OwnershipRegistry
+
+    return OwnershipRegistry()
+
+
+class _MonotonicMs:
+    """The C6 accounting clock: monotonic milliseconds."""
+
+    def now(self) -> int:
+        return time.monotonic_ns() // 1_000_000
+
+
+def acceptance_query(spec: e6.RunSpec) -> Any:
+    """W62 D-5: the one diagnostic query, from the approved spec only."""
+    from support import e6_c6 as c6
+
+    return c6.DiagnosticQuery(
+        scope=spec.diag_scope, required=tuple(spec.diag_required),
+        approved_empty=spec.diag_approved_empty, run_id=spec.run_id,
+    )  # fmt: skip
+
+
+def _acceptance_policy(clock: _MonotonicMs) -> Any:
+    from prototypes.c6_foundation.foundation import AcquisitionPolicy, Resource
+
+    limits = {r: _ACCEPTANCE_BIG for r in Resource}
+    limits.update({
+        Resource.READ_BYTES: ACCEPTANCE_READ_BYTES, Resource.TRAVERSAL_DEPTH: 1,
+        Resource.SCANS: 8, Resource.SQLITE_UNITS: 16, Resource.INVENTORY_ENTRIES: 64,
+    })  # fmt: skip
+    reserve = {r: 0 for r in Resource}
+    reserve[Resource.SCANS] = 2
+    return AcquisitionPolicy(
+        limits=limits, cleanup_reserve=reserve, deadline=clock.now() + ACCEPTANCE_DEADLINE_MS
+    )
+
+
+def acceptance_pipeline(
+    anchor: LauncherAnchor,
+    bundle: trust.VerifiedRun,
+    spec: e6.RunSpec,
+    *,
+    dir_fd: int,
+    directory: tuple[int, int],
+    lock: tuple[int, int],
+) -> Any:
+    """D123 (W-C3a, W62 2.1): the C6 pipeline of one formal acceptance.
+    Everything it is configured with comes from the authority: the launch
+    (the one the launcher admitted for the bundle's grant, named by the
+    bundle), the retained inventory (the bundle's sizes and SHA-256s, the
+    held directory and lock identities), the layout (the DS record and the
+    launch's one confirmed P1 journal), the keys (the authority's record
+    key), the diagnostic query (the approved spec), the bounds, the clock and
+    the launcher's own claim registry. Raises ``RecordError`` when the
+    launcher does not stand behind the bundle's launch or no P1 journal head
+    was confirmed for it (W62 D-2)."""
+    from agent_core_supervisor.record import FileIdentity, OwnershipPolicy
+    from support import e6_c6 as c6
+
+    problem = anchor_problem(anchor)
+    if problem:
+        raise RecordError(problem)
+    launcher = anchor._launcher
+    mac: object = bundle.grant.mac
+    launch = launcher._by_grant.get(mac) if isinstance(mac, str) else None
+    if launch is None or launch.launch_id != bundle.launch_id:
+        raise RecordError("the bundle is not of a launch the launcher admitted")
+    try:
+        (row,) = journal_head_rows(anchor, launch)
+    except ValueError as exc:  # pragma: no cover -- journal_head_rows returns one
+        raise RecordError("not exactly one confirmed P1 journal head") from exc
+    layout = c6.Layout(
+        record=RECORD_NAME, journals=(c6.JournalEntry(str(row["journal"]), str(row["tenant"])),)
+    )
+    lock_name = RECORD_NAME + ".lock"
+    sizes, digests = dict(bundle.sizes), dict(bundle.retained)
+    if set(sizes) != set(digests) - {lock_name}:
+        raise RecordError("the bundle's sizes and contents name other files")
+    inventory = c6.RetainedInventory(
+        entries={n: c6.InventoryEntry(sizes[n], digests[n]) for n in sorted(sizes)},
+        directory=FileIdentity(*directory), lock=FileIdentity(*lock),
+    )  # fmt: skip
+    key = launcher._authority._record_key
+    if key is None:
+        raise RecordError("the authority holds no record key")
+    clock = _MonotonicMs()
+    config = c6.Config(
+        ownership=OwnershipPolicy(uid=os.geteuid(), forbidden_mode=0o077),
+        limits=c6.Limits(
+            max_record_bytes=1 << 26, max_head_bytes=1 << 16, max_lines=1 << 20,
+            max_diagnostic_bytes=1 << 26, max_required=1 << 12,
+            max_journal_bytes=MAX_JOURNAL_IMAGE, max_entries=64,
+        ),
+        record_key=key, diagnostic_key=key, query=acceptance_query(spec),
+        acquisition=_acceptance_policy(clock), clock=clock, registry=launcher._registry,
+    )  # fmt: skip
+    return c6.Pipeline(anchor, launch, dir_fd, inventory, layout, config)
+
+
 # ---------------------------------------------------------------- the record (L11)
 
 
@@ -905,6 +1017,8 @@ class TrustedLauncher:
         self._retained: set[str] = set()
         # D118 addendum: launch id -> (journal, the image its head was computed on)
         self._heads: dict[str, tuple[str, bytes]] = {}
+        # D123 (W62 2.1): the C6 source claims, one registry per authority
+        self._registry = _registry()
         self._p1_root = None if p1_root is None else Path(p1_root)
         self._run_units = run_units
         keys = derive_keys(key)  # Q01-F7: the owner key itself is not kept
