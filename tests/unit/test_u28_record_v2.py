@@ -641,3 +641,79 @@ def test_decision_2_a_run_that_did_not_complete_has_none(tmp_path: Path) -> None
         assert not trial.run_completed
         assert trial.artifact_ref is None
     w.close()
+
+
+# ---------------------------------------------------------------- the first mutation run (U28a)
+
+
+def test_the_bounds_are_rounded_outwards_and_the_estimate_to_the_nearest() -> None:
+    from agent_core.evaluation.analysis import analysis_record_v2
+    from agent_core.stats.engine import AnalysisOutput
+
+    output = AnalysisOutput(
+        estimate=-0.1234565,
+        low=-0.2345674,
+        high=0.3456781,
+        p_value=0.5,
+        clusters=8,
+        tasks=8,
+        seed=1,
+        iterations=2000,
+        method="CLUSTER_SIGN_FLIP",
+    )
+    record = analysis_record_v2(ev.spec(), output, [], 8, DIGEST)
+    assert (record.ci_low_ppm, record.estimate_ppm, record.ci_high_ppm) == (
+        -234_568,
+        -123_456,
+        345_679,
+    )
+    low_up = analysis_record_v2(ev.spec(), replace_output(output, low=0.1234567), [], 8, DIGEST)
+    assert low_up.ci_low_ppm == 123_456  # down, never to the nearest
+
+
+def replace_output(output: Any, **kw: Any) -> Any:
+    from dataclasses import replace
+
+    return replace(output, estimate=0.2, high=0.3, **kw)
+
+
+def test_an_analysis_of_the_other_format_is_refused(tmp_path: Path) -> None:
+    store, spec = _v1_file(tmp_path / "r.db")
+    store.append_trial(_for(spec, v2=False))
+    head = store.head()
+    assert head is not None
+    v2 = _analysis(
+        experiment_id=spec.experiment_id,
+        spec_hash=spec.spec_hash(),
+        analysis_plan_ref=spec.analysis_plan_ref,
+        n_trials_valid=1,
+        n_tasks=0,
+        results_head=head[1],
+    )
+    with pytest.raises(sr.ResultsStoreRefusedError, match="other format"):
+        store.append_analysis(v2)
+    store.close()
+
+
+def test_a_record_of_another_kind_is_refused(tmp_path: Path) -> None:
+    store, spec = _v1_file(tmp_path / "r.db")
+    with pytest.raises(sr.ResultsStoreRefusedError, match="not of its kind"):
+        store._append("trial", _for(spec))
+    with pytest.raises(sr.ResultsStoreRefusedError, match="not of its kind"):
+        store._append("trial.v2", _for(spec, v2=False))
+    store.close()
+
+
+def test_a_v2_entry_before_the_named_first_one_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "r.db"
+    store, spec = _v1_file(path)
+    store.append_trial(_for(spec))
+    second = _for(spec).model_copy(update={"repeat_index": 1})
+    store.append_trial(second)
+    last = store.head()
+    assert last is not None
+    store.close()
+    with sqlite3.connect(path) as conn:  # names the second v2 entry as the first
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'v2_from_seq'", (str(last[0]),))
+    with pytest.raises(sr.ResultsStoreIntegrityError, match="before the file became format 2"):
+        sr.SqliteResultsStore.open(path)
