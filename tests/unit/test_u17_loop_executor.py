@@ -219,7 +219,7 @@ def test_the_event_cap_overshoot_is_at_most_one_operation_and_within_the_close_r
             assert cap > _seqs(w)[0] - 2
         w.close()
     assert min(over.values()) >= 1
-    assert max(over.values()) == 14
+    assert max(over.values()) == 14 == ctl.MAX_OPERATION_EVENTS  # U24: the reserve's bound
     assert max(over.values()) <= ctl.CLOSE_RESERVE_EVENTS
 
 
@@ -304,6 +304,7 @@ def test_each_operation_writes_fewer_events_than_the_close_reserve(tmp_path: Pat
         "end, completed": 2,
     }
     assert all(n < ctl.CLOSE_RESERVE_EVENTS for n in measured.values())
+    assert max(measured.values()) == ctl.MAX_OPERATION_EVENTS  # U24 (P125 #3)
 
 
 # ---------------------------------------------------------------- the loop's limits

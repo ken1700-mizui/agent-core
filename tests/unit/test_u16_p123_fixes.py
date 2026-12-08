@@ -129,8 +129,13 @@ def test_p123_2_a_decision_outside_the_decisions_must_be_a_recorded_one(
 
 
 def test_p123_2_a_recorded_decision_may_be_named_outside_the_decisions() -> None:
-    facts = _fact(FactCategory.KEY_DECISION, "Use the short format.")
-    _check(_summary(next_steps=(_claim("As decided: use the short format."),)), facts)
+    """U24 (P125 #2, the design lead's decision): a sentence that states a
+    decision is one of the recorded decision's sentences (equal, not contained):
+    the recorded sentence itself passes; "As decided: ..." is refused now."""
+    facts = _fact(FactCategory.KEY_DECISION, "We decided to use the short format.")
+    _check(_summary(next_steps=(_claim("We decided to use the short format."),)), facts)
+    with pytest.raises(cp.SummaryRejectedError, match="does not record"):
+        _check(_summary(next_steps=(_claim("As decided: use the short format."),)), facts)
 
 
 def _tags(text: str) -> str:
@@ -429,8 +434,9 @@ def test_p123_9_the_scopes_come_from_the_runners_settings(tmp_path: Path) -> Non
 
 def test_u16_a_home_is_switched_while_its_closing_has_room(tmp_path: Path) -> None:
     w = rw.world(tmp_path, switch_homes=True)
-    assert ctl.CLOSE_RESERVE_EVENTS == 16  # a trial's overshoot (13 at most) and slack
-    w.capacity.room = w.spec.budget.trial_event_cap + 15
+    # U24 (P125 #3): 32, a trial's overshoot (14), its Task's event (1) and slack (8+)
+    assert ctl.CLOSE_RESERVE_EVENTS == 32
+    w.capacity.room = w.spec.budget.trial_event_cap + ctl.CLOSE_RESERVE_EVENTS - 1
     assert w.controller.run(w.spec, w.doc).stopped is None
     first = w.first.home_id
     assert all(
@@ -442,7 +448,7 @@ def test_u16_a_home_is_switched_while_its_closing_has_room(tmp_path: Path) -> No
 
 def test_u16_with_room_for_a_trial_and_its_closing_the_home_is_kept(tmp_path: Path) -> None:
     w = rw.world(tmp_path, switch_homes=True)
-    w.capacity.room = w.spec.budget.trial_event_cap + 16
+    w.capacity.room = w.spec.budget.trial_event_cap + ctl.CLOSE_RESERVE_EVENTS
     assert w.controller.run(w.spec, w.doc).stopped is None
     assert len(eb.state(w.chain, w.spec.experiment_id).openings) == 1
     w.close()

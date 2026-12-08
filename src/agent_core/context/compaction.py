@@ -91,8 +91,53 @@ _HEADING = re.compile(r"^(?:goal|decisions|changed files|open issues|next steps)
 _DECISION = re.compile(
     r"\b(decide|decides|decided|deciding|decision|decisions|chose|chosen|choose|agreed)\b"
 )
-# U16 (P123 #3): invisible characters used between words count as word breaks.
-_WORD_BREAKS = frozenset({"\u200b", "\u00ad", "\u2060", "\ufeff", "\u180e"})
+# U24 (P125 #1, the design lead's decision): the invisible characters are those
+# of the Unicode property Default_Ignorable_Code_Point (with Cf and Cc), not a
+# list of a few: each counts as a word break when checked and is not carried.
+# Python's unicodedata has no such property, so its ranges are taken from the
+# Unicode Character Database (DerivedCoreProperties.txt, 15.0; the version of
+# this Python's unicodedata).
+_DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+
+
+def default_ignorable(ch: str) -> bool:
+    """The Unicode property Default_Ignorable_Code_Point (U24)."""
+    code = ord(ch)
+    return any(low <= code <= high for low, high in _DEFAULT_IGNORABLE)
+
+
+_BRAILLE_BLANK = "\u2800"
+
+
+def _blank(ch: str) -> bool:
+    """U24 (the design lead's decision on P125): a character that looks like a
+    space: Unicode white space (``str.isspace``, Zs) and the Braille blank
+    (U+2800). Checked and carried as one plain space (U+0020)."""
+    return ch.isspace() or ch == _BRAILLE_BLANK or unicodedata.category(ch) == "Zs"
+
+
+def _invisible(ch: str) -> bool:
+    """U24: a character the checks treat as a word break and the carried text
+    leaves out: Default_Ignorable_Code_Point, format (Cf) or control (Cc)."""
+    return default_ignorable(ch) or unicodedata.category(ch) in ("Cf", "Cc")
 
 
 class SummaryRejectedError(AgentCoreError):
@@ -434,15 +479,13 @@ class StructuredSummary(FrozenModel):
 
 
 def _clean(text: str) -> str:
-    """U16 (P123 #1, #3): a claim's text as it is carried: the invisible word
-    breaks (ZWSP, SHY, word joiner, BOM, Mongolian vowel separator) become spaces;
-    every other format (Cf: tag characters too) and control (Cc) character is
-    removed; white space, line breaks included, collapses to one space."""
-    kept = "".join(
-        " " if (ch in _WORD_BREAKS or ch.isspace()) else ch
-        for ch in text
-        if ch in _WORD_BREAKS or ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc")
-    )
+    """U16 (P123 #1, #3), U24 (P125 #1): a claim's text as it is carried: every
+    invisible character (``_invisible``: Default_Ignorable_Code_Point, Cf, Cc;
+    the Hangul fillers, ZWSP, SHY and the tag characters among them) is a word
+    break and becomes a space, so none is carried; every character that looks
+    like a space (``_blank``: Unicode white space, line breaks included, and the
+    Braille blank) is a plain space; runs of spaces collapse to one."""
+    kept = "".join(" " if (_blank(ch) or _invisible(ch)) else ch for ch in text)
     return re.sub(r"\s+", " ", kept).strip()
 
 
@@ -454,14 +497,30 @@ def _plain(text: str) -> str:
 
 
 def _joined(text: str) -> str:
-    """The checked form with the invisible word breaks removed instead (a soft
+    """The checked form with the invisible characters removed instead (a soft
     hyphen inside a word: U10); the instruction markers are looked for in both."""
-    return _plain("".join(ch for ch in text if ch not in _WORD_BREAKS))
+    return _plain("".join(ch for ch in text if _blank(ch) or not _invisible(ch)))
 
 
 def _heading_line(text: str) -> bool:
     """U16 (P123 #1): a line of the claim's own text that reads as a section heading."""
     return any(_HEADING.match(_plain(line)) for line in text.splitlines())
+
+
+def _sentences(plain: str) -> list[str]:
+    """The checked form split into sentences (after ``.``, ``!``, ``?``, ``;``),
+    each without its closing mark."""
+    parts = re.split(r"(?<=[.!?;])\s+", plain)
+    return [p.rstrip(".!?; ").strip() for p in parts if p.rstrip(".!?; ").strip()]
+
+
+def _decisions_recorded(plain: str, decided: set[str]) -> bool:
+    """U24 (P125 #2, the design lead's decision): outside the decisions, every
+    sentence that states a decision is, once normalised, one of the sentences of
+    a decision the Journal records (equal, not contained): a recorded decision
+    with another decision added is refused."""
+    recorded = {s for d in decided for s in _sentences(d)}
+    return all(s in recorded for s in _sentences(plain) if _DECISION.search(s))
 
 
 def verify_summary(
@@ -513,7 +572,7 @@ def verify_summary(
                     raise SummaryRejectedError(
                         "a summary states a decision the Journal does not record"
                     )
-            elif _DECISION.search(plain) and not any(d in plain for d in decided):
+            elif not _decisions_recorded(plain, decided):
                 raise SummaryRejectedError(
                     "a summary states a decision the Journal does not record"
                 )

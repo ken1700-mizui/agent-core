@@ -104,10 +104,17 @@ RUN = BudgetScopeType.RUN
 # U16 (the design lead's decision on U15b): a home is switched while there is
 # room for the next trial and for its closing as well, so it is closed before its
 # P-2 limit (a closing lowers caps: new work under the P-2 rule). The closing
-# writes no journal event (measured); the room covers a trial's events above its
-# cap (one operation's events and its end at most: 14 now, U17's table and U19,
-# U13 decision 9 as a rule) with slack.
-CLOSE_RESERVE_EVENTS = 16
+# writes no journal event (measured). U24 (P125 #3, the design lead's decision):
+# the room is not a number set by hand but one that keeps
+#   MAX_OPERATION_EVENTS + TRIAL_TASK_EVENTS + RESERVE_SLACK_MIN <= CLOSE_RESERVE_EVENTS
+# where MAX_OPERATION_EVENTS is the most a Run ends above its cap (one
+# operation's events and its end: 14, U17's table, the resume too since U19,
+# U13 decision 9 as a rule) and TRIAL_TASK_EVENTS the events a trial writes for
+# its Task outside the Run (1, measured). Tests check both against the runtime.
+MAX_OPERATION_EVENTS = 14
+TRIAL_TASK_EVENTS = 1
+RESERVE_SLACK_MIN = 8
+CLOSE_RESERVE_EVENTS = 32
 # U18 (Q11 #1.2, the design lead's decision (C)): the invalid reasons the
 # Controller itself may record (a stopped trial, a grader's failure, hidden tests
 # that are not the named ones). The frozen spec must allow them and the

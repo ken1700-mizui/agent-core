@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from agent_core.evaluation import controller as ctl
 from agent_core.runtime.agent_loop import LoopLimits
 from agent_core.types import evaluation as e
 from agent_core.types.records import AttemptState, RunStatus
@@ -117,6 +118,7 @@ def test_every_cap_ends_within_one_operation_on_the_approval_path(tmp_path: Path
             over[cap] = wd.st.sm.state.run_seqs[wd.run.run_id] - cap
     assert over
     assert max(over.values()) == 14
+    assert max(over.values()) == ctl.MAX_OPERATION_EVENTS  # U24 (P125 #3): the reserve's bound
     assert min(over.values()) >= 1
 
 
