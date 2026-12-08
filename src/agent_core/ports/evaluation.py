@@ -11,6 +11,7 @@ from typing import Protocol, runtime_checkable
 
 from agent_core.types.evaluation import (
     AnalysisResult,
+    AnalysisResultV2,
     CostReconciliation,
     CostSummary,
     Decision,
@@ -41,7 +42,7 @@ class EvaluationStorePort(Protocol):
 
     def append_score(self, record: ScoreRecord) -> None: ...
 
-    def append_analysis(self, record: AnalysisResult) -> None: ...
+    def append_analysis(self, record: AnalysisResult | AnalysisResultV2) -> None: ...
 
     def append_decision(self, record: Decision) -> None: ...
 

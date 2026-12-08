@@ -199,7 +199,9 @@ def _synthetic_world(path: Path) -> Any:
 
 
 def _counted(*trials: e.TrialRecord, recs: tuple[Any, ...] = ()) -> str:
-    exp = SimpleNamespace(trials={str(t.trial_id): t for t in trials}, reconciliations=recs)
+    exp = SimpleNamespace(
+        trials={str(t.trial_id): t for t in trials}, reconciliations=recs, format=None
+    )
     return sr._counted(exp)  # type: ignore[arg-type]
 
 

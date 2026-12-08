@@ -174,21 +174,23 @@ def test_25_a_decision_needs_the_latest_analysis(tmp_path: Path) -> None:
     w.close()
 
 
-def test_a_worse_candidate_is_not_recorded_until_decision_4(tmp_path: Path) -> None:
-    """U13 decision 4 awaits the owner: a negative estimate has no ``Ppm``; the
-    analysis is not written and the experiment stops (the closed side)."""
+def test_a_v1_analysis_cannot_hold_a_worse_candidate(tmp_path: Path) -> None:
+    """U13 decision 4: a v1 ``AnalysisResult`` has no negative ``Ppm``, so the v1
+    record of such an analysis is None (the outside check's v1 path); U28 writes
+    the v2 record (``test_decision_4_...``)."""
+    from agent_core.evaluation.analysis import analysis_record, task_pairs
+    from agent_core.stats.engine import analyse
+
     w = _world(tmp_path, WORSE)
     w.controller.run(w.spec, w.doc)
-    with pytest.raises(ctl.ExperimentStopped, match="ANALYSIS_NOT_RECORDABLE"):
-        w.controller.analyse(w.spec, w.doc)
-    assert not any(isinstance(r, e.AnalysisResult) for *_, r in w.store.entries())
+    trials = w.store.trials(w.spec.experiment_id)
+    pairs = task_pairs(w.spec, w.doc, trials, w.store.task)
+    output = analyse(pairs, w.doc.analysis_plan())
+    assert output.estimate < 0
+    assert analysis_record(w.spec, output, trials, len(pairs), "sha256:" + "0" * 64) is None
     w.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="U13 decision 4 (a signed AnalysisResult v2): awaiting the owner's approval",
-)
 def test_decision_4_a_worse_candidate_is_recorded_and_rejected(tmp_path: Path) -> None:
     w = _world(tmp_path, WORSE)
     w.controller.run(w.spec, w.doc)
@@ -287,14 +289,13 @@ def test_7_the_outside_check_finds_an_analysis_another_plan_made(tmp_path: Path)
     w.controller.run(w.spec, w.doc)
     head = w.store.head()
     assert head is not None
-    from agent_core.evaluation.analysis import analysis_record, task_pairs
+    from agent_core.evaluation.analysis import analysis_record_v2, task_pairs
     from agent_core.stats.engine import analyse
 
     trials = w.store.trials(w.spec.experiment_id)
     pairs = task_pairs(w.spec, w.doc, trials, w.store.task)
     other = analyse(pairs, AnalysisPlan(seed=11, level=0.5))  # not the registered level
-    record = analysis_record(w.spec, other, trials, len(pairs), head[1])
-    assert record is not None
+    record = analysis_record_v2(w.spec, other, trials, len(pairs), head[1])  # U28: v2
     w.store.append_analysis(record)
     w.close()
     plan = tmp_path / "plan.json"

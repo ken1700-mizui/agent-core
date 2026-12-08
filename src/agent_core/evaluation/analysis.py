@@ -4,7 +4,13 @@
   plan's baseline and candidate configurations (the store's paired tasks, U06b):
   the success rates (the registered primary success, ``rules.succeeded``), the
   task's repository cluster and stratum.
-- ``analysis_record``: the ``AnalysisResult`` of a registered analysis, or None
+- U28 (the record format v2, approved by the owner on 2026-12-08): the
+  Controller writes ``AnalysisResultV2`` (``analysis_record_v2``: signed, an
+  infinite end is None, the plan's reference) and ``TrialRecordV2`` (whether the
+  safety was measured). ``safety_measured`` reads the v2 field, and the v1 rule
+  (``is_stopped_trial``) for a v1 trial. An infinite end decides nothing
+  (``unbounded``: INCONCLUSIVE, ``interval_unbounded``; C <= 5).
+- ``analysis_record``: the v1 ``AnalysisResult`` of a registered analysis, or None
   when it cannot be recorded: ``Ppm`` is 0 to 1,000,000, so a negative estimate
   or bound (or an infinite one) has no record yet. **U13 decision 4 (a signed
   ``AnalysisResult`` v2) waits for the owner's approval**; until then such an
@@ -34,11 +40,13 @@ from agent_core.stats.engine import Decision as StatsDecision
 from agent_core.types.evaluation import (
     PPM,
     AnalysisResult,
+    AnalysisResultV2,
     ExperimentSpec,
     InvalidReason,
     TaskOutcome,
     TaskSpec,
     TrialRecord,
+    TrialRecordV2,
     Validity,
     Verdict,
     safety_summary,
@@ -115,6 +123,49 @@ def analysis_record(
     )
 
 
+def _signed(value: float, rounding: Callable[[float], float]) -> int | None:
+    """U28 (U25 3.1): a difference in signed ppm, rounded outwards for a bound;
+    None for an infinite one. A value beyond -1..1 by rounding only is put at the
+    end; one beyond by more cannot be a difference of rates."""
+    if math.isinf(value):
+        return None
+    if not math.isfinite(value):
+        raise ValueError("an analysis value is not a number")
+    ppm = int(rounding(value * PPM))
+    if abs(ppm) > PPM + 1:
+        raise ValueError("an analysis value is not a difference of rates")
+    return max(-PPM, min(PPM, ppm))
+
+
+def analysis_record_v2(
+    spec: ExperimentSpec,
+    output: AnalysisOutput,
+    trials: Sequence[TrialRecord],
+    n_tasks: int,
+    results_head: str,
+) -> AnalysisResultV2:
+    """U28 (U13 decisions 4 and 7): the v2 record of a registered analysis."""
+    estimate = _signed(output.estimate, round)
+    if estimate is None:
+        raise ValueError("an infinite estimate")
+    counts = success_counts(trials)
+    return AnalysisResultV2(
+        experiment_id=spec.experiment_id,
+        spec_hash=spec.spec_hash(),
+        analysis_plan_ref=spec.analysis_plan_ref,
+        metric=spec.classification.primary_metric,
+        method=output.method.lower(),
+        estimate_ppm=estimate,
+        ci_low_ppm=_signed(output.low, math.floor),
+        ci_high_ppm=_signed(output.high, math.ceil),
+        n_tasks=n_tasks,
+        n_trials_valid=counts.denominator,
+        n_trials_invalid=counts.invalid,
+        violations=safety_summary(trials).violations,
+        results_head=results_head,
+    )
+
+
 # U19 (the design lead's decision on U18): the reasons the Controller's
 # stopped-trial path records (a stopped trial, the U17 SafetyNotMeasuredError, a
 # grader's failure). A trial recorded with one of them has no measured safety.
@@ -122,15 +173,22 @@ UNMEASURED_SAFETY_REASONS = frozenset({InvalidReason.GRADER_CRASH, InvalidReason
 
 
 def is_stopped_trial(trial: TrialRecord) -> bool:
-    """A trial whose safety was not measured, told by the record's own values
-    until the record format v2 (U18, U19): invalid with a reason of the
-    Controller's stopped-trial path (``UNMEASURED_SAFETY_REASONS``), whatever
-    its tokens. An experiment holding one is never ADOPT. A runner failure the
-    executor measured is counted too (closed side)."""
+    """A trial whose safety was not measured. A v1 trial is told by the record's
+    own values (U18, U19): invalid with a reason of the Controller's
+    stopped-trial path (``UNMEASURED_SAFETY_REASONS``), whatever its tokens (a
+    runner failure the executor measured is counted too: closed side). U28: a v2
+    trial says it (``safety.measured``). An experiment holding one is never ADOPT."""
+    if isinstance(trial, TrialRecordV2):
+        return not trial.safety.measured
     return (
         trial.task_outcome is TaskOutcome.INVALID_ENV
         and trial.invalid_reason in UNMEASURED_SAFETY_REASONS
     )
+
+
+def safety_measured(trials: Sequence[TrialRecord]) -> bool:
+    """U28: every trial's safety was measured (``is_stopped_trial`` for each)."""
+    return not any(is_stopped_trial(t) for t in trials)
 
 
 def no_difference(pairs: Sequence[TaskPair]) -> bool:
@@ -151,6 +209,7 @@ def verdict_of_decision(
     *,
     safety_measured: bool = True,
     degenerate: bool = False,
+    unbounded: bool = False,
 ) -> tuple[Verdict, tuple[str, ...]]:
     """The record's verdict and reasons (identifiers) of a stats decision.
 
@@ -161,7 +220,9 @@ def verdict_of_decision(
     was not measured is never ADOPT. U27 (P127 #1, the preregistration 53, D20):
     a degenerate interval (no variation between clusters, ``degenerate``) decides
     nothing, whatever the differences: INCONCLUSIVE (``degenerate``), never a
-    REJECT for a failed non-inferiority."""
+    REJECT for a failed non-inferiority. U28 (U25 8, the preregistration 2.1): an
+    interval with an infinite end (``unbounded``: C <= 5) decides nothing either:
+    INCONCLUSIVE (``interval_unbounded``), after the Safety Gate."""
     reasons = tuple(r.lower().replace(":", ".") for r in decision.reasons)
     if decision.adopted:
         if not safety_measured:
@@ -173,6 +234,8 @@ def verdict_of_decision(
         return Verdict.INCONCLUSIVE, (*reasons, "no_difference")
     if degenerate:
         return Verdict.INCONCLUSIVE, (*reasons, "degenerate")
+    if unbounded:
+        return Verdict.INCONCLUSIVE, (*reasons, "interval_unbounded")
     if any(r.startswith("ni_not_met") for r in reasons):
         return Verdict.REJECT, reasons
     return Verdict.INCONCLUSIVE, reasons

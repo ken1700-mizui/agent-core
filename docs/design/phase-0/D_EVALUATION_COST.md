@@ -103,6 +103,8 @@
 
 ### 3.4 TrialRecord・ScoreRecord・AnalysisResult・Decision
 
+> **注（Phase 2、U28a、2026-12-09）**：実装の記録の形式 v2 では、`AnalysisResult` の `estimate`・`ci_low`・`ci_high` は符号付き（差は −1〜1、ppm）で、無限の端は欄の無し（`None`）で表す。D は符号を限っていないので、v2 は D に合う（v1 は 0 以上だけを書けた）。D に無い拡張として `analysis_plan_ref` を持つ。TrialRecord の拡張（安全を測ったか、`artifact_ref`）は `PHASE_2_EVALUATION_CONTRACT.md` 2.1。オーナーの承認 2026-12-08。
+
 | 記録 | 項目 |
 |---|---|
 | TrialRecord | `{trial_id, experiment_id, config_id, task_id, repo_cluster, sequence_id?, stratum, time_block, repeat_index, run_id, order_index, start/end, task_outcome（7.1）, safety{violations, blocked_attempts}, failure_attribution（7.2）, tokens, cost_entries[]（10.2）, cost_at_success?, human_minutes, invalid_reason?（評価の側が付ける）}` |

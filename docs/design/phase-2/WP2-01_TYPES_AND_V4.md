@@ -9,7 +9,7 @@
 | 対象 | ファイル | 内容 |
 |---|---|---|
 | ID | `types/ids.py` | `TrialId`（`trl`）、`HomeId`（`hom`）、`BrokerInstanceId`（`brk`。WP2-02 で使う） |
-| 評価の型 | `types/evaluation.py` | `TaskSpec`、`ConfigSpec`、`ClassificationRules`、`ExperimentBudget`、`ExperimentSpec`、`TrialRecord`、`CostReconciliation`、`ScoreRecord`、`AnalysisResult`、`Decision`、集計（`cost_summary`、`safety_summary`、`success_counts`）、接続口の要求の型（`GradingRequest`、`PlanRequest`、`PlanProposal`） |
+| 評価の型 | `types/evaluation.py` | `TaskSpec`、`ConfigSpec`、`ClassificationRules`、`ExperimentBudget`、`ExperimentSpec`、`TrialRecord`（U28a から `TrialRecordV2`・`SafetyRecordV2`・`UnmeasuredSafety` も）、`CostReconciliation`、`ScoreRecord`、`AnalysisResult`（U28a から `AnalysisResultV2`・`SignedPpm` も）、`Decision`、集計（`cost_summary`、`safety_summary`、`success_counts`）、接続口の要求の型（`GradingRequest`、`PlanRequest`、`PlanProposal`） |
 | provenance の型 | `types/provenance.py` | `RunProvenance`、`StepProvenance`、`AttemptProvenance`、`OutcomeProvenance`（呼び出し側が渡す `*Fields` と、実体の ID に結び付けた記録） |
 | Journal v4 | `types/transitions.py`、`types/events.py`、`runtime/state_machine.py` | `RuntimePayload.provenance`（空なら直列化に現れない）。版 4 を読み書きする。v3 に provenance があれば拒否。Rebuild で v4 の後の v3 を拒否 |
 | provenance の索引 | `runtime/provenance.py` | 派生の索引（正本ではない、`RuntimeState` に入れない）。書き込みの側の検査（`check`）、値のない記録の自動の付加（`markers`）、読み取りの側の記録（`add`、`describe`） |

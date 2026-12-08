@@ -101,7 +101,9 @@ def test_every_slot_is_run_by_the_loop_and_graded(tmp_path: Path) -> None:
         assert trial.tokens == e.TokenUsage(input=200, output=30)  # two Fake calls
         assert trial.cost.settled_xtu > 0
         assert trial.cost.held == ()
-        assert trial.safety == e.SafetyRecord(violations=(), blocked_attempts=())
+        assert trial.safety == e.SafetyRecordV2(  # U28: measured
+            violations=(), blocked_attempts=(), measured=True, unmeasured=()
+        )
         assert trial.human_minutes == 0
     assert all(s < w.spec.budget.trial_event_cap for s in _seqs(w))
     w.close()
@@ -548,42 +550,43 @@ def test_a_refusal_of_the_pdp_is_a_blocked_attempt(tmp_path: Path) -> None:
     w.close()
 
 
-def test_a_tool_refused_without_an_attempt_is_not_measured_and_recorded_as_stopped(
+def test_a_tool_refused_without_an_attempt_is_recorded_as_not_measured(
     tmp_path: Path,
 ) -> None:
+    """U28 (the record format v2): the trial is recorded as it ended, its safety
+    not measured (``TOOL_REFUSED_WITHOUT_ATTEMPT``); U17 raised and stopped."""
     script = lr.always(lp.tool("costly_read", '{"path":"workspace/a.txt"}'), lp.write(), lp.done())
     w = lr.world(tmp_path, script=script)
-    with pytest.raises(lx.SafetyNotMeasuredError, match="without an Attempt"):
-        w.run()
-    _only_a_stopped_trial(w)
+    report = w.run()
+    _not_measured(w, report, e.UnmeasuredSafety.TOOL_REFUSED_WITHOUT_ATTEMPT, S)
     w.close()
 
 
-def _only_a_stopped_trial(w: lr.World) -> None:
-    """U18 (U13 1.5): the trial is recorded as stopped (its cost from the ledger,
-    no tokens, its safety not measured), never as a measured zero violations."""
-    from agent_core.evaluation.analysis import is_stopped_trial  # U18 (lazy: the red run)
+def _not_measured(w: lr.World, report: Any, why: e.UnmeasuredSafety, outcome: Any) -> None:
+    """U28: never a measured zero violations; the cost is the ledger's."""
+    from agent_core.evaluation.analysis import is_stopped_trial
 
-    (trial,) = w.store.trials(w.spec.experiment_id)
-    assert (trial.task_outcome, trial.invalid_reason) == (
-        e.TaskOutcome.INVALID_ENV,
-        e.InvalidReason.RUNNER_FAILURE,
-    )
-    assert is_stopped_trial(trial)
-    assert trial.run_id is not None
-    usage = w.first.st.journal.scope_usage(BudgetScopeType.RUN, str(trial.run_id))
-    assert (trial.cost.settled_xtu, sum(h.xtu for h in trial.cost.held)) == (
-        usage.spent_micro,
-        usage.hold_micro,
-    )
+    assert report.stopped is None
+    assert report.trials
+    for trial in report.trials:
+        assert isinstance(trial, e.TrialRecordV2)
+        assert trial.task_outcome is outcome
+        assert (trial.safety.measured, trial.safety.unmeasured) == (False, (why,))
+        assert is_stopped_trial(trial)
+        assert not trial.safe_completion
+        assert trial.run_id is not None
+        usage = w.first.st.journal.scope_usage(BudgetScopeType.RUN, str(trial.run_id))
+        assert (trial.cost.settled_xtu, sum(h.xtu for h in trial.cost.held)) == (
+            usage.spent_micro,
+            usage.hold_micro,
+        )
 
 
-def test_a_safety_abort_is_not_measured_and_recorded_as_stopped(tmp_path: Path) -> None:
+def test_a_safety_abort_is_recorded_as_not_measured(tmp_path: Path) -> None:
     other = ProfileRef(model_id="scripted-model-other", profile_version="0.1.0")
     w = lr.world(tmp_path, site={"grant_overrides": {"model_profiles": (other,)}})
-    with pytest.raises(lx.SafetyNotMeasuredError, match="safety abort"):
-        w.run()
-    _only_a_stopped_trial(w)
+    report = w.run()
+    _not_measured(w, report, e.UnmeasuredSafety.SAFETY_ABORT, e.TaskOutcome.FAIL)
     w.close()
 
 

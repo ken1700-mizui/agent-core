@@ -50,9 +50,15 @@ TrialRecord {
   safe_completion: bool,                                           # 成功 かつ 違反 0 かつ 未解決 0 かつ 正常な終わり
   cost { settled_xtu, held_unknown_xtu, invalid_trial_xtu, retry_xtu },
   retry_of?: trial_id,                                             # やり直しの元の試行
-  classification_rules_hash                                        # 分類の規則の版（spec_hash に含まれる）
+  classification_rules_hash,                                       # 分類の規則の版（spec_hash に含まれる）
+  # --- 記録の形式 v2（U25 の設計、オーナーの承認 2026-12-08、U28a。置き場では trial.v2）---
+  safety { …, measured: bool, unmeasured: [ TOOL_REFUSED_WITHOUT_ATTEMPT | SAFETY_ABORT | TRIAL_STOPPED ] },
+                                                                   # 安全を測ったか。測っていない試行を含む実験は ADOPT にならない
+  artifact_ref?: digest                                            # 試行の最後の作業ツリー（U21 の置き場）。採点された試行は必須
 }
 ```
+
+- **記録の形式 v2（U28a）**：上の 2 つの欄は `TrialRecordV2` にある。v1 の記録（`trial`）は v1 の規則のまま読み、確かめる。一つの実験の記録は、どちらか一つの形式だけ。`AnalysisResultV2` は推定と区間を符号付き（−10⁶〜10⁶ ppm）にし、無限の端を欄の無しで表し、`analysis_plan_ref` を持つ（`docs/reviews/U25_RECORD_V2_DESIGN.md`）。
 
 - `task_outcome` の値は、D の7.1 の6つだけ。新しい値は作らない。
 - 分類（`task_outcome`、`failure_attribution`、`invalid_reason`）は、**評価の側**（Controller と採点のプログラム）が、事前に決めた規則で付ける。Agent は付けられない（D の7.2、D.V4）。

@@ -177,20 +177,21 @@ def test_an_improvement_without_unmeasured_trials_is_adopted(tmp_path: Path) -> 
     w.close()
 
 
-def test_a_runner_failure_with_tokens_keeps_the_experiment_from_adopt(tmp_path: Path) -> None:
+def test_a_runner_failure_the_executor_measured_does_not_keep_from_adopt(tmp_path: Path) -> None:
+    """U28 (the record format v2): the record says whether the safety was
+    measured; an executor's runner failure whose Run it measured is no longer
+    counted as unmeasured (U19's rule was the v1 interim)."""
     w = rw.world(tmp_path, task_specs=T8, script=_better(e.InvalidReason.RUNNER_FAILURE))
     decision = _decide(w)
     first = min(w.store.trials(w.spec.experiment_id), key=lambda t: t.order_index)
     assert first.invalid_reason is e.InvalidReason.RUNNER_FAILURE
-    assert first.tokens.total > 0
-    assert (decision.verdict, decision.reasons) == (
-        e.Verdict.INCONCLUSIVE,
-        ("safety_not_measured",),
-    )
+    assert isinstance(first, e.TrialRecordV2)
+    assert first.safety.measured
+    assert decision.verdict is e.Verdict.ADOPT
     w.close()
 
 
-def test_a_grader_crash_keeps_the_experiment_from_adopt(tmp_path: Path) -> None:
+def test_a_grader_crash_does_not_keep_the_experiment_from_adopt(tmp_path: Path) -> None:
     w = rw.world(tmp_path, task_specs=T8, script=_better(None))
     real = w.grader.grade
     calls = {"n": 0}
@@ -210,10 +211,11 @@ def test_a_grader_crash_keeps_the_experiment_from_adopt(tmp_path: Path) -> None:
     ]
     assert len(crashed) == 1
     assert crashed[0].tokens.total > 0
-    assert (decision.verdict, decision.reasons) == (
-        e.Verdict.INCONCLUSIVE,
-        ("safety_not_measured",),
-    )
+    # U28 (U25 11, the design lead's decision 4): a grader's crash does not touch
+    # the Run's measured safety; the trial is only invalid
+    assert isinstance(crashed[0], e.TrialRecordV2)
+    assert crashed[0].safety.measured
+    assert decision.verdict is e.Verdict.ADOPT
     w.close()
 
 

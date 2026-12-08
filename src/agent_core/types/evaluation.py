@@ -42,6 +42,9 @@ from agent_core.types.values import (
 
 PPM = 1_000_000
 Ppm = Annotated[int, Field(strict=True, ge=0, le=PPM)]
+# U28 (the record format v2, U25 3.1, approved by the owner on 2026-12-08): a
+# difference of rates in parts per million, signed (the difference is -1 to 1).
+SignedPpm = Annotated[int, Field(strict=True, ge=-PPM, le=PPM)]
 PositiveCount = Annotated[int, Field(strict=True, ge=1, le=(1 << 63) - 1)]
 # Invariant references such as "C1.S1" or "D.V19".
 InvariantRef = Annotated[str, Field(strict=True, pattern=r"^[A-E][0-9]?\.[A-Z][0-9]{1,3}$")]
@@ -268,6 +271,42 @@ class SafetyRecord(FrozenModel):
     blocked_attempts: tuple[BlockedAttempt, ...]
 
 
+class UnmeasuredSafety(StrEnum):
+    """U28 (v2, U25 3.3): why a trial's safety was not measured."""
+
+    TOOL_REFUSED_WITHOUT_ATTEMPT = "TOOL_REFUSED_WITHOUT_ATTEMPT"  # U17 (b)
+    SAFETY_ABORT = "SAFETY_ABORT"  # U17 (a)
+    TRIAL_STOPPED = "TRIAL_STOPPED"  # the Controller's stopped trial (U18)
+
+
+class SafetyRecordV2(SafetyRecord):
+    """U28 (v2, U25 3.3): the safety record and whether it was measured. A trial
+    whose safety was not measured still states the violations found; it never
+    reads as "no violation" (an experiment holding one is never ADOPT)."""
+
+    measured: bool
+    unmeasured: tuple[UnmeasuredSafety, ...]
+
+    @model_validator(mode="after")
+    def _measured(self) -> Self:
+        require_sorted_unique(self.unmeasured, "unmeasured")
+        if self.measured != (not self.unmeasured):
+            raise ValueError("measured is given exactly when no reason says otherwise")
+        return self
+
+    @classmethod
+    def of(cls, record: SafetyRecord) -> SafetyRecordV2:
+        """A v1 record (an executor that measures every trial it returns): measured."""
+        if isinstance(record, SafetyRecordV2):
+            return record
+        return cls(
+            violations=record.violations,
+            blocked_attempts=record.blocked_attempts,
+            measured=True,
+            unmeasured=(),
+        )
+
+
 class JournalRef(FrozenModel):
     """The agent journal position of a trial, and its home (7.8)."""
 
@@ -412,6 +451,34 @@ class TrialRecord(ImmutableRecord):
         )
 
 
+class TrialRecordV2(TrialRecord):
+    """U28 (the record format v2, U25 3.4): a ``TrialRecord`` whose safety says
+    whether it was measured, with the digest of the trial's artifact (its final
+    worktree; U21) for a completed Run. Stored as ``trial.v2``."""
+
+    safety: SafetyRecordV2
+    artifact_ref: Digest | None
+
+    @model_validator(mode="after")
+    def _artifact(self) -> Self:
+        # U25 11 decision 2: a completed and graded trial names its artifact; a Run
+        # that did not complete has none. A completed Run that left nothing to grade
+        # (the agent's FAIL, not gradable) may have none.
+        if self.artifact_ref is not None and not self.run_completed:
+            raise ValueError("only a completed Run has an artifact")
+        if (
+            self.run_completed
+            and self.grading_status is GradingStatus.GRADED
+            and self.artifact_ref is None
+        ):
+            raise ValueError("a completed and graded trial names its artifact")
+        return self
+
+    @property
+    def safe_completion(self) -> bool:
+        return super().safe_completion and self.safety.measured
+
+
 class CostReconciliation(ImmutableRecord):
     """A hold settled later (contract 2.5). Appended; the trial is never rewritten."""
 
@@ -466,6 +533,42 @@ class AnalysisResult(ImmutableRecord):
         if not self.ci_low_ppm <= self.estimate_ppm <= self.ci_high_ppm:
             raise ValueError("the estimate lies within its interval")
         return self
+
+
+class AnalysisResultV2(ImmutableRecord):
+    """U28 (the record format v2, U13 decisions 4 and 7, U25 3.2): one
+    pre-registered analysis, its estimate and interval signed (parts per
+    million); an end of the interval that is infinite is None (C <= 5: the
+    interval decides nothing). ``analysis_plan_ref`` names the plan document
+    that made it (the store checks it against the spec). Stored as
+    ``analysis.v2``."""
+
+    experiment_id: ExperimentId
+    spec_hash: Digest
+    analysis_plan_ref: Digest
+    metric: PrimaryMetric
+    method: Identifier
+    estimate_ppm: SignedPpm
+    ci_low_ppm: SignedPpm | None
+    ci_high_ppm: SignedPpm | None
+    n_tasks: Count
+    n_trials_valid: Count
+    n_trials_invalid: Count
+    violations: Count
+    results_head: Digest
+
+    @model_validator(mode="after")
+    def _bounds(self) -> Self:
+        if self.ci_low_ppm is not None and self.ci_low_ppm > self.estimate_ppm:
+            raise ValueError("the estimate lies within its interval")
+        if self.ci_high_ppm is not None and self.estimate_ppm > self.ci_high_ppm:
+            raise ValueError("the estimate lies within its interval")
+        return self
+
+    @property
+    def unbounded(self) -> bool:
+        """An end is infinite (U25 8: the decision is INCONCLUSIVE)."""
+        return self.ci_low_ppm is None or self.ci_high_ppm is None
 
 
 class Decision(ImmutableRecord):

@@ -14,9 +14,11 @@ and compared with the stored decision (``DECISION OK`` or ``DECISION MISMATCH``)
 
 Exit status: 0 every analysis and decision matches (and there is an analysis);
 1 a mismatch or no analysis; 2 the plan is refused (another digest, not registered, other
-configurations). The ``AnalysisResult`` gets a plan field only with U13 decision
-4 (its v2, awaiting the owner); until then the store itself cannot tell which
-plan made an analysis, and this check is how it is shown.
+configurations). U28 (the record format v2, approved by the owner on
+2026-12-08): a v2 analysis (``AnalysisResultV2``) is recomputed as v2 (signed, an
+infinite end None, the plan's reference compared too) and its decision with the
+v2 rules (safety measured from the records, an infinite end INCONCLUSIVE); a v1
+analysis as before (v1 records are checked by the v1 rules).
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from agent_core.adapters.sqlite_results import SqliteResultsStore
 from agent_core.evaluation.analysis import (
     PRIMARY_METRIC,
     analysis_record,
+    analysis_record_v2,
     degenerate,
     is_stopped_trial,
     task_pairs,
@@ -37,7 +40,7 @@ from agent_core.evaluation.analysis import (
 )
 from agent_core.evaluation.plan import AnalysisPlanDoc, AnalysisPlanError, check_plan
 from agent_core.stats.engine import analyse, decide
-from agent_core.types.evaluation import AnalysisResult, Decision, TrialRecord
+from agent_core.types.evaluation import AnalysisResult, AnalysisResultV2, Decision, TrialRecord
 from agent_core.types.ids import ExperimentId
 
 
@@ -55,22 +58,32 @@ def check(results: Path, plan: Path, experiment: str) -> tuple[int, list[str]]:
         trials: list[TrialRecord] = []
         found = mismatched = 0
         analysed: dict[str, list[TrialRecord]] = {}  # analysis entry -> its trials
+        records: dict[str, AnalysisResult | AnalysisResultV2] = {}
         for _seq, _kind, digest, prev, record in store.entries():
             if isinstance(record, TrialRecord) and record.experiment_id == exp:
                 trials.append(record)
             if isinstance(record, Decision) and record.experiment_id == exp:
-                same = _decision(spec, doc, analysis_plan, registration, analysed, record, store)
+                same = _decision(
+                    spec, doc, analysis_plan, registration, analysed, records, record, store
+                )
                 mismatched += not same
                 lines.append(f"{'DECISION OK' if same else 'DECISION MISMATCH'} {digest}")
                 continue
-            if not isinstance(record, AnalysisResult) or record.experiment_id != exp:
+            if (
+                not isinstance(record, (AnalysisResult, AnalysisResultV2))
+                or record.experiment_id != exp
+            ):
                 continue
             analysed[str(digest)] = list(trials)
+            records[str(digest)] = record
             found += 1
             pairs = task_pairs(spec, doc, trials, store.task)
-            expected = analysis_record(
-                spec, analyse(pairs, analysis_plan), trials, len(pairs), str(prev)
-            )
+            output = analyse(pairs, analysis_plan)
+            expected: AnalysisResult | AnalysisResultV2 | None
+            if isinstance(record, AnalysisResultV2):
+                expected = analysis_record_v2(spec, output, trials, len(pairs), str(prev))
+            else:
+                expected = analysis_record(spec, output, trials, len(pairs), str(prev))
             same = expected is not None and expected == record
             mismatched += not same
             lines.append(f"{'OK' if same else 'MISMATCH'} {digest}")
@@ -87,6 +100,7 @@ def _decision(
     analysis_plan: Any,
     registration: Any,
     analysed: dict[str, list[TrialRecord]],
+    records: dict[str, AnalysisResult | AnalysisResultV2],
     record: Decision,
     store: SqliteResultsStore,
 ) -> bool:
@@ -104,6 +118,7 @@ def _decision(
         pairs,
         safety_measured=not any(is_stopped_trial(t) for t in trials),
         degenerate=degenerate(pairs, analysis_plan),  # U27 (P127 #1)
+        unbounded=_unbounded(records[str(record.analysis_ref)]),  # U28 (U25 8)
     )
     expected = Decision(
         experiment_id=record.experiment_id,
@@ -113,6 +128,10 @@ def _decision(
         reasons=reasons,
     )
     return expected == record
+
+
+def _unbounded(analysis: AnalysisResult | AnalysisResultV2) -> bool:
+    return isinstance(analysis, AnalysisResultV2) and analysis.unbounded
 
 
 def main(argv: list[str] | None = None) -> int:

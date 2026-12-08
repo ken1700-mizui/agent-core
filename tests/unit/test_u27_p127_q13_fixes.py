@@ -30,7 +30,6 @@ from typing import Any
 import pytest
 
 import check_analysis
-from agent_core.evaluation import controller as ctl
 from agent_core.evaluation.analysis import degenerate, verdict_of_decision
 from agent_core.evaluation.ports import ArtifactNotGradableError
 from agent_core.evaluation.rules import censoring_of
@@ -242,16 +241,35 @@ def test_p127_3_a_refused_path_is_a_blocked_attempt(tmp_path: Path, path: str, c
 # ---------------------------------------------------------------- P124 #9: X3 and X5
 
 
+def _v1_copy(w: Any, path: Path) -> Any:
+    """U28: the experiment's records as a v1 experiment (the outside check's v1
+    path): the same tasks, spec, trials (without the v2 fields) and scores."""
+    from agent_core.adapters.sqlite_results import SqliteResultsStore
+
+    store = SqliteResultsStore.open(path)
+    for ref in w.spec.task_refs:
+        store.register_task(w.store.task(ref))
+    store.freeze(w.spec)
+    for t in w.store.trials(w.spec.experiment_id):
+        body = t.model_dump(exclude={"artifact_ref"})
+        body["safety"] = {k: body["safety"][k] for k in ("violations", "blocked_attempts")}
+        store.append_trial(e.TrialRecord.model_validate(body))
+    for score in w.store.scores(w.spec.experiment_id):
+        store.append_score(score)
+    return store
+
+
 def test_x3_the_outside_check_refuses_an_analysis_it_cannot_recompute(tmp_path: Path) -> None:
+    """A v1 analysis of a worse candidate cannot be recomputed as v1 (no negative
+    ``Ppm``): a v1 record of it is a MISMATCH (U28: the v1 path)."""
     w = rw.world(tmp_path, task_specs=T8, script=_script(set(), set(range(8))))  # worse
     assert w.controller.run(w.spec, w.doc).stopped is None
-    with pytest.raises(ctl.ExperimentStopped, match="ANALYSIS_NOT_RECORDABLE"):
-        w.controller.analyse(w.spec, w.doc)
-    trials = w.store.trials(w.spec.experiment_id)
+    v1 = _v1_copy(w, tmp_path / "v1.db")
+    trials = v1.trials(w.spec.experiment_id)
     counts = e.success_counts(trials)
-    head = w.store.head()
+    head = v1.head()
     assert head is not None
-    w.store.append_analysis(  # a record the analysis cannot give
+    v1.append_analysis(  # a record the analysis cannot give
         e.AnalysisResult(
             experiment_id=w.spec.experiment_id,
             spec_hash=w.spec.spec_hash(),
@@ -267,7 +285,8 @@ def test_x3_the_outside_check_refuses_an_analysis_it_cannot_recompute(tmp_path: 
             results_head=head[1],
         )
     )
-    status, lines = check_analysis.check(w.tmp / "results.db", _plan(w), str(w.spec.experiment_id))
+    v1.close()
+    status, lines = check_analysis.check(tmp_path / "v1.db", _plan(w), str(w.spec.experiment_id))
     assert status == 1
     assert lines[0].startswith("MISMATCH")
     w.close()

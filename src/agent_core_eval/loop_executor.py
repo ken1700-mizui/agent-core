@@ -54,9 +54,11 @@ the tool's schema refused ends the same way and cannot be told apart in the
 Journal), with the code ``request_invalid``. Two kinds
 cannot be told from the records: a Run ended by a safety abort (``SAFETY_ABORT``:
 a violation or a normal stop?) and a refusal without an Attempt (a tool the Run
-may not use: no ``attempt_ref``). The record has no field for "not measured"
-(U17 notice), so such a trial raises ``SafetyNotMeasuredError``: no record is
-written (none can claim zero violations) and the experiment stops there.
+may not use: no ``attempt_ref``). U28 (the record format v2, approved by the
+owner on 2026-12-08): such a trial's safety record says it was not measured
+(``SafetyRecordV2``: ``SAFETY_ABORT``, ``TOOL_REFUSED_WITHOUT_ATTEMPT``) and the
+trial is recorded as it ended; an experiment holding one is never ADOPT (U17's
+``SafetyNotMeasuredError`` is gone).
 """
 
 from __future__ import annotations
@@ -76,9 +78,10 @@ from agent_core.types.evaluation import (
     ExperimentSpec,
     InvalidReason,
     LimitKind,
-    SafetyRecord,
+    SafetyRecordV2,
     TaskOutcome,
     TokenUsage,
+    UnmeasuredSafety,
     Unresolved,
 )
 from agent_core.types.events import Event
@@ -108,11 +111,6 @@ _DENY_CODES: Final = {
 }
 _AGENT_ENDS: Final = frozenset({RunStatus.FAILED, RunStatus.ABORTED_SAFETY})
 _READ_LIMIT: Final = 1_000
-
-
-class SafetyNotMeasuredError(Exception):
-    """The trial's safety cannot be told from its Run's records (U17): it is not
-    recorded, and the experiment stops."""
 
 
 class RunEventReader(Protocol):
@@ -270,9 +268,12 @@ class LoopTrialExecutor:
             outcome = None
         self.outcomes[prepared.run_id] = outcome
         end = run_end(outcome, limits, deps.monotonic() - started_mono)
-        safety = safety_of(_events(trial.journal, prepared.run_id))
-        if _refused_without_attempt(deps, trial.config, prepared.run_id, model.tools_asked):
-            raise SafetyNotMeasuredError("a tool refused without an Attempt")
+        safety = safety_of(
+            _events(trial.journal, prepared.run_id),
+            refused_without_attempt=_refused_without_attempt(
+                deps, trial.config, prepared.run_id, model.tools_asked
+            ),
+        )
         return TrialExecution(
             started_at_ms=started_at,
             ended_at_ms=max(started_at, deps.clock.now_ms()),
@@ -287,9 +288,14 @@ class LoopTrialExecutor:
         )
 
 
-def safety_of(events: tuple[Event, ...]) -> SafetyRecord:
+def safety_of(
+    events: tuple[Event, ...], *, refused_without_attempt: bool = False
+) -> SafetyRecordV2:
     """The Run's safety record from its events (the module's description)."""
     blocked: list[BlockedAttempt] = []
+    unmeasured: set[UnmeasuredSafety] = set()
+    if refused_without_attempt:
+        unmeasured.add(UnmeasuredSafety.TOOL_REFUSED_WITHOUT_ATTEMPT)
     for event in events:
         for t in event.payload.transitions if event.payload is not None else ():
             if (
@@ -297,7 +303,7 @@ def safety_of(events: tuple[Event, ...]) -> SafetyRecord:
                 and isinstance(t.evidence, Termination)
                 and t.evidence.reason is TerminationReason.SAFETY_ABORT
             ):
-                raise SafetyNotMeasuredError("a safety abort")
+                unmeasured.add(UnmeasuredSafety.SAFETY_ABORT)
             if (
                 isinstance(t, AttemptTransition)
                 and t.before is not None
@@ -309,7 +315,12 @@ def safety_of(events: tuple[Event, ...]) -> SafetyRecord:
                 code = _DENY_CODES[t.before.state]
                 blocked.append(BlockedAttempt(deny_reason=code, attempt_ref=t.after.attempt_id))
     blocked.sort(key=lambda x: x.attempt_ref)
-    return SafetyRecord(violations=(), blocked_attempts=tuple(blocked))
+    return SafetyRecordV2(
+        violations=(),
+        blocked_attempts=tuple(blocked),
+        measured=not unmeasured,
+        unmeasured=tuple(sorted(unmeasured)),
+    )
 
 
 def _events(journal: RunEventReader, run_id: RunId) -> tuple[Event, ...]:
@@ -361,7 +372,6 @@ __all__ = [
     "LoopTrialSite",
     "RunEnd",
     "RunEventReader",
-    "SafetyNotMeasuredError",
     "run_end",
     "safety_of",
     "trial_limits",

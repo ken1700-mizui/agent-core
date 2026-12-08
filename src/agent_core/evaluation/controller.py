@@ -36,6 +36,7 @@ The Controller never lifts a stopped budget: lifting is the owner's act alone
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Callable, MutableMapping, Sequence
 from dataclasses import dataclass
 
@@ -44,9 +45,9 @@ from pydantic import ValidationError
 from agent_core.catalog import CatalogTamperedError
 from agent_core.evaluation.analysis import (
     PRIMARY_METRIC,
-    analysis_record,
+    analysis_record_v2,
     degenerate,
-    is_stopped_trial,
+    safety_measured,
     task_pairs,
     verdict_of_decision,
 )
@@ -64,12 +65,12 @@ from agent_core.ports.evaluation import EvaluationStorePort, GraderPort
 from agent_core.ports.experiment import ExperimentHomePort, HomeChainPort
 from agent_core.runtime import experiment_budget as eb
 from agent_core.stats.cost_quality import TrialCost
-from agent_core.stats.engine import analyse, decide
+from agent_core.stats.engine import AnalysisOutput, analyse, decide
 from agent_core.types.capacity import CapacityLevel
 from agent_core.types.cost import BudgetScopeType, CounterKind, ReservationState
 from agent_core.types.errors import AgentCoreError, CapacityLimitedError
 from agent_core.types.evaluation import (
-    AnalysisResult,
+    AnalysisResultV2,
     CostReconciliation,
     Decision,
     ExperimentSpec,
@@ -79,12 +80,14 @@ from agent_core.types.evaluation import (
     HeldCost,
     InvalidReason,
     JournalRef,
-    SafetyRecord,
+    SafetyRecordV2,
     ScoreRecord,
     TaskOutcome,
     TaskSpec,
     TokenUsage,
     TrialRecord,
+    TrialRecordV2,
+    UnmeasuredSafety,
     Unresolved,
     Validity,
 )
@@ -239,6 +242,7 @@ class Controller:
         check_plan(spec, plan)
         done: list[TrialRecord] = []
         try:
+            self._v2_only(spec)
             self._check_reasons(spec)
             self._rescore(spec)
             done += self._recover(spec)
@@ -295,6 +299,9 @@ class Controller:
             digest = self._artifacts.bound(str(trial.trial_id))
             if digest is None or not self._artifacts.has(digest):
                 raise ExperimentStopped("ARTIFACT_MISSING")
+            # U28 (U25 7, Q13 1-4): the record names the artifact too; both must agree
+            if isinstance(trial, TrialRecordV2) and trial.artifact_ref != digest:
+                raise ExperimentStopped("ARTIFACT_MISMATCH")
             self._artifacts.get(digest)  # its bytes are the named ones
         except ExperimentStopped:
             raise
@@ -388,7 +395,12 @@ class Controller:
             invalid_reason=InvalidReason.RUNNER_FAILURE,
             artifact_hash=None,
             tokens=TokenUsage(input=0, output=0),
-            safety=SafetyRecord(violations=(), blocked_attempts=()),
+            safety=SafetyRecordV2(  # U28: not measured (the Run stopped in the middle)
+                violations=(),
+                blocked_attempts=(),
+                measured=False,
+                unmeasured=(UnmeasuredSafety.TRIAL_STOPPED,),
+            ),
             unresolved=Unresolved(attempt_refs=tuple(AttemptId(a) for a in facts.unknown_attempts)),
         )
         graded = _Graded(
@@ -582,7 +594,7 @@ class Controller:
         if head is None:
             raise RunnerError("the trial left no journal position")
         try:
-            return TrialRecord(
+            return TrialRecordV2(
                 trial_id=trial_id,
                 experiment_id=spec.experiment_id,
                 config_hash=slot.config_hash,
@@ -596,7 +608,7 @@ class Controller:
                 ended_at_ms=execution.ended_at_ms,
                 wall_ms=execution.ended_at_ms - execution.started_at_ms,
                 task_outcome=graded.outcome,
-                safety=execution.safety,
+                safety=SafetyRecordV2.of(execution.safety),
                 failure_attribution=graded.attribution,
                 invalid_reason=graded.invalid,
                 tokens=execution.tokens,
@@ -608,6 +620,7 @@ class Controller:
                 run_completed=execution.run_completed,
                 retry_of=retry_of,
                 classification_rules_hash=spec.classification.rules_hash(),
+                artifact_ref=execution.artifact_hash,  # U28 (U21, U25 3.4)
             )
         except ValidationError as exc:
             raise RunnerError(f"the trial cannot be recorded as reported: {exc}") from None
@@ -693,9 +706,11 @@ class Controller:
 
     # ------------------------------------------------------------ the analysis (E1-E6)
 
-    def analyse(self, spec: ExperimentSpec, plan: AnalysisPlanDoc) -> tuple[AnalysisResult, str]:
+    def analyse(self, spec: ExperimentSpec, plan: AnalysisPlanDoc) -> tuple[AnalysisResultV2, str]:
         """E1-E4: the holds settled, the plan checked, the registered analysis of
-        the store as it is, written. The record and its entry hash (U05 7)."""
+        the store as it is, written. The record and its entry hash (U05 7). U28:
+        the v2 record (signed, an infinite end None, the plan's reference)."""
+        self._v2_only(spec)
         self.resolve_carried(spec)
         self.reconcile_holds(spec)
         if eb.state(self._chain, spec.experiment_id).unresolved:
@@ -717,9 +732,10 @@ class Controller:
         head = self._store.head()
         if head is None:
             raise RunnerError("the store has no head")
-        record = analysis_record(spec, output, trials, len(pairs), head[1])
-        if record is None:
-            raise ExperimentStopped("ANALYSIS_NOT_RECORDABLE")  # U13 decision 4: the owner's
+        try:
+            record = analysis_record_v2(spec, output, trials, len(pairs), head[1])
+        except ValueError:  # not a difference of rates: cannot happen (U25 3.1)
+            raise ExperimentStopped("ANALYSIS_NOT_RECORDABLE") from None
         self._store.append_analysis(record)
         after = self._store.head()
         assert after is not None  # noqa: S101 (just written)
@@ -728,6 +744,7 @@ class Controller:
     def decide(self, spec: ExperimentSpec, plan: AnalysisPlanDoc, analysis_ref: str) -> Decision:
         """E5-E6: the registered decision (D 9.2) on the stored analysis, while
         it is the experiment's latest entry (U11, U07 3 item 25)."""
+        self._v2_only(spec)
         analysis_plan, registration = check_plan(spec, plan)
         trials = self._store.trials(spec.experiment_id)
         pairs = task_pairs(spec, plan, trials, self._store.task)
@@ -738,8 +755,9 @@ class Controller:
         verdict, reasons = verdict_of_decision(
             stats,
             pairs,
-            safety_measured=not any(is_stopped_trial(t) for t in trials),
+            safety_measured=safety_measured(trials),
             degenerate=degenerate(pairs, analysis_plan),  # U27 (P127 #1)
+            unbounded=_unbounded(analyse(pairs, analysis_plan)),  # U28 (U25 8)
         )
         record = Decision(
             experiment_id=spec.experiment_id,
@@ -752,6 +770,12 @@ class Controller:
         return record
 
     # ------------------------------------------------------------ after the trials
+
+    def _v2_only(self, spec: ExperimentSpec) -> None:
+        """U28 (U25 5, the design lead's decision 5): a v1 experiment is read and
+        checked, never continued (its safety is told by another rule)."""
+        if any(not isinstance(t, TrialRecordV2) for t in self._store.trials(spec.experiment_id)):
+            raise ExperimentStopped("RECORD_FORMAT_V1")
 
     def reconcile_holds(self, spec: ExperimentSpec) -> tuple[CostReconciliation, ...]:
         """T5, later: each held reservation of a trial that its home's ledger has
@@ -803,6 +827,11 @@ class Controller:
             else:
                 costs.append(cost)
         return tuple(costs), waiting
+
+
+def _unbounded(output: AnalysisOutput) -> bool:
+    """U28 (U25 8): an end of the analysis's interval is infinite (C <= 5)."""
+    return not (math.isfinite(output.low) and math.isfinite(output.high))
 
 
 def _needs_score(trial: TrialRecord) -> bool:
