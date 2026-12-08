@@ -4,7 +4,8 @@ container comparison before a start (``DockerSandbox._verify``).
 After C02's T11 helper (``evidence/T11/fake_docker.py``). It never opens a
 socket. ``create`` stores the body; ``inspect`` answers what a daemon reports
 for it, with the defaults a daemon fills in (``Runtime``, ``MaskedPaths``,
-``ReadonlyPaths``, the ``Mounts`` of the binds); ``inspect_patch`` is merged
+``ReadonlyPaths``, the ``Mounts`` of the binds; since D122 also ``ShmSize``,
+``LogConfig``, ``AppArmorProfile`` and the unset ``Config`` fields); ``inspect_patch`` is merged
 into that answer (a dict merges into a dict) to model a daemon-side change.
 Only the endpoints ``DockerSandbox.create`` and its clean-up call exist.
 """
@@ -26,6 +27,7 @@ DAEMON_MASKED = [
     "/proc/scsi", "/sys/firmware", "/sys/devices/virtual/powercap",
 ]  # fmt: skip
 DAEMON_READONLY = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"]
+DAEMON_SHM_BYTES = 64 << 20
 
 
 class FakeDockerAPI:
@@ -75,9 +77,17 @@ class FakeDockerAPI:
         host.setdefault("Runtime", "runc")
         host.setdefault("MaskedPaths", list(DAEMON_MASKED))
         host.setdefault("ReadonlyPaths", list(DAEMON_READONLY))
+        # D122 (P119 #7): more of what a daemon fills in (synthetic values:
+        # the real daemon's are an E-6 VM check item)
+        host.setdefault("ShmSize", DAEMON_SHM_BYTES)
+        host.setdefault("LogConfig", {"Type": "json-file", "Config": {}})
+        host.setdefault("OomScoreAdj", 0)
+        host.setdefault("OomKillDisable", None)
+        host.setdefault("PublishAllPorts", False)
         inspected: dict[str, Any] = {
             "Id": found["Id"],
             "Image": body["Image"],
+            "AppArmorProfile": "docker-default",
             "HostConfig": host,
             "Config": {
                 "User": body["User"],
@@ -85,6 +95,10 @@ class FakeDockerAPI:
                 "Env": body["Env"],
                 "Labels": body["Labels"],
                 "Cmd": body["Cmd"],
+                "Entrypoint": None,
+                "WorkingDir": body.get("WorkingDir", ""),
+                "Tty": False,
+                "OpenStdin": False,
             },
             "Mounts": [
                 {
