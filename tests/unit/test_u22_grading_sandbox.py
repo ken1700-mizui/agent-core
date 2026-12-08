@@ -24,6 +24,7 @@ import pytest
 from agent_core.catalog import CatalogTamperedError, hidden_tests_digest
 from agent_core.types import evaluation as e
 from agent_core.types.ids import TrialId
+from agent_core.types.sandbox import SandboxState, StartStatus
 from agent_core_eval import grading_sandbox as gs
 from support import grading_world as gw
 from support import loop_runner_world as lr
@@ -178,6 +179,43 @@ def test_a_run_without_a_checked_result_is_a_grader_crash(
     w.close()
 
 
+class _Port:
+    """The SandboxPort client with one answer changed (a test of the adapter's checks)."""
+
+    def __init__(self, inner: Any, **change: Any) -> None:
+        self._inner, self._change = inner, change
+
+    def start(self, request: Any) -> Any:
+        result = self._inner.start(request)
+        status = self._change.get("start_status")
+        return result if status is None else result.model_copy(update={"status": status})
+
+    def status(self, request: Any) -> Any:
+        result = self._inner.status(request)
+        state = self._change.get("state")
+        if state is None:
+            return result
+        return result.model_copy(update={"state": state, "exit_code": None})
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"start_status": StartStatus.DUPLICATE}, {"state": SandboxState.STOPPED}],
+    ids=["a start that is not a new run", "a run that was stopped"],
+)
+def test_only_a_new_finished_run_gives_a_score(tmp_path: Path, change: dict[str, Any]) -> None:
+    w = gw.world(tmp_path)
+    w.grader.sandbox = _Port(w.grader.sandbox, **change)
+    report = w.loop.run()
+    assert {(t.task_outcome, t.invalid_reason) for t in report.trials} == {
+        (e.TaskOutcome.INVALID_ENV, e.InvalidReason.GRADER_CRASH)
+    }
+    w.close()
+
+
 # ---------------------------------------------------------------- the result
 
 
@@ -193,7 +231,8 @@ def test_a_run_without_a_checked_result_is_a_grader_crash(
         json.dumps({"passed": True, "failed": 1, "errors": 0}).encode(),
         json.dumps({"passed": 1, "failed": 0, "errors": 0}).encode(),  # 1 of 2 tests
         json.dumps({"passed": 3, "failed": 0, "errors": 0}).encode(),  # 3 of 2 tests
-        b" " * (gs.MAX_RESULT_BYTES + 1),
+        # valid JSON, only too large (trailing white space)
+        json.dumps({"passed": 2, "failed": 0, "errors": 0}).encode() + b" " * gs.MAX_RESULT_BYTES,
     ],
 )
 def test_a_result_that_is_not_the_fixed_form_is_refused(result: bytes) -> None:
