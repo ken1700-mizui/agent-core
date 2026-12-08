@@ -38,10 +38,17 @@ def message_bytes(
 _RESUME_DOMAIN = b"agent-core/v1/spend-ledger/month-resume\x00"
 
 
-def month_resume_message(*, month: str, stop_no: int, stop_hash: str) -> bytes:
+def month_resume_message(*, ledger_id: str, month: str, stop_no: int, stop_hash: str) -> bytes:
     """What the owner signs to lift the month's stop ``stop_no`` (G06b). The stop's
-    hash ties the signature to that record of that ledger."""
-    document = {"v": 1, "month": month, "stop_no": stop_no, "stop_hash": stop_hash}
+    hash ties the signature to that record; the ledger id ties it to that ledger
+    (G06d: two ledgers with the same records have the same stop hash)."""
+    document = {
+        "v": 1,
+        "ledger_id": ledger_id,
+        "month": month,
+        "stop_no": stop_no,
+        "stop_hash": stop_hash,
+    }
     text = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return _RESUME_DOMAIN + text.encode("ascii")
 

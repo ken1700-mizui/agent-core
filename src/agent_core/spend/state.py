@@ -36,7 +36,9 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
   the writer records it as ``MONTH_STOP`` (only when owed, with the owed reason
   and cause). A stopped month takes no ``ALLOCATE`` or ``ENVELOPE_OPEN`` until the
   next month or an owner-signed ``MONTH_RESUME`` of its last stop, accepted only
-  while ``month_total`` is at most the monthly cap.
+  while ``month_total`` is at most the monthly cap. The owner's signature covers the
+  ledger's id (G06d): a reader checks it against its own ledger id
+  (``LEDGER_MISMATCH``), so a signature lifts the stop of one ledger only.
 - ``HOLD_NEXT_MONTH`` (G04 decision 3): the allocation exists; the hold's month is
   later than the allocation's; the amount is at most ``amount_max``; one hold per
   allocation and month. No cap and no stopped month refuses it: it records a call
@@ -61,6 +63,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+from pydantic import TypeAdapter, ValidationError
+
 from agent_core.spend.chain import (
     GENESIS_HASH,
     entry_hash,
@@ -78,6 +82,7 @@ from agent_core.spend.types import (
     EnvelopeOpen,
     HoldNextMonth,
     HoldSettle,
+    Ident,
     MonthResume,
     MonthStop,
     Release,
@@ -186,9 +191,16 @@ class HoldView:
 class SpendLedgerState:
     """The folded state. Build it with ``fold``; it is read-only for callers."""
 
-    def __init__(self, *, owner_verifier: Signer | None = None, p1_key_id: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        owner_verifier: Signer | None = None,
+        p1_key_id: str = "",
+        ledger_id: str | None = None,
+    ) -> None:
         self._owner = owner_verifier
         self._p1_key_id = p1_key_id
+        self._ledger_id = ledger_id
         self._months: dict[str, _MonthMark] = {}
         self.head_seq = 0
         self.head_hash = GENESIS_HASH
@@ -336,9 +348,14 @@ class SpendLedgerState:
             raise SpendRefusedError("STOP_MISMATCH")
         if self._owner is None:
             raise SpendRefusedError("OWNER_UNVERIFIABLE")
+        ledger_id = self._ledger_id
+        if ledger_id is None or b.ledger_id != ledger_id:
+            raise SpendRefusedError("LEDGER_MISMATCH")
         if self._p1_key_id in (self._owner.key_id, b.owner_signature.key_id):
             raise SpendRefusedError("OWNER_KEY_IS_P1")
-        message = month_resume_message(month=b.month, stop_no=b.stop_no, stop_hash=b.stop_hash)
+        message = month_resume_message(
+            ledger_id=ledger_id, month=b.month, stop_no=b.stop_no, stop_hash=b.stop_hash
+        )
         if not self._owner.verify(message, b.owner_signature):
             raise SpendRefusedError("OWNER_SIGNATURE")
         cap = self.month_cap(b.month)
@@ -528,12 +545,35 @@ def _lowest(caps: list[int]) -> int:
     return min(caps)
 
 
+_LEDGER_ID = TypeAdapter(Ident)
+
+
+def valid_ledger_id(ledger_id: object) -> str:
+    """The ledger's id (G06d) in the ``Ident`` form, or ``ValueError("BAD_LEDGER_ID")``."""
+    try:
+        return _LEDGER_ID.validate_python(ledger_id)
+    except ValidationError as exc:
+        raise ValueError("BAD_LEDGER_ID") from exc
+
+
 def fold(
-    entries: Iterable[SignedEntry], verifier: Signer, *, owner_verifier: Signer | None = None
+    entries: Iterable[SignedEntry],
+    verifier: Signer,
+    *,
+    owner_verifier: Signer | None = None,
+    ledger_id: str | None = None,
 ) -> SpendLedgerState:
     """Verify a stored ledger record by record and return its state. ``owner_verifier``
-    checks the owner's signature of a ``MONTH_RESUME``; without it, one is refused."""
-    state = SpendLedgerState(owner_verifier=owner_verifier, p1_key_id=verifier.key_id)
+    checks the owner's signature of a ``MONTH_RESUME``; without it, one is refused.
+    With ``owner_verifier``, ``ledger_id`` (this ledger's id, G06d) is required: a
+    ``MONTH_RESUME`` of another ledger id is refused."""
+    if owner_verifier is not None and ledger_id is None:
+        raise ValueError("LEDGER_ID_REQUIRED")
+    if ledger_id is not None:
+        ledger_id = valid_ledger_id(ledger_id)
+    state = SpendLedgerState(
+        owner_verifier=owner_verifier, p1_key_id=verifier.key_id, ledger_id=ledger_id
+    )
     for entry in entries:
         if entry.seq != state.head_seq + 1:
             raise SpendIntegrityError("SEQ", entry.seq)

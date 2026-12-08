@@ -13,15 +13,22 @@ valid P1 signature (G06b). An error outside the store's contract is a
 ``SpendStoreError`` (``STORE_ERROR`` on append, ``UNAVAILABLE`` on read): the Run
 does not start. After a ``CHARGE``, ``HOLD_NEXT_MONTH`` or ``HOLD_SETTLE`` the writer
 records the month stops it owes (``MONTH_STOP``); ``resume_month`` records an owner's
-``MONTH_RESUME``.
+``MONTH_RESUME``. If the record is stored but a stop it owes cannot be written, the
+answer is ``SpendStopPendingError`` (G06d), not a ``SpendStoreError``: the record is
+not written again, and the owed stop (which already stops its month) is written later.
 """
 
 from __future__ import annotations
 
 from agent_core.spend.chain import entry_message, seal
-from agent_core.spend.errors import SpendConflictError, SpendStoreError
+from agent_core.spend.errors import (
+    SpendConflictError,
+    SpendRefusedError,
+    SpendStopPendingError,
+    SpendStoreError,
+)
 from agent_core.spend.signer import Signer
-from agent_core.spend.state import SpendLedgerState, fold
+from agent_core.spend.state import SpendLedgerState, fold, valid_ledger_id
 from agent_core.spend.store import (
     AppendStatus,
     SpendLedgerStore,
@@ -47,9 +54,19 @@ from agent_core.spend.types import (
 
 MAX_ATTEMPTS = 3
 
+_STOP_PENDING = {
+    "CHARGE": "CHARGED_STOP_PENDING",
+    "HOLD_NEXT_MONTH": "HELD_STOP_PENDING",
+    "HOLD_SETTLE": "SETTLED_STOP_PENDING",
+}
+
 
 class SpendLedger:
-    """One writer handle on a Spend Ledger store. Several handles may share a store."""
+    """One writer handle on a Spend Ledger store. Several handles may share a store.
+
+    ``ledger_id`` names this ledger (G06d); it is required with ``owner_verifier``,
+    because the owner's ``MONTH_RESUME`` signature covers it. Each ledger needs its
+    own id: two ledgers given the same id are one ledger to the owner's signature."""
 
     def __init__(
         self,
@@ -58,6 +75,7 @@ class SpendLedger:
         signer: Signer,
         verifier: Signer | None = None,
         owner_verifier: Signer | None = None,
+        ledger_id: str | None = None,
     ) -> None:
         self._store = store
         self._signer = signer
@@ -67,7 +85,14 @@ class SpendLedger:
             self._verifier.key_id,
         ):
             raise ValueError("OWNER_KEY_IS_P1")
+        if owner_verifier is not None and ledger_id is None:
+            raise ValueError("LEDGER_ID_REQUIRED")
         self._owner = owner_verifier
+        self._ledger_id = None if ledger_id is None else valid_ledger_id(ledger_id)
+
+    @property
+    def ledger_id(self) -> str | None:
+        return self._ledger_id
 
     def state(self) -> SpendLedgerState:
         try:
@@ -76,7 +101,7 @@ class SpendLedger:
             raise SpendStoreError("UNAVAILABLE") from exc
         except Exception as exc:  # outside the store's contract: fail closed (G06b)
             raise SpendStoreError("UNAVAILABLE") from exc
-        return fold(entries, self._verifier, owner_verifier=self._owner)
+        return fold(entries, self._verifier, owner_verifier=self._owner, ledger_id=self._ledger_id)
 
     # ---------------------------------------------------------------- writes
 
@@ -139,7 +164,9 @@ class SpendLedger:
     ) -> SignedEntry:
         """G04 decision 3: hold ``amount`` in the later ``month`` for the call ``call_id``
         of ``alloc_id`` that may be billed there. One hold per call (G06c). If this
-        raises, the hold is not written and the call must not be sent."""
+        raises, the hold is not written and the call must not be sent, except
+        ``SpendStopPendingError`` (``HELD_STOP_PENDING``, G06d): the hold is written and
+        only the stop of its month is left to write (a hold is not refused by a stop)."""
         return self._write_then_stops(
             HoldNextMonth(
                 hold_id=hold_id, alloc_id=alloc_id, month=month, call_id=call_id, amount=amount
@@ -165,11 +192,19 @@ class SpendLedger:
         self, *, month: str, stop_no: int, stop_hash: str, owner_signature: Signature
     ) -> SignedEntry:
         """Record the owner's ``MONTH_RESUME`` of the month's stop ``stop_no``. Accepted
-        only while the month's ``actual + pending`` and holds fit its monthly cap."""
+        only while the month's ``actual + pending`` and holds fit its monthly cap. The
+        owner signs ``chain.month_resume_message`` with this ledger's ``ledger_id``. The
+        stops owed (in any month) are written first."""
+        if self._ledger_id is None:
+            raise SpendRefusedError("OWNER_UNVERIFIABLE")
         self.write_owed_stops()
         return self._write(
             MonthResume(
-                month=month, stop_no=stop_no, stop_hash=stop_hash, owner_signature=owner_signature
+                ledger_id=self._ledger_id,
+                month=month,
+                stop_no=stop_no,
+                stop_hash=stop_hash,
+                owner_signature=owner_signature,
             )
         )
 
@@ -200,7 +235,14 @@ class SpendLedger:
 
     def _write_then_stops(self, body: Charge | HoldNextMonth | HoldSettle) -> SignedEntry:
         entry = self._write(body)
-        self.write_owed_stops()
+        try:
+            self.write_owed_stops()
+        except SpendStoreError as exc:
+            # The record is stored; only its stop is left (G06d). Other errors (a ledger
+            # that fails its checks, a refusal, a conflict) are not wrapped.
+            raise SpendStopPendingError(
+                _STOP_PENDING[body.kind], entry=entry, store_reason=exc.reason
+            ) from exc
         return entry
 
     def _write(self, body: Body | MonthStop | MonthResume) -> SignedEntry:

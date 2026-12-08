@@ -133,10 +133,12 @@ class MonthStop(_Frozen):
 
 class MonthResume(_Frozen):
     """The owner lifts the month's stop ``stop_no`` (the ``MONTH_STOP`` record whose
-    hash is ``stop_hash``). ``owner_signature`` is the owner's signature over
-    ``chain.month_resume_message``."""
+    hash is ``stop_hash``) of the ledger ``ledger_id``. ``owner_signature`` is the
+    owner's signature over ``chain.month_resume_message`` (G06d: it covers the ledger
+    id, so it lifts the stop of that ledger only)."""
 
     kind: Literal["MONTH_RESUME"] = "MONTH_RESUME"
+    ledger_id: Ident
     month: Month
     stop_no: StopNo
     stop_hash: Hash

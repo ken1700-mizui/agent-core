@@ -3,6 +3,11 @@ from outside or other input text."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent_core.spend.types import SignedEntry
+
 
 class SpendLedgerError(Exception):
     """Base of every Spend Ledger error."""
@@ -46,3 +51,21 @@ class SpendStoreError(SpendLedgerError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class SpendStopPendingError(SpendLedgerError):
+    """The record ``entry`` is stored, but the month stop it owes could not be written
+    (G06d). The owed stop already stops its month; ``write_owed_stops``, the same call
+    again, the next write that owes stops or ``resume_month`` writes it later.
+
+    Not a ``SpendStoreError``: the record must not be written again. Reasons:
+    ``CHARGED_STOP_PENDING`` (a ``CHARGE``), ``HELD_STOP_PENDING`` (a
+    ``HOLD_NEXT_MONTH``), ``SETTLED_STOP_PENDING`` (a ``HOLD_SETTLE``).
+    ``store_reason`` is the reason of the ``SpendStoreError`` that stopped the stop's
+    write (also the ``__cause__``)."""
+
+    def __init__(self, reason: str, *, entry: SignedEntry, store_reason: str) -> None:
+        super().__init__(f"{reason} ({store_reason})")
+        self.reason = reason
+        self.entry = entry
+        self.store_reason = store_reason
