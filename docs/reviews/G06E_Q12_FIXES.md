@@ -1,13 +1,20 @@
 # G06e：Q12 と Q10 の残りの直し、G06d（その 4）への決定
 
-> 文書の状態：**DRAFT**（2026-12-08 UTC。実装の前に 2〜4 章を書き、1・5〜9 章は実装と試験の後に書く）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
+> 文書の状態：**DRAFT**（2026-12-08 UTC。2〜4 章は実装の前に書き、1・5〜9 章は実装と試験の後に書いた）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
 > 元：設計担当の指示「G06e：②の Q12・Q10 の残りの直しと、G06d の報告への決定（G09 の前に）」。②の点検は `agent-core-evidence` `claude/q12-evidence` の `reviews/q12/Q12_REPORT.md`（木 `1197626`）。
 > 始めの木：`dev/pre-3a` `f710b57`（G06d その 4 の文書の commit）。
 > 表記：**【確認】** は走らせて、または読んで確かめたこと。**【推測】** は確かめていない考え。**【提案】** は案。
 
 ## 1. 要約
 
-（実装と試験の後に書く。）
+- **直し 1（中）**：P1（`SpendLedger`）は、確かめ終えた状態（印：`head_seq`・`head_hash` と fold の結果）を持ち、次の読みは印の記録から始めて、つながることを確かめ、続きだけを `fold_more` で確かめる。印は、P1 の鍵で MAC を付けた残す所（`SpendCheckpointStore`、file の置き場所は 0600・0700 の `SpendCheckpointFile`）に書き、起動し直しはそこから続ける。書き換えた残す所は拒む。窓の途中で読みが切れても、確かめた分で印を進めて残すので、記録が何件でも、時間をかければ読み終わる。10,000 件で、続き 1 件の fold は 16〜24 ms（初めからの 30 秒の 1,285〜2,004 分の 1）。
+- **直し 2**：client は記録を持たない。壊れたページを一度受けても、次の正しい答えで通る。
+- **直し 3**：`%E2%80%8E` などの符号化された書式の文字は `FORMAT_CHAR_NOT_ALLOWED`。
+- **直し 4**：押さえの和 ＋ その割り当ての請求済み（確定＋未確定）≤ `amount_max`。
+- **直し 5**：`settle_unsent_hold` で、送っていないことが台帳から確かな押さえを `kept=0` で外す。
+- **直し 6**：変異の runner から `-x` を外し、UID ごとの 0700 の folder で走らせた。
+- 結果：変異は W01〜W26 で 25 KILLED、W10 は試験の場面を足して KILLED。前の G の 280 件は判定が G06d と名ごとに同じ（違いはすべてわけが分かっている）。両 UID とも回帰は 3746 passed。
+- 判断を仰ぐ点は 8 章（未確定も押さえの和に数える、MAC の合わない残す所を拒む、印が動くたびに全部を書く、印より短い台帳を `MARK_MISSING` で止める、残す所の大きさの上限）。
 
 ## 2. Q12 の場面を `f710b57` で走らせ直した結果（済み・未）
 
@@ -229,7 +236,18 @@
 
 - `d5a3b4a` で：ruff check は通った。ruff format は 446 files。mypy は 446 source files で誤りなし。lint-imports は 13 kept・0 broken。守るクラスは 11 SAME。判定の file と C6-A の試作の差分は無し。`tests/support` の差分は無し【確認：`logs/static_d5a3b4a.txt`】。
 - A（`impl/phase-2-evaluation` `14ea044`）との `git merge-tree`：rc=0、衝突なし【確認：`logs/merge_tree_A.txt`】。
-- （push の時の先端での確かめは、走りの後に埋める。）
+- push の時：1 回目の push（`f710b57..a249ed7`）の前に、A は `14ea044` のままで、`a249ed7` との merge-tree は rc=0。2 回目の push（`a249ed7..4b9e101`）の間に A は `bdc329b`、B は `130521b` に進んだ。`4b9e101` と `bdc329b` の merge-tree は rc=0、衝突なし。G06e が変えた file と、A が merge-base から変えた file の重なりは 0【確認：`logs/merge_tree_A_a249ed7.txt`・`merge_tree_A_bdc329b.txt`・`overlap_A_bdc329b.txt`】。
+- push の前後の先頭は `logs/push{1,2}_{before,after}.txt`。A・B・main に push していない。CI の run は 0【確認：`logs/ci_push1.txt`】。
+
+### 5.7 直した後の木での確かめ
+
+- 試験の file（98 件）を、最後の木（`0128125` = `88b15d8` と同じ tree）で両 UID に走らせた：両方 98 passed、rc=0。SigIgn は `0000000001001000`。`/tmp` は前も後も 1777【確認：`final_testfile/`】。
+- Q12 の probe（`test_q12_g07.py`）と S10 を、同じ木で両 UID に走らせた。両 UID の出力は同じ【確認：`q12after/`】。2 章の `f710b57` の出力と比べて：
+  - 2.2：1 ページを書き換えた後、正しい答えに戻すと、`state()`・ALLOCATE・1 時間後・新しい client のどれも通る（前は `SIGNATURE` のまま）。**閉じた**。
+  - S10（直し 4）：`a1 charged 500 of 500, then hold 500 into 2027-01: REFUSED ... HOLDS_ABOVE_ALLOCATION`、2027-01 の total は 0（前は OK で 500）。**閉じた**。
+  - 巻き戻しの場面（`test_q12_rollback_seen_by_kept_records`）は、印より短くなった台帳で `state()` が `SpendIntegrityError: MARK_MISSING at seq 2` を投げ、probe が受け止めないので 1 failed（rc=1）。6 章の 6 の決めたとおりの動き。
+  - 2.1 の「P1 の起動し直し」の場面は、probe が残す所を渡さないので、前と同じく最初の 1 時間は `UNAVAILABLE`（7 章の 7）。同じ ledger の 1 時間後は通る。残す所を渡した起動し直しで通ることは、試験 `test_q12_a_restarted_p1_gets_through_a_ledger_above_15361_records`・`test_q12_three_windows_and_restarts_in_between_still_load` で確かめた。
+  - そのほかの行（読みと書きの数、冷えた起動、`APPENDED head_seq=77`）は `f710b57` と同じ。
 
 ## 6. 実装の時に決めたこと
 
