@@ -400,8 +400,11 @@ def _contents(root: Path) -> dict[str, str]:
 
 
 def _sizes(root: Path, lock: set[str]) -> dict[str, int]:
-    """D123 (W62 3.2): the size of every retained regular file of the flat
-    retained directory but the lock (read through its descriptor)."""
+    """D123 (W62 3.2): the size of every retained regular file directly in
+    the retained directory but the lock (read through its descriptor). A
+    directory is left to the content inventory (D85-A); the C6 layout is
+    flat, so a bundle holding one is refused at its use
+    (``e6_launcher.acceptance_pipeline``)."""
     top = os.open(root, _DIR_FLAGS)
     try:
         out: dict[str, int] = {}
@@ -409,6 +412,8 @@ def _sizes(root: Path, lock: set[str]) -> dict[str, int]:
             if name in lock:
                 continue
             st = os.stat(name, dir_fd=top, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                continue
             if not stat.S_ISREG(st.st_mode):
                 raise TrustError(f"{name} is not a regular file in the retained evidence")
             out[name] = st.st_size
@@ -1386,6 +1391,37 @@ def _c6_verdict(reason: str) -> Verdict:
     return Verdict(result, (_C6_REASON + text,))
 
 
+def _retained_shape(dir_fd: int, bundle: VerifiedRun, held: _HeldLock) -> str:
+    """D123 (W-C3a step 8): the D81/D83 protection of the retained files,
+    examined through the held directory descriptor with one ``lstat`` per
+    retained name and nothing opened ("" when it holds): each is a regular
+    file of the effective user with the retention mode (0400; the lock 0600,
+    empty, and the held lock object -- D83). The contents are C6's (stages 5
+    and 12). A retained directory is not examined here (the C6 layout is
+    flat: ``acceptance_pipeline`` refuses the bundle)."""
+    lock = os.path.relpath(verification_lock(bundle.evidence), bundle.evidence_dir)
+    euid = os.geteuid()
+    for name, value in sorted(dict(bundle.retained).items()):
+        if value == DIRECTORY or "/" in name:
+            continue
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            return f"{name} cannot be examined: {exc.strerror}"
+        if not stat.S_ISREG(st.st_mode):
+            return f"{name} is not a regular file"
+        if st.st_uid != euid:
+            return f"{name} is not owned by the effective user"
+        want = LOCK_MODE if name == lock else EVIDENCE_MODE
+        if stat.S_IMODE(st.st_mode) != want:
+            return f"{name} has permission {stat.S_IMODE(st.st_mode):o}, not {want:o}"
+        if name == lock and (st.st_dev, st.st_ino) != (held.dev, held.ino):
+            return "the verification lock is not the retained lock object"
+        if name == lock and st.st_size != 0:
+            return "the verification lock is not empty"
+    return ""
+
+
 def _formal_use(
     spec: RunSpec,
     bundle: VerifiedRun,
@@ -1405,6 +1441,9 @@ def _formal_use(
         if problem:
             return Verdict(FAIL, (_C6_REASON + problem,))
         held, kept = taken
+        problem = _retained_shape(kept.fd, bundle, held)
+        if problem:
+            return Verdict(FAIL, (_C6_REASON + problem,))
         try:
             made = e6_launcher.acceptance_pipeline(
                 anchor, bundle, spec, dir_fd=kept.fd, directory=(kept.dev, kept.ino),
