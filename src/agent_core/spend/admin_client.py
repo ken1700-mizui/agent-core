@@ -14,7 +14,13 @@ an ``AdminLink`` and maps the answers onto the store's results and errors.
 
 The message format is P3's (``agent_core_egress.ledger_admin``), written again
 here because neither side may import the other; the G07 tests run both sides
-together. No socket here: the AF_UNIX link (with the P3 peer check) comes at
+together, and a G06d test checks the two copies of the definitions are the same.
+
+P1 keeps the records it has read (G06d): a read asks P3 only for the records after
+them (``head_seq + 1``) and returns them with the kept ones. Records of a read that
+fails part way are not kept. The G02 ledger still folds and verifies every record.
+
+No socket here: the AF_UNIX link (with the P3 peer check) comes at
 integration. Only P1's Run start and reconciliation may hold a link; the agent,
 tool and model modules cannot import this module (import-linter contract
 ``ledger-admin-off-the-agent-path``).
@@ -40,6 +46,14 @@ PROTO = "agent-core/v1/ledger-admin"
 MAX_REQUEST_BYTES = 64 * 1024  # PROVISIONAL, as P3's
 MAX_ANSWER_BYTES = 1024 * 1024  # PROVISIONAL, as P3's
 MAX_READ_PAGES = 1024
+APPEND = "LEDGER_APPEND_CONDITIONAL"
+READ = "LEDGER_READ"
+APPEND_FIELDS = frozenset({"proto", "op", "entry", "expected_head_seq", "idempotency_key"})
+READ_FIELDS = frozenset({"proto", "op", "from_seq"})
+ANSWERS = frozenset({"APPEND_RESULT", "READ_RESULT", "REFUSED", "OUTCOME_UNKNOWN"})
+APPEND_RESULT_FIELDS = frozenset({"proto", "answer", "status", "head_seq", "existing"})
+READ_RESULT_FIELDS = frozenset({"proto", "answer", "entries", "complete"})
+APPEND_STATUSES = frozenset({"APPENDED", "DUPLICATE", "HEAD_MOVED"})
 
 
 class AdminLinkNotSentError(Exception):
@@ -118,6 +132,7 @@ class LedgerAdminStore:
 
     def __init__(self, link: AdminLink) -> None:
         self._link = link
+        self._kept: tuple[SignedEntry, ...] = ()  # the records read so far, seq 1 on (G06d)
 
     def _send(self, request: bytes) -> bytes:
         if len(request) > MAX_REQUEST_BYTES:
@@ -127,15 +142,14 @@ class LedgerAdminStore:
     # ------------------------------------------------------------------ append
 
     def append_conditional(self, entry: SignedEntry, expected_head_seq: int) -> AppendResult:
-        request = _dumps(
-            {
-                "proto": PROTO,
-                "op": "LEDGER_APPEND_CONDITIONAL",
-                "entry": entry.model_dump(mode="json"),
-                "expected_head_seq": expected_head_seq,
-                "idempotency_key": entry.idempotency_key,
-            }
-        )
+        message = {
+            "proto": PROTO,
+            "op": APPEND,
+            "entry": entry.model_dump(mode="json"),
+            "expected_head_seq": expected_head_seq,
+            "idempotency_key": entry.idempotency_key,
+        }
+        request = _dumps(message)
         try:
             answer = self._send(request)
         except StoreWriteError:
@@ -152,14 +166,16 @@ class LedgerAdminStore:
             raise StoreOutcomeUnknownError("BAD_ANSWER") from exc
 
     def _append_result(self, answer: bytes) -> AppendResult:
-        msg = _decode(answer, frozenset({"APPEND_RESULT", "REFUSED", "OUTCOME_UNKNOWN"}))
+        msg = _decode(answer, ANSWERS - {"READ_RESULT"})
         if msg["answer"] == "REFUSED":
             reason = msg.get("reason")
             raise StoreWriteError(reason if isinstance(reason, str) else "REFUSED")
         if msg["answer"] == "OUTCOME_UNKNOWN":
             raise StoreOutcomeUnknownError("OUTCOME_UNKNOWN")
-        if set(msg) != {"proto", "answer", "status", "head_seq", "existing"}:
+        if set(msg) != APPEND_RESULT_FIELDS:
             raise _BadAnswerError("fields")
+        if msg["status"] not in APPEND_STATUSES:
+            raise _BadAnswerError("status")
         try:
             status = AppendStatus(msg["status"])
         except ValueError as exc:
@@ -174,8 +190,18 @@ class LedgerAdminStore:
     # ------------------------------------------------------------------ read
 
     def read(self, from_seq: int) -> tuple[SignedEntry, ...]:
+        """The records from ``from_seq`` on: the kept ones and those P3 has after them.
+        The kept records are replaced only by a longer run read from seq 1 (several
+        handles may read at once; the ledger only grows)."""
+        kept = self._kept
+        found = kept + tuple(self._read_after(len(kept) + 1))
+        if len(found) > len(self._kept):
+            self._kept = found
+        return found[max(from_seq, 1) - 1 :]
+
+    def _read_after(self, first_seq: int) -> list[SignedEntry]:
         found: list[SignedEntry] = []
-        next_seq = from_seq
+        next_seq = first_seq
         for _ in range(MAX_READ_PAGES):
             entries, complete = self._page(next_seq)
             for entry in entries:
@@ -184,17 +210,17 @@ class LedgerAdminStore:
                 found.append(entry)
                 next_seq += 1
             if complete:
-                return tuple(found)
+                return found
             if not entries:
                 raise StoreReadError("EMPTY_PAGE")
         raise StoreReadError("TOO_MANY_PAGES")
 
     def _page(self, from_seq: int) -> tuple[list[SignedEntry], bool]:
-        request = _dumps({"proto": PROTO, "op": "LEDGER_READ", "from_seq": from_seq})
+        request = _dumps({"proto": PROTO, "op": READ, "from_seq": from_seq})
         try:
             answer = self._send(request)
             msg = _decode(answer, frozenset({"READ_RESULT"}))
-            if set(msg) != {"proto", "answer", "entries", "complete"}:
+            if set(msg) != READ_RESULT_FIELDS:
                 raise _BadAnswerError("fields")
             if not isinstance(msg["entries"], list) or type(msg["complete"]) is not bool:
                 raise _BadAnswerError("page")
@@ -204,10 +230,18 @@ class LedgerAdminStore:
 
 
 __all__ = [
+    "ANSWERS",
+    "APPEND",
+    "APPEND_FIELDS",
+    "APPEND_RESULT_FIELDS",
+    "APPEND_STATUSES",
     "MAX_ANSWER_BYTES",
     "MAX_READ_PAGES",
     "MAX_REQUEST_BYTES",
     "PROTO",
+    "READ",
+    "READ_FIELDS",
+    "READ_RESULT_FIELDS",
     "AdminLink",
     "AdminLinkLostError",
     "AdminLinkNotSentError",

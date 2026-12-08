@@ -22,6 +22,13 @@ accepted is refused. The gate keeps every started dispatch in a list, so a
 revocation closes each open connection and lists each attempt, one entry per
 dispatch. A PEP instance id is claimed once from the instance registry, so a
 restarted gate under the same id cannot send an old Receipt again.
+
+A stop works like a revocation (G06d): ``stop`` holds the write lock, sets the stop,
+closes the connections whose request is not fully written and acknowledges, after
+releasing the lock, every attempt that reached DISPATCH_STARTED. No write that had
+not started when the stop took the lock starts after its acknowledgement.
+``resume`` lifts the stop, also under the write lock. The Lease ends by time and is
+checked before every write.
 """
 
 from __future__ import annotations
@@ -109,10 +116,11 @@ class Receipt(BaseModel):
 
 @dataclass(frozen=True)
 class Ack:
-    """The acknowledgement of a revocation. ``started_before`` lists the attempts
-    that reached DISPATCH_STARTED under an older generation: they go to
-    reconciliation (E 3.2). ``close_failed`` lists those whose connection did not
-    close. Both have one entry per started dispatch (G06c)."""
+    """The acknowledgement of a revocation or a stop. ``started_before`` lists the
+    attempts that reached DISPATCH_STARTED under an older generation (a revocation)
+    or at all (a stop, G06d): they go to reconciliation (E 3.2). ``close_failed``
+    lists those whose connection did not close. Both have one entry per started
+    dispatch (G06c)."""
 
     revocation_gen: int
     started_before: tuple[str, ...]
@@ -336,8 +344,20 @@ class SendGate:
             raise ValueError("LEASE_TTL_OUT_OF_RANGE")
         self._lease_until = self._clock.now() + ttl
 
-    def set_stopped(self, stopped: bool) -> None:
-        self._stopped = stopped
+    def stop(self) -> Ack:
+        """Stop sending (G06d): under the write lock, as a revocation. The ack lists
+        every attempt that reached DISPATCH_STARTED."""
+        with self._lock.write():
+            self._stopped = True
+            failed = self._close_unfinished("STOPPED")
+            started = tuple(d.attempt_id for d in self._started)
+            gen = self._gen
+        return Ack(revocation_gen=gen, started_before=started, close_failed=failed)
+
+    def resume(self) -> None:
+        """Lift the stop (G06d), under the write lock."""
+        with self._lock.write():
+            self._stopped = False
 
     def revoke(self, new_gen: int) -> Ack:
         """E 3.2 (revocation side) and 35.3."""
@@ -349,18 +369,23 @@ class SendGate:
                 for rid, state in self._states.items():
                     if state in (ReceiptState.ISSUED, ReceiptState.CLAIMED):
                         self._states[rid] = ReceiptState.REVOKED
-            closed: list[Dispatch] = []
-            for d in self._started:
-                if d.unfinished and d.connection is not None:
-                    d._end("REVOKED")
-                    closed.append(d)
+            failed = self._close_unfinished("REVOKED")
             started = tuple(
                 d.attempt_id
                 for d in self._started
                 if d.receipt is not None and d.receipt.revocation_gen < new_gen
             )
-            failed = tuple(d.attempt_id for d in closed if d.close_failed)
         return Ack(revocation_gen=new_gen, started_before=started, close_failed=failed)
+
+    def _close_unfinished(self, reason: str) -> tuple[str, ...]:
+        """End and close every started dispatch whose request is not fully written
+        (the write lock is held). Returns the attempts whose close failed."""
+        closed: list[Dispatch] = []
+        for d in self._started:
+            if d.unfinished and d.connection is not None:
+                d._end(reason)
+                closed.append(d)
+        return tuple(d.attempt_id for d in closed if d.close_failed)
 
     # ------------------------------------------------------------ the send side
 

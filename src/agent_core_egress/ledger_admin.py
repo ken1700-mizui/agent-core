@@ -6,7 +6,9 @@ This module decides the answer to one request from the peer's credentials (read
 by the socket side with ``SO_PEERCRED``) and the request bytes:
 
 1. only the P1 user (other peers are refused and not counted);
-2. at most ``RATE_LIMIT`` requests from P1 in any ``RATE_WINDOW_S`` (monotonic);
+2. at most ``READ_RATE_LIMIT`` reads and, apart, ``APPEND_RATE_LIMIT`` appends from P1
+   in any ``RATE_WINDOW_S`` (monotonic). A request whose op cannot be told (too
+   large or malformed) counts as an append (G06d);
 3. a request of at most ``MAX_REQUEST_BYTES``;
 4. typed messages only: ``LEDGER_APPEND_CONDITIONAL{entry, expected_head_seq,
    idempotency_key}`` and ``LEDGER_READ{from_seq}``;
@@ -24,6 +26,10 @@ read the ledger again to find out. ``handle`` never raises.
 The entry is relayed as a JSON object: P3 checks only its shape, seq, key and
 kind. P1 verifies records when it folds them (G02). No socket here: the AF_UNIX
 listener comes at integration.
+
+The message definitions (``PROTO``, the op names, the field sets, the answers) are
+written again in P1's ``agent_core.spend.admin_client``, because neither side may
+import the other; a test checks the two copies are the same (G06d).
 """
 
 from __future__ import annotations
@@ -40,7 +46,8 @@ PROTO = "agent-core/v1/ledger-admin"
 MAX_REQUEST_BYTES = 64 * 1024  # PROVISIONAL
 MAX_ANSWER_BYTES = 1024 * 1024  # PROVISIONAL
 MAX_READ_ENTRIES = 256  # PROVISIONAL
-RATE_LIMIT = 60  # PROVISIONAL (E 41: 60 an hour)
+READ_RATE_LIMIT = 60  # PROVISIONAL (E 41: 60 an hour; G06d: reads and appends apart)
+APPEND_RATE_LIMIT = 60  # PROVISIONAL
 RATE_WINDOW_S = 3600.0
 REQUEST_TIME_LIMIT_S = 10.0  # PROVISIONAL (E 41: 10 s a request)
 MAX_SEQ = 2**63 - 1
@@ -65,6 +72,11 @@ ENTRY_KINDS = frozenset(
 # that already happened and MONTH_STOP stops more; ALLOCATE is never allowed.
 STOPPED_ALLOWED = frozenset({"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP"})
 APPEND_STATUSES = frozenset({"APPENDED", "DUPLICATE", "HEAD_MOVED"})
+APPEND_FIELDS = frozenset({"proto", "op", "entry", "expected_head_seq", "idempotency_key"})
+READ_FIELDS = frozenset({"proto", "op", "from_seq"})
+ANSWERS = frozenset({"APPEND_RESULT", "READ_RESULT", "REFUSED", "OUTCOME_UNKNOWN"})
+APPEND_RESULT_FIELDS = frozenset({"proto", "answer", "status", "head_seq", "existing"})
+READ_RESULT_FIELDS = frozenset({"proto", "answer", "entries", "complete"})
 
 
 @dataclass(frozen=True)
@@ -195,10 +207,10 @@ def _parse(data: bytes) -> _Append | _Read:
         _bad()
     op = msg.get("op")
     if op == READ:
-        if set(msg) != {"proto", "op", "from_seq"} or not _is_int(msg["from_seq"], 1):
+        if set(msg) != READ_FIELDS or not _is_int(msg["from_seq"], 1):
             _bad()
         return _Read(from_seq=msg["from_seq"])
-    if op != APPEND or set(msg) != {"proto", "op", "entry", "expected_head_seq", "idempotency_key"}:
+    if op != APPEND or set(msg) != APPEND_FIELDS:
         _bad()
     entry, expected, key = msg["entry"], msg["expected_head_seq"], msg["idempotency_key"]
     if not _is_int(expected, 0) or not isinstance(key, str) or len(key) > MAX_KEY_LENGTH:
@@ -247,7 +259,7 @@ class LedgerAdminService:
         self._p1_uid = p1_uid
         self._is_stopped = is_stopped
         self._lock = threading.Lock()
-        self._recent: deque[float] = deque()
+        self._recent: dict[str, deque[float]] = {READ: deque(), APPEND: deque()}
 
     def handle(self, peer: PeerCred, request: bytes) -> bytes:
         try:
@@ -262,10 +274,16 @@ class LedgerAdminService:
         try:
             if peer.uid != self._p1_uid:
                 raise _RefusedError("PEER_NOT_P1")
-            self._count()
+            parsed: _Append | _Read | None = None
+            if size <= MAX_REQUEST_BYTES:
+                with contextlib.suppress(_RefusedError):  # refused below, after the count
+                    parsed = _parse(request)
+            self._count(READ if isinstance(parsed, _Read) else APPEND)
             if size > MAX_REQUEST_BYTES:
                 raise _RefusedError("TOO_LARGE")
-            req = _parse(request)
+            if parsed is None:
+                raise _RefusedError("BAD_REQUEST")
+            req = parsed
             if isinstance(req, _Append):
                 self._check_append(req)
         except _RefusedError as refused:
@@ -294,14 +312,16 @@ class LedgerAdminService:
             return _answer("REFUSED", reason="AUDIT_UNAVAILABLE")
         return answer
 
-    def _count(self) -> None:
+    def _count(self, op: str) -> None:
+        limit = READ_RATE_LIMIT if op == READ else APPEND_RATE_LIMIT
         with self._lock:
+            recent = self._recent[op]
             now = self._clock.now()
-            while self._recent and now >= self._recent[0] + RATE_WINDOW_S:
-                self._recent.popleft()
-            if len(self._recent) >= RATE_LIMIT:
+            while recent and now >= recent[0] + RATE_WINDOW_S:
+                recent.popleft()
+            if len(recent) >= limit:
                 raise _RefusedError("RATE_LIMITED")
-            self._recent.append(now)
+            recent.append(now)
 
     def _check_append(self, req: _Append) -> None:
         if req.idempotency_key != req.entry["idempotency_key"]:
@@ -367,15 +387,22 @@ class LedgerAdminService:
 
 
 __all__ = [
+    "ANSWERS",
     "APPEND",
+    "APPEND_FIELDS",
+    "APPEND_RATE_LIMIT",
+    "APPEND_RESULT_FIELDS",
+    "APPEND_STATUSES",
     "ENTRY_KINDS",
     "MAX_ANSWER_BYTES",
     "MAX_READ_ENTRIES",
     "MAX_REQUEST_BYTES",
     "PROTO",
-    "RATE_LIMIT",
     "RATE_WINDOW_S",
     "READ",
+    "READ_FIELDS",
+    "READ_RATE_LIMIT",
+    "READ_RESULT_FIELDS",
     "REQUEST_TIME_LIMIT_S",
     "STOPPED_ALLOWED",
     "AdminAuditRecord",

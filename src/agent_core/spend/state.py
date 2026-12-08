@@ -41,18 +41,21 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
   (``LEDGER_MISMATCH``), so a signature lifts the stop of one ledger only.
 - ``HOLD_NEXT_MONTH`` (G04 decision 3): the allocation exists; the hold's month is
   later than the allocation's; the amount is at most ``amount_max``; one hold per
-  allocation and month. No cap and no stopped month refuses it: it records a call
-  that has happened and may be billed to that month. ``HOLD_SETTLE``: once per hold;
-  what it keeps (``kept``) stays counted in full. A hold counts toward its month's
-  usage (its amount until settled, then ``kept``), so toward the monthly cap of
-  every later ``ALLOCATE`` and every ``ENVELOPE_OPEN`` of that month. It uses no
-  envelope's room.
+  call of the allocation and month (G06c); the holds of the allocation (in every
+  month; a settled one counts ``kept``) with the new one sum to at most
+  ``amount_max`` (G06d, ``HOLDS_ABOVE_ALLOCATION``). No cap and no stopped month
+  refuses it: it records a call that has happened and may be billed to that month.
+  ``HOLD_SETTLE``: once per hold; what it keeps (``kept``) stays counted in full. A
+  hold counts toward its month's usage (its amount until settled, then ``kept``), so
+  toward the monthly cap of every later ``ALLOCATE`` and every ``ENVELOPE_OPEN`` of
+  that month. It uses no envelope's room.
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
 equal to the hash of the record before, every signature, every key following its
 body and used once, and every record valid against the state before it. Any failure is a
-``SpendIntegrityError``. A truncated or wholly older ledger passes ``fold``; only
+``SpendIntegrityError``, also an exception while a checked record is applied (G06d:
+``RULE:<reason>`` or ``APPLY_ERROR``). A truncated or wholly older ledger passes ``fold``; only
 the external witness (E 21.4, G09) finds it.
 """
 
@@ -435,6 +438,9 @@ class SpendLedgerState:
         for h in self._holds.values():
             if (h.alloc_id, h.month, h.call_id) == (b.alloc_id, b.month, b.call_id):
                 raise SpendRefusedError("HOLD_EXISTS")
+        held = _add(*(_hold_usage(h) for h in self._holds.values() if h.alloc_id == b.alloc_id))
+        if _add(held, b.amount) > a.amount_max:
+            raise SpendRefusedError("HOLDS_ABOVE_ALLOCATION")
         _add(self.month_usage(b.month), b.amount)
 
     def _check_settle(self, b: HoldSettle) -> None:
@@ -589,7 +595,12 @@ def fold(
             state.check(entry.body)
         except SpendRefusedError as exc:
             raise SpendIntegrityError(f"RULE:{exc.reason}", entry.seq) from exc
-        state._apply(entry)
+        try:
+            state._apply(entry)
+        except SpendRefusedError as exc:  # G06d: a record that cannot be applied is not trusted
+            raise SpendIntegrityError(f"RULE:{exc.reason}", entry.seq) from exc
+        except Exception as exc:
+            raise SpendIntegrityError("APPLY_ERROR", entry.seq) from exc
     return state
 
 
