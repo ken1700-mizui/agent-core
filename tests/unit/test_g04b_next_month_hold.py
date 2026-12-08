@@ -13,7 +13,12 @@ import pytest
 from pydantic import ValidationError
 
 from agent_core.spend.chain import entry_hash, seal
-from agent_core.spend.errors import SpendConflictError, SpendIntegrityError, SpendRefusedError
+from agent_core.spend.errors import (
+    SpendConflictError,
+    SpendHoldNotSendableError,
+    SpendIntegrityError,
+    SpendRefusedError,
+)
 from agent_core.spend.ledger import SpendLedger
 from agent_core.spend.month import next_month_holds
 from agent_core.spend.signer import HmacSha256Signer
@@ -172,7 +177,9 @@ def test_a_hold_is_recorded_in_a_stopped_month() -> None:
     _alloc(ledger, 2, 100, month=JAN)
     ledger.charge(alloc_id="alloc-2", charge_id="c2", actual_confirmed=101, pending_unknown=0)
     assert ledger.state().month_stopped(JAN)
-    _hold(ledger, "h-1", "alloc-1", JAN, 50)
+    # G06d part 4: the hold is recorded and counted, but its call is not sent.
+    with pytest.raises(SpendHoldNotSendableError):
+        _hold(ledger, "h-1", "alloc-1", JAN, 50)
     assert ledger.state().month_usage(JAN) == 151
 
 

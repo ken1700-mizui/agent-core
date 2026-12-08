@@ -24,6 +24,7 @@ from agent_core.spend.binding import BindingBook, allocation_for
 from agent_core.spend.chain import entry_hash, message_bytes, month_resume_message, seal
 from agent_core.spend.errors import (
     SpendConflictError,
+    SpendHoldNotSendableError,
     SpendIntegrityError,
     SpendRefusedError,
     SpendStoreError,
@@ -229,7 +230,11 @@ def test_a_hold_that_puts_the_month_over_its_cap_stops_it() -> None:
     _alloc(ledger, 2, 1000, month=JAN)
     _charge(ledger, 2, "c2", 0, 1000)
     assert not ledger.state().month_stopped(JAN)
-    ledger.hold_next_month(hold_id="h-1", alloc_id="alloc-1", month=JAN, call_id="call-1", amount=1)
+    # G06d part 4: the hold is written, but its month is now stopped, so it is not sent.
+    with pytest.raises(SpendHoldNotSendableError):
+        ledger.hold_next_month(
+            hold_id="h-1", alloc_id="alloc-1", month=JAN, call_id="call-1", amount=1
+        )
     assert ledger.state().month_total(JAN) == 1001
     (stop,) = _stops(store, JAN)
     assert isinstance(stop.body, MonthStop)
