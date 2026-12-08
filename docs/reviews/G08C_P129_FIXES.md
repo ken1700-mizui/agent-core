@@ -269,6 +269,7 @@
 | `test_g08b_split_secrets.py::test_what_is_not_the_secret_is_not_found` | `glued`・`glued-start`・`glued-end`・`inside-start`・`inside-end` を外し、新しい試験 `test_g08c_a_secret_glued_to_other_letters_is_found` で「見つかる」にした。`plus`・`short` は残した | #2 で見つかるようになった（期待が逆になった） |
 | `test_g06c_p121_fixes.py::test_the_egress_package_imports_only_what_is_allowed` | 6.1 | 共通の module |
 | `test_g08c_p129_fixes.py`（赤の後） | q08 を、40 個の canary から 40 個の登録した秘密に変えた。U+0390 の canary、UUID の前後に字の付いた id、`json_` の形の名、base64 の形にエントロピーを当てない試験、浮動小数の RECORD、`WindowHasher` の試験を足した | q08：canary は 1 つの形に 1 つの所見なので 32 に届かない（窓は位置ごと）。ほかは実装の時に見つけた変異（4.2 に足した N23a・N14・N29・N21b・N24・N25）を殺すため |
+| `test_g08c_p129_fixes.py`（試しの変異の後、commit `a24b8f5`） | 3 つの試験（5 件）を足した：1 つの `%` の escape の中の書式の文字は二重の符号化でない（`x %` ZWSP `41 y`）、畳むと 8 字に足りない canary（`abcd   efg`、`abcdefg` ＋ ZWSP）は G05・G08 とも登録できない、GitHub の token は `ghp_` の後に 36 字で見つかり 35 字では見つからない | 試しの変異（`wt-p` の作業の木で、root で 1 回）で N34・N35・N36・Q22 が生き残ったため。N34 は同値でない（呼ぶ側は書式の文字を除かずに渡す。`still_encoded` が初めに除かないと、1 回だけの `%` の escape を `DOUBLE_ENCODING` で拒む）。足した後、4 つとも殺せた |
 
 ## 7. わかったこと・残ること（限界）
 
