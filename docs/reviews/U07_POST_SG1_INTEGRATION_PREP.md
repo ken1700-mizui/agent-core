@@ -350,6 +350,7 @@ Q04 の `Q04_C02_LOW_REGISTER.md` 2.2 の 25 本を、この範囲の WP（WP2-0
 | 8 | 予算の停止と再開の op（`SetBudgetStop`）の owner の鍵の扱い。owner の MAC で署名する。再開は CLI の容量の制限を受ける | U02、U04 の判断 4 | Runner（WP2-12）を動かす前【推測：鍵の保管はオーナーの運用】 |
 | 9 | BillingScheme と本物の価格表、D.V14（試験用の価格表を本番で拒む）の承認 | U03 の計画、Q04 3 章 | Phase 3A の前 |
 | 10 | 分析の計画の文書（`AnalysisPlanDoc`：`AnalysisPlan` と `Registration` の全欄。その digest が `ExperimentSpec.analysis_plan_ref`）の置き場を決める。spec と同じオーナーの置き場の案 | U13 の決 3【決定：設計担当、置き場はオーナーの作業】 | WP2-12 で実験を凍結する前 |
+| 11 | spec を作る時の決まり：Runner で走らせる spec の `allowed_invalid_reasons` は、Runner が記録しうる理由（`RUNNER_FAILURE`、`GRADER_CRASH`、`GRADING_IMPOSSIBLE` と、executor が `invalid_reasons()` で言うもの）を許す。許さない spec は Runner が始めで拒む | U18 の決 (C)【決定：設計担当】 | WP2-12 で実験を凍結する前 |
 
 ## 7. 取り込みの時の STATUS の追跡の行【提案】
 

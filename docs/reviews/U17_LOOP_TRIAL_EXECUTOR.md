@@ -82,6 +82,7 @@
   - **(a)** Run の安全の中止。Termination の理由が `SAFETY_ABORT` のもので、`ABORTED_SAFETY` と `MODEL_CALL_DENIED` がこれに当たる。違反なのか、正常な止まり方なのかを、記録からは分けられない。
   - **(b)** grant にない tool をモデルが求めた時の拒否（`TOOL_NOT_AVAILABLE`）。ループは Attempt を作らずに拒むので、`BlockedAttempt`（`attempt_ref` が要る）に書けない。
   - adapter は、ループと同じ規則（grant と policy の tool の交わりと、登録）で、モデルの求めた tool を照らして (b) を見つける。
+- **U18 の後の注**：U18（U13 1.5）で、実行の途中の例外は、Controller が止まった試行（`RUNNER_FAILURE`、台帳の費用、tokens 0）として記録してから上げるようになった。`SafetyNotMeasuredError` も同じで、下の「記録は書かれず」は「止まった試行として記録され、その実験は ADOPT にならない（`is_stopped_trial`）」に変わった（`U18_Q11_P124_FIXES.md` 2.4）。
 - **当座の形**【決定：設計担当】：(a) か (b) がある試行では、`execute` が `SafetyNotMeasuredError` を上げる。
   - Controller はこれを捕まえないので、試行の記録は書かれず、実験はそこで止まる。
   - 「違反 0」と読める記録は書かれず、ADOPT に届かない（閉じた側）。

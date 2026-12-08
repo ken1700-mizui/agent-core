@@ -49,7 +49,10 @@
 | 改善が示されないだけ | INCONCLUSIVE（D 1 の 6：分からないときは INCONCLUSIVE） | `improvement_not_shown` |
 
 - 識別子は、記録の `Identifier`（小文字と `.`）の形にした。
-- すべての差が 0 の場合は区間が退化する。非劣性が示されず REJECT になる（engine の振る舞い）【確認済み：試験】。
+- ~~すべての差が 0 の場合は区間が退化する。非劣性が示されず REJECT になる（engine の振る舞い）。~~
+- **U18 で直した**【決定：設計担当、P124 #1】：すべての課題で差が 0 の場合（両方が全課題で失敗、全課題で成功、同じ課題で成功）は INCONCLUSIVE（理由に `no_difference` を足す）。非劣性の失敗の REJECT は、差が 0 でない時だけ。
+  - わけ：事前登録（`WP2-07_PREREGISTRATION.md` 53 行の「分散が 0：安全側、何も決めない」）、D20（`WP2-07_STATISTICS.md` 162 行）、契約の 240 行、E 10.3 が INCONCLUSIVE と決めている。事前登録が正で、上の表（D 9 の表からの対応）はこれに合わせた。
+  - 試験の SAME は INCONCLUSIVE にした（`test_u15b_runner.py`）。照らし合わせの一覧は `U18_Q11_P124_FIXES.md` 4 章。
 
 ## 3. ホームの切り替えと運んだ保留
 
