@@ -88,16 +88,23 @@ def contained(relative: str) -> PurePosixPath | None:
     return path
 
 
-def _open_beneath(root: Path, relative: str, *, directory: bool) -> int | None:
-    """An fd of ``root/relative`` reached without following any link below
-    ``root``; None when it is not there, not contained or not plain."""
+_ABSENT = (errno.ENOENT, errno.ELOOP, errno.ENOTDIR)
+
+
+def _reach(root: Path, relative: str, *, directory: bool) -> tuple[int | None, bool]:
+    """(an fd of ``root/relative`` reached without following any link below
+    ``root``, whether the answer is known). ``(None, True)``: it is not there
+    (missing, a link on the way, not contained or not plain). D122 (P119
+    #5): ``(None, False)``: it could not be reached -- the root or a
+    directory on the way cannot be opened (``EACCES``, ``EPERM``, ``EIO``,
+    any other ``OSError``): unknown, never taken for absent."""
     path = contained(relative)
     if path is None:
-        return None
+        return None, True
     try:
         fd = os.open(root, _DIR)
     except OSError:
-        return None
+        return None, False
     try:
         for part in path.parts[:-1]:
             nxt = os.open(part, _DIR, dir_fd=fd)
@@ -109,12 +116,18 @@ def _open_beneath(root: Path, relative: str, *, directory: bool) -> int | None:
             dir_fd=fd,
         )
     except OSError as exc:
-        if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EACCES):
-            raise
-        return None
+        return None, exc.errno in _ABSENT
     finally:
         os.close(fd)
-    return last
+    return last, True
+
+
+def _open_beneath(root: Path, relative: str, *, directory: bool) -> int | None:
+    """An fd of ``root/relative`` reached without following any link below
+    ``root``; None when it is not there, not contained or not plain, or (D122,
+    P119 #5: any ``OSError``, ``EPERM`` and ``EIO`` too, never raised) when it
+    cannot be reached -- every reader then has no fact (UNCONFIRMED)."""
+    return _reach(root, relative, directory=directory)[0]
 
 
 def _read(root: Path, relative: str) -> str | None:
@@ -295,10 +308,13 @@ def _kill_file(root: Path, delegated: str) -> tuple[bool | None, int | None]:
     descriptor, reached without following any link. D119 (P117 F4): a
     missing file is False; a file that cannot be examined (``EACCES`` -- a
     directory without search permission --, any other ``OSError``) is None:
-    unknown, never taken for present or absent."""
-    fd = _open_beneath(root, f"sys/fs/cgroup/{delegated}", directory=True)
+    unknown, never taken for present or absent. D122 (P119 #5): the same
+    one step up: a delegated directory that cannot be reached (not missing:
+    ``EACCES``, ``EPERM``, ``EIO`` on the way) is None too; only a missing
+    one is False."""
+    fd, known = _reach(root, f"sys/fs/cgroup/{delegated}", directory=True)
     if fd is None:
-        return False, None
+        return (False if known else None), None
     try:
         owner = os.fstat(fd).st_uid
         try:
