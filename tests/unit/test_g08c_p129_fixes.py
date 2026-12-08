@@ -672,3 +672,30 @@ def test_the_window_hasher_is_the_hmac(key_len: int) -> None:
     for data in (b"", b"Q", SECRET.encode(), SECRET.encode() * 9):
         assert hasher.digest(data) == hmac.new(key, domain + data, hashlib.sha256).digest()
     assert hasher.digest(b"x") == hasher.digest(b"x")  # the kept states are not changed
+
+
+# ================================================================== G08c mutants N34-N36, Q22
+
+
+def test_a_format_character_inside_a_single_percent_escape_is_not_a_double_encoding() -> None:
+    text = "x %" + ZWSP + "41 y"  # once decoded with the format character removed: "x A y"
+    assert shared.still_encoded(text) is False
+    for data in (text.encode(), _jbody(text)):
+        assert "DOUBLE_ENCODING" not in _facts(data).reasons
+    assert _g05_body(_jbody(text)) is None
+
+
+@pytest.mark.parametrize("canary", ["abcd   efg", "abcdefg" + ZWSP], ids=["spaces", "format"])
+def test_a_canary_shorter_than_eight_once_folded_cannot_be_registered(canary: str) -> None:
+    assert len(canary) >= 8
+    with pytest.raises(SagRefusedError, match="CANARY_TOO_SHORT"):
+        CredentialScanner(scan_key=SCAN_KEY, fingerprints=frozenset(), canaries=(canary,))
+    with pytest.raises(ValueError, match="CANARY_TOO_SHORT"):
+        FinalEgressInspector(canaries=(canary,), fingerprint_key=G05_KEY, fingerprints=frozenset())
+
+
+@pytest.mark.parametrize(("n", "found"), [(35, False), (36, True)])
+def test_a_github_token_needs_thirty_six_characters(n: int, found: bool) -> None:
+    text = "x ghp_" + ("ab" * 20)[:n] + " y"  # low entropy: only the pattern can find it
+    assert ("PATTERN" in _rules(text.encode())) is found
+    assert (_g05_body(_jbody(text)) == "INSPECT:CREDENTIAL_PATTERN:body") is found
