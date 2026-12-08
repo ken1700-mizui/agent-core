@@ -128,13 +128,18 @@ def test_no_approval_boundaries_in_the_trial_world(tmp_path: Path) -> None:
     w.close()
 
 
-def test_every_check_on_the_resume_comes_before_the_approval_is_used(tmp_path: Path) -> None:
-    """The stop, the costs, the limits and now the events: each ends the waiting
-    action before the approval is confirmed (WP15-R04), so no approval is used."""
+def test_the_event_end_on_the_resume_comes_before_the_approval_is_used(tmp_path: Path) -> None:
+    """The waiting write is ended (aborted, cancelled) before the approval is
+    confirmed: it never reaches APPROVED, so nothing is dispatched (WP15-R04)."""
     wd = lp.world(tmp_path, [lp.write(), lp.done()], limits=_limits(21))
-    lp.approve_pending(wd, _until_wait(wd))
-    approved = [a for a in wd.st.sm.state.attempts.values() if a.state is AttemptState.APPROVED]
-    assert approved == []
+    waiting = _until_wait(wd)
+    attempt = next(
+        a for a in wd.st.sm.state.attempts.values() if a.state is AttemptState.APPROVAL_PENDING
+    )
+    lp.approve_pending(wd, waiting)
+    after = wd.st.sm.state.attempts[attempt.attempt_id]
+    assert after.state is AttemptState.ABORTED_BEFORE_DISPATCH
+    assert after.permit_id is None  # no permit was issued for it
 
 
 # ------------------------------------------------- the design lead's decision on U18
