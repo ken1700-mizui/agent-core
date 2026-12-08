@@ -1,13 +1,20 @@
 # G08b：区切り文字で分けて書かれた秘密を、G05 と G08 の両方で見つける
 
-> 文書の状態：**DRAFT**（2026-12-08 UTC。実装の前に 2〜4 章を書き、1・5〜9 章は実装と試験の後に書く）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
+> 文書の状態：**DRAFT**（2026-12-08 UTC。実装の前に 2〜4 章を書き、1・5〜9 章は実装と試験の後に書いた）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
 > 元：設計担当の「G08 の判断を仰ぐ点への決定と、G08b → G09 の指示」の 6。G08 の文書 `docs/reviews/G08_SAG_CHECKS.md` の 8 章の 1・9 章の 6。
 > 始めの木：`dev/pre-3a` `7d2b7c2`（G06e の文書の commit）。始める前の先頭：A `f3c7bc5`、B `7cbe73c`、main `d0b8635`。
 > 表記：**【確認】** は走らせて、または読んで確かめたこと。**【実験】** は測った値。**【推測】** は確かめていない考え。**【提案】** は案。
 
 ## 1. 要約
 
-（実装と試験の後に書く。）
+- 決定の 6 のとおり、登録した秘密を「区切り文字を除いた形」で照らすようにした。G05（`src/agent_core_egress/inspector.py`）と G08（`src/agent_core/safety/sag_checks.py`）の両方。ほかの file と `pyproject.toml` は変えていない【確認：`7d2b7c2..089f630` の差分は src の 2 file・試験の 1 file・この文書】。
+  - 登録：区切り文字を除いた（詰めた）形の長さと、その形の鍵付きのハッシュ（`"<長さ>:<HMAC>"`）。詰めて 8 文字より短い秘密は登録できない。
+  - 照らす：文を区切り文字で片に分け、片の始まりから片の終わりまでの続き（片を 1 つ以上つないだもの）のうち、詰めた長さが登録の長さに合うものだけを照らす。
+- G08 の 8 章の 1 の場面（区切りのある秘密が見つからない）を、実装の前に赤にした：両 UID とも 38 failed・9 passed（5.2）。直した後は 47 passed。
+- 変異：G08b の 15 件は両 UID とも **15 KILLED**。G05・G08 の前の変異 56 件は両 UID とも **48 KILLED・8 NOT APPLIED**（直した行が無くなったもの。5.4）。SURVIVED・ERROR 0。
+- 回帰：既定の 68 file ＋ G の 15 file を両 UID で **3794 passed**、rc=0。静的な検査・守るクラス 11 SAME・A との merge の衝突なし（5.5）。
+- 誤検知（決定の 6「割合を測って書く」）：ランダムな秘密 200 個では、613 file の中で 0 → 0。文によく出る 2 語を秘密にすると 4 → 559 file（5.3）。時間は登録の長さの種類に比例して増え、100 個・1 MiB で G05 が約 7 倍（5.3）。
+- 判断を仰ぐ点は 8 章（区切り文字の組、8 文字の下限、登録の形、時間、弱い秘密）。
 
 ## 2. 今（`7d2b7c2`）【確認：読んだ。G08 の probe】
 
@@ -73,7 +80,9 @@
 
 ### 5.1 commit と試験
 
-（push の後に埋める。）
+- commit（`dev/pre-3a`、署名つき）：直し `3b9aae0`、試験 `6638d36`、文書の途中 `089f630`、この文書の仕上げ（この commit）。push は `7d2b7c2 → 089f630` を `ls-remote` で前と後に確かめた【確認】。
+- `tests/unit/test_g08b_split_secrets.py`：47 passed。前の G05・G06・G08 の試験（858 件）は 1 つも変えずに通った【確認】。
+- CI：`dev/pre-3a` の Actions の走りは 0 件（前の G と同じく、この枝では起動しない）【確認：`gh api .../actions/runs?branch=dev/pre-3a` の `total_count` 0】。
 
 ### 5.2 赤
 
@@ -116,11 +125,38 @@
 
 ### 5.4 変異
 
-（走りの後に埋める。）
+- 試験の commit `6638d36` の離した checkout（`/tmp/g08b-work/tree`、差分なし）で、UID 1000 の後に UID 0 を、1 つずつ走らせた（`&` なし、`-x` なし）。作業の写しと basetemp は UID ごとの 0700 の folder（`/tmp/g08b-work/u1000/mut`・`/tmp/g08b-work/root/mut`）の下だけ。runner は SIGINT と SIGHUP を既定に戻す wrapper（`sigdfl.py`）から始めた。
+- G08b の 15 件（`mut/muts_g08b.py`）：両 UID とも **15 KILLED**。最初に落ちた試験も両 UID で同じ【確認：`mut/muts_g08b_uid1000.txt`・`_uid0.txt`、`mut/first_*.txt`】。
+
+| 名 | 落ちた数 | 最初に落ちた試験（`test_g08b_split_secrets.py`） |
+|---|---|---|
+| X01 | 6 | `test_a_secret_written_with_other_separators_is_found[dash]` |
+| X02 | 24 | `test_the_g08_probe_secrets_are_found_by_g05[base64]` |
+| X03 | 21 | `test_the_g08_probe_secrets_are_found_by_g05[semicolon]` |
+| X04 | 72 | `test_the_g08_probe_secrets_are_found_by_g05[plain]` |
+| X05 | 9 | `test_a_registration_not_in_the_new_form_is_refused[old-form]` |
+| X06 | 1 | `test_a_secret_shorter_than_eight_characters_when_squeezed_is_not_registered` |
+| X07 | 2 | `test_a_split_secret_in_full_width_letters_is_found` |
+| X08 | 23 | `test_the_g08_probe_secrets_are_found_by_g05[plain]` |
+| Y01 | 3 | `test_a_secret_written_with_other_separators_is_found[slash]` |
+| Y02 | 61 | `test_the_g08_probe_secrets_are_found_by_g08[base64]` |
+| Y03 | 58 | `test_the_g08_probe_secrets_are_found_by_g08[semicolon]` |
+| Y04 | 159 | `test_the_g08_probe_secrets_are_found_by_g08[plain]` |
+| Y05 | 1 | `test_a_registration_not_in_the_new_form_is_refused[seven]` |
+| Y06 | 1 | `test_a_secret_shorter_than_eight_characters_when_squeezed_is_not_registered` |
+| Y07 | 2 | `test_g08_reports_the_place_in_the_text_as_written` |
+
+- 前の変異 56 件（`mut/muts_prev_g08b.py`）：両 UID とも **48 KILLED・8 NOT APPLIED**【確認：`mut/muts_prev_g08b_uid*.txt`】。
+  - G08 の 32 件のうち W09（鍵付きのハッシュを照らさない）は、G08b で行が変わったので NOT APPLIED。新しい行での同じ変異 W09a は KILLED。残りの 31 件は G08 と同じく KILLED（G08 は 32 KILLED）。
+  - G06e の一覧の inspector の 23 件のうち 7 件（R29・R30・R31・R31a・I02・I03・I06）は、`7d2b7c2` の時点で既に NOT APPLIED（G06d の Q10 の直しで行の形が変わり、新しい形の R29b・R31b・I02a・I06a が代わりにある。G06e の文書と同じ）。残りの 16 件は KILLED。
+- SigIgn：pytest の 126 件はすべて `0000000001001000`（SIGPIPE・SIGXFSZ だけ。SIGINT・SIGHUP は無視していない）。runner の bash は `0000000001001004`（SIGQUIT。前の G と同じ）。`/tmp` は始める前と各変異の後で 1777【確認：`mut/run_mut_sig.txt`・各 log の `/tmp 0o1777`】。
 
 ### 5.5 回帰・静的な検査
 
-（走りの後に埋める。）
+- 回帰：既定の集合（G01 と同じ 68 file）＋ G02〜G08b の試験 15 file（83 file）を、`6638d36` の離した checkout で走らせた。UID 1000・UID 0 とも **3794 passed**、rc=0（G08 の 3640 ＋ G06d の hold・G06e・G08b の分）。pytest の SigIgn `0000000001001000`。basetemp は `/tmp/g08b-work/u1000/g08b` と `/tmp/g08b-work/root/g08b`。`/tmp` は前・UID 1000 の後・UID 0 の後とも 1777。tzdata `2026e`【確認：`reglogs/`】。
+- 静的な検査（`089f630`）：ruff・ruff format（447 files）・mypy（447 files）・lint-imports 13 kept 0 broken・守るクラス 11 SAME【確認：`logs/static_089f630.txt`】。
+- 守るもの：`7d2b7c2..089f630` で `tests/support`・`tests/prototypes/c6_foundation`・`pyproject.toml` の差分なし。A の基 `68d2f72` からの `pyproject.toml` の差分は、前の G（G02・G05・G07・G06d）で足した import-linter の契約だけ【確認：同じ log】。
+- A `f3c7bc5` との `git merge-tree --write-tree`：rc=0、衝突なし【確認：同じ log】。
 
 ## 6. 実装の時に決めたこと
 
