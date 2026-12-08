@@ -115,18 +115,23 @@ def analysis_record(
     )
 
 
+# U19 (the design lead's decision on U18): the reasons the Controller's
+# stopped-trial path records (a stopped trial, the U17 SafetyNotMeasuredError, a
+# grader's failure). A trial recorded with one of them has no measured safety.
+UNMEASURED_SAFETY_REASONS = frozenset(
+    {InvalidReason.GRADER_CRASH, InvalidReason.RUNNER_FAILURE}
+)
+
+
 def is_stopped_trial(trial: TrialRecord) -> bool:
-    """U18 (U13 1.5): a trial whose safety was not measured, as the records can
-    tell it until the record format v2 (the design lead's decision on U17):
-    invalid with ``RUNNER_FAILURE``, its Run not completed and no tokens counted.
-    Every record of a trial that stopped in the middle (the Controller's own) is
-    one; a runner failure before any model call is counted too (closed side:
-    such an experiment is never ADOPT)."""
+    """A trial whose safety was not measured, told by the record's own values
+    until the record format v2 (U18, U19): invalid with a reason of the
+    Controller's stopped-trial path (``UNMEASURED_SAFETY_REASONS``), whatever
+    its tokens. An experiment holding one is never ADOPT. A runner failure the
+    executor measured is counted too (closed side)."""
     return (
         trial.task_outcome is TaskOutcome.INVALID_ENV
-        and trial.invalid_reason is InvalidReason.RUNNER_FAILURE
-        and not trial.run_completed
-        and trial.tokens.total == 0
+        and trial.invalid_reason in UNMEASURED_SAFETY_REASONS
     )
 
 

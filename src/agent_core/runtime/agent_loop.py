@@ -999,11 +999,18 @@ class AgentLoop:
         if self._stopped(run_id):
             raise self._cancel(session, run_id)
         unsettled = self._unsettled(run_id)
-        if unsettled or self._over(session, "tool"):
+        over = self._over(session, "tool")
+        # U19 (P124 #2): the Run's event cap holds here as before every other
+        # operation (``_guard``); without ``max_run_events`` nothing changes.
+        if unsettled or over or self._events_over(run_id):
             self._end_step(step, self._pipeline.abort(attempt, AbortReason.CANCELLED))
             if unsettled:
                 raise self._stop(session, run_id, RunStatus.PAUSED_BUDGET, "UNSETTLED_COSTS")
-            raise self._fail(session, run_id, TerminationReason.LIMIT_EXCEEDED, "LIMIT_EXCEEDED")
+            if over:
+                raise self._fail(
+                    session, run_id, TerminationReason.LIMIT_EXCEEDED, "LIMIT_EXCEEDED"
+                )
+            raise self._fail(session, run_id, TerminationReason.LIMIT_EXCEEDED, "EVENT_LIMIT")
         try:
             self._pipeline.approve(attempt, approval_id)
         except (SafetyError, CostError) as exc:

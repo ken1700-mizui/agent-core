@@ -100,7 +100,8 @@ RUN = BudgetScopeType.RUN
 # room for the next trial and for its closing as well, so it is closed before its
 # P-2 limit (a closing lowers caps: new work under the P-2 rule). The closing
 # writes no journal event (measured); the room covers a trial's events above its
-# cap (13 at most, U15b decision 9) with slack.
+# cap (one operation's events and its end at most: 14 now, U17's table and U19,
+# U13 decision 9 as a rule) with slack.
 CLOSE_RESERVE_EVENTS = 16
 # U18 (Q11 #1.2, the design lead's decision (C)): the invalid reasons the
 # Controller itself may record (a stopped trial, a grader's failure, hidden tests
