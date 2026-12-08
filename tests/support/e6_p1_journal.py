@@ -27,16 +27,18 @@ attempt head -- the defect D71-06 names; that is corrected here.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_core.adapters.sqlite_journal import SqliteJournal
+from agent_core.adapters.sqlite_journal import SqliteJournal, VerifiedJournalSnapshot
 from agent_core.runtime.state_machine import RuntimeState, apply_event, rebuild_with_head
 from agent_core.types.event_hash import event_hash
 from agent_core.types.ids import AttemptId, TenantId
@@ -163,23 +165,40 @@ def dump(path: Path) -> bytes:
     identity is computed over."""
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        tables: dict[str, Any] = {}
-        for name, columns in _trusted_tables(conn).items():
-            rows = [
-                [_value(v) for v in row]
-                for row in conn.execute(f"SELECT * FROM {_quote(name)}")  # noqa: S608
-            ]
-            rows.sort(key=lambda r: json.dumps(r, sort_keys=True))
-            tables[name] = {"columns": list(columns), "rows": rows}
-        doc = {
-            "format": SNAPSHOT_FORMAT,
-            "application_id": int(conn.execute("PRAGMA application_id").fetchone()[0]),
-            "user_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
-            "tables": tables,
+        tables = {
+            name: (columns, conn.execute(f"SELECT * FROM {_quote(name)}").fetchall())  # noqa: S608
+            for name, columns in _trusted_tables(conn).items()
         }
+        application_id = int(conn.execute("PRAGMA application_id").fetchone()[0])
+        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     finally:
         conn.close()
+    return _canonical(application_id, user_version, tables)
+
+
+def _canonical(
+    application_id: int, user_version: int, tables: Mapping[str, tuple[Any, Any]]
+) -> bytes:
+    """The canonical JSON of a database's structured content (``dump``)."""
+    out: dict[str, Any] = {}
+    for name, (columns, found) in tables.items():
+        rows = [[_value(v) for v in row] for row in found]
+        rows.sort(key=lambda r: json.dumps(r, sort_keys=True))
+        out[name] = {"columns": list(columns), "rows": rows}
+    doc = {
+        "format": SNAPSHOT_FORMAT,
+        "application_id": application_id,
+        "user_version": user_version,
+        "tables": out,
+    }
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+
+
+def dump_verified(journal: VerifiedJournalSnapshot) -> bytes:
+    """D123 (W62 3.4, D-3): ``dump`` of a C5 snapshot -- the same canonical
+    form, read only through C5's ``tables`` (no path, no file)."""
+    t = journal.tables()
+    return _canonical(t.application_id, t.user_version, t.tables)
 
 
 def _checked(v: Any) -> Any:
@@ -328,7 +347,25 @@ def reconstruct(snapshot: P1Snapshot, attempt_id: str) -> P1Record:
             journal.close()
 
 
-def _read(journal: SqliteJournal, snapshot: P1Snapshot, attempt_id: str) -> P1Record:
+def reconstruct_verified(
+    journal: VerifiedJournalSnapshot, snapshot: P1Snapshot, attempt_id: str
+) -> P1Record:
+    """D123 (W62 U6): ``reconstruct`` over the C5 snapshot of the verified
+    image (the C6 lease's ``journal``): the image's canonical dump must be
+    the identified snapshot (its digest), then the same reading. Never a
+    path, a copy or a file. Raises ``P1EvidenceError``."""
+    try:
+        text = dump_verified(journal)
+    except Exception as exc:
+        raise P1EvidenceError(f"the journal snapshot does not verify: {exc}") from exc
+    if not hmac.compare_digest(hashlib.sha256(text).hexdigest(), str(snapshot.digest)):
+        raise P1EvidenceError("the journal snapshot is not the identified one (tampered)")
+    return _read(journal, snapshot, attempt_id)
+
+
+def _read(
+    journal: SqliteJournal | VerifiedJournalSnapshot, snapshot: P1Snapshot, attempt_id: str
+) -> P1Record:
     tenant = TenantId(snapshot.tenant_id)
     try:
         head = journal.verify_tenant(tenant)
