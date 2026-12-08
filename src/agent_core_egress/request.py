@@ -27,17 +27,17 @@ decoded once of each kind, in the inspector's order (percent, ``\\uXXXX``, HTML,
 ``\\uXXXX``). ``canonicalize`` does not decode what is carried; it refuses it. So the
 text the inspector checks (decoded, format characters removed) has nothing removed
 that the carried text still holds.
+
+G08c (P129 #1): the format characters, the decodings and the JSON helpers are
+``agent_core_textscan.text``'s, shared with G08's SAG scanner (one range of format
+characters, U+17B4 and U+17B5 added); the names stay importable from here.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import json
-import re
-import unicodedata
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
@@ -53,76 +53,23 @@ from agent_core_egress.destination import (
 )
 from agent_core_egress.errors import EgressRefusedError
 
+# G08c (P129 #1): the text rules are agent_core_textscan.text's, shared with G08;
+# the names stay importable from here.
+from agent_core_textscan.text import MAX_JSON_DEPTH as MAX_JSON_DEPTH
+from agent_core_textscan.text import JsonObject as JsonObject
+from agent_core_textscan.text import decoded_forms as decoded_forms
+from agent_core_textscan.text import has_format_chars as has_format_chars
+from agent_core_textscan.text import is_format_char as is_format_char
+from agent_core_textscan.text import json_strings as json_strings
+from agent_core_textscan.text import json_too_deep as json_too_deep
+from agent_core_textscan.text import strip_format_chars as strip_format_chars
+
 MIN_KEY_BYTES = 32
 _HASH_DOMAIN = b"agent-core/egress/request-hash/v1\n"
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 _FORBIDDEN_METHODS = frozenset({"CONNECT", "TRACE"})
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
-MAX_JSON_DEPTH = 64  # PROVISIONAL (G06d, Q10 3)
-# Format characters outside category Cf (G06d, Q10 2): variation selectors, the
-# Mongolian free variation selectors, the combining grapheme joiner, Hangul fillers.
-_FORMAT_EXTRA = (
-    frozenset(range(0xFE00, 0xFE10))
-    | frozenset(range(0xE0100, 0xE01F0))
-    | frozenset(range(0x180B, 0x1810))
-    | frozenset({0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0})
-)
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-_PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
-_BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
-
-
-def is_format_char(ch: str) -> bool:
-    """A Unicode format character, or one of its kind that is not category Cf."""
-    return unicodedata.category(ch) == "Cf" or ord(ch) in _FORMAT_EXTRA
-
-
-def strip_format_chars(text: str) -> str:
-    if text.isascii():
-        return text
-    return "".join(c for c in text if not is_format_char(c))
-
-
-def has_format_chars(text: str) -> bool:
-    return not text.isascii() and any(is_format_char(c) for c in text)
-
-
-def _decode_percent(text: str) -> str:
-    """Percent escapes back to bytes, read as UTF-8 (bad sequences replaced)."""
-    if "%" not in text:
-        return text
-    out = bytearray()
-    i = 0
-    while i < len(text):
-        m = _PERCENT.match(text, i)
-        if m is not None:
-            out.append(int(m.group(1), 16))
-            i = m.end()
-        else:
-            out.extend(text[i].encode("utf-8", "surrogatepass"))
-            i += 1
-    return out.decode("utf-8", "replace")
-
-
-def _decode_backslash_u(text: str) -> str:
-    """``\\uXXXX`` escapes back to characters (surrogate pairs joined)."""
-    if "\\u" not in text:
-        return text
-    joined = _BACKSLASH_U.sub(lambda m: chr(int(m.group(1), 16)), text)
-    return joined.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-
-
-def decoded_forms(text: str) -> Iterator[str]:
-    """G06e: the text and its forms decoded once of each kind, in the inspector's order
-    (percent, ``\\uXXXX``, HTML, ``\\uXXXX``), each once."""
-    seen: set[str] = set()
-    for first in (text, _decode_percent(text)):
-        for second in (first, _decode_backslash_u(first)):
-            for third in (second, html.unescape(second)):
-                for form in (third, _decode_backslash_u(third)):
-                    if form not in seen:
-                        seen.add(form)
-                        yield form
 
 
 def has_encoded_format_chars(text: str) -> bool:
@@ -172,49 +119,6 @@ def strip_json_format_chars(text: str) -> str:
                 out.append(ch)
             i += 1
     return "".join(out)
-
-
-def json_too_deep(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
-    """Whether arrays and objects nest deeper than ``limit``: one pass from the front,
-    no recursion; brackets inside strings are not counted."""
-    depth = 0
-    in_string = escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch in "[{":
-            depth += 1
-            if depth > limit:
-                return True
-        elif ch in "]}":
-            depth -= 1
-    return False
-
-
-class JsonObject(list[tuple[str, object]]):
-    """A JSON object read with every pair kept, a repeated key included."""
-
-
-def json_strings(value: object) -> Iterator[str]:
-    """Every key and string of a parsed JSON value, in order, without recursion."""
-    stack = [value]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, str):
-            yield item
-        elif isinstance(item, JsonObject):
-            for key, inner in reversed(item):
-                stack.append(inner)
-                stack.append(key)
-        elif isinstance(item, list):
-            stack.extend(reversed(item))
 
 
 JSON_MEDIA_TYPE = "application/json"

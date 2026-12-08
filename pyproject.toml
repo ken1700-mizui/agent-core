@@ -352,3 +352,18 @@ source_modules = [
     "agent_core.adapters.file_broker",  # G06d (Q10 5): the tool's file operations
 ]
 forbidden_modules = ["agent_core.spend.admin_client"]
+
+[[tool.importlinter.contracts]]
+id = "textscan-only-in-safety"
+name = "pre-3a G08c: inside agent_core, only agent_core.safety imports the shared text rules (agent_core_textscan)"
+type = "forbidden"
+# G08c (P129 #1): the text rules G05's inspector and G08's SAG scanner share live in
+# agent_core_textscan, outside both packages. Inside agent_core only the safety
+# checks use them; the other layers reach them only through agent_core.safety.
+# agent_core_textscan is not a root package here, so it is checked as an external
+# module; its own imports (standard library only) are checked in
+# tests/unit/test_g08c_p129_fixes.py.
+source_modules = ["agent_core", "agent_core.**", "agent_core_cli", "agent_core_broker", "agent_core_supervisor"]
+forbidden_modules = ["agent_core_textscan"]
+ignore_imports = ["agent_core.safety.** -> agent_core_textscan"]
+allow_indirect_imports = true

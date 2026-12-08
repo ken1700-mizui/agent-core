@@ -32,61 +32,57 @@ between its parts, but only from the start of a piece to the end of one (a secre
 glued to other letters is not found, as before). A squeezed secret shorter than
 ``MIN_SECRET_CHARS`` is not registered; a registration in any other form is refused.
 The same rules are in ``agent_core.safety.sag_checks`` (G08); a test keeps them equal.
+
+G08c (P129 #1, #2, #4): the text rules are ``agent_core_textscan.text``'s, shared with
+G08 (no copy here). A registered secret is looked for in every window of its length
+of the squeezed text, at every place, so it is found whatever stands next to it, and
+a squeezed secret shorter than ``MIN_SECRET_CHARS`` (8) cannot be registered.
+Space-like characters count as a space (the U24 rule) and canaries are compared with
+the spaces dropped. A base64 run that decodes to UTF-8 text is also looked at decoded
+(canaries, secrets and patterns; the entropy rule measures the run as written).
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import json
 import math
 import re
-import unicodedata
 from collections import Counter
 from collections.abc import Iterator
 
 from agent_core_egress.errors import EgressRefusedError
-from agent_core_egress.request import (
-    JSON_MEDIA_TYPE,
-    MIN_KEY_BYTES,
-    CanonicalRequest,
+from agent_core_egress.request import JSON_MEDIA_TYPE, MIN_KEY_BYTES, CanonicalRequest
+from agent_core_textscan.text import MIN_SECRET_CHARS as MIN_SECRET_CHARS
+from agent_core_textscan.text import PATTERNS as PATTERNS
+from agent_core_textscan.text import SEPARATORS as SEPARATORS
+from agent_core_textscan.text import (
     JsonObject,
+    WindowHasher,
+    base64_texts,
+    decoded_forms,
+    drop_spaces,
+    fold_canary,
     json_strings,
     json_too_deep,
+    normal,
+    squeezed,
+    still_encoded,
     strip_format_chars,
+    windows,
 )
 
 MIN_CANARY_CHARS = 8
-MIN_SECRET_CHARS = 8
-# G08b: the separators between the parts of a secret, besides every white space.
-SEPARATORS = " \t\n\r\f\v\"'`{}[](),;&=<>|-_./:"
 _FP_DOMAIN = b"agent-core/egress/fingerprint/v2\n"
-_PIECE = re.compile("[^\\s" + re.escape(SEPARATORS) + "]+")
-_SEPARATOR = re.compile("[\\s" + re.escape(SEPARATORS) + "]+")
 _REGISTRATION = re.compile(r"([1-9][0-9]{0,8}):([0-9a-f]{64})")
-_PATTERNS = tuple(
-    re.compile(p)
-    for p in (
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-        r"\bgh[pousr]_[A-Za-z0-9]{36,}",
-        r"\bgithub_pat_[A-Za-z0-9_]{40,}",
-        r"\bsk-ant-[A-Za-z0-9_-]{20,}",
-        r"\bsk-[A-Za-z0-9_-]{32,}",
-        r"\bxox[abposr]-[A-Za-z0-9-]{10,}",
-        r"\bAIza[0-9A-Za-z_-]{35}",
-        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    )
-)
+_PATTERNS = PATTERNS  # the name tests/unit/test_g08_sag_checks.py reads
 _LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 _ENTROPY_BITS = 4.0
-_BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
-_PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
 
 
-def _keyed(squeezed: str, key: bytes) -> str:
-    return hmac.new(key, _FP_DOMAIN + squeezed.encode(), hashlib.sha256).hexdigest()
+def _keyed(squeezed_text: str, key: bytes) -> str:
+    return hmac.new(key, _FP_DOMAIN + squeezed_text.encode(), hashlib.sha256).hexdigest()
 
 
 def fingerprint(secret: str, key: bytes) -> str:
@@ -94,10 +90,10 @@ def fingerprint(secret: str, key: bytes) -> str:
     squeezed form and that form's keyed hash, as ``"<length>:<hex>"``."""
     if len(key) < MIN_KEY_BYTES:
         raise ValueError("KEY_TOO_SHORT")
-    squeezed = _SEPARATOR.sub("", secret)
-    if len(squeezed) < MIN_SECRET_CHARS:
+    form = squeezed(secret)
+    if len(form) < MIN_SECRET_CHARS:
         raise ValueError("SECRET_TOO_SHORT")
-    return f"{len(squeezed)}:{_keyed(squeezed, key)}"
+    return f"{len(form)}:{_keyed(form, key)}"
 
 
 def _registered(fingerprints: frozenset[str]) -> dict[int, frozenset[str]]:
@@ -111,87 +107,14 @@ def _registered(fingerprints: frozenset[str]) -> dict[int, frozenset[str]]:
     return {n: frozenset(h) for n, h in by_length.items()}
 
 
-def squeezed_runs(text: str, lengths: frozenset[int]) -> Iterator[tuple[int, int, str]]:
-    """(start, end, squeezed): each run of whole pieces of ``text`` whose squeezed text
-    has one of ``lengths``; start and end are places in ``text``."""
-    if not lengths:
-        return
-    spans = [m.span() for m in _PIECE.finditer(text)]
-    squeezed = "".join(text[a:b] for a, b in spans)
-    starts: list[int] = []
-    ends: dict[int, int] = {}
-    at = 0
-    for i, (a, b) in enumerate(spans):
-        starts.append(at)
-        at += b - a
-        ends[at] = i
-    for i, at in enumerate(starts):
-        for n in lengths:
-            j = ends.get(at + n)
-            if j is not None:
-                yield spans[i][0], spans[j][1], squeezed[at : at + n]
-
-
 def _entropy(token: str) -> float:
     counts = Counter(token)
     n = len(token)
     return -sum(c / n * math.log2(c / n) for c in counts.values())
 
 
-def _decode_percent(text: str) -> str:
-    """Percent escapes back to bytes, read as UTF-8 (bad sequences replaced)."""
-    if "%" not in text:
-        return text
-    out = bytearray()
-    i = 0
-    while i < len(text):
-        m = _PERCENT.match(text, i)
-        if m is not None:
-            out.append(int(m.group(1), 16))
-            i = m.end()
-        else:
-            out.extend(text[i].encode("utf-8", "surrogatepass"))
-            i += 1
-    return out.decode("utf-8", "replace")
-
-
-def _decode_backslash_u(text: str) -> str:
-    """``\\uXXXX`` escapes back to characters (surrogate pairs joined)."""
-    if "\\u" not in text:
-        return text
-    joined = _BACKSLASH_U.sub(lambda m: chr(int(m.group(1), 16)), text)
-    return joined.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-
-
-def _decoded(text: str) -> Iterator[str]:
-    """The text and its decoded forms, each once."""
-    seen: set[str] = set()
-    for first in (text, _decode_percent(text)):
-        for second in (first, _decode_backslash_u(first)):
-            for third in (second, html.unescape(second)):
-                for form in (third, _decode_backslash_u(third)):
-                    if form not in seen:
-                        seen.add(form)
-                        yield form
-
-
-def _still_encoded(text: str) -> bool:
-    """G06d: after one decoding of each kind (format characters removed between the
-    steps), another decoding would still change the text."""
-    full = text
-    for decode in (_decode_percent, _decode_backslash_u, html.unescape, _decode_backslash_u):
-        full = strip_format_chars(decode(full))
-    again = (_decode_percent, _decode_backslash_u, html.unescape)
-    return any(decode(full) != full for decode in again)
-
-
-def _normal(text: str) -> str:
-    """NFKC with the format characters removed (G06c: zero-width; G06d: all)."""
-    return strip_format_chars(unicodedata.normalize("NFKC", strip_format_chars(text)))
-
-
-def _folded(text: str) -> str:
-    return unicodedata.normalize("NFKC", _normal(text).casefold())
+def _canary_form(text: str) -> str:
+    return drop_spaces(fold_canary(text))[0]
 
 
 def _json_body(text: str) -> object:
@@ -200,7 +123,7 @@ def _json_body(text: str) -> object:
     try:
         return json.loads(text, object_pairs_hook=JsonObject)
     except ValueError:
-        return None
+        return None  # not JSON: the request rules refuse such a body before this
 
 
 class FinalEgressInspector:
@@ -209,13 +132,20 @@ class FinalEgressInspector:
     ) -> None:
         if len(fingerprint_key) < MIN_KEY_BYTES:
             raise ValueError("KEY_TOO_SHORT")
-        if any(len(c) < MIN_CANARY_CHARS or len(_folded(c)) < MIN_CANARY_CHARS for c in canaries):
+        if any(
+            len(c) < MIN_CANARY_CHARS or len(_canary_form(c)) < MIN_CANARY_CHARS for c in canaries
+        ):
             raise ValueError("CANARY_TOO_SHORT")
         self._canaries = canaries
-        self._folded_canaries = tuple(_folded(c) for c in canaries)
+        self._folded_canaries = tuple(_canary_form(c) for c in canaries)
         self._key = fingerprint_key
         self._fingerprints = _registered(fingerprints)
         self._lengths = frozenset(self._fingerprints)
+        self._hasher = WindowHasher(fingerprint_key, _FP_DOMAIN)
+        self._digests = {
+            n: frozenset(bytes.fromhex(h) for h in hashes)
+            for n, hashes in self._fingerprints.items()
+        }
 
     def _fields(self, req: CanonicalRequest) -> Iterator[tuple[str, str, bool]]:
         """(where, text, whether a still-encoded text is refused)."""
@@ -237,25 +167,34 @@ class FinalEgressInspector:
 
     def _finding(self, where: str, text: str, single_encoding: bool) -> str | None:
         text = strip_format_chars(text)
-        for form in _decoded(text):
-            kind = self._finding_in(where, form)
+        for form in decoded_forms(text):
+            kind = self._finding_in(where, form, measure=True)
             if kind is not None:
                 return kind
-        if single_encoding and _still_encoded(text):
+            for decoded in base64_texts(form):
+                kind = self._finding_in(where, decoded, measure=False)
+                if kind is not None:
+                    return kind
+        if single_encoding and still_encoded(text):
             return "DOUBLE_ENCODING"
         return None
 
-    def _finding_in(self, where: str, form: str) -> str | None:
-        folded = _folded(form)
+    def _is_registered(self, window: str) -> bool:
+        """``_keyed`` as bytes (a window is hashed at every place)."""
+        return self._hasher.digest(window.encode()) in self._digests[len(window)]
+
+    def _finding_in(self, where: str, form: str, *, measure: bool) -> str | None:
+        folded = _canary_form(form)
         if any(c in folded for c in self._folded_canaries):
             return "CANARY"
-        for view in (form, _normal(form)):
-            for _, _, run in squeezed_runs(view, self._lengths):
-                if _keyed(run, self._key) in self._fingerprints[len(run)]:
+        normal_form = normal(form)
+        for view in (form,) if normal_form == form else (form, normal_form):
+            for _, _, window in windows(view, self._lengths):
+                if self._is_registered(window):
                     return "FINGERPRINT"
-            if any(p.search(view) for p in _PATTERNS):
+            if any(p.search(view) for p in PATTERNS):
                 return "CREDENTIAL_PATTERN"
-            if where != "body":
+            if measure and where != "body":
                 for token in _LONG_TOKEN.findall(view):
                     if _entropy(token) >= _ENTROPY_BITS:
                         return "HIGH_ENTROPY"

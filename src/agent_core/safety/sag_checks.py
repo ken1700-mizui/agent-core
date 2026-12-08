@@ -16,9 +16,9 @@ entry points, the Audit Writer and the PDP to these checks is integration work.
 - The facts and the errors never carry the data or a part of it: a finding is a
   rule name, the view it was found in, a position range and a keyed fingerprint.
 
-``agent_core.safety`` cannot import the Egress Gateway (``agent_core_egress``), so
-the credential patterns and the decodings are written again here; the patterns are
-checked to be the G05 inspector's in tests/unit/test_g08_sag_checks.py.
+``agent_core.safety`` cannot import the Egress Gateway (``agent_core_egress``); the
+text rules both use (format characters, decodings, the normal form, the patterns,
+the separators, JSON) are ``agent_core_textscan.text``'s (G08c, P129 #1).
 
 G08b (decision 6 on G08's judgement points): a known secret is registered by the
 keyed hash of its squeezed form (every ``SEPARATORS`` character and every white
@@ -30,13 +30,30 @@ finding's place is the run's place in the view as written. A squeezed secret sho
 than ``MIN_SECRET_CHARS`` is not registered; a registration in any other form is
 refused. The rules are the G05 inspector's; tests/unit/test_g08b_split_secrets.py
 keeps them equal.
+
+G08c (P129; docs/reviews/G08C_P129_FIXES.md):
+- #1 G05's reading: format characters are removed before decoding; a text still
+  encoded after one decoding of each kind is refused (``DOUBLE_ENCODING``). A text
+  that starts with ``{`` or ``[`` and parses as JSON also has each of its strings
+  looked at (views ``json_*``), and the still-encoded check applies to the strings,
+  not to the JSON text's own escapes; one nested deeper than ``MAX_JSON_DEPTH`` is
+  refused (``BODY_TOO_DEEP``).
+- #2 a registered secret is looked for in every window of its length of the squeezed
+  view, at every place, so it is found whatever stands next to it.
+- #3 the entropy rule leaves out UUIDs and hex runs of 8 or more, and measures a
+  RECORD's ``/``-separated tokens (no ``+`` or ``=``) one segment at a time.
+- #4 space-like characters count as a space; canaries are compared with the spaces
+  dropped; a base64 run that decodes to UTF-8 text is also looked at (view ``base64``).
+- #5 in ``live_smoke`` a RECORD is taken as one only in the owner's record shape
+  (``SagLimits.record_keys``, ``max_record_bytes``); anything else is a body.
+- #6 ``repr(StoreRequest)`` shows the data's size only. Reasons and the audited facts
+  never carry the data; a traceback printed with its local variables can (a limit).
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import json
 import math
 import re
@@ -48,14 +65,32 @@ from enum import StrEnum
 from typing import Protocol
 
 from agent_core.types.errors import SafetyError
+from agent_core_textscan.text import MAX_JSON_DEPTH as MAX_JSON_DEPTH
+from agent_core_textscan.text import MIN_SECRET_CHARS as MIN_SECRET_CHARS
+from agent_core_textscan.text import PATTERNS as PATTERNS
+from agent_core_textscan.text import SEPARATORS as SEPARATORS
+from agent_core_textscan.text import (
+    JsonObject,
+    WindowHasher,
+    base64_texts,
+    decoded_forms,
+    drop_spaces,
+    fold_canary,
+    json_strings,
+    json_too_deep,
+    looks_like_json,
+    normal,
+    squeezed,
+    still_encoded,
+    strip_format_chars,
+    windows,
+)
+from agent_core_textscan.text import is_format_char as is_format_char
 
 RULES_VERSION = 1
 MIN_KEY_BYTES = 32
 MIN_CANARY_CHARS = 8
 MIN_TOKEN_CHARS = 32
-MIN_SECRET_CHARS = 8
-# G08b: the separators between the parts of a secret, besides every white space.
-SEPARATORS = " \t\n\r\f\v\"'`{}[](),;&=<>|-_./:"
 ENTROPY_BITS = 4.0
 MAX_FINDINGS = 32
 _FP_DOMAIN = b"agent-core/sag/fingerprint/v2\n"
@@ -63,35 +98,14 @@ _DATA_DOMAIN = b"agent-core/sag/data/v1\n"
 _ACTION_DOMAIN = b"agent-core/sag/action/v1\n"
 _FINDING_DOMAIN = b"agent-core/sag/finding/v1\n"
 
-PATTERNS = tuple(
-    re.compile(p)
-    for p in (
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-        r"\bgh[pousr]_[A-Za-z0-9]{36,}",
-        r"\bgithub_pat_[A-Za-z0-9_]{40,}",
-        r"\bsk-ant-[A-Za-z0-9_-]{20,}",
-        r"\bsk-[A-Za-z0-9_-]{32,}",
-        r"\bxox[abposr]-[A-Za-z0-9-]{10,}",
-        r"\bAIza[0-9A-Za-z_-]{35}",
-        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    )
-)
-_PIECE = re.compile("[^\\s" + re.escape(SEPARATORS) + "]+")
-_SEPARATOR = re.compile("[\\s" + re.escape(SEPARATORS) + "]+")
 _LONG_TOKEN = re.compile(rf"[A-Za-z0-9+/=_-]{{{MIN_TOKEN_CHARS},}}")
 _HEX = re.compile(r"[0-9a-fA-F]+")
 _REGISTRATION = re.compile(r"([1-9][0-9]{0,8}):([0-9a-f]{64})")
-_BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
-_PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
-# The format characters (G06d, Q10 2): category Cf, and the selectors and fillers
-# that are not Cf but show nothing.
-_FORMAT_EXTRA = (
-    frozenset(range(0xFE00, 0xFE10))
-    | frozenset(range(0xE0100, 0xE01F0))
-    | frozenset(range(0x180B, 0x1810))
-    | frozenset({0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0})
-)
+# G08c #3: fixed id shapes, left out before the entropy is measured.
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_HEX_RUN = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{8,}(?![A-Za-z0-9])")
+_RECORD_VALUES = (str, int, bool, type(None))  # no float: the doc 3.5
+_PATH_PART = re.compile(r"[^/_-]+")
 
 
 class SagRefusedError(SafetyError):
@@ -175,10 +189,10 @@ def _count(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class StoreRequest:
     """C2 4.1's ``store(target, data, labels, purpose, lineage)``: ``data`` is the
-    plain bytes before encryption."""
+    plain bytes before encryption. Its repr shows the data's size only (G08c #6)."""
 
     target: Target
     form: Form
@@ -204,18 +218,37 @@ class StoreRequest:
         if not ok:
             raise SagRefusedError("BAD_REQUEST")
 
+    def __repr__(self) -> str:
+        return (
+            f"StoreRequest(target={self.target!r}, form={self.form!r}, "
+            f"data=<{len(self.data)} bytes>, labels={self.labels!r}, "
+            f"encryption_key_id={self.encryption_key_id!r}, lineage_ref={self.lineage_ref!r}, "
+            f"retention_days={self.retention_days!r}, profile={self.profile!r})"
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SagLimits:
-    """The owner's limits per target. No defaults: every target needs both values."""
+    """The owner's limits per target. No defaults: every target needs both values.
+    G08c #5: ``record_keys`` (a non-empty frozenset of str) and ``max_record_bytes``
+    are the record shape ``live_smoke`` takes as a RECORD."""
 
     max_bytes: Mapping[Target, int]
     max_retention_days: Mapping[Target, int]
+    record_keys: frozenset[str]
+    max_record_bytes: int
 
     def __post_init__(self) -> None:
         for limits in (self.max_bytes, self.max_retention_days):
             if set(limits) != set(Target) or not all(_count(v) for v in limits.values()):
                 raise SagRefusedError("BAD_LIMITS")
+        keys_ok = (
+            type(self.record_keys) is frozenset
+            and len(self.record_keys) > 0
+            and all(type(k) is str for k in self.record_keys)
+        )
+        if not keys_ok or not _count(self.max_record_bytes):
+            raise SagRefusedError("BAD_LIMITS")
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,7 +256,7 @@ class Finding:
     """Where a credential was found: never the value (C2 4.5)."""
 
     rule: str  # PATTERN, FINGERPRINT, CANARY or ENTROPY
-    view: str  # raw, normal, decoded or decoded_normal
+    view: str  # raw, normal, decoded, decoded_normal or base64; json_<view> in a JSON string
     start: int
     end: int
     fingerprint: str  # the found part's HMAC under the audit key
@@ -275,49 +308,10 @@ class SagAuditPort(Protocol):
 # ------------------------------------------------------------------ text views
 
 
-def is_format_char(ch: str) -> bool:
-    return unicodedata.category(ch) == "Cf" or ord(ch) in _FORMAT_EXTRA
-
-
-def _strip(text: str) -> str:
-    return "".join(ch for ch in text if not is_format_char(ch))
-
-
-def _normal(text: str) -> str:
-    return _strip(unicodedata.normalize("NFKC", _strip(text)))
-
-
-def _fold(text: str) -> str:
-    """Case is ignored for canaries (NFKC comes from the normal views)."""
-    return text.casefold()
-
-
-def _decode_percent(text: str) -> str:
-    if "%" not in text:
-        return text
-    out = bytearray()
-    i = 0
-    while i < len(text):
-        m = _PERCENT.match(text, i)
-        if m is not None:
-            out.append(int(m.group(1), 16))
-            i = m.end()
-        else:
-            out.extend(text[i].encode("utf-8", "surrogatepass"))
-            i += 1
-    return out.decode("utf-8", "replace")
-
-
-def _decode_backslash_u(text: str) -> str:
-    if "\\u" not in text:
-        return text
-    joined = _BACKSLASH_U.sub(lambda m: chr(int(m.group(1), 16)), text)
-    return joined.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-
-
 def _views(text: str) -> Iterator[tuple[str, str]]:
-    """(name, text): the text, its normal form, and its decoded forms (each also
-    normalised), each distinct text once."""
+    """(name, text): the text, its normal form, its decoded forms (format characters
+    removed first; each also normalised) and the base64 runs of those that decode to
+    UTF-8 text (G08c #4), each distinct text once."""
     seen: set[str] = set()
 
     def once(name: str, form: str) -> Iterator[tuple[str, str]]:
@@ -326,13 +320,28 @@ def _views(text: str) -> Iterator[tuple[str, str]]:
             yield name, form
 
     yield from once("raw", text)
-    yield from once("normal", _normal(text))
-    for first in (text, _decode_percent(text)):
-        for second in (first, _decode_backslash_u(first)):
-            for third in (second, html.unescape(second)):
-                for form in (third, _decode_backslash_u(third)):
-                    yield from once("decoded", form)
-                    yield from once("decoded_normal", _normal(form))
+    yield from once("normal", normal(text))
+    forms = list(decoded_forms(strip_format_chars(text)))
+    for form in forms:
+        yield from once("decoded", form)
+        yield from once("decoded_normal", normal(form))
+    for form in forms:
+        for decoded in base64_texts(form):
+            yield from once("base64", decoded)
+            yield from once("base64", normal(decoded))
+
+
+def _json_value(text: str) -> tuple[object, bool]:
+    """(the parsed value or None, whether it is nested too deep). Only a text that
+    starts with ``{`` or ``[`` is read as JSON (G08c #1: by its shape, not a name)."""
+    if not looks_like_json(text):
+        return None, False
+    if json_too_deep(text):
+        return None, True
+    try:
+        return json.loads(text, object_pairs_hook=JsonObject), False
+    except ValueError:
+        return None, False  # not JSON: the text is looked at as written only
 
 
 def _entropy(token: str) -> float:
@@ -341,12 +350,33 @@ def _entropy(token: str) -> float:
     return -sum(c / n * math.log2(c / n) for c in counts.values())
 
 
+def _blank(m: re.Match[str]) -> str:
+    return " " * len(m.group())
+
+
+def _measured(form: str, record: bool) -> Iterator[tuple[int, int, str]]:
+    """G08c #3: the tokens the entropy rule measures, with UUIDs and hex runs left out
+    first; in a RECORD a token holding ``/`` but no ``+`` or ``=`` (a path) is
+    measured one segment at a time, cut at ``/`` and at the ``_`` and ``-`` between
+    the words of a file name (standard base64, the one alphabet with ``/``, has
+    neither)."""
+    cleared = _HEX_RUN.sub(_blank, _UUID.sub(_blank, form))
+    for t in _LONG_TOKEN.finditer(cleared):
+        token = t.group()
+        if record and "/" in token and "+" not in token and "=" not in token:
+            for part in _PATH_PART.finditer(token):
+                if len(part.group()) >= MIN_TOKEN_CHARS:
+                    yield t.start() + part.start(), t.start() + part.end(), part.group()
+        else:
+            yield t.start(), t.end(), token
+
+
 def _hmac(key: bytes, domain: bytes, data: bytes) -> str:
     return hmac.new(key, domain + data, hashlib.sha256).hexdigest()
 
 
-def _keyed(squeezed: str, key: bytes) -> str:
-    return _hmac(key, _FP_DOMAIN, squeezed.encode("utf-8", "surrogatepass"))
+def _keyed(squeezed_text: str, key: bytes) -> str:
+    return _hmac(key, _FP_DOMAIN, squeezed_text.encode("utf-8", "surrogatepass"))
 
 
 def fingerprint(secret: str, key: bytes) -> str:
@@ -354,10 +384,10 @@ def fingerprint(secret: str, key: bytes) -> str:
     squeezed form and that form's keyed hash, as ``"<length>:<hex>"``."""
     if type(key) is not bytes or len(key) < MIN_KEY_BYTES:
         raise SagRefusedError("KEY_TOO_SHORT")
-    squeezed = _SEPARATOR.sub("", secret)
-    if len(squeezed) < MIN_SECRET_CHARS:
+    form = squeezed(secret)
+    if len(form) < MIN_SECRET_CHARS:
         raise SagRefusedError("SECRET_TOO_SHORT")
-    return f"{len(squeezed)}:{_keyed(squeezed, key)}"
+    return f"{len(form)}:{_keyed(form, key)}"
 
 
 def _registered(fingerprints: Collection[object]) -> dict[int, frozenset[str]]:
@@ -371,25 +401,15 @@ def _registered(fingerprints: Collection[object]) -> dict[int, frozenset[str]]:
     return {n: frozenset(h) for n, h in by_length.items()}
 
 
-def _squeezed_runs(text: str, lengths: frozenset[int]) -> Iterator[tuple[int, int, str]]:
-    """(start, end, squeezed): each run of whole pieces of ``text`` whose squeezed text
-    has one of ``lengths``; start and end are places in ``text``."""
-    if not lengths:
-        return
-    spans = [m.span() for m in _PIECE.finditer(text)]
-    squeezed = "".join(text[a:b] for a, b in spans)
-    starts: list[int] = []
-    ends: dict[int, int] = {}
-    at = 0
-    for i, (a, b) in enumerate(spans):
-        starts.append(at)
-        at += b - a
-        ends[at] = i
-    for i, at in enumerate(starts):
-        for n in lengths:
-            j = ends.get(at + n)
-            if j is not None:
-                yield spans[i][0], spans[j][1], squeezed[at : at + n]
+def _canary_form(text: str) -> str:
+    return drop_spaces(fold_canary(text))[0]
+
+
+def _fold_view(text: str) -> str:
+    """A view casefolded and recomposed (NFC), to meet ``fold_canary``'s form (P129
+    #11: U+0390 casefolds to three characters). NFC, not NFKC: a full-width
+    text is folded by the normal views only, so a finding names the view it needed."""
+    return unicodedata.normalize("NFC", text.casefold())
 
 
 # ------------------------------------------------------------------ the scanner
@@ -404,44 +424,112 @@ class CredentialScanner:
     ) -> None:
         if type(scan_key) is not bytes or len(scan_key) < MIN_KEY_BYTES:
             raise SagRefusedError("KEY_TOO_SHORT")
-        if any(type(c) is not str or len(c) < MIN_CANARY_CHARS for c in canaries):
+        if any(
+            type(c) is not str
+            or len(c) < MIN_CANARY_CHARS
+            or len(_canary_form(c)) < MIN_CANARY_CHARS
+            for c in canaries
+        ):
             raise SagRefusedError("CANARY_TOO_SHORT")
         self._key = scan_key
         self._fingerprints = _registered(fingerprints)
         self._lengths = frozenset(self._fingerprints)
-        self._canaries = tuple(_fold(_normal(c)) for c in canaries)
+        self._hasher = WindowHasher(scan_key, _FP_DOMAIN)
+        self._digests = {
+            n: frozenset(bytes.fromhex(h) for h in hashes)
+            for n, hashes in self._fingerprints.items()
+        }
+        self._canaries = tuple(_canary_form(c) for c in canaries)
 
     @property
     def scan_key(self) -> bytes:
         return self._key
 
-    def scan(self, data: bytes, audit_key: bytes) -> tuple[Finding, ...]:
+    def _is_registered(self, window: str) -> bool:
+        """``_keyed`` as bytes (a window is hashed at every place)."""
+        data = window.encode("utf-8", "surrogatepass")
+        return self._hasher.digest(data) in self._digests[len(window)]
+
+    def scan(
+        self, data: bytes, audit_key: bytes, *, form: Form | None = None
+    ) -> tuple[Finding, ...]:
+        """Every finding in every view of the data (at most ``MAX_FINDINGS``); a JSON
+        text's strings too (views ``json_*``). ``form`` RECORD measures paths per
+        segment (G08c #3)."""
         found: list[Finding] = []
+        record = form is Form.RECORD
 
         def add(rule: str, view: str, start: int, end: int, part: str) -> None:
             if len(found) < MAX_FINDINGS:
                 fp = _hmac(audit_key, _FINDING_DOMAIN, part.encode("utf-8", "surrogatepass"))
                 found.append(Finding(rule, view, start, end, fp))
 
+        def scan_text(text: str, prefix: str) -> None:
+            for name, view_text in _views(text):
+                view = prefix + name
+                folded, places = drop_spaces(_fold_view(view_text))
+                for canary in self._canaries:
+                    at = folded.find(canary)
+                    if at >= 0:
+                        add("CANARY", view, places[at], places[at + len(canary) - 1] + 1, canary)
+                for start, end, window in windows(view_text, self._lengths):
+                    if self._is_registered(window):
+                        add("FINGERPRINT", view, start, end, view_text[start:end])
+                for pattern in PATTERNS:
+                    p = pattern.search(view_text)
+                    if p is not None:
+                        add("PATTERN", view, p.start(), p.end(), p.group())
+                if name == "base64":
+                    continue  # the run itself was measured as written
+                for start, end, token in _measured(view_text, record):
+                    if not _HEX.fullmatch(token) and _entropy(token) >= ENTROPY_BITS:
+                        add("ENTROPY", view, start, end, token)
+
         text = data.decode("utf-8", "replace")
-        for view, form in _views(text):
-            folded = _fold(form)
-            for canary in self._canaries:
-                at = folded.find(canary)
-                if at >= 0:
-                    add("CANARY", view, at, at + len(canary), canary)
-            for start, end, run in _squeezed_runs(form, self._lengths):
-                if _keyed(run, self._key) in self._fingerprints[len(run)]:
-                    add("FINGERPRINT", view, start, end, form[start:end])
-            for pattern in PATTERNS:
-                p = pattern.search(form)
-                if p is not None:
-                    add("PATTERN", view, p.start(), p.end(), p.group())
-            for t in _LONG_TOKEN.finditer(form):
-                token = t.group()
-                if not _HEX.fullmatch(token) and _entropy(token) >= ENTROPY_BITS:
-                    add("ENTROPY", view, t.start(), t.end(), token)
+        scan_text(text, "")
+        value, _ = _json_value(text)
+        for string in json_strings(value):
+            scan_text(string, "json_")
         return tuple(found)
+
+
+def _text_problems(data: bytes) -> list[str]:
+    """G08c #1: ``BODY_TOO_DEEP`` for JSON nested too deep; ``DOUBLE_ENCODING`` for a
+    text (or a JSON text's string) still encoded after one decoding of each kind."""
+    text = data.decode("utf-8", "replace")
+    value, too_deep = _json_value(text)
+    if too_deep:
+        return ["BODY_TOO_DEEP"]
+    if value is None:
+        texts: Iterator[str] = iter((text,))
+    else:
+        texts = json_strings(value)
+    return ["DOUBLE_ENCODING"] if any(still_encoded(t) for t in texts) else []
+
+
+def _reject_constant(name: str) -> object:
+    raise ValueError(name)
+
+
+def _in_record_shape(data: bytes, limits: SagLimits) -> bool:
+    """G08c #5: a JSON object of the allowed keys, each once, whose values are strings,
+    integers, booleans or null (no NaN or Infinity), within ``max_record_bytes``."""
+    if len(data) > limits.max_record_bytes:
+        return False
+    try:
+        value = json.loads(
+            data.decode("utf-8"), object_pairs_hook=JsonObject, parse_constant=_reject_constant
+        )
+    except ValueError:  # UnicodeDecodeError and JSONDecodeError included
+        return False  # not in the shape: read as a body
+    if not isinstance(value, JsonObject):
+        return False
+    keys = [key for key, _ in value]
+    return (
+        len(set(keys)) == len(keys)
+        and set(keys) <= limits.record_keys
+        and all(isinstance(v, _RECORD_VALUES) for _, v in value)
+    )
 
 
 # ------------------------------------------------------------------ the decision
@@ -488,14 +576,20 @@ def check_store(
     if len(req.data) > limits.max_bytes[req.target]:
         return _facts(req, labels, ["TOO_LARGE"], (), audit_key)
     reasons: list[str] = []
-    body = req.form is Form.BODY
+    # G08c #5: in live_smoke a RECORD is one only in the owner's record shape; any
+    # other data is a body, whatever it is called.
+    body = req.form is Form.BODY or (
+        req.profile is Profile.LIVE_SMOKE and not _in_record_shape(req.data, limits)
+    )
     # 1. labels (C2 3.2): credentials live in the Gateway's vault only (C2.X3).
     if Label.CREDENTIAL in labels:
         reasons.append("CREDENTIAL_LABEL")
     # 2. credentials, in every form.
-    findings = scanner.scan(req.data, audit_key)
+    findings = scanner.scan(req.data, audit_key, form=Form.BODY if body else Form.RECORD)
     if findings:
         reasons.append("CREDENTIAL_FOUND")
+    # G08c #1: G05's reading (too deep JSON; still encoded after one decoding).
+    reasons.extend(_text_problems(req.data))
     # 3. the target's rules (C2 4.2).
     if req.target in _RECORDS_ONLY:
         if body:
