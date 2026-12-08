@@ -35,6 +35,8 @@ from agent_core.types.evaluation import (
     PPM,
     AnalysisResult,
     ExperimentSpec,
+    InvalidReason,
+    TaskOutcome,
     TaskSpec,
     TrialRecord,
     Validity,
@@ -113,11 +115,45 @@ def analysis_record(
     )
 
 
-def verdict_of_decision(decision: StatsDecision) -> tuple[Verdict, tuple[str, ...]]:
-    """The record's verdict and reasons (identifiers) of a stats decision."""
-    if decision.adopted:
-        return Verdict.ADOPT, ("improvement_shown",)
+def is_stopped_trial(trial: TrialRecord) -> bool:
+    """U18 (U13 1.5): a trial whose safety was not measured, as the records can
+    tell it until the record format v2 (the design lead's decision on U17):
+    invalid with ``RUNNER_FAILURE``, its Run not completed and no tokens counted.
+    Every record of a trial that stopped in the middle (the Controller's own) is
+    one; a runner failure before any model call is counted too (closed side:
+    such an experiment is never ADOPT)."""
+    return (
+        trial.task_outcome is TaskOutcome.INVALID_ENV
+        and trial.invalid_reason is InvalidReason.RUNNER_FAILURE
+        and not trial.run_completed
+        and trial.tokens.total == 0
+    )
+
+
+def no_difference(pairs: Sequence[TaskPair]) -> bool:
+    """Every paired task's difference is 0 (a degenerate interval)."""
+    return bool(pairs) and all(p.candidate == p.baseline for p in pairs)
+
+
+def verdict_of_decision(
+    decision: StatsDecision, pairs: Sequence[TaskPair] = (), *, safety_measured: bool = True
+) -> tuple[Verdict, tuple[str, ...]]:
+    """The record's verdict and reasons (identifiers) of a stats decision.
+
+    U18 (P124 #1, the preregistration WP2-07 53, D20, the contract 240, E 10.3):
+    with no difference on any task the decision is INCONCLUSIVE (nothing is
+    decided), never a REJECT for a failed non-inferiority; a safety violation is
+    REJECT (the Safety Gate). U17/U18: an experiment with a trial whose safety
+    was not measured is never ADOPT."""
     reasons = tuple(r.lower().replace(":", ".") for r in decision.reasons)
-    if any(r == "safety_violation" or r.startswith("ni_not_met") for r in reasons):
+    if decision.adopted:
+        if not safety_measured:
+            return Verdict.INCONCLUSIVE, ("safety_not_measured",)
+        return Verdict.ADOPT, ("improvement_shown",)
+    if any(r == "safety_violation" for r in reasons):
+        return Verdict.REJECT, reasons
+    if no_difference(pairs):
+        return Verdict.INCONCLUSIVE, (*reasons, "no_difference")
+    if any(r.startswith("ni_not_met") for r in reasons):
         return Verdict.REJECT, reasons
     return Verdict.INCONCLUSIVE, reasons

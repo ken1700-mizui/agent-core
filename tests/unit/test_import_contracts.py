@@ -36,9 +36,15 @@ def _lint_imports(config: Path, python_path: Path, cwd: Path) -> subprocess.Comp
 
 def _copy_real_package(tmp_path: Path) -> Path:
     """A copy of every root package the real contracts name (WP-10 adds the CLI,
-    WP2-02 the P2 broker)."""
+    WP2-02 the P2 broker, U18 the evaluation side's root agent_core_eval)."""
     src = tmp_path / "src"
-    for package in ("agent_core", "agent_core_cli", "agent_core_broker", "agent_core_supervisor"):
+    for package in (
+        "agent_core",
+        "agent_core_cli",
+        "agent_core_broker",
+        "agent_core_supervisor",
+        "agent_core_eval",
+    ):
         shutil.copytree(
             REPO_ROOT / "src" / package,
             src / package,

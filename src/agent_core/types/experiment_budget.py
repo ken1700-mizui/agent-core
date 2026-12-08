@@ -167,6 +167,21 @@ class CarriedHoldResolved(FrozenModel):
         return _hash("resolution", self)
 
 
+class RunFacts(FrozenModel):
+    """U18 (Q11 #1.4, #1.2): what a home's runtime tables say of one Run: its
+    Task and Steps (T3 checks the prepared setup against them), when it was made
+    and since when it has had its status (the record of a stopped trial), and
+    its Attempts whose outcome is unknown (started, never recorded as ended)."""
+
+    run_id: str
+    task_id: str
+    status: str
+    step_ids: tuple[str, ...]
+    created_at_ms: Count
+    status_since_ms: Count
+    unknown_attempts: tuple[str, ...]
+
+
 class TrialScopes(FrozenModel):
     """U14 (Q08 #1): the scopes the next trial shares with earlier ones (its new
     Run, Task and Step are its own): the tenant, the user and the period of the

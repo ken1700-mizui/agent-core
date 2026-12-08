@@ -90,14 +90,16 @@ def test_an_improvement_is_analysed_and_adopted(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("outcome", "verdict"), [(SLIGHT, e.Verdict.INCONCLUSIVE), (SAME, e.Verdict.REJECT)]
+    ("outcome", "verdict"), [(SLIGHT, e.Verdict.INCONCLUSIVE), (SAME, e.Verdict.INCONCLUSIVE)]
 )
 def test_no_shown_improvement_is_not_adopted(
     tmp_path: Path, outcome: tuple[set[int], set[int]], verdict: e.Verdict
 ) -> None:
     """SLIGHT: non-inferior, improvement not shown (INCONCLUSIVE, D 1 rule 6).
-    SAME: every difference 0 (a degenerate interval): non-inferiority is not
-    shown, a maintained metric fails stage 1 (REJECT, D 9.2)."""
+    SAME: every difference 0 (a degenerate interval): nothing is decided
+    (INCONCLUSIVE). U18 (P124 #1): the preregistration (WP2-07 53), D20, the
+    contract (240) and E 10.3 decide it so; U15b's REJECT (the D 9 table) is
+    corrected to them."""
     w = _world(tmp_path, outcome)
     w.controller.run(w.spec, w.doc)
     _, ref = w.controller.analyse(w.spec, w.doc)

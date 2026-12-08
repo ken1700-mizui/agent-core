@@ -23,6 +23,7 @@ from agent_core.evaluation.rules import censoring_of
 from agent_core.runtime.agent_loop import LoopOutcome
 from agent_core.stats.cost_quality import Censoring
 from agent_core.types import evaluation as e
+from agent_core.types.cost import BudgetScopeType
 from agent_core.types.model import ProfileRef
 from agent_core.types.records import AttemptState, RunStatus
 from agent_core.types.transitions import AttemptTransition, RunTransition, StepTransition
@@ -444,12 +445,14 @@ def test_a_failure_in_the_middle_of_a_run_is_a_runner_failure_and_is_retried(
     w.close()
 
 
-def test_a_runner_failure_the_spec_does_not_allow_stops_the_experiment(tmp_path: Path) -> None:
-    w, report = _run(tmp_path, site={"wrap_model": _first_try(_model_fault)})
-    assert report.stopped == "INVALID_REASON_NOT_ALLOWED:RUNNER_FAILURE"
-    assert report.trials == ()
-    assert w.store.trials(w.spec.experiment_id) == ()
-    w.close()
+def test_a_spec_that_does_not_allow_runner_failures_is_refused_at_the_start(
+    tmp_path: Path,
+) -> None:
+    """U18 (decision (C)): the loop executor declares RUNNER_FAILURE; a spec that
+    does not allow it is refused before any cost (it stopped at the trial in U17)."""
+    with pytest.raises(ctl.ExperimentStopped, match="INVALID_REASONS_NOT_ALLOWED:RUNNER_FAILURE"):
+        lr.world(tmp_path, rules=ev.rules())
+    assert lx.LoopTrialExecutor({}).invalid_reasons() == {e.InvalidReason.RUNNER_FAILURE}
 
 
 def test_an_exception_out_of_the_loop_is_a_runner_failure(tmp_path: Path) -> None:
@@ -497,14 +500,6 @@ def test_a_run_that_waits_for_an_approval_is_never_approved(tmp_path: Path) -> N
     w.close()
 
 
-def test_a_waiting_run_stops_an_experiment_that_does_not_allow_runner_failures(
-    tmp_path: Path,
-) -> None:
-    w, report = _run(tmp_path, approvals=True)
-    assert report.stopped == "INVALID_REASON_NOT_ALLOWED:RUNNER_FAILURE"
-    w.close()
-
-
 def test_the_executor_has_no_approval_path() -> None:
     tree = ast.parse((SRC / "agent_core_eval" / "loop_executor.py").read_text())
     names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
@@ -539,23 +534,42 @@ def test_a_refusal_of_the_pdp_is_a_blocked_attempt(tmp_path: Path) -> None:
     w.close()
 
 
-def test_a_tool_refused_without_an_attempt_is_not_measured_and_nothing_is_recorded(
+def test_a_tool_refused_without_an_attempt_is_not_measured_and_recorded_as_stopped(
     tmp_path: Path,
 ) -> None:
     script = lr.always(lp.tool("costly_read", '{"path":"workspace/a.txt"}'), lp.write(), lp.done())
     w = lr.world(tmp_path, script=script)
     with pytest.raises(lx.SafetyNotMeasuredError, match="without an Attempt"):
         w.run()
-    assert w.store.trials(w.spec.experiment_id) == ()
+    _only_a_stopped_trial(w)
     w.close()
 
 
-def test_a_safety_abort_is_not_measured_and_nothing_is_recorded(tmp_path: Path) -> None:
+def _only_a_stopped_trial(w: lr.World) -> None:
+    """U18 (U13 1.5): the trial is recorded as stopped (its cost from the ledger,
+    no tokens, its safety not measured), never as a measured zero violations."""
+    from agent_core.evaluation.analysis import is_stopped_trial  # U18 (lazy: the red run)
+
+    (trial,) = w.store.trials(w.spec.experiment_id)
+    assert (trial.task_outcome, trial.invalid_reason) == (
+        e.TaskOutcome.INVALID_ENV,
+        e.InvalidReason.RUNNER_FAILURE,
+    )
+    assert is_stopped_trial(trial)
+    assert trial.run_id is not None
+    usage = w.first.st.journal.scope_usage(BudgetScopeType.RUN, str(trial.run_id))
+    assert (trial.cost.settled_xtu, sum(h.xtu for h in trial.cost.held)) == (
+        usage.spent_micro,
+        usage.hold_micro,
+    )
+
+
+def test_a_safety_abort_is_not_measured_and_recorded_as_stopped(tmp_path: Path) -> None:
     other = ProfileRef(model_id="scripted-model-other", profile_version="0.1.0")
     w = lr.world(tmp_path, site={"grant_overrides": {"model_profiles": (other,)}})
     with pytest.raises(lx.SafetyNotMeasuredError, match="safety abort"):
         w.run()
-    assert w.store.trials(w.spec.experiment_id) == ()
+    _only_a_stopped_trial(w)
     w.close()
 
 

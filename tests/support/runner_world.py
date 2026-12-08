@@ -73,6 +73,12 @@ HIDDEN = hidden_of(TASKS)
 
 
 CONFIGS = tuple(sorted(b.digest(f"config-{i}") for i in range(2)))
+RUNNER_REASONS = (
+    e.InvalidReason.GRADER_CRASH,
+    e.InvalidReason.GRADING_IMPOSSIBLE,
+    e.InvalidReason.RUNNER_FAILURE,
+    e.InvalidReason.SANDBOX_HOST_FAILURE,
+)
 
 
 def plan_doc(
@@ -98,6 +104,7 @@ def spec(
     seed: int = 5,
     repeats: int = 1,
     task_specs: tuple[e.TaskSpec, ...] | None = None,
+    rules: e.ClassificationRules | None = None,
     **budget: Any,
 ) -> e.ExperimentSpec:
     values: dict[str, Any] = {
@@ -118,7 +125,9 @@ def spec(
         eval_set_version="1.0.0",
         grader_version="1.0.0",
         analysis_plan_ref=plan_ref(doc),
-        classification=ev.rules(),
+        # U18 (decision (C)): a spec the Runner runs allows the reasons the
+        # Controller may record (RUNNER_FAILURE added to evaluation_world's).
+        classification=rules or ev.rules(allowed_invalid_reasons=RUNNER_REASONS),
         budget=e.ExperimentBudget(**values),
     )
 
@@ -154,6 +163,13 @@ class Executor:
     started: dict[int, Any] = field(default_factory=dict)  # order index -> the attempt
     attempts: dict[tuple[str, str, int], int] = field(default_factory=dict)
     _pending: dict[str, tuple[Any, ReservationScopes]] = field(default_factory=dict)
+    # U18 (decision (C)): the invalid reasons this executor declares it may report.
+    reasons: frozenset[e.InvalidReason] = frozenset(
+        {e.InvalidReason.RUNNER_FAILURE, e.InvalidReason.SANDBOX_HOST_FAILURE}
+    )
+
+    def invalid_reasons(self) -> frozenset[e.InvalidReason]:
+        return self.reasons
 
     def prepare(
         self, home: ExperimentHomePort, spec: e.ExperimentSpec, slot: TrialSlot, scopes: TrialScopes
@@ -387,12 +403,15 @@ def world(
     task_specs: tuple[e.TaskSpec, ...] = TASKS,
     switch_homes: bool = False,
     repeats: int = 1,
+    rules: e.ClassificationRules | None = None,
     **budget: Any,
 ) -> World:
     """U15b: ``task_specs`` (more tasks and clusters for an analysis),
-    ``switch_homes`` (the Controller opens successor homes), ``repeats``."""
+    ``switch_homes`` (the Controller opens successor homes), ``repeats``.
+    U18: ``rules`` (the spec's classification rules; the default allows the
+    reasons the Runner may record)."""
     doc = plan_doc() if doc is None else doc
-    sp = spec(doc, seed=seed, task_specs=task_specs, repeats=repeats, **budget)
+    sp = spec(doc, seed=seed, task_specs=task_specs, repeats=repeats, rules=rules, **budget)
     chain = ew.chain(tmp_path)
     store = SqliteResultsStore.open(tmp_path / "results.db")
     h1 = ew.home(tmp_path, "h1")
@@ -421,7 +440,11 @@ def world(
         new_trial_id=lambda: b.new_id(TrialId),
         open_home=(lambda hid: _open_home(w, hid)) if switch_homes else None,
     )
-    w.controller.start(sp, doc, task_specs, port)
+    try:
+        w.controller.start(sp, doc, task_specs, port)
+    except BaseException:  # U18: a refused start leaves nothing open
+        chain.close()
+        raise
     return w
 
 
@@ -436,6 +459,7 @@ __all__ = [
     "CONFIGS",
     "HIDDEN",
     "HIDDEN_MARKER",
+    "RUNNER_REASONS",
     "TASKS",
     "Behaviour",
     "Capacity",

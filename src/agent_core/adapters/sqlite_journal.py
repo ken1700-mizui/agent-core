@@ -87,6 +87,7 @@ from agent_core.types.errors import (
 )
 from agent_core.types.event_hash import EVENT_HASH_VERSION, event_hash
 from agent_core.types.events import Event, EventDraft
+from agent_core.types.experiment_budget import RunFacts
 from agent_core.types.ids import RunId, TenantId
 from agent_core.types.ledger import LedgerBatch, LedgerOp
 from agent_core.types.safety import (
@@ -647,6 +648,16 @@ class SqliteJournal:
         """U14 (Q08 #3): the blocked scopes the experiment's resume may lift."""
         with self._read_transaction(self._require_open()) as cur:
             return sqlite_ledger.experiment_blocks(cur, str(experiment_id))
+
+    def experiment_runs(self, experiment_id: str) -> tuple[str, ...]:
+        """U18: the Runs whose installed grant names the experiment, in order."""
+        with self._read_transaction(self._require_open()) as cur:
+            return sqlite_ledger.experiment_runs(cur, str(experiment_id))
+
+    def run_facts(self, run_id: str) -> RunFacts | None:
+        """U18: a Run's Task, Steps, times and unknown Attempts (runtime tables)."""
+        with self._read_transaction(self._require_open()) as cur:
+            return sqlite_ledger.run_facts(cur, str(run_id))
 
     def held_reservations(
         self, scope_type: BudgetScopeType, scope_id: str

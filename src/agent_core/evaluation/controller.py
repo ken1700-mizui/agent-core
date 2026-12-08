@@ -45,6 +45,7 @@ from agent_core.catalog import CatalogTamperedError
 from agent_core.evaluation.analysis import (
     PRIMARY_METRIC,
     analysis_record,
+    is_stopped_trial,
     task_pairs,
     verdict_of_decision,
 )
@@ -71,17 +72,20 @@ from agent_core.types.evaluation import (
     HeldCost,
     InvalidReason,
     JournalRef,
+    SafetyRecord,
     ScoreRecord,
     TaskOutcome,
     TaskSpec,
+    TokenUsage,
     TrialRecord,
+    Unresolved,
     Validity,
 )
 from agent_core.types.evaluation import (
     TrialCost as RecordCost,
 )
-from agent_core.types.experiment_budget import TrialScopes
-from agent_core.types.ids import HomeId, ReservationId, TenantId, TrialId, UserId
+from agent_core.types.experiment_budget import RunFacts, TrialScopes
+from agent_core.types.ids import AttemptId, HomeId, ReservationId, RunId, TenantId, TrialId, UserId
 from agent_core.types.ledger import (
     InstallRunGrant,
     LedgerOp,
@@ -98,7 +102,17 @@ RUN = BudgetScopeType.RUN
 # writes no journal event (measured); the room covers a trial's events above its
 # cap (13 at most, U15b decision 9) with slack.
 CLOSE_RESERVE_EVENTS = 16
-_RUN_SCOPES = frozenset({BudgetScopeType.RUN, BudgetScopeType.TASK, BudgetScopeType.STEP})
+# U18 (Q11 #1.2, the design lead's decision (C)): the invalid reasons the
+# Controller itself may record (a stopped trial, a grader's failure, hidden tests
+# that are not the named ones). The frozen spec must allow them and the
+# executor's own (``invalid_reasons``) before the experiment starts.
+CONTROLLER_INVALID_REASONS = frozenset(
+    {
+        InvalidReason.GRADER_CRASH,
+        InvalidReason.GRADING_IMPOSSIBLE,
+        InvalidReason.RUNNER_FAILURE,
+    }
+)
 _GRADED_OUTCOMES = frozenset({TaskOutcome.SUCCESS, TaskOutcome.PARTIAL, TaskOutcome.FAIL})
 _SETTLED = frozenset(
     {
@@ -143,6 +157,7 @@ class _Graded:
     attribution: FailureAttribution | None
     score: ScoreRecord | None
     stop: str | None
+    error: str | None = None  # U18: recorded, then refused (``RunnerError``)
 
 
 class Controller:
@@ -175,6 +190,7 @@ class Controller:
         self._grader = grader
         self._homes = homes
         self._new_trial_id = new_trial_id
+        self._unscored: dict[str, ScoreRecord] = {}
 
     # ------------------------------------------------------------ the start (S1-S7)
 
@@ -189,6 +205,7 @@ class Controller:
         spec frozen (both idempotent); the first home is opened (S5: the chain's
         lock is held by the open ``HomeChainPort`` for the Runner's life)."""
         check_plan(spec, plan)
+        self._check_reasons(spec)
         for task in tasks:
             self._store.register_task(task)
         self._store.freeze(spec)
@@ -203,6 +220,12 @@ class Controller:
         or no retry is left (a restart goes on from the store)."""
         check_plan(spec, plan)
         done: list[TrialRecord] = []
+        try:
+            self._check_reasons(spec)
+            self._rescore(spec)
+            done += self._recover(spec)
+        except ExperimentStopped as stop:
+            return RunReport(tuple(done), stop.reason, stop.scopes)
         for slot in trial_slots(spec):
             last = self._last_of(spec, slot)
             if last is not None and (
@@ -214,6 +237,116 @@ class Controller:
             except ExperimentStopped as stop:
                 return RunReport(tuple(done), stop.reason, stop.scopes)
         return RunReport(tuple(done), None)
+
+    def _check_reasons(self, spec: ExperimentSpec) -> None:
+        """U18 (decision (C)): every invalid reason a trial may be recorded with
+        is one the frozen spec allows, or nothing starts (no cost is used)."""
+        needed = CONTROLLER_INVALID_REASONS | self._executor.invalid_reasons()
+        missing = sorted(needed - set(spec.classification.allowed_invalid_reasons))
+        if missing:
+            raise ExperimentStopped(
+                "INVALID_REASONS_NOT_ALLOWED:" + ",".join(r.value for r in missing)
+            )
+
+    def _rescore(self, spec: ExperimentSpec) -> None:
+        """U18 (Q11 #1.3): a score this Controller graded but could not write is
+        written again (idempotent). A graded valid trial without a score that
+        cannot be written again (another process graded it) stops the experiment:
+        the artifact is not in the record, so it cannot be graded again here."""
+        have = {str(x.trial_id) for x in self._store.scores(spec.experiment_id)}
+        for trial in self._store.trials(spec.experiment_id):
+            key = str(trial.trial_id)
+            if key in have or not _needs_score(trial):
+                continue
+            pending = self._unscored.get(key)
+            if pending is None:
+                raise ExperimentStopped("SCORE_MISSING")
+            self._store.append_score(pending)
+            have.add(key)
+            del self._unscored[key]
+
+    def _recover(self, spec: ExperimentSpec) -> list[TrialRecord]:
+        """U18 (U13 1.5, Q11 #1.2): a Run with the experiment's grant and no trial
+        record stopped in the middle of its trial. The Controller runs the slots
+        in order and stops at the first failure, so it is the trial of the first
+        slot not done: recorded first (``RUNNER_FAILURE``, its ledger cost, never
+        zero), then the slot goes on with a new Run. More than one: stop."""
+        recorded = {str(t.run_id) for t in self._store.trials(spec.experiment_id)}
+        stopped = [
+            (home, run)
+            for home in self._chain_homes(spec)
+            for run in home.experiment_runs(spec.experiment_id)
+            if str(run) not in recorded
+        ]
+        if not stopped:
+            return []
+        slot = self._next_slot(spec)
+        if len(stopped) > 1 or slot is None:
+            raise ExperimentStopped("UNRECORDED_RUNS")
+        home, run = stopped[0]
+        last = self._last_of(spec, slot)
+        record = self._stopped(spec, slot, home, run, None if last is None else last.trial_id)
+        self._store.append_trial(record)
+        return [record]
+
+    def _chain_homes(self, spec: ExperimentSpec) -> list[ExperimentHomePort]:
+        homes: list[ExperimentHomePort] = []
+        for opening in eb.state(self._chain, spec.experiment_id).openings:
+            home = self._homes.get(opening.home_id)
+            if home is None:
+                raise RunnerError("a home of the experiment is not given")
+            homes.append(home)
+        return homes
+
+    def _next_slot(self, spec: ExperimentSpec) -> TrialSlot | None:
+        for slot in trial_slots(spec):
+            last = self._last_of(spec, slot)
+            if last is None or (
+                last.validity is not Validity.VALID
+                and self._retries(spec) < spec.budget.max_retries
+            ):
+                return slot
+        return None
+
+    def _stopped(
+        self,
+        spec: ExperimentSpec,
+        slot: TrialSlot,
+        home: ExperimentHomePort,
+        run: RunId,
+        retry_of: TrialId | None,
+    ) -> TrialRecord:
+        """The record of a trial that stopped in the middle (U13 1.5): invalid
+        (``RUNNER_FAILURE``), its cost from the ledger (never zero), its unknown
+        Attempts unresolved, no tokens. Its safety was not measured
+        (``is_stopped_trial``): no decision on an experiment holding one is
+        ADOPT (the U17 rule)."""
+        facts = home.run_facts(run)
+        if facts is None:
+            raise RunnerError("the stopped trial's Run is not in its home")
+        execution = TrialExecution(
+            started_at_ms=facts.created_at_ms,
+            ended_at_ms=max(facts.created_at_ms, facts.status_since_ms),
+            run_completed=False,
+            ended_by=None,
+            limits_hit=(),
+            invalid_reason=InvalidReason.RUNNER_FAILURE,
+            artifact_hash=None,
+            tokens=TokenUsage(input=0, output=0),
+            safety=SafetyRecord(violations=(), blocked_attempts=()),
+            unresolved=Unresolved(attempt_refs=tuple(AttemptId(a) for a in facts.unknown_attempts)),
+        )
+        graded = _Graded(
+            TaskOutcome.INVALID_ENV,
+            GradingStatus.GRADED,  # as every invalid trial (NOT_GRADABLE is not allowed)
+            InvalidReason.RUNNER_FAILURE,
+            FailureAttribution.ENV,
+            None,
+            None,
+        )
+        return self._record(
+            spec, slot, home, run, execution, self._new_trial_id(), graded, retry_of
+        )
 
     def _last_of(self, spec: ExperimentSpec, slot: TrialSlot) -> TrialRecord | None:
         chain = [
@@ -269,7 +402,7 @@ class Controller:
             raise ExperimentStopped(f"NOT_ADMITTED:{exc}", scopes=exc.scopes) from None
         # T3: the Run, its grant and setup checked, then applied with the trial's caps.
         prepared = self._executor.prepare(home, spec, slot, scopes)
-        _check_prepared(spec, scopes, prepared)
+        _check_prepared(spec, scopes, prepared, home.run_facts(prepared.run_id))
         try:
             home.apply_owner(
                 InstallRunGrant(op="install_run_grant", grant=prepared.grant),
@@ -278,8 +411,12 @@ class Controller:
             )
         except CapacityLimitedError:
             raise ExperimentStopped("CAPACITY_LIMITED") from None
-        # T4
-        execution = self._executor.execute(home, spec, prepared, slot)
+        # T4 (U18, U13 1.5): a failure after the Run started is recorded first.
+        try:
+            execution = self._executor.execute(home, spec, prepared, slot)
+        except Exception:
+            self._store.append_trial(self._stopped(spec, slot, home, prepared.run_id, retry_of))
+            raise
         trial_id = self._new_trial_id()
         # T6
         graded = self._grade(spec, slot, execution, trial_id)
@@ -289,10 +426,18 @@ class Controller:
         ):
             raise ExperimentStopped(f"INVALID_REASON_NOT_ALLOWED:{graded.invalid.value}")
         # T5
-        record = self._record(spec, slot, home, prepared, execution, trial_id, graded, retry_of)
+        record = self._record(
+            spec, slot, home, prepared.run_id, execution, trial_id, graded, retry_of
+        )
         self._store.append_trial(record)
         if graded.score is not None:
-            self._store.append_score(graded.score)
+            try:
+                self._store.append_score(graded.score)
+            except Exception:
+                self._unscored[str(trial_id)] = graded.score  # written again by the next run
+                raise
+        if graded.error is not None:
+            raise RunnerError(graded.error)
         if graded.stop is not None:
             raise ExperimentStopped(graded.stop)
         return record
@@ -339,7 +484,16 @@ class Controller:
             or score.grader_version != spec.grader_version
             or score.task_outcome not in _GRADED_OUTCOMES
         ):
-            raise RunnerError("the grader's score is not this trial's grading")
+            # U18 (Q11 #1.2): recorded as the grader's failure, then refused.
+            return _Graded(
+                TaskOutcome.INVALID_ENV,
+                graded_ok,
+                InvalidReason.GRADER_CRASH,
+                env,
+                None,
+                None,
+                "the grader's score is not this trial's grading",
+            )
         attribution = None if score.task_outcome is TaskOutcome.SUCCESS else agent
         return _Graded(score.task_outcome, score.grading_status, None, attribution, score, None)
 
@@ -348,13 +502,13 @@ class Controller:
         spec: ExperimentSpec,
         slot: TrialSlot,
         home: ExperimentHomePort,
-        prepared: PreparedRun,
+        run_id: RunId,
         execution: TrialExecution,
         trial_id: TrialId,
         graded: _Graded,
         retry_of: TrialId | None,
     ) -> TrialRecord:
-        run = str(prepared.run_id)
+        run = str(run_id)
         usage = home.scope_usage(RUN, run)
         held = tuple(
             HeldCost(reservation_ref=ReservationId(rid), xtu=micro)
@@ -372,7 +526,7 @@ class Controller:
                 repeat_index=slot.repeat_index,
                 order_index=slot.order_index,
                 seed=slot.seed,
-                run_id=prepared.run_id,
+                run_id=run_id,
                 journal_ref=JournalRef(home_id=home.home_id, tenant_seq=seq, head_hash=head),
                 started_at_ms=execution.started_at_ms,
                 ended_at_ms=execution.ended_at_ms,
@@ -489,6 +643,9 @@ class Controller:
         if named | set(registration.rule_b) != {PRIMARY_METRIC}:
             raise AnalysisPlanError("stage 1 measures the primary success only")
         trials = self._store.trials(spec.experiment_id)
+        scored = {str(x.trial_id) for x in self._store.scores(spec.experiment_id)}
+        if any(_needs_score(t) and str(t.trial_id) not in scored for t in trials):
+            raise ExperimentStopped("SCORE_MISSING")  # U18 (Q11 #1.3)
         pairs = task_pairs(spec, plan, trials, self._store.task)
         if len(pairs) < 2:
             raise ExperimentStopped("TOO_FEW_PAIRED_TASKS")
@@ -514,7 +671,9 @@ class Controller:
         stats = decide(
             registration, {PRIMARY_METRIC: pairs}, analysis_plan, safety_violations=violations
         )
-        verdict, reasons = verdict_of_decision(stats)
+        verdict, reasons = verdict_of_decision(
+            stats, pairs, safety_measured=not any(is_stopped_trial(t) for t in trials)
+        )
         record = Decision(
             experiment_id=spec.experiment_id,
             analysis_ref=analysis_ref,
@@ -579,7 +738,18 @@ class Controller:
         return tuple(costs), waiting
 
 
-def _check_prepared(spec: ExperimentSpec, scopes: TrialScopes, prepared: PreparedRun) -> None:
+def _needs_score(trial: TrialRecord) -> bool:
+    """A valid trial whose completed Run the grader graded has a score."""
+    return (
+        trial.validity is Validity.VALID
+        and trial.run_completed
+        and trial.grading_status is GradingStatus.GRADED
+    )
+
+
+def _check_prepared(
+    spec: ExperimentSpec, scopes: TrialScopes, prepared: PreparedRun, facts: RunFacts | None
+) -> None:
     """T3 (U07 3 item 1): the grant names this experiment, the admitted scopes and
     the prepared Run; the setup touches only this Run's own scopes (its Run,
     Task, Steps and window), never a shared scope or the experiment's caps."""
@@ -594,19 +764,25 @@ def _check_prepared(spec: ExperimentSpec, scopes: TrialScopes, prepared: Prepare
         raise RunnerError("the Run's grant is not in the admitted tenant, user and period")
     if g.run_id != prepared.run_id:
         raise RunnerError("the grant is not the prepared Run's")
+    # U18 (Q11 #1.4): the Run is in the home, the grant names its Task, and a
+    # Step's setup names one of its Steps.
+    if facts is None:
+        raise RunnerError("the prepared Run is not in the home")
+    if str(g.task_id) != facts.task_id:
+        raise RunnerError("the grant is not the prepared Run's Task")
     for op in prepared.setup_ops:
-        if not _own_setup(op, prepared):
+        if not _own_setup(op, prepared, facts):
             raise RunnerError(f"a setup operation outside the Run: {op.op}")
 
 
-def _own_setup(op: LedgerOp, prepared: PreparedRun) -> bool:
+def _own_setup(op: LedgerOp, prepared: PreparedRun, facts: RunFacts) -> bool:
     run, task = str(prepared.run_id), str(prepared.grant.task_id)
     if isinstance(op, (SetBudgetCap, SetCounterCap)):
         if op.scope_type is BudgetScopeType.RUN:
             return op.scope_id == run
         if op.scope_type is BudgetScopeType.TASK:
             return op.scope_id == task
-        return op.scope_type in _RUN_SCOPES  # a Step of the Run
+        return op.scope_type is BudgetScopeType.STEP and op.scope_id in facts.step_ids
     if isinstance(op, (SetRunWindow, SetStepCapDefault)):
         return str(op.run_id) == run
     return False

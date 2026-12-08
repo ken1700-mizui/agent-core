@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_core.adapters.experiment_home import JournalExperimentHome
 from agent_core.adapters.sqlite_home_chain import HomeChainStore
 from agent_core.adapters.sqlite_results import SqliteResultsStore
 from agent_core.adapters.task_catalog_files import TaskCatalog
@@ -30,6 +31,16 @@ class Runner:
         self.chain.close()
 
 
+class HomeWithoutCapacityError(ValueError):
+    """U18 (Q11 remark 3): a home without its P-2 admission would answer
+    ``NORMAL`` always and never refuse new work: not composed."""
+
+
+def _require_capacity(home: ExperimentHomePort) -> None:
+    if not isinstance(home, JournalExperimentHome) or home.capacity is None:
+        raise HomeWithoutCapacityError(f"home {home.home_id} has no capacity admission")
+
+
 def compose(
     *,
     chain_path: Path,
@@ -43,6 +54,8 @@ def compose(
     period: Callable[[], str],
     new_trial_id: Callable[[], TrialId],
 ) -> Runner:
+    for home in homes.values():
+        _require_capacity(home)
     chain = HomeChainStore.open(chain_path, key=chain_key)
     try:
         store = SqliteResultsStore.open(results_path)

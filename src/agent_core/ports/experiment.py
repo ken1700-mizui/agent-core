@@ -17,9 +17,10 @@ from agent_core.types.experiment_budget import (
     CarriedHoldResolved,
     ClosingStatement,
     OpeningStatement,
+    RunFacts,
     TrialScopes,
 )
-from agent_core.types.ids import ExperimentId, HomeId
+from agent_core.types.ids import ExperimentId, HomeId, RunId
 from agent_core.types.ledger import LedgerOp
 
 
@@ -55,6 +56,16 @@ class ExperimentHomePort(Protocol):
     def reservation(self, reservation_id: str) -> ReservationView | None: ...
 
     def ledger_entries(self, reservation_id: str) -> tuple[LedgerEntryView, ...]: ...
+
+    def experiment_runs(self, experiment_id: ExperimentId) -> tuple[RunId, ...]:
+        """U18 (Q11 #1.2): the Runs whose installed grant names the experiment,
+        in the order the grants were installed (read only)."""
+        ...
+
+    def run_facts(self, run_id: RunId) -> RunFacts | None:
+        """U18 (Q11 #1.2, #1.4): the Run's Task, Steps, times and unknown
+        Attempts as the home's runtime tables hold them (read only)."""
+        ...
 
     def journal_head(self) -> tuple[int, str | None]: ...
 

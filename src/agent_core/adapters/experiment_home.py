@@ -16,8 +16,8 @@ from agent_core.types.cost import (
     ScopeUsage,
 )
 from agent_core.types.errors import CapacityLimitedError
-from agent_core.types.experiment_budget import TrialScopes
-from agent_core.types.ids import ExperimentId, HomeId, TenantId
+from agent_core.types.experiment_budget import RunFacts, TrialScopes
+from agent_core.types.ids import ExperimentId, HomeId, RunId, TenantId
 from agent_core.types.ledger import LedgerOp
 
 
@@ -48,6 +48,12 @@ class JournalExperimentHome:
     def home_id(self) -> HomeId:
         return self._home_id
 
+    @property
+    def capacity(self) -> CapacityAdmission | None:
+        """U18 (Q11 remark 3): the home's P-2 admission (the composition root
+        refuses a home without one)."""
+        return self._capacity
+
     def scope_usage(self, scope_type: BudgetScopeType, scope_id: str) -> ScopeUsage:
         return self._journal.scope_usage(scope_type, scope_id)
 
@@ -76,6 +82,12 @@ class JournalExperimentHome:
 
     def ledger_entries(self, reservation_id: str) -> tuple[LedgerEntryView, ...]:
         return self._journal.ledger_entries(reservation_id)
+
+    def experiment_runs(self, experiment_id: ExperimentId) -> tuple[RunId, ...]:
+        return tuple(RunId(r) for r in self._journal.experiment_runs(str(experiment_id)))
+
+    def run_facts(self, run_id: RunId) -> RunFacts | None:
+        return self._journal.run_facts(str(run_id))
 
     def journal_head(self) -> tuple[int, str | None]:
         head = self._journal.head(self._tenant_id)

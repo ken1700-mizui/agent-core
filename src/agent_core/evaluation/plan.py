@@ -29,7 +29,7 @@ from agent_core.types.evaluation import ExperimentSpec
 from agent_core.types.serialization import dump_json
 from agent_core.types.values import Digest
 
-_DOMAIN = b"agent-core/analysis-plan/v1\x00"
+_DOMAIN = b"agent-core/analysis-plan/v2\x00"
 
 
 class AnalysisPlanError(AgentCoreError):
@@ -70,7 +70,7 @@ class RegistrationFields(FrozenModel):
 class AnalysisPlanDoc(FrozenModel):
     """The plan of one experiment's analysis and decision (never a store record)."""
 
-    format: Literal["agent-core/analysis-plan/v1"]
+    format: Literal["agent-core/analysis-plan/v2"]
     # U15b: which of the spec's two configurations is the baseline and which the
     # candidate (the spec does not say; its record format is not changed).
     baseline_config: Digest
@@ -88,7 +88,7 @@ class AnalysisPlanDoc(FrozenModel):
         candidate_config: str,
     ) -> AnalysisPlanDoc:
         return cls(
-            format="agent-core/analysis-plan/v1",
+            format="agent-core/analysis-plan/v2",
             baseline_config=baseline_config,
             candidate_config=candidate_config,
             plan=PlanFields(

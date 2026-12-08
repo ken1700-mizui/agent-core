@@ -84,6 +84,7 @@ from agent_core.types.errors import (
     StoredRuleUnsupportedError,
 )
 from agent_core.types.events import Event, EventDraft
+from agent_core.types.experiment_budget import RunFacts
 from agent_core.types.ledger import (
     OWNER_OPS,
     STANDALONE_OPS,
@@ -1422,6 +1423,54 @@ def experiment_blocks(
             elif all(marks):
                 found.append((kind, scope_id))
     return tuple(found)
+
+
+def experiment_runs(cur: sqlite3.Cursor, experiment_id: str) -> tuple[str, ...]:
+    """U18 (Q11 #1.2): the Runs whose installed grant names the experiment, in
+    the order the grants were installed."""
+    found: list[str] = []
+    for run_id, body in cur.execute("SELECT run_id, body FROM run_grants ORDER BY rowid"):
+        if json.loads(body).get("experiment_id") == experiment_id:
+            found.append(str(run_id))
+    return tuple(found)
+
+
+def run_facts(cur: sqlite3.Cursor, run_id: str) -> RunFacts | None:
+    """U18 (Q11 #1.2, #1.4): a Run's Task, Steps, times and unknown Attempts
+    from the runtime tables; None for a Run the home does not have."""
+    row = cur.execute(
+        "SELECT task_id, status, created_at_ms FROM rt_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    steps = tuple(
+        str(r[0])
+        for r in cur.execute(
+            "SELECT step_id FROM rt_steps WHERE run_id = ? ORDER BY rowid", (run_id,)
+        )
+    )
+    since = cur.execute(
+        "SELECT since_ms FROM run_status_times WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    unknown = tuple(
+        sorted(
+            str(r[0])
+            for r in cur.execute(
+                "SELECT a.attempt_id FROM rt_attempts a JOIN rt_steps s ON a.step_id = s.step_id "
+                "WHERE s.run_id = ? AND a.state IN (?, ?)",
+                (run_id, AttemptState.OUTCOME_UNKNOWN.value, AttemptState.DISPATCH_STARTED.value),
+            )
+        )
+    )
+    return RunFacts(
+        run_id=run_id,
+        task_id=str(row[0]),
+        status=str(row[1]),
+        step_ids=steps,
+        created_at_ms=int(row[2]),
+        status_since_ms=int(since[0]) if since is not None else int(row[2]),
+        unknown_attempts=unknown,
+    )
 
 
 def scope_usage(cur: sqlite3.Cursor, kind: BudgetScopeType, scope_id: str) -> ScopeUsage:

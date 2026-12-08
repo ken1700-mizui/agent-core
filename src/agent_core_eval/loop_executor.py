@@ -208,6 +208,10 @@ class LoopTrialExecutor:
     outcomes: dict[RunId, LoopOutcome | None] = field(default_factory=dict)
     _runs: dict[RunId, LoopTrialRun] = field(default_factory=dict)
 
+    def invalid_reasons(self) -> frozenset[InvalidReason]:
+        """U18 (decision (C)): the only reason this adapter reports."""
+        return frozenset({InvalidReason.RUNNER_FAILURE})
+
     def prepare(
         self, home: ExperimentHomePort, spec: ExperimentSpec, slot: TrialSlot, scopes: TrialScopes
     ) -> PreparedRun:

@@ -188,7 +188,14 @@ def test_a_score_that_is_not_this_trials_grading_is_refused(tmp_path: Path) -> N
     w.grader.grade = other  # type: ignore[method-assign]
     with pytest.raises(ctl.RunnerError, match="not this trial's grading"):
         w.controller.run(w.spec, w.doc)
-    assert w.store.trials(w.spec.experiment_id) == ()
+    # U18 (Q11 #1.2): recorded first as the grader's failure, with its cost
+    (trial,) = w.store.trials(w.spec.experiment_id)
+    assert (trial.task_outcome, trial.invalid_reason) == (
+        e.TaskOutcome.INVALID_ENV,
+        e.InvalidReason.GRADER_CRASH,
+    )
+    assert trial.cost.settled_xtu == 300
+    assert w.store.scores(w.spec.experiment_id) == ()
     w.close()
 
 
@@ -421,9 +428,15 @@ def test_a_grader_crash_is_an_invalid_trial_and_retries_stop_at_the_limit(tmp_pa
 
 
 def test_an_invalid_reason_the_spec_does_not_allow_stops_the_experiment(tmp_path: Path) -> None:
-    w = rw.world(tmp_path, script=rw.always(rw.Behaviour(invalid=e.InvalidReason.RUNNER_FAILURE)))
+    """U18 (decision (C)): a reason the Runner may record that the spec does not
+    allow refuses the start (before any cost); a reason the executor did not
+    declare still stops the experiment at the trial (U15a)."""
+    with pytest.raises(ctl.ExperimentStopped, match="INVALID_REASONS_NOT_ALLOWED:RUNNER_FAILURE"):
+        rw.world(tmp_path / "a", rules=ev.rules())
+    script = rw.always(rw.Behaviour(invalid=e.InvalidReason.PROVIDER_OUTAGE_BLOCK))
+    w = rw.world(tmp_path / "b", script=script)
     report = w.controller.run(w.spec, w.doc)
-    assert report.stopped == "INVALID_REASON_NOT_ALLOWED:RUNNER_FAILURE"
+    assert report.stopped == "INVALID_REASON_NOT_ALLOWED:PROVIDER_OUTAGE_BLOCK"
     assert w.store.trials(w.spec.experiment_id) == ()
     w.close()
 

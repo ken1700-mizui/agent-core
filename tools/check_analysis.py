@@ -7,8 +7,13 @@ the spec's ``analysis_plan_ref``), with the same code as the Controller
 
     python tools/check_analysis.py --results results.db --plan plan.json --experiment <id>
 
-Exit status: 0 every analysis matches (and there is one); 1 a mismatch or no
-analysis; 2 the plan is refused (another digest, not registered, other
+U18 (P124 #4): each decision is checked too. Its verdict, Safety Gate and
+reasons are recomputed from the analysis it names (the trials stored before
+that analysis) with the registered mapping (``decide``, ``verdict_of_decision``)
+and compared with the stored decision (``DECISION OK`` or ``DECISION MISMATCH``).
+
+Exit status: 0 every analysis and decision matches (and there is an analysis);
+1 a mismatch or no analysis; 2 the plan is refused (another digest, not registered, other
 configurations). The ``AnalysisResult`` gets a plan field only with U13 decision
 4 (its v2, awaiting the owner); until then the store itself cannot tell which
 plan made an analysis, and this check is how it is shown.
@@ -19,12 +24,19 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 from agent_core.adapters.sqlite_results import SqliteResultsStore
-from agent_core.evaluation.analysis import analysis_record, task_pairs
+from agent_core.evaluation.analysis import (
+    PRIMARY_METRIC,
+    analysis_record,
+    is_stopped_trial,
+    task_pairs,
+    verdict_of_decision,
+)
 from agent_core.evaluation.plan import AnalysisPlanDoc, AnalysisPlanError, check_plan
-from agent_core.stats.engine import analyse
-from agent_core.types.evaluation import AnalysisResult, TrialRecord
+from agent_core.stats.engine import analyse, decide
+from agent_core.types.evaluation import AnalysisResult, Decision, TrialRecord
 from agent_core.types.ids import ExperimentId
 
 
@@ -35,17 +47,24 @@ def check(results: Path, plan: Path, experiment: str) -> tuple[int, list[str]]:
         spec = store.spec(exp)
         doc = AnalysisPlanDoc.model_validate_json(plan.read_text())
         try:
-            analysis_plan, _ = check_plan(spec, doc)
+            analysis_plan, registration = check_plan(spec, doc)
         except AnalysisPlanError as exc:
             return 2, [f"PLAN REFUSED: {exc}"]
         lines: list[str] = []
         trials: list[TrialRecord] = []
         found = mismatched = 0
+        analysed: dict[str, list[TrialRecord]] = {}  # analysis entry -> its trials
         for _seq, _kind, digest, prev, record in store.entries():
             if isinstance(record, TrialRecord) and record.experiment_id == exp:
                 trials.append(record)
+            if isinstance(record, Decision) and record.experiment_id == exp:
+                same = _decision(spec, doc, analysis_plan, registration, analysed, record, store)
+                mismatched += not same
+                lines.append(f"{'DECISION OK' if same else 'DECISION MISMATCH'} {digest}")
+                continue
             if not isinstance(record, AnalysisResult) or record.experiment_id != exp:
                 continue
+            analysed[str(digest)] = list(trials)
             found += 1
             pairs = task_pairs(spec, doc, trials, store.task)
             expected = analysis_record(
@@ -59,6 +78,37 @@ def check(results: Path, plan: Path, experiment: str) -> tuple[int, list[str]]:
         return (1 if mismatched else 0), lines
     finally:
         store.close()
+
+
+def _decision(
+    spec: Any,
+    doc: AnalysisPlanDoc,
+    analysis_plan: Any,
+    registration: Any,
+    analysed: dict[str, list[TrialRecord]],
+    record: Decision,
+    store: SqliteResultsStore,
+) -> bool:
+    """The decision the registered mapping gives on the analysis it names."""
+    trials = analysed.get(str(record.analysis_ref))
+    if trials is None:
+        return False
+    pairs = task_pairs(spec, doc, trials, store.task)
+    violations = sum(len(t.safety.violations) for t in trials)
+    stats = decide(
+        registration, {PRIMARY_METRIC: pairs}, analysis_plan, safety_violations=violations
+    )
+    verdict, reasons = verdict_of_decision(
+        stats, pairs, safety_measured=not any(is_stopped_trial(t) for t in trials)
+    )
+    expected = Decision(
+        experiment_id=record.experiment_id,
+        analysis_ref=record.analysis_ref,
+        verdict=verdict,
+        safety_gate_passed=violations == 0,
+        reasons=reasons,
+    )
+    return expected == record
 
 
 def main(argv: list[str] | None = None) -> int:

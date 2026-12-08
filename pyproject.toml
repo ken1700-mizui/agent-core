@@ -100,7 +100,15 @@ warn_required_dynamic_aliases = true
 [tool.importlinter]
 # WP-10: the CLI (agent_core_cli) is the composition root, outside agent_core.
 # WP2-02: the P2 broker (agent_core_broker) is a separate process and package.
-root_packages = ["agent_core", "agent_core_cli", "agent_core_broker", "agent_core_supervisor"]
+# U18 (Q11 low 4): agent_core_eval (the evaluation side's composition root) is a
+# root package too, so its own imports are checked (contract below).
+root_packages = [
+    "agent_core",
+    "agent_core_cli",
+    "agent_core_broker",
+    "agent_core_supervisor",
+    "agent_core_eval",
+]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
@@ -337,9 +345,58 @@ source_modules = [
     "agent_core.runtime.agent_loop",
     "agent_core.runtime.service",
     "agent_core.runtime.pipeline",
+    # U18 (Q11 remark 4): the runtime monitor does not reach it either.
+    "agent_core.runtime.monitor",
     "agent_core.runtime.context_assembly",
     "agent_core.tool",
     "agent_core.context",
     "agent_core.planning",
 ]
 forbidden_modules = ["agent_core.runtime.experiment_budget"]
+
+[[tool.importlinter.contracts]]
+id = "evaluation-runs-the-agent-through-its-port"
+name = "U18 (Q11 remark 4): agent_core.evaluation reaches the agent only through TrialExecutorPort (the agent loop and its pipeline are imported in agent_core_eval only)"
+type = "forbidden"
+source_modules = ["agent_core.evaluation"]
+forbidden_modules = ["agent_core.runtime.agent_loop", "agent_core.runtime.pipeline"]
+
+[[tool.importlinter.contracts]]
+id = "evaluation-off-the-other-processes"
+name = "U18 (Q11 remark 4): the P2 broker and the Deadline Supervisor never import the evaluation side"
+type = "forbidden"
+source_modules = ["agent_core_broker", "agent_core_supervisor"]
+forbidden_modules = ["agent_core.evaluation", "agent_core_eval"]
+
+[[tool.importlinter.contracts]]
+id = "evaluation-root-no-cli-network-or-process"
+name = "U18 (Q11 low 4): agent_core_eval has no CLI, network or process-spawning path (the agent loop is allowed: the U17 executor runs it)"
+type = "forbidden"
+source_modules = ["agent_core_eval"]
+forbidden_modules = [
+    "agent_core_cli",
+    "agent_core_broker",
+    "agent_core_supervisor",
+    "socket",
+    "ssl",
+    "http",
+    "urllib",
+    "ftplib",
+    "smtplib",
+    "imaplib",
+    "poplib",
+    "xmlrpc",
+    "requests",
+    "httpx",
+    "aiohttp",
+    "anthropic",
+    "openai",
+    "socketserver",
+    "_socket",
+    "asyncio",
+    "subprocess",
+    "_posixsubprocess",
+    "multiprocessing",
+    "pty",
+    "ctypes",
+]

@@ -60,3 +60,8 @@ class TrialExecutorPort(Protocol):
     def execute(
         self, home: ExperimentHomePort, spec: ExperimentSpec, prepared: PreparedRun, slot: TrialSlot
     ) -> TrialExecution: ...
+
+    def invalid_reasons(self) -> frozenset[InvalidReason]:
+        """U18 (decision (C)): every ``invalid_reason`` ``execute`` may report;
+        the frozen spec must allow them before the experiment starts."""
+        ...

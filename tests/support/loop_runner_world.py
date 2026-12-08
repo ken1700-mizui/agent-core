@@ -351,9 +351,7 @@ def world(
         "experiment_cap_xtu": 90_000,
     }
     values.update(budget)
-    sp = rw.spec(doc, task_specs=task_specs, **values)
-    if rules is not None:
-        sp = sp.model_copy(update={"classification": rules})
+    sp = rw.spec(doc, task_specs=task_specs, rules=rules, **values)
     chain = ew.chain(tmp_path)
     store = SqliteResultsStore.open(tmp_path / "results.db")
     h1, pool = _home(tmp_path, "h1", sp.planned_trials, approvals)
@@ -386,7 +384,11 @@ def world(
         new_trial_id=lambda: b.new_id(TrialId),
         open_home=None,
     )
-    controller.start(sp, doc, task_specs, port)
+    try:
+        controller.start(sp, doc, task_specs, port)
+    except BaseException:  # U18: a refused start leaves nothing open
+        chain.close()
+        raise
     return World(
         tmp_path,
         doc,
