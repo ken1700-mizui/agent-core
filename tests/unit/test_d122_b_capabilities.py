@@ -102,3 +102,15 @@ def test_p119_5_another_reader_gets_no_fact_never_an_error(
     _refusing(monkeypatch, "kernel", code)
     assert cap._open_beneath(root, "proc/sys/kernel/osrelease", directory=False) is None
     assert cap.pf01(root) is None
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM, errno.EIO])
+def test_p119_5_a_root_that_cannot_be_opened_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """The fake root itself cannot be opened: unknown, never absent
+    (``cgroup.kill`` None, not False)."""
+    root = _root(tmp_path)
+    _refusing(monkeypatch, str(root), code)
+    assert cap._reach(root, f"sys/fs/cgroup/{DELEGATED}", directory=True) == (None, False)
+    assert cap._kill_file(root, DELEGATED) == (None, None)
