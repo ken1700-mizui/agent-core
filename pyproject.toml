@@ -327,3 +327,27 @@ type = "forbidden"
 # tests/unit/test_g05_egress_request.py until it joins root_packages at integration.
 source_modules = ["agent_core.**", "agent_core_cli", "agent_core_broker", "agent_core_supervisor"]
 forbidden_modules = ["agent_core_egress"]
+
+[[tool.importlinter.contracts]]
+id = "ledger-admin-off-the-agent-path"
+name = "pre-3a G07: the agent, tool, planning, context and model modules cannot build ledger admin messages (E 41, E.Z46)"
+type = "forbidden"
+# E 41: only P1's Run start and reconciliation ask P3 to write the independent
+# ledger; the agent cannot. The P1 side of the admin channel is
+# agent_core.spend.admin_client; nothing on the agent path may reach it, directly
+# or indirectly. P3's send path and its admin channel are kept apart in
+# tests/unit/test_g07_ledger_admin.py (agent_core_egress is not a root package yet).
+source_modules = [
+    "agent_core.runtime.agent_loop",
+    "agent_core.runtime.context_assembly",
+    "agent_core.runtime.sandbox_execution",
+    "agent_core.runtime.sandbox_io",
+    "agent_core.tool",
+    "agent_core.planning",
+    "agent_core.context",
+    "agent_core.ports.model",
+    "agent_core.adapters.fake_model",
+    "agent_core.adapters.replay_model",
+    "agent_core.adapters.sandbox_inbox",
+]
+forbidden_modules = ["agent_core.spend.admin_client"]
