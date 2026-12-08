@@ -43,8 +43,9 @@ import os
 import sqlite3
 import stat
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -1058,13 +1059,26 @@ def _close_after_failure(
         primary.add_note(f"{note}: {failure!r}")
 
 
+@dataclass(frozen=True)
+class SnapshotTables:
+    """A verified snapshot's structured content (``VerifiedJournalSnapshot.
+    tables``): table name -> (column names, rows)."""
+
+    application_id: int
+    user_version: int
+    tables: Mapping[str, tuple[tuple[str, ...], tuple[tuple[Any, ...], ...]]]
+
+
 class VerifiedJournalSnapshot:
     """A verified, read-only journal snapshot (C5). Made only by
     ``SqliteJournal.open_verified_bytes``; it owns its in-memory connection.
 
-    Readers: ``read_tenant``, ``read_run``, ``head``, ``verify_tenant`` (the
-    same verified readers as ``SqliteJournal``), ``owner_epoch``,
-    ``instance_id``. No write, SQL, path, file, lock or capacity operation.
+    Readers: ``read_tenant``, ``read_run``, ``head``, ``verify_tenant``,
+    ``reservation``, ``ledger_entries`` (the same verified readers as
+    ``SqliteJournal``), ``tables`` (every table's columns and rows, read through
+    the same read transaction and allow-list; D123, W62 D-4/O-2),
+    ``owner_epoch``, ``instance_id``. No write, SQL, path, file, lock or
+    capacity operation.
     ``close`` is idempotent (one close attempt; a failure is
     ``JournalStorageError``, not retried); afterwards every reader and both
     metadata properties raise ``JournalClosedError``, and entering it is
@@ -1120,6 +1134,38 @@ class VerifiedJournalSnapshot:
 
     def verify_tenant(self, tenant_id: TenantId) -> JournalHead | None:
         return SqliteJournal.verify_tenant(self._as_journal(), tenant_id)
+
+    def reservation(self, reservation_id: str) -> ReservationView | None:
+        return SqliteJournal.reservation(self._as_journal(), reservation_id)
+
+    def ledger_entries(self, reservation_id: str) -> tuple[LedgerEntryView, ...]:
+        return SqliteJournal.ledger_entries(self._as_journal(), reservation_id)
+
+    def tables(self) -> SnapshotTables:
+        """D123 (W62 D-4, O-2): the image's structured content, read only --
+        its ``application_id`` and ``user_version`` and, for every table (not
+        SQLite's own), its column names in order and its rows in the stored
+        order. Reads only: ``sqlite_master`` and ``SELECT *`` under the
+        snapshot's read transaction and authorizer (column names come from
+        the statement's description, not from a pragma the allow-list
+        denies). Canonical forms (sorting, encoding) are the caller's."""
+        with self._read_transaction(self._require_open()) as cur:
+            names = [
+                str(r[0])
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            tables: dict[str, tuple[tuple[str, ...], tuple[tuple[Any, ...], ...]]] = {}
+            for name in names:
+                quoted = '"' + name.replace('"', '""') + '"'
+                rows = cur.execute(f"SELECT * FROM {quoted}").fetchall()  # noqa: S608
+                columns = tuple(str(d[0]) for d in cur.description or ())
+                tables[name] = (columns, tuple(tuple(r) for r in rows))
+            application_id = int(cur.execute("PRAGMA application_id").fetchone()[0])
+            user_version = int(cur.execute("PRAGMA user_version").fetchone()[0])
+        return SnapshotTables(application_id, user_version, tables)
 
     @property
     def owner_epoch(self) -> int:
