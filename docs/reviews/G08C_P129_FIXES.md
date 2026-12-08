@@ -1,13 +1,22 @@
 # G08c：P129 の直し（戻し方を 1 つに、登録した秘密の探し方、エントロピー、空白と base64、`live_smoke` の RECORD、repr）
 
-> 文書の状態：**DRAFT**（2026-12-08 UTC。2〜4 章は実装の前に書き、1・5〜9 章は実装と試験の後に書く）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
+> 文書の状態：**DRAFT**（2026-12-08 UTC。2〜4 章は実装の前に書き、1・5〜9 章は実装と試験の後に書いた）。書いたのは Claude Code ⑤（pre-3a）。枝 `dev/pre-3a`。
 > 元：設計担当の指示「G08c：③の P129（G08 の点検、木 `7d2b7c2`）の直し。G06f の後、G09 に戻る前に」。③の点検は `agent-core-evidence` `claude/p129-evidence` `e88d062` の `reviews/p129/P129_REPORT.md`。
 > 始めの木：`e8a1da9`（G06f の doc の commit、5.1）。
 > 表記：**【確認】** は走らせて、または読んで確かめたこと。**【推測】** は確かめていない考え。**【提案】** は案。
 
 ## 1. 要約
 
-（実装と試験の後に書く）
+- #1：戻し方（書式の文字、NFKC、空白、`%`・`\u`・HTML の戻し、二重の符号化、JSON の文字列、base64）を新しい純粋な module `agent_core_textscan.text` にまとめ、G05（`agent_core_egress`）と G08（`agent_core.safety.sag_checks`）の両方がそれを使う。import の契約を `pyproject.toml` の末尾に 1 つ足した（14 kept）。書式の文字の範囲は 1 つで、P129 の Q23・Q24 は KILLED。
+- #2：登録した秘密は、区切りと空白を除いた文の中の、登録した長さのすべての窓を鍵付きハッシュで照らす（語の境目に頼らない）。登録の下限は 8 字。P129 の場面（文の終わりの `.`・`:`・`!`・`?`、URL の一節、`*…*` など）は G05・G08 とも見つかる。
+- #3：UUID と 8 字以上の 16 進の並びを測る前に外す。RECORD の path らしい値は `/`・`_`・`-` で切った節ごとに測る。この木の path の誤検知は RECORD で 44.2% → 0%（5.2）。
+- #4：空白に見える字はそろえ、canary は空白を除いて比べる。base64 らしい長い並びは戻して照らす。
+- #5：`live_smoke` の RECORD は、決まった形（UTF-8 の JSON の object、許した鍵、値は文字列・整数・真偽・null、大きさの上限）に合う時だけ RECORD。合わなければ本文として `LIVE_SMOKE_BODY`。#6：`repr(StoreRequest)` は data を `<N bytes>` で伏せる。
+- 赤：両 UID とも **69 failed・16 passed**（5.1）。
+- 変異：G08c の 43 件・P129 の写し 28 件・前の変異の写し 22 件は、両 UID とも **すべて KILLED**。前の一覧（G08 の 32 件、G08b の 15 件、G08b の時の前の 56 件）は、所が共通の module に移ったものが NOT APPLIED（その写しは上の 22 件と 4.3 の対応で KILLED）。生き残りは G08 の W12 だけで、同値（5.4）。
+- 回帰：88 file を両 UID で **4026 passed**、rc=0。静的な検査・守るクラス 11 SAME・A との merge の衝突なし（5.5）。
+- 重さ：1 MiB で G08 は前と同じ（約 3.6 秒）、G05 は約 1.3 秒 → 約 5.0 秒（5.3）。
+- 判断を仰ぐ点は 8 章（JSON を形で決める、path を `_`・`-` でも切る、本文の path、重さ、RECORD の形を `live_smoke` だけで確かめる、canary を空白を除いて比べる）。
 
 ## 2. 設計担当の決定と、P129 の指摘
 
@@ -199,17 +208,47 @@
 - パスの節を `/` だけで切った形（決定のとおり）では、RECORD で 242 のうち 6（2.5%）が残った（6.4、8 章 2）。
 - 本文の中のパスは測り方を変えていない（8 章 3）。
 
-### 5.3 重さ（#2）
+### 5.3 重さ（#2）【実験】
 
-（変異と回帰の走りの後、機械が空いている時に測り直して埋める。走りと重なった時の値は `/tmp/g08c/evid/logs/perf.txt`。）
+- 測り方（`/tmp/g08c/tools/perf.py`、出力は `/tmp/g08c/evid/logs/perf_idle.txt`）：種を決めた英語の語の並び（4 KiB・64 KiB・1 MiB）。登録した秘密 2 つ（詰めて 20 字と 17 字）と canary 1 つ。G08 は `CredentialScanner.scan`、G05 は JSON の本文の `FinalEgressInspector.inspect`。それぞれ 3 回の最も速い値。前の木 `e8a1da9`（src は G08b のまま）と、試験の commit `a24b8f5` の離した checkout を、2 回ずつ交互に測った。Python 3.12.3、4 CPU。変異と回帰の走りが終わった後に測った（私の走りは無い）。load average は前も後も約 1.0 だった（同じ機械のほかのチームの分と【推測】）。
+
+| 大きさ | G08 `scan`（前 → 後） | G05 `inspect`（前 → 後） |
+|---|---|---|
+| 4 KiB | 0.013 → 0.013 秒 | 0.004 → 0.019 秒 |
+| 64 KiB | 0.21 → 0.22 秒 | 0.08 → 0.31〜0.37 秒 |
+| 1 MiB | 3.73〜3.74 → 3.53〜3.62 秒 | 1.29〜1.40 → 4.98〜5.08 秒 |
+
+- G08 は、窓の数が増えた分を `WindowHasher` と同じ文を 2 度見ないことで埋め、前とほぼ同じ。G05 は前は片ごとに照らしていたので、窓（位置 × 登録の長さの種類）の分だけ増え、約 3.8 倍になった。登録の長さの種類が増えれば、両方とも比例して増える（G08b の 5.3 と同じ形）。
+- 走りと重なった時に測った値（`/tmp/g08c/evid/logs/perf.txt`、`WindowHasher` の前の作業の形を含む）は、比べに使わない。
 
 ### 5.4 変異
 
-（走りの後に埋める。）
+- 試験の commit `a24b8f5` の離した checkout（`/tmp/g08c-work/tree`、差分なし）で、UID 1000 の後に UID 0 を、1 つずつ走らせた（`&` なし、`-x` なし）。作業の写しと basetemp は UID ごとの 0700 の folder（`/tmp/g08c-work/u1000/mut`・`/tmp/g08c-work/root/mut`）の下だけ。runner は SIGINT と SIGHUP を既定に戻す wrapper（`sigdfl.py`）から始めた。各の変異の結果と落ちた試験の名は、両 UID で同じ【確認：`mut/*_uid1000.txt` と `_uid0.txt` を比べた】。
+
+| 一覧 | 件数 | 両 UID の結果 |
+|---|---|---|
+| `muts_g08c.py`（4.2・4.3） | 43 | **43 KILLED** |
+| `muts_p129_adapted.py`（P129 の Q01〜Q28 の写し） | 28 | **28 KILLED** |
+| `muts_prev_adapted_g08c.py`（前の G の変異の写し） | 22 | **22 KILLED** |
+| `muts_g08.py`（G08 の一覧） | 32 | 24 KILLED・7 NOT APPLIED・1 SURVIVED（W12） |
+| `muts_g08b.py`（G08b の一覧） | 15 | 2 KILLED・13 NOT APPLIED |
+| `muts_prev_g08b.py`（G08b の時の前の一覧） | 56 | 30 KILLED・25 NOT APPLIED・1 SURVIVED（W12。G08 の一覧を含む） |
+
+- 試しの変異（`wt-p` の作業の木、root で 1 回）では N34・N35・N36・Q22 が生き残った。試験を 3 つ足し（6.7、`a24b8f5`）、正式な走りでは 4 つとも KILLED（N34 は `test_a_format_character_inside_a_single_percent_escape_is_not_a_double_encoding`、N35・N36 は `test_a_canary_shorter_than_eight_once_folded_cannot_be_registered`、Q22 は `test_a_github_token_needs_thirty_six_characters[35-False]`）。
+- P129 で生き残った 14 件（3.7）は、写した形ですべて KILLED。Q23・Q24 は `test_one_range_of_format_characters_in_both`（範囲が 1 つ）で落ちた。
+- 落ちた数が多いもの：N24（`WindowHasher` の内の pad の違い）96、N13（base64url を戻さない）55、N09（窓の前に区切りを除かない）53、Q03（`%` を戻さない）41。
+- NOT APPLIED：所が共通の module に移った、または行の形が変わったもの。
+  - G08 の W04〜W10 と G08b の W09a：写し W04a・W05a・W05b・W06a・W07a・W08a・W09b・W10a は KILLED。
+  - G08b の X/Y の 13 件：写し X01a・X02a・X06a・X08a・Y01a・Y02a・Y06a・Y07a は KILLED。X03・X04・Y03・Y04（片の決まり）は決まりそのものが無くなった（N08 が逆の形）。X07 は N26 と同じ。
+  - G06e の一覧の G05 の 17 件：R29・R30・R31・R31a・I02・I03・I06 の 7 件は G08b の時から NOT APPLIED（G08B の文書 5.4）。新しい 10 件のうち I01・I05・I07・I09・U11・U12 は写し（`a` の名）が KILLED。I04 は Q01、R30a は Q03、I08 は N26、I02a は W07a と同じ（4.3）。
+- **W12（16 進だけの並びもエントロピーで測る）は同値**：`_measured` は測る前に、英数字に挟まれない 8 字以上の 16 進の並びを空白にする（#3）。測る並び（`[A-Za-z0-9+/=_-]` の最長の並び、RECORD の path ならその節）が 16 進だけなら、その前後は英数字でないので、先に空白にされている。だから `_HEX.fullmatch(token)` は真にならない。ランダムな文 200,000 個（16 進の並び・区切り・ほかの字を混ぜたもの）× 2 つの形で、`_measured` が返した 155,633 の並びに 16 進だけのものは 0 だった【確認：`/tmp/g08c/tools/w12_fuzz.py`、`/tmp/g08c/evid/logs/w12_equivalence.txt`】。`_HEX.fullmatch` の確かめは今は死んだ枝で、取り込みの時に外せる（9 章）【提案】。
+- SigIgn：各 log の SigIgn の 326 行（runner・mutate.py の始めと各 pytest）はすべて `0000000001001000`（SIGPIPE・SIGXFSZ だけ）。runner の bash は `0000000001001004`（SIGQUIT。前の G と同じ）。`/tmp` は始める前・各変異の後・終わりで 1777【確認：`mut/run_mut_sig.txt`・各 log の `/tmp 0o1777`・`mut/tmp_*.txt`】。
 
 ### 5.5 回帰と静的な確かめ
 
-（走りの後に埋める。）
+- 回帰：既定の集合（68 file）＋ G02〜G09・G06f・G08c の試験（88 file）を、`a24b8f5` の離した checkout で走らせた。UID 1000・UID 0 とも **4026 passed**、rc=0（G06f の 3925 ＋ G08c の 101）。pytest の SigIgn `0000000001001000`。basetemp は `/tmp/g08c-work/u1000/g08c` と `/tmp/g08c-work/root/g08c`。`/tmp` は前・UID 1000 の後・UID 0 の後とも 1777。tzdata `2026e`【確認：`reglogs/`】。
+- 静的な検査（`a24b8f5`）：ruff・ruff format（458 files）・mypy（458 files）・lint-imports 14 kept 0 broken・守るクラス 11 SAME・守る path（`tests/support`・C6-A）の差分なし・A（`6f86c6b`）との merge-tree rc=0・`pyproject.toml` は `e8a1da9` から足した行だけ（消した行 0）【確認：`logs/static_a24b8f5.txt`。`9d9671f` の分は `logs/static_9d9671f.txt`、植えた import で契約が破れることもそこで確かめた】。
+- push：`e8a1da9 → 9d9671f`、`df788ea`（G09 の文書と一緒に `a24b8f5`）、`c58f926` を、それぞれ `ls-remote` で前と後に確かめた。CI の走りは 0 件【確認：`logs/push*_*.txt`】。
 
 ## 6. 実装の時に決めたこと
 
@@ -286,7 +325,7 @@
 1. #1 の JSON：`content_type` の欄を足さず、`{`・`[` で始まり解析できる本文を JSON として読む形にした（6.2）。名乗りに頼る形がよければ戻す。
 2. #3 の path：決定の「`/` で区切った節ごと」に加えて、`_`・`-` でも切った（6.4。`/` だけだと 242 のうち 6 が残る）。`/` だけに戻すなら、その 6 は誤検知として残る。
 3. #3 の本文：本文の中の path は前のまま並び全体で測る（この木のパスで 44.2%）。本文にも節ごとの測り方を広げるかは決定を仰ぐ（広げると、本文の中の `/` を含む base64 の秘密の一部を見逃す）。
-4. #2 の重さ：1 MiB の文で G08 の `scan` と G05 の `inspect` が数秒かかる（5 章）。上限（`max_bytes`、G05 の本文の大きさ）をこの重さで決めるか、窓の探し方を変える（例：登録の形を変える）かは、取り込みの時に決める【提案】。
+4. #2 の重さ：1 MiB の文で G08 の `scan` は約 3.6 秒（前と同じ）、G05 の `inspect` は約 1.3 秒から約 5.0 秒になった（5.3）。上限（`max_bytes`、G05 の本文の大きさ）をこの重さで決めるか、窓の探し方を変える（例：登録の形を変える）かは、取り込みの時に決める【提案】。
 5. #5：`live_smoke` でない時の RECORD は、今までどおり名乗りで決まる。広げるか（すべての profile で形を確かめる）は決定を仰ぐ。
 6. #4：canary を空白を除いて比べる形（6.5）。U24 の決まり（空白をそろえる）より一歩強い。合わなければ、空白をそろえるだけに戻す。
 
@@ -295,3 +334,4 @@
 - `agent_core_textscan` を `root_packages` に入れ、試験の中の設定（`textscan-pure`）を pyproject の契約に移す。
 - SAG と Gateway の process で、局所変数を集めるエラー追跡を使わないことを、設定と試験で守る（7 章 #6）。
 - 8 章 4 の重さに合わせて、`max_bytes` と G05 の本文の上限を決める。
+- G08 の `_HEX.fullmatch(token)` の確かめ（変異 W12 が同値になった所、5.4）を外すか、16 進の並びを外す所を 1 つにまとめる。
