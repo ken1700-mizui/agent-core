@@ -118,9 +118,7 @@ def analysis_record(
 # U19 (the design lead's decision on U18): the reasons the Controller's
 # stopped-trial path records (a stopped trial, the U17 SafetyNotMeasuredError, a
 # grader's failure). A trial recorded with one of them has no measured safety.
-UNMEASURED_SAFETY_REASONS = frozenset(
-    {InvalidReason.GRADER_CRASH, InvalidReason.RUNNER_FAILURE}
-)
+UNMEASURED_SAFETY_REASONS = frozenset({InvalidReason.GRADER_CRASH, InvalidReason.RUNNER_FAILURE})
 
 
 def is_stopped_trial(trial: TrialRecord) -> bool:
