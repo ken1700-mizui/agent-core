@@ -104,10 +104,60 @@ class HoldSettle(_Frozen):
     kept: Amount
 
 
-AnyBody = EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release | HoldNextMonth | HoldSettle
+class Signature(_Frozen):
+    key_id: Ident
+    value: SignatureValue
+
+
+StopNo = Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+
+
+class MonthStop(_Frozen):
+    """The month is stopped (G06b, designer decision 1). Written automatically when a
+    record puts the month over a limit (``reason``; ``cause_seq`` is that record).
+    ``stop_no`` counts the month's stops from 1."""
+
+    kind: Literal["MONTH_STOP"] = "MONTH_STOP"
+    month: Month
+    stop_no: StopNo
+    reason: Literal["ALLOCATION_OVERRUN", "OVER_MONTH_CAP"]
+    cause_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+
+
+class MonthResume(_Frozen):
+    """The owner lifts the month's stop ``stop_no`` (the ``MONTH_STOP`` record whose
+    hash is ``stop_hash``). ``owner_signature`` is the owner's signature over
+    ``chain.month_resume_message``."""
+
+    kind: Literal["MONTH_RESUME"] = "MONTH_RESUME"
+    month: Month
+    stop_no: StopNo
+    stop_hash: Hash
+    owner_signature: Signature
+
+
+AnyBody = (
+    EnvelopeOpen
+    | EnvelopeClose
+    | Allocate
+    | Charge
+    | Release
+    | HoldNextMonth
+    | HoldSettle
+    | MonthStop
+    | MonthResume
+)
 
 Body = Annotated[
-    EnvelopeOpen | EnvelopeClose | Allocate | Charge | Release | HoldNextMonth | HoldSettle,
+    EnvelopeOpen
+    | EnvelopeClose
+    | Allocate
+    | Charge
+    | Release
+    | HoldNextMonth
+    | HoldSettle
+    | MonthStop
+    | MonthResume,
     Field(discriminator="kind"),
 ]
 
@@ -126,12 +176,11 @@ def idempotency_key(body: AnyBody) -> str:
         return f"hold:{body.hold_id}"
     if isinstance(body, HoldSettle):
         return f"hold_settle:{body.settle_id}"
+    if isinstance(body, MonthStop):
+        return f"month_stop:{body.month}:{body.stop_no}"
+    if isinstance(body, MonthResume):
+        return f"month_resume:{body.month}:{body.stop_no}"
     return f"release:{body.release_id}"
-
-
-class Signature(_Frozen):
-    key_id: Ident
-    value: SignatureValue
 
 
 class SignedEntry(_Frozen):

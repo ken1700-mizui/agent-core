@@ -25,8 +25,18 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
 - ``RELEASE``: the allocation exists and has no release yet (one final release);
   ``release_amount <= amount_max - actual_confirmed - pending_unknown``.
 - Overrun (E 4.1): an allocation whose ``actual_confirmed + pending_unknown`` is
-  above ``amount_max`` stops its month: no new ``ALLOCATE`` or ``ENVELOPE_OPEN``.
-  Equal is not an overrun (the same boundary as the Journal ledger's U01 fix).
+  above ``amount_max`` is an overrun. Equal is not an overrun (the same boundary
+  as the Journal ledger's U01 fix).
+- Month stop (G06b, designer decision 1): the stop is a record, not the current
+  values. After a ``CHARGE``, ``HOLD_NEXT_MONTH`` or ``HOLD_SETTLE``, a month that
+  is not stopped owes a stop when (a) the charge leaves its allocation in overrun
+  with more ``actual + pending`` than before (``ALLOCATION_OVERRUN``), or (b) the
+  month's ``actual + pending`` plus its holds (``month_total``) is above the
+  monthly cap and grew (``OVER_MONTH_CAP``). An owed stop already stops the month;
+  the writer records it as ``MONTH_STOP`` (only when owed, with the owed reason
+  and cause). A stopped month takes no ``ALLOCATE`` or ``ENVELOPE_OPEN`` until the
+  next month or an owner-signed ``MONTH_RESUME`` of its last stop, accepted only
+  while ``month_total`` is at most the monthly cap.
 - ``HOLD_NEXT_MONTH`` (G04 decision 3): the allocation exists; the hold's month is
   later than the allocation's; the amount is at most ``amount_max``; one hold per
   allocation and month. No cap and no stopped month refuses it: it records a call
@@ -38,8 +48,8 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
-equal to the hash of the record before, every signature, every key used once,
-and every record valid against the state before it. Any failure is a
+equal to the hash of the record before, every signature, every key following its
+body and used once, and every record valid against the state before it. Any failure is a
 ``SpendIntegrityError``. A truncated or wholly older ledger passes ``fold``; only
 the external witness (E 21.4, G09) finds it.
 """
@@ -51,7 +61,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
-from agent_core.spend.chain import GENESIS_HASH, entry_hash, entry_message
+from agent_core.spend.chain import (
+    GENESIS_HASH,
+    entry_hash,
+    entry_message,
+    month_resume_message,
+)
 from agent_core.spend.errors import SpendIntegrityError, SpendRefusedError
 from agent_core.spend.signer import Signer
 from agent_core.spend.types import (
@@ -63,8 +78,11 @@ from agent_core.spend.types import (
     EnvelopeOpen,
     HoldNextMonth,
     HoldSettle,
+    MonthResume,
+    MonthStop,
     Release,
     SignedEntry,
+    idempotency_key,
 )
 
 
@@ -112,6 +130,16 @@ class _Hold:
     kept: int = 0
 
 
+@dataclass
+class _MonthMark:
+    """A month's stops: recorded ones, resumes, and a stop owed but not yet recorded."""
+
+    stops: int = 0
+    resumes: int = 0
+    stop_hash: str | None = None
+    owed: tuple[str, int] | None = None
+
+
 def _hold_usage(h: _Hold) -> int:
     return h.kept if h.settled else h.amount
 
@@ -156,7 +184,10 @@ class HoldView:
 class SpendLedgerState:
     """The folded state. Build it with ``fold``; it is read-only for callers."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, owner_verifier: Signer | None = None, p1_key_id: str = "") -> None:
+        self._owner = owner_verifier
+        self._p1_key_id = p1_key_id
+        self._months: dict[str, _MonthMark] = {}
         self.head_seq = 0
         self.head_hash = GENESIS_HASH
         self._allocs: dict[str, _Alloc] = {}
@@ -196,8 +227,33 @@ class SpendLedgerState:
         caps = [e.monthly_cap for e in self._envelopes.values() if e.month == month]
         return _lowest(caps) if caps else None
 
+    def month_total(self, month: str) -> int:
+        """The month's ``actual + pending`` and its holds (the cost that may be billed)."""
+        spent = _add(
+            *(_add(a.actual, a.pending) for a in self._allocs.values() if a.month == month)
+        )
+        return _add(spent, self._holds_usage(month))
+
     def month_stopped(self, month: str) -> bool:
-        return any(_overrun(a) for a in self._allocs.values() if a.month == month)
+        mark = self._months.get(month)
+        return mark is not None and (mark.stops > mark.resumes or mark.owed is not None)
+
+    def owed_stops(self) -> tuple[MonthStop, ...]:
+        """The ``MONTH_STOP`` records owed and not yet written, one per month."""
+        out = []
+        for month in sorted(self._months):
+            mark = self._months[month]
+            if mark.owed is not None:
+                reason, cause = mark.owed
+                out.append(
+                    MonthStop(
+                        month=month,
+                        stop_no=mark.stops + 1,
+                        reason=reason,  # type: ignore[arg-type]
+                        cause_seq=cause,
+                    )
+                )
+        return tuple(out)
 
     def envelope_usage(self, envelope_id: str) -> int:
         return _add(*(_usage(a) for a in self._allocs.values() if a.envelope_id == envelope_id))
@@ -254,8 +310,38 @@ class SpendLedgerState:
             self._check_hold(body)
         elif isinstance(body, HoldSettle):
             self._check_settle(body)
+        elif isinstance(body, MonthStop):
+            self._check_stop(body)
+        elif isinstance(body, MonthResume):
+            self._check_resume(body)
         else:
             self._check_release(body)
+
+    def _check_stop(self, b: MonthStop) -> None:
+        mark = self._months.get(b.month)
+        if mark is None or mark.owed is None:
+            raise SpendRefusedError("NOT_OWED")
+        if b.stop_no != mark.stops + 1 or (b.reason, b.cause_seq) != mark.owed:
+            raise SpendRefusedError("STOP_MISMATCH")
+
+    def _check_resume(self, b: MonthResume) -> None:
+        mark = self._months.get(b.month)
+        if mark is None or mark.stops <= mark.resumes:
+            raise SpendRefusedError("NOT_STOPPED")
+        if b.stop_no != mark.stops:
+            raise SpendRefusedError("STOP_MISMATCH")
+        if b.stop_hash != mark.stop_hash:
+            raise SpendRefusedError("STOP_MISMATCH")
+        if self._owner is None:
+            raise SpendRefusedError("OWNER_UNVERIFIABLE")
+        if self._p1_key_id in (self._owner.key_id, b.owner_signature.key_id):
+            raise SpendRefusedError("OWNER_KEY_IS_P1")
+        message = month_resume_message(month=b.month, stop_no=b.stop_no, stop_hash=b.stop_hash)
+        if not self._owner.verify(message, b.owner_signature):
+            raise SpendRefusedError("OWNER_SIGNATURE")
+        cap = self.month_cap(b.month)
+        if cap is None or self.month_total(b.month) > cap:
+            raise SpendRefusedError("STILL_OVER")
 
     def _check_open(self, b: EnvelopeOpen) -> None:
         if b.envelope_id in self._envelopes:
@@ -368,16 +454,32 @@ class SpendLedgerState:
             self._runs.add(b.run_id)
         elif isinstance(b, Charge):
             a = self._allocs[b.alloc_id]
+            before_used, before_total = a.actual + a.pending, self.month_total(a.month)
             a.actual = b.actual_confirmed
             a.pending = b.pending_unknown
+            after_used = a.actual + a.pending
+            grew_over = after_used > a.amount_max and after_used > before_used
+            reason = "ALLOCATION_OVERRUN" if grew_over else None
+            self._owe_stop(a.month, entry.seq, before_total, reason)
         elif isinstance(b, HoldNextMonth):
+            before_total = self.month_total(b.month)
             self._holds[b.hold_id] = _Hold(
                 hold_id=b.hold_id, alloc_id=b.alloc_id, month=b.month, amount=b.amount
             )
+            self._owe_stop(b.month, entry.seq, before_total, None)
         elif isinstance(b, HoldSettle):
             h = self._holds[b.hold_id]
+            before_total = self.month_total(h.month)
             h.settled = True
             h.kept = b.kept
+            self._owe_stop(h.month, entry.seq, before_total, None)
+        elif isinstance(b, MonthStop):
+            mark = self._months[b.month]
+            mark.stops += 1
+            mark.owed = None
+            mark.stop_hash = entry_hash(entry)
+        elif isinstance(b, MonthResume):
+            self._months[b.month].resumes += 1
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount
@@ -385,6 +487,20 @@ class SpendLedgerState:
         self._by_key[entry.idempotency_key] = entry
         self.head_seq = entry.seq
         self.head_hash = entry_hash(entry)
+
+    def _owe_stop(self, month: str, seq: int, before_total: int, reason: str | None) -> None:
+        """Latch a stop for ``month`` if the record at ``seq`` put it over a limit."""
+        if reason is None:
+            cap = self.month_cap(month)
+            total = self.month_total(month)
+            if cap is not None and total > cap and total > before_total:
+                reason = "OVER_MONTH_CAP"
+        if reason is None:
+            return
+        mark = self._months.setdefault(month, _MonthMark())
+        if mark.stops > mark.resumes or mark.owed is not None:
+            return
+        mark.owed = (reason, seq)
 
 
 def _hold_view(h: _Hold) -> HoldView:
@@ -403,9 +519,12 @@ def _lowest(caps: list[int]) -> int:
     return min(caps)
 
 
-def fold(entries: Iterable[SignedEntry], verifier: Signer) -> SpendLedgerState:
-    """Verify a stored ledger record by record and return its state."""
-    state = SpendLedgerState()
+def fold(
+    entries: Iterable[SignedEntry], verifier: Signer, *, owner_verifier: Signer | None = None
+) -> SpendLedgerState:
+    """Verify a stored ledger record by record and return its state. ``owner_verifier``
+    checks the owner's signature of a ``MONTH_RESUME``; without it, one is refused."""
+    state = SpendLedgerState(owner_verifier=owner_verifier, p1_key_id=verifier.key_id)
     for entry in entries:
         if entry.seq != state.head_seq + 1:
             raise SpendIntegrityError("SEQ", entry.seq)
@@ -413,6 +532,8 @@ def fold(entries: Iterable[SignedEntry], verifier: Signer) -> SpendLedgerState:
             raise SpendIntegrityError("PREV_HASH", entry.seq)
         if not verifier.verify(entry_message(entry), entry.signature):
             raise SpendIntegrityError("SIGNATURE", entry.seq)
+        if entry.idempotency_key != idempotency_key(entry.body):
+            raise SpendIntegrityError("KEY_MISMATCH", entry.seq)
         if state.entry_by_key(entry.idempotency_key) is not None:
             raise SpendIntegrityError("KEY_REUSED", entry.seq)
         try:

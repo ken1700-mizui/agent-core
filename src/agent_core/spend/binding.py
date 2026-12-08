@@ -12,6 +12,8 @@ refused with ``SpendRefusedError``.
   adds no plan.
 - Revoking an approval, or a restore that advances the approval epoch (E.Z23),
   voids its ``AVAILABLE`` and ``BOUND`` bindings. ``CONSUMED`` stays as it is.
+- The book's epoch floor (the last advanced epoch) refuses an older approval at
+  ``register`` and a ``current_epoch`` below it at ``start`` and ``retry`` (G06b).
 """
 
 from __future__ import annotations
@@ -111,6 +113,8 @@ class BindingBook:
     def register(self, approval: SpendApproval) -> tuple[RunPlanBinding, ...]:
         if approval.approval_id in self._approvals:
             raise SpendRefusedError("APPROVAL_EXISTS")
+        if approval.approval_epoch < self._epoch_floor:
+            raise SpendRefusedError("EPOCH_STALE")
         for plan in approval.run_plans:
             if plan.run_plan_id in self._by_plan:
                 raise SpendRefusedError("RUN_PLAN_EXISTS")
@@ -134,6 +138,7 @@ class BindingBook:
     def start(
         self, request: RunRequest, *, now: datetime, current_epoch: int, run_recovering: bool
     ) -> StartDecision:
+        self._check_floor(current_epoch)
         approval = self._approvals.get(request.approval_id)
         if approval is None:
             raise SpendRefusedError("UNKNOWN_APPROVAL")
@@ -167,6 +172,7 @@ class BindingBook:
         return StartDecision(StartKind.RESUME, binding)
 
     def retry(self, run_id: str, *, now: datetime, current_epoch: int) -> RunPlanBinding:
+        self._check_floor(current_epoch)
         binding = self.binding_for_run(run_id)
         if binding is None:
             raise SpendRefusedError("NOT_BOUND")
@@ -195,6 +201,11 @@ class BindingBook:
             raise SpendRefusedError("EPOCH_BACKWARDS")
         self._epoch_floor = new_epoch
         return self._void(lambda b: b.approval_epoch < new_epoch)
+
+    def _check_floor(self, current_epoch: int) -> None:
+        """The caller's epoch is never below the book's (E.Z23; G06b)."""
+        if current_epoch < self._epoch_floor:
+            raise SpendRefusedError("EPOCH_BELOW_FLOOR")
 
     def _void(self, which: Callable[[RunPlanBinding], bool]) -> tuple[RunPlanBinding, ...]:
         voided = []

@@ -7,11 +7,18 @@ again, at most ``MAX_ATTEMPTS`` times. A write whose outcome is unknown is never
 taken as done: the ledger is read again and the record is found by its key, or
 written again under the same key. If the ledger cannot be read, the write is
 refused (E 34.5: fail closed; no ``ALLOCATE`` without a confirmed record).
+
+A ``DUPLICATE`` answer is used only when its record carries the written key and a
+valid P1 signature (G06b). An error outside the store's contract is a
+``SpendStoreError`` (``STORE_ERROR`` on append, ``UNAVAILABLE`` on read): the Run
+does not start. After a ``CHARGE``, ``HOLD_NEXT_MONTH`` or ``HOLD_SETTLE`` the writer
+records the month stops it owes (``MONTH_STOP``); ``resume_month`` records an owner's
+``MONTH_RESUME``.
 """
 
 from __future__ import annotations
 
-from agent_core.spend.chain import seal
+from agent_core.spend.chain import entry_message, seal
 from agent_core.spend.errors import SpendConflictError, SpendStoreError
 from agent_core.spend.signer import Signer
 from agent_core.spend.state import SpendLedgerState, fold
@@ -30,7 +37,10 @@ from agent_core.spend.types import (
     EnvelopeOpen,
     HoldNextMonth,
     HoldSettle,
+    MonthResume,
+    MonthStop,
     Release,
+    Signature,
     SignedEntry,
     idempotency_key,
 )
@@ -42,18 +52,31 @@ class SpendLedger:
     """One writer handle on a Spend Ledger store. Several handles may share a store."""
 
     def __init__(
-        self, *, store: SpendLedgerStore, signer: Signer, verifier: Signer | None = None
+        self,
+        *,
+        store: SpendLedgerStore,
+        signer: Signer,
+        verifier: Signer | None = None,
+        owner_verifier: Signer | None = None,
     ) -> None:
         self._store = store
         self._signer = signer
         self._verifier = verifier if verifier is not None else signer
+        if owner_verifier is not None and owner_verifier.key_id in (
+            signer.key_id,
+            self._verifier.key_id,
+        ):
+            raise ValueError("OWNER_KEY_IS_P1")
+        self._owner = owner_verifier
 
     def state(self) -> SpendLedgerState:
         try:
             entries = self._store.read(1)
         except StoreReadError as exc:
             raise SpendStoreError("UNAVAILABLE") from exc
-        return fold(entries, self._verifier)
+        except Exception as exc:  # outside the store's contract: fail closed (G06b)
+            raise SpendStoreError("UNAVAILABLE") from exc
+        return fold(entries, self._verifier, owner_verifier=self._owner)
 
     # ---------------------------------------------------------------- writes
 
@@ -97,7 +120,7 @@ class SpendLedger:
     def charge(
         self, *, alloc_id: str, charge_id: str, actual_confirmed: int, pending_unknown: int
     ) -> SignedEntry:
-        return self._write(
+        return self._write_then_stops(
             Charge(
                 alloc_id=alloc_id,
                 charge_id=charge_id,
@@ -116,12 +139,36 @@ class SpendLedger:
     ) -> SignedEntry:
         """G04 decision 3: hold ``amount`` in the later ``month`` for a call of
         ``alloc_id`` that may be billed there."""
-        return self._write(
+        return self._write_then_stops(
             HoldNextMonth(hold_id=hold_id, alloc_id=alloc_id, month=month, amount=amount)
         )
 
     def settle_hold(self, *, hold_id: str, settle_id: str, kept: int) -> SignedEntry:
-        return self._write(HoldSettle(hold_id=hold_id, settle_id=settle_id, kept=kept))
+        return self._write_then_stops(HoldSettle(hold_id=hold_id, settle_id=settle_id, kept=kept))
+
+    def write_owed_stops(self) -> tuple[SignedEntry, ...]:
+        """Record every month stop the ledger owes (G06b). An owed stop already stops
+        its month; this writes it down. Returns the stops written or found."""
+        written: list[SignedEntry] = []
+        for _ in range(MAX_ATTEMPTS):
+            owed = self.state().owed_stops()
+            if not owed:
+                return tuple(written)
+            for stop in owed:
+                written.append(self._write(stop))
+        raise SpendStoreError("NOT_CONFIRMED")
+
+    def resume_month(
+        self, *, month: str, stop_no: int, stop_hash: str, owner_signature: Signature
+    ) -> SignedEntry:
+        """Record the owner's ``MONTH_RESUME`` of the month's stop ``stop_no``. Accepted
+        only while the month's ``actual + pending`` and holds fit its monthly cap."""
+        self.write_owed_stops()
+        return self._write(
+            MonthResume(
+                month=month, stop_no=stop_no, stop_hash=stop_hash, owner_signature=owner_signature
+            )
+        )
 
     def move_envelope(
         self,
@@ -148,7 +195,12 @@ class SpendLedger:
 
     # ---------------------------------------------------------------- core
 
-    def _write(self, body: Body) -> SignedEntry:
+    def _write_then_stops(self, body: Charge | HoldNextMonth | HoldSettle) -> SignedEntry:
+        entry = self._write(body)
+        self.write_owed_stops()
+        return entry
+
+    def _write(self, body: Body | MonthStop | MonthResume) -> SignedEntry:
         key = idempotency_key(body)
         for _ in range(MAX_ATTEMPTS):
             state = self.state()
@@ -165,22 +217,32 @@ class SpendLedger:
                 raise SpendStoreError("WRITE_FAILED") from exc
             except StoreOutcomeUnknownError:
                 continue
+            except Exception as exc:  # outside the store's contract: outcome unknown (G06b)
+                raise SpendStoreError("STORE_ERROR") from exc
             if result.status is AppendStatus.APPENDED:
                 return entry
             if result.status is AppendStatus.DUPLICATE:
                 if result.existing is None:
                     raise SpendStoreError("BAD_RESPONSE")
+                self._verify_answer(result.existing, key)
                 return _same(result.existing, body)
         return self._confirmed(key, body)
 
-    def _confirmed(self, key: str, body: Body) -> SignedEntry:
+    def _verify_answer(self, existing: SignedEntry, key: str) -> None:
+        """A DUPLICATE record is used only if it is the key's record, signed by P1."""
+        if existing.idempotency_key != key:
+            raise SpendStoreError("DUPLICATE_NOT_VERIFIED")
+        if not self._verifier.verify(entry_message(existing), existing.signature):
+            raise SpendStoreError("DUPLICATE_NOT_VERIFIED")
+
+    def _confirmed(self, key: str, body: Body | MonthStop | MonthResume) -> SignedEntry:
         found = self.state().entry_by_key(key)
         if found is None:
             raise SpendStoreError("NOT_CONFIRMED")
         return _same(found, body)
 
 
-def _same(found: SignedEntry, body: Body) -> SignedEntry:
+def _same(found: SignedEntry, body: Body | MonthStop | MonthResume) -> SignedEntry:
     if found.body != body:
         raise SpendConflictError(found.idempotency_key)
     return found

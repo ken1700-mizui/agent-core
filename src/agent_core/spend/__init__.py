@@ -13,6 +13,7 @@ This package imports only the standard library, pydantic and itself (the
 
 Not here (later work): the store behind the ledger admin channel (E 41, G07),
 the external witness that detects a truncated or rolled-back ledger (E 21.4,
-G09), resuming a month stopped by an overrun, and the wiring into the Run start
-and the reconciliation (after Phase 3A starts).
+G09), and the wiring into the Run start and the reconciliation (after Phase 3A
+starts). A month stopped by an overrun is stopped by a record (``MONTH_STOP``) and
+lifted by the next month or an owner-signed ``MONTH_RESUME`` (G06b).
 """

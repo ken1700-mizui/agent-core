@@ -38,7 +38,10 @@ class SpendStoreError(SpendLedgerError):
 
     Reasons: ``WRITE_FAILED`` (the store says nothing was written), ``UNAVAILABLE``
     (the ledger cannot be read), ``NOT_CONFIRMED`` (the head kept moving),
-    ``BAD_RESPONSE`` (the store answered a duplicate without the record)."""
+    ``BAD_RESPONSE`` (the store answered a duplicate without the record),
+    ``DUPLICATE_NOT_VERIFIED`` (the duplicate's record is not the key's record signed by
+    P1), ``STORE_ERROR`` (the store raised an error outside its contract on append; the
+    outcome is unknown)."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)

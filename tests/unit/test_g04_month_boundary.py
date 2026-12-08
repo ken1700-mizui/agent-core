@@ -27,12 +27,22 @@ from agent_core.spend.month import (
     next_boundary,
 )
 from agent_core.spend.types import Allocate
+from pre3a_support.tz_version import tzdata_version
 
 WPG = BudgetMonthConfig(timezone="America/Winnipeg", margin=timedelta(minutes=30))
 TOKYO = BudgetMonthConfig(timezone="Asia/Tokyo", margin=timedelta(minutes=30))
 UTC_ONLY = BudgetMonthConfig(timezone="UTC", margin=timedelta(0))
 NEW_YEAR = datetime(2027, 1, 1, tzinfo=UTC)
 US = timedelta(microseconds=1)
+
+# Winnipeg's offset from UTC depends on the time zone table (UTC-6 or UTC-5 in winter;
+# Q07 item 7). The assertions below hold for any offset west of UTC by more than
+# 2:10, so they do not depend on the table's version. The table used is printed.
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _record_the_time_zone_table() -> None:
+    print(f"TZDATA {tzdata_version()}")  # recorded in the -s test log on purpose
 
 
 class FakeClock:
@@ -81,10 +91,11 @@ def test_a_negative_margin_is_refused() -> None:
 
 
 def test_the_budget_month_takes_the_earlier_boundary_west_of_utc() -> None:
-    # Winnipeg is UTC-6 in winter: the UTC month turns first.
+    # Winnipeg is west of UTC: the UTC month turns first.
     assert budget_month(NEW_YEAR - US, WPG) == "2026-12"
     assert budget_month(NEW_YEAR, WPG) == "2027-01"
-    assert budget_month(_u(2027, 1, 1, 5, 59), WPG) == "2027-01"  # still Dec 31 in Winnipeg
+    # Before or after Winnipeg's own midnight (05:00 or 06:00 UTC, by the table): 2027-01.
+    assert budget_month(_u(2027, 1, 1, 5, 59), WPG) == "2027-01"
 
 
 def test_the_budget_month_takes_the_earlier_boundary_east_of_utc() -> None:
@@ -103,7 +114,8 @@ def test_the_budget_month_does_not_depend_on_the_offset_of_the_input() -> None:
 
 def test_next_boundary_is_the_turn_into_the_next_budget_month() -> None:
     assert next_boundary(_u(2026, 12, 15), WPG) == NEW_YEAR
-    # After the UTC turn, Winnipeg's own midnight (06:00 UTC) is not a second boundary.
+    # After the UTC turn, Winnipeg's own midnight (05:00 or 06:00 UTC, by the table) is
+    # not a second boundary.
     assert next_boundary(_u(2027, 1, 1, 2), WPG) == _u(2027, 2, 1)
     assert next_boundary(NEW_YEAR, WPG) == _u(2027, 2, 1)
     assert next_boundary(NEW_YEAR - US, WPG) == NEW_YEAR
@@ -111,7 +123,7 @@ def test_next_boundary_is_the_turn_into_the_next_budget_month() -> None:
 
 
 def test_next_boundary_in_summer_time() -> None:
-    # Winnipeg is UTC-5 in July; the UTC turn is still first.
+    # Winnipeg is west of UTC in July too; the UTC turn is still first.
     assert next_boundary(_u(2027, 6, 30, 12), WPG) == _u(2027, 7, 1)
     assert budget_month(_u(2027, 7, 1, 4, 59), WPG) == "2027-07"
 
@@ -231,7 +243,8 @@ def test_a_call_across_the_boundary_has_both_months() -> None:
 
 
 def test_a_call_between_the_two_clocks_turns_has_both_months() -> None:
-    # 02:00-02:10 UTC on Jan 1 is still Dec 31 in Winnipeg: the provider may bill either.
+    # 02:00-02:10 UTC on Jan 1 is still Dec 31 in Winnipeg (UTC-5 or UTC-6): the provider
+    # may bill either.
     assert billing_months(_u(2027, 1, 1, 2), _u(2027, 1, 1, 2, 10), WPG) == ("2026-12", "2027-01")
 
 
