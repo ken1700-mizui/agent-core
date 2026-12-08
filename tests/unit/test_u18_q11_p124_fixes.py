@@ -247,6 +247,18 @@ def test_c_a_spec_that_does_not_allow_a_runner_reason_is_refused_before_any_cost
         store.close()
 
 
+def test_c_the_controllers_own_reasons_are_checked_whatever_the_executor_says(
+    tmp_path: Path,
+) -> None:
+    allowed = (e.InvalidReason.GRADER_CRASH, e.InvalidReason.GRADING_IMPOSSIBLE)
+    w = rw.world(tmp_path)
+    w.executor.reasons = frozenset()
+    spec = w.spec.model_copy(update={"classification": ev.rules(allowed_invalid_reasons=allowed)})
+    with pytest.raises(ctl.ExperimentStopped, match="INVALID_REASONS_NOT_ALLOWED:RUNNER_FAILURE"):
+        w.controller._check_reasons(spec)
+    w.close()
+
+
 def test_c_an_executors_declared_reason_is_checked_too(tmp_path: Path) -> None:
     w = rw.world(tmp_path)
     w.executor.reasons = frozenset({e.InvalidReason.PROVIDER_OUTAGE_BLOCK})
@@ -380,6 +392,18 @@ def test_run_facts_and_experiment_runs_read_the_home(tmp_path: Path) -> None:
     assert len(facts.step_ids) == 1
     assert facts.unknown_attempts == ()
     assert w.first.home.run_facts(b.new_id(RunId)) is None
+    # a grant of another experiment (or of none) is not the experiment's
+    run = lw.run_for_task(w.first.st)
+    at = AttemptRef(
+        tenant_id=b.TENANT,
+        task_id=run.task_id,
+        run_id=run.run_id,
+        step_id=b.new_id(StepId),
+        attempt_id=b.new_id(AttemptId),
+    )
+    w.first.st.owner(InstallRunGrant(op="install_run_grant", grant=sw.grant(at)))
+    assert w.first.home.experiment_runs(w.spec.experiment_id) == runs
+    assert w.controller.run(w.spec, w.doc).stopped is None  # nothing to recover
     w.close()
 
 
