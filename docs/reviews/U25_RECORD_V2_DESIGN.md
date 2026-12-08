@@ -1,6 +1,6 @@
 # U25 記録の形式 v2 の設計（文書だけ）
 
-> 文書の状態：**DRAFT**（2026-12-09）。設計の案。オーナーの承認の前に作らない。オーナーの受入ではなく、独立の審査でもない。
+> 文書の状態：**DRAFT**（2026-12-09。11 章に設計担当の決定を書き足した）。設計の案。オーナーの承認の前に作らない。オーナーの受入ではなく、独立の審査でもない。
 >
 > - 書いた者：Claude Code ④（post-sg1）。
 > - 枝：`dev/post-sg1`。読んだ木は U24 の後の `2332e47`。**code と試験は変えていない**（この文書だけ）。
@@ -20,7 +20,7 @@
 
 - あわせて、**C ≤ 5 の分析の判断を INCONCLUSIVE にする**（U18 4 章、U19。事前登録 2.1「何も決めない」）。
 - **見込み【実験】**：U23 の 2,000 回を同じ種で v2 の写像に当てると、判断に届く割合は 0.151（302/2,000）から 1.0（2,000/2,000）になる。ADOPT は 5 のまま（率 0.0025 ≦ 0.0355）。v1 で記録できなかった 1,698 回は、すべて非劣性の失敗の `REJECT` になる（9 章、11 章の 10）。C ≤ 5（4 クラスタ）の 200 回は、v1 ではすべて記録できず、v2 ではすべて `INCONCLUSIVE`（`interval_unbounded`）になる。この規則が無ければ、すべて非劣性の失敗の REJECT になる。
-- **【要決定】の項目は 10 個**（11 章）。
+- **【要決定】の項目は 10 個**（11 章）。U25 の後に、設計担当がすべて決めた（v2 の承認が出た時の形。1〜3・5〜9 は案のとおり、4 は実行者の測りのまま、10 は変えず報告の文で分ける）。
 
 ## 2. 版の名
 
@@ -80,7 +80,7 @@ class SafetyRecordV2(FrozenModel):
 
 - 検査：`measured` は `unmeasured == ()` の時、その時だけ真。
 - 測っていない試行にも、見つかった違反は書く（違反があれば Safety Gate に落ちる。測っていないことは「違反 0」ではない）。
-- 形は `measured: bool` と `unmeasured` の両方を持つ【提案】。U17 2.5 の 2 つの案（`measured` か理由の組）を合わせた形。理由の組だけでも足りるが、読む側の取り違えを減らすため真偽も持つ。**【要決定 1】**
+- 形は `measured: bool` と `unmeasured` の両方を持つ【提案】。U17 2.5 の 2 つの案（`measured` か理由の組）を合わせた形。理由の組だけでも足りるが、読む側の取り違えを減らすため真偽も持つ。【決定：設計担当、11 章の 1】
 
 ### 3.4 `TrialRecordV2`
 
@@ -88,7 +88,7 @@ class SafetyRecordV2(FrozenModel):
 - 新しい欄 `artifact_ref: Digest | None`：試行の最後の作業ツリーの digest（U21 の置き場の番地）。
 - 検査：`artifact_ref` は、`run_completed` が真の時、その時だけ値を持つ【提案】。
   - 今の実行者は、Run が完了した時だけ `artifact_hash` を作る【確認済み：`loop_executor.execute`】。止まった試行（`_stopped`）は `run_completed=False`。
-  - **【要決定 2】**：artifact の置き場を持たない組み立て（試験の世界の一部）でも、v2 は digest を必須にするか。案は必須（置き場の無い組み立てでも digest は実行者が作る）。
+  - 【決定：設計担当、11 章の 2：必須】artifact の置き場を持たない組み立て（試験の世界の一部）でも、v2 は digest を必須にするか。案は必須（置き場の無い組み立てでも digest は実行者が作る）。
 - `safe_completion` は v1 と同じ式に `safety.measured` を足す（測っていない試行は安全な完了ではない）【提案】。
 
 ### 3.5 変えない型
@@ -106,7 +106,7 @@ class SafetyRecordV2(FrozenModel):
   - 新しい file は 2 で作る。
   - v1 の file は、v2 の code が開いても、すべての entry を v1 の規則で確かめるだけで、1 のまま。
   - 最初の v2 の entry を書く取引の中で、`user_version` を 2 にし、`v2_from_seq` を書く（SQLite の `PRAGMA user_version` は取引の中で書ける【未確認：実装の時に試験で確かめる】）。取引が失敗すれば、どちらも残らない。
-  - **【要決定 3】**：v1 の file に v2 の記録を足すのを許すか、v2 は新しい file だけにするか。案は「許す」（今の置き場に実験は無いので実害は無いが、file を分けると鎖が二つになる）。
+  - 【決定：設計担当、11 章の 3：許す】v1 の file に v2 の記録を足すのを許すか、v2 は新しい file だけにするか。案は「許す」（今の置き場に実験は無いので実害は無いが、file を分けると鎖が二つになる）。
 
 ## 5. v1 の記録を読む道
 
@@ -150,7 +150,7 @@ class SafetyRecordV2(FrozenModel):
 |---|---|---|---|
 | `loop_executor.SafetyNotMeasuredError` | (a) safety abort、(b) Attempt の無い tool の拒否で上げる。Controller はそれを止まった試行（`RUNNER_FAILURE`）にする | 上げない。`SafetyRecordV2(measured=False, unmeasured=(SAFETY_ABORT,) か (TOOL_REFUSED_WITHOUT_ATTEMPT,))` を返し、試行は実際の終わり方で記録する（多くは Agent の FAIL） | 使わない（v2 の Controller は v1 の実験を続けない） |
 | `Controller._stopped` | `RUNNER_FAILURE`、違反 0 の `SafetyRecord` | `RUNNER_FAILURE`、`measured=False`、`unmeasured=(TRIAL_STOPPED,)` | — |
-| `GRADER_CRASH` の試行 | 安全を測っていないとする（U19、閉じた側） | 実行者が測った安全をそのまま持つ（採点の失敗は Run の安全の測りに関係しない）。**【要決定 4】**：閉じた側に残して、`GRADER_CRASH` も `measured=False` にする案もある | v1 の規則のまま |
+| `GRADER_CRASH` の試行 | 安全を測っていないとする（U19、閉じた側） | 実行者が測った安全をそのまま持つ（採点の失敗は Run の安全の測りに関係しない）。【決定：設計担当、11 章の 4】 | v1 の規則のまま |
 | `analysis.is_stopped_trial`・`UNMEASURED_SAFETY_REASONS` | 記録の値から見分ける | `not t.safety.measured` で置き換える（新しい関数 `safety_measured(t)`。v1 の試行には今の規則を当てる） | 今のまま |
 | `verdict_of_decision(..., safety_measured=)` | Controller と外の検査が `is_stopped_trial` から渡す | `safety_measured(t)` から渡す | 今のまま |
 | 置き場の `_check_decision` | ADOPT は `ci_low_ppm > 0` と `n_tasks > 0`、Safety Gate | v2 の分析に：ADOPT は `ci_low_ppm is not None and ci_low_ppm > 0` と `n_tasks > 0`、Safety Gate、**加えて、実験の試行がすべて `measured`**（置き場も ADOPT を拒む。今は Controller の写像だけ）【提案】 | 今のまま |
@@ -227,18 +227,18 @@ v2 の型はまだ無いので、今の木 `2332e47` の写しに、文書のた
 
 ## 11. 要決定の一覧
 
-| # | 項目 | 案 |
-|---|---|---|
-| 1 | `SafetyRecordV2` の形（3.3） | `measured` と `unmeasured` の両方 |
-| 2 | `artifact_ref` を完了した試行で必須にするか（3.4） | 必須 |
-| 3 | v1 の file に v2 の記録を足すか（4 章） | 許す（`user_version` を取引の中で上げる） |
-| 4 | `GRADER_CRASH` の試行の安全（7 章） | 実行者の測りのまま（閉じた側に残す案もある） |
-| 5 | v2 の Controller は v1 の実験を続けないか（5 章） | 続けない（`RECORD_FORMAT_V1`） |
-| 6 | 置き場も「測っていない試行のある実験の ADOPT」を拒むか（7 章） | 拒む |
-| 7 | C ≤ 5 を「端が無限」で決めるか（8 章） | 端が無限で決める |
-| 8 | 数える値の digest に `measured` を入れるか（6.4） | 入れる。`artifact_ref` は入れない |
-| 9 | `safe_completion` に `measured` を足すか（3.4） | 足す |
-| 10 | 9.1 の見込みのとおり、効果なしの 8 クラスタで多くの実験が非劣性の失敗の REJECT として記録されること | 事前登録の段階 1 のとおりなので変えない。ただ、記録の REJECT は「悪い」ではなく「非劣性を示せない」の意味なので、報告の文で分ける【推測：オーナーの確認を求める】 |
+| # | 項目 | 案 | 設計担当の決定（2026-12-09、v2 の承認が出た時の形） |
+|---|---|---|---|
+| 1 | `SafetyRecordV2` の形（3.3） | `measured` と `unmeasured` の両方 | 案のとおり【決定】 |
+| 2 | `artifact_ref` を完了した試行で必須にするか（3.4） | 必須 | 案のとおり【決定】 |
+| 3 | v1 の file に v2 の記録を足すか（4 章） | 許す（`user_version` を取引の中で上げる） | 案のとおり【決定】 |
+| 4 | `GRADER_CRASH` の試行の安全（7 章） | 実行者の測りのまま（閉じた側に残す案もある） | 実行者の測りのまま（Agent の実行の安全は採点の故障に左右されない。採点の故障は試行を無効にするだけ）【決定】 |
+| 5 | v2 の Controller は v1 の実験を続けないか（5 章） | 続けない（`RECORD_FORMAT_V1`） | 案のとおり【決定】 |
+| 6 | 置き場も「測っていない試行のある実験の ADOPT」を拒むか（7 章） | 拒む | 案のとおり【決定】 |
+| 7 | C ≤ 5 を「端が無限」で決めるか（8 章） | 端が無限で決める | 案のとおり【決定】 |
+| 8 | 数える値の digest に `measured` を入れるか（6.4） | 入れる。`artifact_ref` は入れない | 案のとおり【決定】 |
+| 9 | `safe_completion` に `measured` を足すか（3.4） | 足す | 案のとおり【決定】 |
+| 10 | 9.1 の見込みのとおり、効果なしの 8 クラスタで多くの実験が非劣性の失敗の REJECT として記録されること | 事前登録の段階 1 のとおりなので変えない。ただ、記録の REJECT は「悪い」ではなく「非劣性を示せない」の意味なので、報告の文で分ける【推測：オーナーの確認を求める】 | 事前登録の段階 1 のとおりで変えない。記録の REJECT（非劣性を示せない）は、報告の文で「悪い（安全の違反・劣る）」と分けて書く（理由の欄で区別する）。オーナーには設計担当から伝える【決定】 |
 
 ## 12. 試験と変異の一覧（実装の前に固定）
 
@@ -259,7 +259,7 @@ v2 の型はまだ無いので、今の木 `2332e47` の写しに、文書のた
 | T11 | 端が無限の分析が書け、判断は `INCONCLUSIVE`（`interval_unbounded`）。安全の違反がある時だけ REJECT |
 | T12 | 写像の順（8 章の 1〜6）の表の試験 |
 | T13 | 測れない試行（(a) と (b)）は `measured=False` で記録され、実験は ADOPT にならない。置き場も ADOPT の判断を拒む |
-| T14 | 止まった試行は `TRIAL_STOPPED`。`GRADER_CRASH` の試行は実行者の測りのまま（【要決定 4】の結果に合わせる） |
+| T14 | 止まった試行は `TRIAL_STOPPED`。`GRADER_CRASH` の試行は実行者の測りのまま（11 章の 4 の決定） |
 | T15 | `analysis_plan_ref` が spec の値でない分析を拒む |
 | T16 | 採点し直し：記録の `artifact_ref` と置き場の結び付きが違えば `ARTIFACT_MISMATCH`。同じなら採点し直す |
 | T17 | `_counted` の v2：各欄（`measured` を含む）を変えると digest が変わる。本体の完全一致（domain `counted/v2`） |
