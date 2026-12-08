@@ -20,20 +20,41 @@ record is stored but a stop it owes cannot be written, the answer is
 written again, and the owed stop (which already stops its month) is written later.
 A hold whose month is stopped is written but answered with
 ``SpendHoldNotSendableError``: its call is not sent (G06d part 4).
+
+The mark (G06e, Q12 2.1): the ledger keeps the state it has verified and reads on from
+its ``head_seq``, the mark's own record again first. That record must be the one it
+verified (else ``SpendIntegrityError``: ``SEQ``, ``PREV_HASH`` or ``SIGNATURE`` as
+``fold`` names them, ``MARK_MISMATCH`` for another P1-signed record, ``MARK_MISSING``
+when the stored ledger is shorter); only the records after it are folded
+(``fold_more``), on a copy, so a state given out never changes and a record that
+fails moves nothing (Q12 2.2). With a ``SpendCheckpointStore`` the mark is saved
+whenever it moves and loaded after a restart (``agent_core.spend.checkpoint``); a
+broken checkpoint is read from the start (``checkpoint_problem == "BROKEN"``), a
+rewritten one is refused. A read that fails part way still verifies and keeps the
+records it received (``StoreReadError.partial``) and saves the mark before it answers
+``UNAVAILABLE``, so a ledger of any size loads over enough read windows. A checkpoint
+that cannot be loaded or saved is ``SpendStoreError("CHECKPOINT_UNAVAILABLE")``.
+
+``settle_unsent_hold`` (G06e) settles, with ``kept=0``, a hold the ledger shows was
+not sent (``HoldView.unsent``); any other hold is ``HOLD_MAY_HAVE_BEEN_SENT``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from agent_core.spend.chain import entry_message, seal
+from agent_core.spend.checkpoint import SpendCheckpointStore, make_checkpoint, read_checkpoint
 from agent_core.spend.errors import (
     SpendConflictError,
     SpendHoldNotSendableError,
+    SpendIntegrityError,
     SpendRefusedError,
     SpendStopPendingError,
     SpendStoreError,
 )
 from agent_core.spend.signer import Signer
-from agent_core.spend.state import SpendLedgerState, fold, valid_ledger_id
+from agent_core.spend.state import SpendLedgerState, fold, fold_more, valid_ledger_id
 from agent_core.spend.store import (
     AppendStatus,
     SpendLedgerStore,
@@ -71,7 +92,11 @@ class SpendLedger:
 
     ``ledger_id`` names this ledger (G06d); it is required with ``owner_verifier``,
     because the owner's ``MONTH_RESUME`` signature covers it. Each ledger needs its
-    own id: two ledgers given the same id are one ledger to the owner's signature."""
+    own id: two ledgers given the same id are one ledger to the owner's signature.
+
+    ``checkpoint`` (G06e) keeps the verified mark across restarts; one handle per
+    checkpoint (a second handle saving an older mark only makes the next restart read
+    more)."""
 
     def __init__(
         self,
@@ -81,6 +106,7 @@ class SpendLedger:
         verifier: Signer | None = None,
         owner_verifier: Signer | None = None,
         ledger_id: str | None = None,
+        checkpoint: SpendCheckpointStore | None = None,
     ) -> None:
         self._store = store
         self._signer = signer
@@ -94,19 +120,91 @@ class SpendLedger:
             raise ValueError("LEDGER_ID_REQUIRED")
         self._owner = owner_verifier
         self._ledger_id = None if ledger_id is None else valid_ledger_id(ledger_id)
+        self._checkpoint = checkpoint
+        self._mark: SpendLedgerState | None = None
+        self._saved_head = -1
+        self.checkpoint_problem: str | None = None
 
     @property
     def ledger_id(self) -> str | None:
         return self._ledger_id
 
     def state(self) -> SpendLedgerState:
+        base = self._mark if self._mark is not None else self._load()
+        from_seq = base.head_seq if base is not None and base.head_seq > 0 else 1
         try:
-            entries = self._store.read(1)
+            entries = self._store.read(from_seq)
         except StoreReadError as exc:
+            if exc.partial:
+                self._advance(base, exc.partial)  # what was received and verified stays
             raise SpendStoreError("UNAVAILABLE") from exc
         except Exception as exc:  # outside the store's contract: fail closed (G06b)
             raise SpendStoreError("UNAVAILABLE") from exc
-        return fold(entries, self._verifier, owner_verifier=self._owner, ledger_id=self._ledger_id)
+        return self._advance(base, entries)
+
+    # ---------------------------------------------------------------- the mark (G06e)
+
+    def _advance(
+        self, base: SpendLedgerState | None, entries: tuple[SignedEntry, ...]
+    ) -> SpendLedgerState:
+        if base is None:
+            state = fold(
+                entries, self._verifier, owner_verifier=self._owner, ledger_id=self._ledger_id
+            )
+        else:
+            rest = self._after_mark(base, entries)
+            state = fold_more(base, rest, self._verifier) if rest else base
+        self._mark = state
+        self._save(state)
+        return state
+
+    def _after_mark(
+        self, base: SpendLedgerState, entries: tuple[SignedEntry, ...]
+    ) -> tuple[SignedEntry, ...]:
+        """The records after the mark, once the first one read is the mark's own."""
+        head = base.head_entry
+        if head is None:
+            return entries
+        if not entries:
+            raise SpendIntegrityError("MARK_MISSING", head.seq)
+        first = entries[0]
+        if first != head:
+            if first.seq != head.seq:
+                raise SpendIntegrityError("SEQ", head.seq)
+            if first.prev_hash != head.prev_hash:
+                raise SpendIntegrityError("PREV_HASH", head.seq)
+            if not self._verifier.verify(entry_message(first), first.signature):
+                raise SpendIntegrityError("SIGNATURE", head.seq)
+            raise SpendIntegrityError("MARK_MISMATCH", head.seq)
+        return entries[1:]
+
+    def _load(self) -> SpendLedgerState | None:
+        if self._checkpoint is None:
+            return None
+        try:
+            data = self._checkpoint.load()
+        except Exception as exc:  # any failure to load: the Run does not start
+            raise SpendStoreError("CHECKPOINT_UNAVAILABLE") from exc
+        if data is None:
+            return None
+        state = read_checkpoint(
+            data, self._verifier, owner_verifier=self._owner, ledger_id=self._ledger_id
+        )
+        if state is None:
+            self.checkpoint_problem = "BROKEN"  # read from the start, and saved again
+            return None
+        self._saved_head = state.head_seq
+        return state
+
+    def _save(self, state: SpendLedgerState) -> None:
+        if self._checkpoint is None or state.head_seq == self._saved_head:
+            return
+        data = make_checkpoint(state, self._signer)
+        try:
+            self._checkpoint.save(data)
+        except Exception as exc:  # any failure to save: the Run does not start
+            raise SpendStoreError("CHECKPOINT_UNAVAILABLE") from exc
+        self._saved_head = state.head_seq
 
     # ---------------------------------------------------------------- writes
 
@@ -188,6 +286,26 @@ class SpendLedger:
     def settle_hold(self, *, hold_id: str, settle_id: str, kept: int) -> SignedEntry:
         return self._write_then_stops(HoldSettle(hold_id=hold_id, settle_id=settle_id, kept=kept))
 
+    def settle_unsent_hold(self, *, hold_id: str, settle_id: str) -> SignedEntry:
+        """Reconciliation of a call that was not sent (G06e, the decision on G06d part 4's
+        point 1): its hold is settled with ``kept=0``, so it no longer counts in its month.
+        Only for a hold the ledger shows was not sent (``HoldView.unsent``: written while
+        its month was stopped, no ``MONTH_RESUME`` of that month since); checked on the
+        state each append is made on. Otherwise ``SpendRefusedError``: ``UNKNOWN_HOLD``,
+        ``HOLD_SETTLED`` or ``HOLD_MAY_HAVE_BEEN_SENT``."""
+
+        def unsent(state: SpendLedgerState) -> None:
+            view = state.hold(hold_id)
+            if view is None:
+                raise SpendRefusedError("UNKNOWN_HOLD")
+            if view.settled:
+                raise SpendRefusedError("HOLD_SETTLED")
+            if not view.unsent:
+                raise SpendRefusedError("HOLD_MAY_HAVE_BEEN_SENT")
+
+        body = HoldSettle(hold_id=hold_id, settle_id=settle_id, kept=0)
+        return self._write_then_stops(body, guard=unsent)
+
     def write_owed_stops(self) -> tuple[SignedEntry, ...]:
         """Record every month stop the ledger owes (G06b). An owed stop already stops
         its month; this writes it down. Returns the stops written or found."""
@@ -245,8 +363,12 @@ class SpendLedger:
 
     # ---------------------------------------------------------------- core
 
-    def _write_then_stops(self, body: Charge | HoldNextMonth | HoldSettle) -> SignedEntry:
-        entry = self._write(body)
+    def _write_then_stops(
+        self,
+        body: Charge | HoldNextMonth | HoldSettle,
+        guard: Callable[[SpendLedgerState], None] | None = None,
+    ) -> SignedEntry:
+        entry = self._write(body, guard)
         try:
             self.write_owed_stops()
         except SpendStoreError as exc:
@@ -257,13 +379,19 @@ class SpendLedger:
             ) from exc
         return entry
 
-    def _write(self, body: Body | MonthStop | MonthResume) -> SignedEntry:
+    def _write(
+        self,
+        body: Body | MonthStop | MonthResume,
+        guard: Callable[[SpendLedgerState], None] | None = None,
+    ) -> SignedEntry:
         key = idempotency_key(body)
         for _ in range(MAX_ATTEMPTS):
             state = self.state()
             found = state.entry_by_key(key)
             if found is not None:
                 return _same(found, body)
+            if guard is not None:
+                guard(state)  # on the state this append is made on (G06e)
             state.check(body)
             entry = seal(
                 seq=state.head_seq + 1, prev_hash=state.head_hash, body=body, signer=self._signer

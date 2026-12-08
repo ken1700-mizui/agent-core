@@ -19,13 +19,23 @@ removed by ``canonicalize`` from the query and from the strings of a JSON body
 (written or as ``\\uXXXX``), so the request carried is the text the inspector
 checks; a request still holding one is refused (``FORMAT_CHAR_NOT_ALLOWED``).
 The path and header values are ASCII by their own rules.
+
+G06e (Q12, the decision on G06d's 8.4): a format character written encoded
+(``%E2%80%8E``, ``\\u200e`` written in the text, ``&#x200E;``, ``&lrm;``) is refused
+too (``FORMAT_CHAR_NOT_ALLOWED``), wherever it is carried: each text is also looked at
+decoded once of each kind, in the inspector's order (percent, ``\\uXXXX``, HTML,
+``\\uXXXX``). ``canonicalize`` does not decode what is carried; it refuses it. So the
+text the inspector checks (decoded, format characters removed) has nothing removed
+that the carried text still holds.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
+import re
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -58,6 +68,8 @@ _FORMAT_EXTRA = (
     | frozenset({0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0})
 )
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
+_BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
 
 
 def is_format_char(ch: str) -> bool:
@@ -73,6 +85,51 @@ def strip_format_chars(text: str) -> str:
 
 def has_format_chars(text: str) -> bool:
     return not text.isascii() and any(is_format_char(c) for c in text)
+
+
+def _decode_percent(text: str) -> str:
+    """Percent escapes back to bytes, read as UTF-8 (bad sequences replaced)."""
+    if "%" not in text:
+        return text
+    out = bytearray()
+    i = 0
+    while i < len(text):
+        m = _PERCENT.match(text, i)
+        if m is not None:
+            out.append(int(m.group(1), 16))
+            i = m.end()
+        else:
+            out.extend(text[i].encode("utf-8", "surrogatepass"))
+            i += 1
+    return out.decode("utf-8", "replace")
+
+
+def _decode_backslash_u(text: str) -> str:
+    """``\\uXXXX`` escapes back to characters (surrogate pairs joined)."""
+    if "\\u" not in text:
+        return text
+    joined = _BACKSLASH_U.sub(lambda m: chr(int(m.group(1), 16)), text)
+    return joined.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def decoded_forms(text: str) -> Iterator[str]:
+    """G06e: the text and its forms decoded once of each kind, in the inspector's order
+    (percent, ``\\uXXXX``, HTML, ``\\uXXXX``), each once."""
+    seen: set[str] = set()
+    for first in (text, _decode_percent(text)):
+        for second in (first, _decode_backslash_u(first)):
+            for third in (second, html.unescape(second)):
+                for form in (third, _decode_backslash_u(third)):
+                    if form not in seen:
+                        seen.add(form)
+                        yield form
+
+
+def has_encoded_format_chars(text: str) -> bool:
+    """G06e: a format character in the text or in one of its decoded forms."""
+    if not any(c in text for c in "%\\&"):
+        return has_format_chars(text)
+    return any(has_format_chars(form) for form in decoded_forms(text))
 
 
 def _hex4(text: str, at: int) -> bool:
@@ -357,11 +414,12 @@ def _check_body(req: CanonicalRequest) -> object:
 
 
 def _check_format_chars(req: CanonicalRequest, body: object) -> None:
-    """G06d: no format character in what is carried (``canonicalize`` removes them)."""
+    """G06d: no format character in what is carried (``canonicalize`` removes them).
+    G06e: nor one written encoded (``has_encoded_format_chars``)."""
     texts = [req.path, *(t for pair in req.query for t in pair), *(v for _, v in req.headers)]
     texts += [v for v in (req.content_type, req.content_encoding) if v is not None]
-    if any(has_format_chars(t) for t in texts) or any(
-        has_format_chars(t) for t in json_strings(body)
+    if any(has_encoded_format_chars(t) for t in texts) or any(
+        has_encoded_format_chars(t) for t in json_strings(body)
     ):
         raise EgressRefusedError("FORMAT_CHAR_NOT_ALLOWED")
 

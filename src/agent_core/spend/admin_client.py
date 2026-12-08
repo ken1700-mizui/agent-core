@@ -16,10 +16,11 @@ The message format is P3's (``agent_core_egress.ledger_admin``), written again
 here because neither side may import the other; the G07 tests run both sides
 together, and a G06d test checks the two copies of the definitions are the same.
 
-P1 keeps the records it has read (G06d): a read asks P3 only for the records after
-them (``head_seq + 1``) and returns them with the kept ones. The records a read
-received before it failed part way are kept too (G06d, Q10 1). The G02 ledger still
-folds and verifies every record.
+The client keeps no record (G06e, Q12 2.2): a read asks P3 for the records from
+``from_seq`` on, page by page, and returns them. P1's G02 ledger keeps what it has
+verified and asks only from its mark (G06e, Q12 2.1). A read that fails part way
+raises ``StoreReadError`` with the records received before the failure
+(``partial``), unverified; the ledger verifies them and keeps what passes.
 
 No socket here: the AF_UNIX link (with the P3 peer check) comes at
 integration. Only P1's Run start and reconciliation may hold a link; the agent,
@@ -133,7 +134,6 @@ class LedgerAdminStore:
 
     def __init__(self, link: AdminLink) -> None:
         self._link = link
-        self._kept: tuple[SignedEntry, ...] = ()  # the records read so far, seq 1 on (G06d)
 
     def _send(self, request: bytes) -> bytes:
         if len(request) > MAX_REQUEST_BYTES:
@@ -193,25 +193,18 @@ class LedgerAdminStore:
     # ------------------------------------------------------------------ read
 
     def read(self, from_seq: int) -> tuple[SignedEntry, ...]:
-        """The records from ``from_seq`` on: the kept ones and those P3 has after them.
-
-        The records received are kept even when the read fails part way (G06d, Q10 1):
-        the read still fails, and the next one goes on after them, so a ledger longer
-        than one window's reads loads over several windows. The kept records are
-        replaced only by a longer run read from seq 1 (several handles may read at
-        once; the ledger only grows)."""
-        found = list(self._kept)
+        """The records from ``from_seq`` on. Nothing is kept (G06e). A failure part way
+        is a ``StoreReadError`` whose ``partial`` holds the records received before it."""
+        found: list[SignedEntry] = []
         try:
-            self._read_after(found)
-        finally:
-            if len(found) > len(self._kept):
-                self._kept = tuple(found)
-        return tuple(found[max(from_seq, 1) - 1 :])
+            self._read_from(max(from_seq, 1), found)
+        except StoreReadError as exc:
+            raise StoreReadError(*exc.args, partial=tuple(found)) from exc
+        return tuple(found)
 
-    def _read_after(self, found: list[SignedEntry]) -> None:
-        """Add to ``found`` the records after it, one page at a time; each record is
-        added only once it is known to follow the last."""
-        next_seq = len(found) + 1
+    def _read_from(self, next_seq: int, found: list[SignedEntry]) -> None:
+        """Add to ``found`` the records from ``next_seq`` on, one page at a time; each
+        record is added only once it is known to follow the last."""
         for _ in range(MAX_READ_PAGES):
             entries, complete = self._page(next_seq)
             for entry in entries:

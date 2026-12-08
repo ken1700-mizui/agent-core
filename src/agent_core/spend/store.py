@@ -6,7 +6,8 @@ the ones the ledger admin channel carries (E 41):
 - ``append_conditional(entry, expected_head_seq)``: stores the entry only when the
   head is still ``expected_head_seq`` and no record has the entry's idempotency
   key. A key already used returns ``DUPLICATE`` with the stored record.
-- ``read(from_seq)``: the records from ``from_seq`` on.
+- ``read(from_seq)``: the records from ``from_seq`` on. A read that fails part way
+  may give the records it received (``StoreReadError.partial``).
 
 A store that cannot append conditionally is not used as the independent ledger
 (E 34.3). Which external store has the property is not verified (EXT).
@@ -43,7 +44,13 @@ class StoreOutcomeUnknownError(Exception):
 
 
 class StoreReadError(Exception):
-    """The store could not be read."""
+    """The store could not be read. ``partial`` holds the records received before the
+    failure, in ``seq`` order from the ``from_seq`` asked for and without gaps; they are
+    not verified (G06e: the ledger verifies them and keeps only what passes)."""
+
+    def __init__(self, *args: object, partial: tuple[SignedEntry, ...] = ()) -> None:
+        super().__init__(*args)
+        self.partial = partial
 
 
 class SpendLedgerStore(Protocol):

@@ -42,13 +42,16 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
 - ``HOLD_NEXT_MONTH`` (G04 decision 3): the allocation exists; the hold's month is
   later than the allocation's; the amount is at most ``amount_max``; one hold per
   call of the allocation and month (G06c); the holds of the allocation (in every
-  month; a settled one counts ``kept``) with the new one sum to at most
-  ``amount_max`` (G06d, ``HOLDS_ABOVE_ALLOCATION``). No cap and no stopped month
+  month; a settled one counts ``kept``) with the new one and the allocation's charged
+  amount (``actual + pending``, G06e) sum to at most ``amount_max`` (G06d,
+  ``HOLDS_ABOVE_ALLOCATION``). No cap and no stopped month
   refuses it: it records a call that has happened and may be billed to that month.
   ``HOLD_SETTLE``: once per hold; what it keeps (``kept``) stays counted in full. A
   hold counts toward its month's usage (its amount until settled, then ``kept``), so
   toward the monthly cap of every later ``ALLOCATE`` and every ``ENVELOPE_OPEN`` of
-  that month. It uses no envelope's room.
+  that month. It uses no envelope's room. A hold written while its month is stopped,
+  with no ``MONTH_RESUME`` of that month since, is ``unsent`` (G06e): every answer to
+  its call was ``SpendHoldNotSendableError``, so the call was not sent.
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
@@ -57,14 +60,19 @@ body and used once, and every record valid against the state before it. Any fail
 ``SpendIntegrityError``, also an exception while a checked record is applied (G06d:
 ``RULE:<reason>`` or ``APPLY_ERROR``). A truncated or wholly older ledger passes ``fold``; only
 the external witness (E 21.4, G09) finds it.
+
+``fold_more`` (G06e) goes on from a folded state with the records that follow it, with
+the same checks, on a copy: the state it was given does not change. The checkpoint
+body (``to_checkpoint_body`` / ``from_checkpoint_body``) is the whole folded state.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -137,6 +145,7 @@ class _Hold:
     amount: int
     settled: bool = False
     kept: int = 0
+    unsent: bool = False
 
 
 @dataclass
@@ -189,6 +198,7 @@ class HoldView:
     settled: bool
     kept: int
     usage: int
+    unsent: bool = False
 
 
 class SpendLedgerState:
@@ -213,8 +223,127 @@ class SpendLedgerState:
         self._plans: set[str] = set()
         self._runs: set[str] = set()
         self._holds: dict[str, _Hold] = {}
+        self._head: SignedEntry | None = None
+
+    def _copy(self) -> SpendLedgerState:
+        """A copy that shares nothing mutable with this state (G06e)."""
+        new = SpendLedgerState(
+            owner_verifier=self._owner, p1_key_id=self._p1_key_id, ledger_id=self._ledger_id
+        )
+        new._months = {k: replace(v) for k, v in self._months.items()}
+        new.head_seq = self.head_seq
+        new.head_hash = self.head_hash
+        new._allocs = {k: replace(v) for k, v in self._allocs.items()}
+        new._envelopes = {k: replace(v) for k, v in self._envelopes.items()}
+        new._by_key = dict(self._by_key)
+        new._plans = set(self._plans)
+        new._runs = set(self._runs)
+        new._holds = {k: replace(v) for k, v in self._holds.items()}
+        new._head = self._head
+        return new
+
+    # ---------------------------------------------------------------- checkpoint (G06e)
+
+    def to_checkpoint_body(self) -> dict[str, Any]:
+        """The whole folded state as JSON values (``agent_core.spend.checkpoint`` signs it)."""
+        return {
+            "ledger_id": self._ledger_id,
+            "p1_key_id": self._p1_key_id,
+            "head_seq": self.head_seq,
+            "head_hash": self.head_hash,
+            "entries": [e.model_dump(mode="json") for e in self._by_key.values()],
+            "allocs": [_record(a) for a in self._allocs.values()],
+            "envelopes": [_record(e) for e in self._envelopes.values()],
+            "holds": [_record(h) for h in self._holds.values()],
+            "months": [
+                {
+                    "month": month,
+                    "stops": m.stops,
+                    "resumes": m.resumes,
+                    "stop_hash": m.stop_hash,
+                    "owed": None if m.owed is None else [m.owed[0], m.owed[1]],
+                }
+                for month, m in self._months.items()
+            ],
+        }
+
+    @classmethod
+    def from_checkpoint_body(
+        cls,
+        body: object,
+        *,
+        verifier: Signer,
+        owner_verifier: Signer | None = None,
+    ) -> SpendLedgerState:
+        """The state a checkpoint body holds. Its records are checked one by one (seq,
+        chain, P1's signature, key; linear, not ``fold``'s rules) and must match its head
+        and the kinds of its other parts; any other shape is ``ValueError``."""
+        raw = _fields(body, _BODY_FIELDS)
+        ledger_id = raw["ledger_id"]
+        if ledger_id is not None:
+            ledger_id = valid_ledger_id(ledger_id)
+        if raw["p1_key_id"] != verifier.key_id:
+            raise ValueError("CHECKPOINT_KEY")
+        state = cls(owner_verifier=owner_verifier, p1_key_id=verifier.key_id, ledger_id=ledger_id)
+        if not isinstance(raw["entries"], list):
+            raise ValueError("CHECKPOINT_FORM")
+        prev = GENESIS_HASH
+        for number, item in enumerate(raw["entries"], 1):
+            entry = _entry(item)
+            if entry.seq != number or entry.prev_hash != prev:
+                raise ValueError("CHECKPOINT_CHAIN")
+            if not verifier.verify(entry_message(entry), entry.signature):
+                raise ValueError("CHECKPOINT_CHAIN")
+            key = entry.idempotency_key
+            if key != idempotency_key(entry.body) or key in state._by_key:
+                raise ValueError("CHECKPOINT_CHAIN")
+            state._by_key[key] = entry
+            state._head = entry
+            prev = entry_hash(entry)
+        if raw["head_seq"] != len(state._by_key) or raw["head_hash"] != prev:
+            raise ValueError("CHECKPOINT_HEAD")
+        state.head_seq, state.head_hash = len(state._by_key), prev
+        for item in _list(raw["allocs"]):
+            a = _Alloc(**_typed(item, _ALLOC_TYPES))
+            state._allocs[a.alloc_id] = a
+            state._plans.add(a.run_plan_id)
+            state._runs.add(a.run_id)
+        for item in _list(raw["envelopes"]):
+            e = _Envelope(**_typed(item, _ENVELOPE_TYPES))
+            state._envelopes[e.envelope_id] = e
+        for item in _list(raw["holds"]):
+            h = _Hold(**_typed(item, _HOLD_TYPES))
+            state._holds[h.hold_id] = h
+        for item in _list(raw["months"]):
+            month, mark = _month(item)
+            state._months[month] = mark
+        bodies = [e.body for e in state._by_key.values()]
+        parts = (
+            (state._allocs, {b.alloc_id for b in bodies if isinstance(b, Allocate)}),
+            (state._envelopes, {b.envelope_id for b in bodies if isinstance(b, EnvelopeOpen)}),
+            (state._holds, {b.hold_id for b in bodies if isinstance(b, HoldNextMonth)}),
+        )
+        for part, ids in parts:
+            if set(part) != ids:
+                raise ValueError("CHECKPOINT_PARTS")
+        if len(state._plans) != len(state._allocs) or len(state._runs) != len(state._allocs):
+            raise ValueError("CHECKPOINT_PARTS")
+        return state
 
     # ---------------------------------------------------------------- reads
+
+    @property
+    def head_entry(self) -> SignedEntry | None:
+        """The record at ``head_seq`` (``None`` for an empty ledger)."""
+        return self._head
+
+    @property
+    def p1_key_id(self) -> str:
+        return self._p1_key_id
+
+    @property
+    def ledger_id(self) -> str | None:
+        return self._ledger_id
 
     def entry_by_key(self, key: str) -> SignedEntry | None:
         return self._by_key.get(key)
@@ -439,7 +568,7 @@ class SpendLedgerState:
             if (h.alloc_id, h.month, h.call_id) == (b.alloc_id, b.month, b.call_id):
                 raise SpendRefusedError("HOLD_EXISTS")
         held = _add(*(_hold_usage(h) for h in self._holds.values() if h.alloc_id == b.alloc_id))
-        if _add(held, b.amount) > a.amount_max:
+        if _add(held, a.actual, a.pending, b.amount) > a.amount_max:
             raise SpendRefusedError("HOLDS_ABOVE_ALLOCATION")
         _add(self.month_usage(b.month), b.amount)
 
@@ -490,14 +619,16 @@ class SpendLedgerState:
             self._owe_stop(a.month, entry.seq, before_total, reason)
         elif isinstance(b, HoldNextMonth):
             before_total = self.month_total(b.month)
-            self._holds[b.hold_id] = _Hold(
+            hold = _Hold(
                 hold_id=b.hold_id,
                 alloc_id=b.alloc_id,
                 month=b.month,
                 call_id=b.call_id,
                 amount=b.amount,
             )
+            self._holds[b.hold_id] = hold
             self._owe_stop(b.month, entry.seq, before_total, None)
+            hold.unsent = self.month_stopped(b.month)  # after the stop it may owe (G06e)
         elif isinstance(b, HoldSettle):
             h = self._holds[b.hold_id]
             before_total = self.month_total(h.month)
@@ -511,6 +642,9 @@ class SpendLedgerState:
             mark.stop_hash = entry_hash(entry)
         elif isinstance(b, MonthResume):
             self._months[b.month].resumes += 1
+            for h in self._holds.values():
+                if h.month == b.month:
+                    h.unsent = False  # its call may be answered and sent now (G06e)
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount
@@ -518,6 +652,7 @@ class SpendLedgerState:
         self._by_key[entry.idempotency_key] = entry
         self.head_seq = entry.seq
         self.head_hash = entry_hash(entry)
+        self._head = entry
 
     def _owe_stop(self, month: str, seq: int, before_total: int, reason: str | None) -> None:
         """Latch a stop for ``month`` if the record at ``seq`` put it over a limit."""
@@ -544,7 +679,80 @@ def _hold_view(h: _Hold) -> HoldView:
         settled=h.settled,
         kept=h.kept,
         usage=_hold_usage(h),
+        unsent=h.unsent,
     )
+
+
+_BODY_FIELDS = frozenset(
+    {"ledger_id", "p1_key_id", "head_seq", "head_hash", "entries", "allocs", "envelopes",
+     "holds", "months"}
+)  # fmt: skip
+_ALLOC_TYPES: dict[str, type] = {
+    "alloc_id": str, "run_plan_id": str, "run_id": str, "env_id": str, "envelope_id": str,
+    "month": str, "amount_max": int, "actual": int, "pending": int, "released": int,
+    "release_done": bool,
+}  # fmt: skip
+_ENVELOPE_TYPES: dict[str, type] = {
+    "envelope_id": str, "env_id": str, "month": str, "amount": int, "monthly_cap": int,
+    "open": bool,
+}  # fmt: skip
+_HOLD_TYPES: dict[str, type] = {
+    "hold_id": str, "alloc_id": str, "month": str, "call_id": str, "amount": int,
+    "settled": bool, "kept": int, "unsent": bool,
+}  # fmt: skip
+_MONTH_FIELDS = frozenset({"month", "stops", "resumes", "stop_hash", "owed"})
+_SIGNED_ENTRY = TypeAdapter(SignedEntry)
+
+
+def _record(item: _Alloc | _Envelope | _Hold) -> dict[str, Any]:
+    return dict(vars(item))
+
+
+def _fields(raw: object, names: frozenset[str]) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != names:
+        raise ValueError("CHECKPOINT_FORM")
+    return raw
+
+
+def _list(raw: object) -> list[Any]:
+    if not isinstance(raw, list):
+        raise ValueError("CHECKPOINT_FORM")
+    return raw
+
+
+def _typed(raw: object, types: dict[str, type]) -> dict[str, Any]:
+    """The record's fields, each of exactly its type (an amount never negative)."""
+    out = _fields(raw, frozenset(types))
+    for name, kind in types.items():
+        value = out[name]
+        if type(value) is not kind:
+            raise ValueError("CHECKPOINT_FORM")
+        if isinstance(value, int) and not isinstance(value, bool) and not 0 <= value <= MAX_AMOUNT:
+            raise ValueError("CHECKPOINT_FORM")
+    return out
+
+
+def _month(raw: object) -> tuple[str, _MonthMark]:
+    m = _fields(raw, _MONTH_FIELDS)
+    stops, resumes, stop_hash, owed = m["stops"], m["resumes"], m["stop_hash"], m["owed"]
+    if type(m["month"]) is not str or type(stops) is not int or type(resumes) is not int:
+        raise ValueError("CHECKPOINT_FORM")
+    if not 0 <= resumes <= stops or (stop_hash is not None and type(stop_hash) is not str):
+        raise ValueError("CHECKPOINT_FORM")
+    if owed is not None:
+        if not isinstance(owed, list) or len(owed) != 2:
+            raise ValueError("CHECKPOINT_FORM")
+        if type(owed[0]) is not str or type(owed[1]) is not int:
+            raise ValueError("CHECKPOINT_FORM")
+        owed = (owed[0], owed[1])
+    return m["month"], _MonthMark(stops=stops, resumes=resumes, stop_hash=stop_hash, owed=owed)
+
+
+def _entry(raw: object) -> SignedEntry:
+    try:
+        return _SIGNED_ENTRY.validate_json(json.dumps(raw, allow_nan=False))
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise ValueError("CHECKPOINT_FORM") from exc
 
 
 def _lowest(caps: list[int]) -> int:
@@ -580,6 +788,24 @@ def fold(
     state = SpendLedgerState(
         owner_verifier=owner_verifier, p1_key_id=verifier.key_id, ledger_id=ledger_id
     )
+    _fold_into(state, entries, verifier)
+    return state
+
+
+def fold_more(
+    state: SpendLedgerState, entries: Iterable[SignedEntry], verifier: Signer
+) -> SpendLedgerState:
+    """G06e: the state after ``state`` and the records that follow it (from
+    ``state.head_seq + 1``), each checked as ``fold`` checks it. Works on a copy:
+    ``state`` is not changed, also when a record fails."""
+    if verifier.key_id != state.p1_key_id:
+        raise ValueError("VERIFIER_MISMATCH")
+    more = state._copy()
+    _fold_into(more, entries, verifier)
+    return more
+
+
+def _fold_into(state: SpendLedgerState, entries: Iterable[SignedEntry], verifier: Signer) -> None:
     for entry in entries:
         if entry.seq != state.head_seq + 1:
             raise SpendIntegrityError("SEQ", entry.seq)
@@ -601,7 +827,6 @@ def fold(
             raise SpendIntegrityError(f"RULE:{exc.reason}", entry.seq) from exc
         except Exception as exc:
             raise SpendIntegrityError("APPLY_ERROR", entry.seq) from exc
-    return state
 
 
 # -------------------------------------------------------------------- restore (E 34.6)
