@@ -37,7 +37,7 @@ _IGNORED = frozenset({"os.getenv", "os.putenv", "os.unsetenv", "os.kill", "os.ge
 _CODE = (".py", ".pyc", ".so", ".pth", ".pyi")
 MEMORY = frozenset({":memory:"})
 
-_state: dict[str, Any] = {"stages": [], "log": [], "busy": False, "on": False}
+_state: dict[str, Any] = {"stages": [], "log": [], "busy": False, "on": False, "entered": []}
 
 
 def _kept(event: str) -> bool:
@@ -52,7 +52,7 @@ def _target(args: tuple[Any, ...]) -> str:
         return f"<fd {target}>"
     if isinstance(target, (str, bytes, os.PathLike)):
         return os.fsdecode(target)
-    return repr(target)[:120]
+    return "<object " + type(target).__name__ + ">"
 
 
 def _note(event: str, args: tuple[Any, ...]) -> None:
@@ -96,6 +96,8 @@ def kind(target: str) -> str:
         return "memory"
     if target.startswith("<fd "):
         return "descriptor"
+    if target.startswith("<object "):
+        return "object"
     if target.startswith("/proc/self/fd/") or target.startswith("/dev/fd/"):
         return "proc-fd"
     if target.startswith("/"):
@@ -118,12 +120,25 @@ class Trace:
 
     def evidence(self, stage: str) -> list[tuple[str, str]]:
         """The operations of ``stage`` on files: all but code and C5's
-        ``sqlite3.connect(":memory:")``."""
-        return [
-            (e, t)
-            for e, t in self.ops(stage)
-            if not (kind(t) == "memory" and e.startswith("sqlite3.connect"))
-        ]
+        ``sqlite3.connect(":memory:")`` -- that event and the
+        ``sqlite3.connect/handle`` event of the same connection, which
+        immediately follows it (its target is the connection object)."""
+        out: list[tuple[str, str]] = []
+        memory = False
+        for e, t in self.ops(stage):
+            if e == "sqlite3.connect" and kind(t) == "memory":
+                memory = True
+                continue
+            if e == "sqlite3.connect/handle" and memory:
+                memory = False
+                continue
+            memory = False
+            out.append((e, t))
+        return out
+
+    def entered(self, stage: str) -> int:
+        """How many times ``stage`` was entered (the wrap took effect)."""
+        return list(_state["entered"]).count(stage)
 
     def counted(self, stage: str) -> Counter[str]:
         return Counter(kind(t) for _, t in self.evidence(stage))
@@ -132,6 +147,8 @@ class Trace:
 @contextmanager
 def stage(name: str) -> Iterator[None]:
     _state["stages"].append(name)
+    if _state["on"]:
+        _state["entered"].append(name)
     try:
         yield
     finally:
@@ -142,7 +159,7 @@ def install(monkeypatch: pytest.MonkeyPatch) -> Trace:
     """Wrap the stat family, the descriptor reads and the use; record."""
     for name in _WRAPPED:
         monkeypatch.setattr(os, name, _wrapper(name))
-    _state.update(stages=[], log=[], busy=False, on=False)
+    _state.update(stages=[], log=[], busy=False, on=False, entered=[])
     monkeypatch.setitem(_state, "on", True)  # off again at the test's end
     if _formal_is_c6():
         real_consume = c6.Pipeline.consume
