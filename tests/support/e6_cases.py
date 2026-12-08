@@ -631,6 +631,23 @@ def _stop_sender(x: CaseExecution, register: dict[str, Any]) -> str | None:
 def _evidence_problem(
     name: str, mine: list[dict[str, Any]], x: CaseExecution, events: list[dict[str, Any]]
 ) -> str | None:
+    """``_evidence_problem_of`` with the path reader (``accept_e6``'s)."""
+    return _evidence_problem_of(name, mine, x, events, _path_diagnostic)
+
+
+def _path_diagnostic(source: Any) -> DiagnosticVerdict:
+    """A diagnostic source's verdict read by path (not formal)."""
+    verdict: DiagnosticVerdict = source.verify()
+    return verdict
+
+
+def _evidence_problem_of(
+    name: str,
+    mine: list[dict[str, Any]],
+    x: CaseExecution,
+    events: list[dict[str, Any]],
+    diagnostic: Callable[[Any], DiagnosticVerdict],
+) -> str | None:
     """D62-08, D64-07: each piece of evidence DERIVED from original
     observations bound to this run, case and receipt. A problem starting
     with "no " is missing evidence; any other is contrary evidence."""
@@ -670,7 +687,7 @@ def _evidence_problem(
     if name == "removal":
         if x.diagnostic is None:
             return f"no removal evidence (needs the E-6 {ADAPTER_OF['removal']})"
-        verdict = x.diagnostic.verify()
+        verdict = diagnostic(x.diagnostic)  # D123 (W62 U5): the judgement's own reader
         if not verdict.complete:
             return "no complete diagnostic collection: " + "; ".join(verdict.problems[:3])
         target = register.get("target")
@@ -784,6 +801,18 @@ def evaluate_case(
     *,
     approved: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Verdict:
+    """``_evaluate_case`` with the path reader (``accept_e6``'s, the tests')."""
+    return _evaluate_case(case, x, events, approved=approved, diagnostic=_path_diagnostic)
+
+
+def _evaluate_case(
+    case: CaseDef,
+    x: CaseExecution,
+    events: list[dict[str, Any]],
+    *,
+    approved: Mapping[str, Mapping[str, Any]] | None = None,
+    diagnostic: Callable[[Any], DiagnosticVerdict],
+) -> Verdict:
     """The case's expectation for ``x.state``, EVERY piece of its required
     evidence -- derived here from the original observations and the
     authenticated main record ``events`` -- and the invariants of every
@@ -822,7 +851,7 @@ def evaluate_case(
         elif not all(p.refused for p in during):
             reasons.append("new work was admitted while a stop was unconfirmed")
     for name in case.evidence:
-        problem = _evidence_problem(name, mine, x, events)
+        problem = _evidence_problem_of(name, mine, x, events, diagnostic)
         if problem is None:
             continue
         (missing if problem.startswith("no ") else reasons).append(problem)
@@ -1309,6 +1338,20 @@ def journal_outcome(
     after_seq: int,
     snapshots: tuple[Any, ...] = (),
 ) -> tuple[list[str], list[str], P1Outcome | None]:
+    """``_journal_outcome`` with the path reader (``e6_p1_journal.reconstruct``)."""
+    from support.e6_p1_journal import reconstruct  # no import cycle at load
+
+    return _journal_outcome(attempt, p1_observations, after_seq, snapshots, rebuild=reconstruct)
+
+
+def _journal_outcome(
+    attempt: str,
+    p1_observations: list[Observation],
+    after_seq: int,
+    snapshots: tuple[Any, ...] = (),
+    *,
+    rebuild: Callable[[Any, str], Any],
+) -> tuple[list[str], list[str], P1Outcome | None]:
     """D69-03, D72 (D71-06): the attempt's P1 outcome, ORDER-INDEPENDENT and
     from P1's OWN records.
 
@@ -1327,7 +1370,7 @@ def journal_outcome(
     no reading may be later than it (a stale snapshot). Without a
     verifiable snapshot the outcome is unknown. Supplied ``P1Outcome``
     objects are compared with it, never used instead of it."""
-    from support.e6_p1_journal import P1EvidenceError, reconstruct  # no import cycle at load
+    from support.e6_p1_journal import P1EvidenceError  # no import cycle at load
 
     mine = [o for o in p1_observations if o.payload.get("attempt_id") == attempt]
     if not mine:
@@ -1375,7 +1418,7 @@ def journal_outcome(
         missing.append(f"attempt {attempt}: no snapshot of P1's journal for the final reading")
         return reasons, missing, None
     try:
-        record = reconstruct(found[0], attempt)
+        record = rebuild(found[0], attempt)  # D123 (W62 U6): the judgement's own reader
     except P1EvidenceError as exc:
         reasons.append(f"attempt {attempt}: {exc}")
         return reasons, missing, None
@@ -1441,6 +1484,178 @@ def slot_authorization(
     return DispatchAuthorization(invocation_id, a.operation, plan, a.phase, phase_now, targets)
 
 
+@dataclass(frozen=True)
+class JudgeInputs:
+    """D123 (W-C3a, W62 2.3): what the judgement reads of the run's files,
+    handed to it: the record's events (U1), the run's diagnostic collection
+    (U2), a diagnostic source's verdict (U3, U5), its content (U4), whether a
+    source may be used at all (U7) and the P1 record of an attempt (U6). The
+    judgement itself never reads a file: ``accept_e6`` gives it the path
+    readers (``path_inputs``), the formal acceptance the readers of the C6
+    lease (``_accept_verified``)."""
+
+    events: Callable[[], list[dict[str, Any]]]
+    run_diagnostic: Callable[[], DiagnosticVerdict]
+    diagnostic: Callable[[Any], DiagnosticVerdict]
+    source_problem: Callable[[Any], str | None]
+    content: Callable[[Any], str | None]
+    p1: Callable[[Any, str], Any]
+
+
+def path_inputs(spec: RunSpec, evidence: RunEvidence) -> JudgeInputs:
+    """The readers of the run's files by path (``accept_e6``, not formal)."""
+    from support.e6_p1_journal import reconstruct  # no import cycle at load
+
+    def events() -> list[dict[str, Any]]:
+        return load_record(evidence.record_path, evidence.key, spec.manifest)
+
+    def run_diagnostic() -> DiagnosticVerdict:
+        return DiagnosticSource(
+            evidence.record_path, evidence.key, spec.manifest.record_id, spec.diag_scope,
+            spec.run_id, spec.diag_required, spec.diag_approved_empty,
+        ).verify()  # fmt: skip
+
+    def content(source: Any) -> str | None:
+        found: str | None = source.content_identity()
+        return found
+
+    return JudgeInputs(
+        events=events,
+        run_diagnostic=run_diagnostic,
+        diagnostic=_path_diagnostic,
+        source_problem=lambda source: contained_diagnostic(source, evidence),
+        content=content,
+        p1=reconstruct,
+    )
+
+
+_UNOPENABLE = Path("/nonexistent/e6-c6")  # D123 (W62 2.3): never a file
+
+
+def _unopenable(evidence: RunEvidence) -> RunEvidence:
+    """The evidence with every path field replaced by a path that never
+    names a file (defence in depth: the formal judgement never opens one,
+    and an attempt would fail). The bundle's ``evidence_digest`` was checked
+    on the evidence as bound (stage d); the identities used by the judgement
+    (``evidence_identity``) hold no path."""
+    import dataclasses
+
+    def source(value: Any) -> Any:
+        if isinstance(value, DiagnosticSource):
+            return dataclasses.replace(value, record_path=_UNOPENABLE / "diagnostic")
+        return value
+
+    return dataclasses.replace(
+        evidence,
+        record_path=_UNOPENABLE / "record",
+        executions=tuple(
+            dataclasses.replace(x, diagnostic=source(x.diagnostic)) for x in evidence.executions
+        ),
+        independents=tuple(
+            dataclasses.replace(ix, evidence=source(ix.evidence))
+            if isinstance(getattr(ix, "evidence", None), DiagnosticSource)
+            else ix
+            for ix in evidence.independents
+        ),
+        p1_snapshots=tuple(
+            dataclasses.replace(s, path=_UNOPENABLE / "p1") for s in evidence.p1_snapshots
+        ),
+    )
+
+
+def _verified_inputs(
+    spec: RunSpec, lease: Any, record_key: bytes, journal: str | None
+) -> JudgeInputs:
+    """D123 (W62 2.2): the readers of the C6 lease -- the bytes C1, C4 and C5
+    verified at stage 8 under the authority's configuration. A diagnostic
+    source is used only when it IS the approved collection (its whole
+    identity: record, scope, run, required observations, approved-empty) read
+    with the authority's record key (U7, D-5); the collection's rows are the
+    ones C4 verified for the approved query (U2-U5); P1 is rebuilt from the
+    verified image through C5 (U6)."""
+    from support.e6_p1_journal import P1EvidenceError, reconstruct_verified
+
+    record_id = lease.record_id
+    rows = tuple(lease.diagnostic_rows())
+    approved = DiagnosticVerdict(complete=True, problems=(), rows=rows)
+    identity = digest({
+        "record_id": spec.manifest.record_id, "scope": spec.diag_scope, "run_id": spec.run_id,
+        "required": list(spec.diag_required), "approved_empty": spec.diag_approved_empty,
+    })  # fmt: skip
+
+    def events() -> list[dict[str, Any]]:
+        if record_id != spec.manifest.record_id:
+            raise EvidenceError("the record is not the approved one")
+        found: list[dict[str, Any]] = lease.events()
+        return found
+
+    def source_problem(source: Any) -> str | None:
+        if not isinstance(source, DiagnosticSource):
+            return None
+        try:
+            same = digest(source.evidence_identity()) == identity
+        except ObservationError:
+            same = False
+        if not same:
+            return "the diagnostic source is not the approved collection"
+        key: object = source.key
+        if not (isinstance(key, bytes) and hmac.compare_digest(key, record_key)):
+            return "the diagnostic source is not read with the run's record key"
+        return None
+
+    def diagnostic(source: Any) -> DiagnosticVerdict:
+        problem = source_problem(source)
+        if problem is not None or not isinstance(source, DiagnosticSource):
+            return DiagnosticVerdict(
+                complete=False, problems=(problem or "no diagnostic source",), rows=()
+            )
+        return approved
+
+    def content(source: Any) -> str | None:
+        return None if source_problem(source) is not None else digest(list(rows))
+
+    def p1(snapshot: Any, attempt: str) -> Any:
+        if journal is None:
+            raise P1EvidenceError("no verified P1 journal")
+        with lease.journal(journal) as verified:
+            return reconstruct_verified(verified, snapshot, attempt)
+
+    return JudgeInputs(
+        events=events,
+        run_diagnostic=lambda: approved,
+        diagnostic=diagnostic,
+        source_problem=source_problem,
+        content=content,
+        p1=p1,
+    )
+
+
+def _accept_verified(
+    spec: RunSpec,
+    evidence: RunEvidence,
+    lease: Any,
+    trust: CollectorTrust | None,
+    *,
+    record_key: bytes | None = None,
+    journal: str | None = None,
+) -> Verdict:
+    """D123 (W-C3a, W62 2.3): the FORMAL judgement, given only the C6
+    ``Lease`` of the verified bytes (``e6_trust.formal_acceptance`` calls it
+    as the pipeline's use). Its records, diagnostic collection and P1 image
+    come from the lease alone; the evidence's path fields are never read
+    (they are replaced by paths that name no file). ``record_key`` is the
+    authority's (the evidence's own key when not given); ``journal`` the
+    launch's confirmed P1 journal in the lease. Anything but a live lease is
+    refused (``TypeError``; an ended lease raises its C6 refusal)."""
+    from support.e6_c6 import Lease  # no import cycle at load
+
+    if type(lease) is not Lease:
+        raise TypeError("the formal judgement takes a C6 Lease only")
+    key = evidence.key if record_key is None else record_key
+    inputs = _verified_inputs(spec, lease, key, journal)
+    return _judge(spec, _unopenable(evidence), trust, formal=True, inputs=inputs)
+
+
 def contained_diagnostic(source: Any, evidence: RunEvidence) -> str | None:
     """W13 (8494cd0): a diagnostic source is evidence of THIS run only when
     it is the run's own evidence record (the same absolute path, not a
@@ -1461,7 +1676,11 @@ def contained_diagnostic(source: Any, evidence: RunEvidence) -> str | None:
 
 
 def _bind_independent(
-    ix: Any, case_id: str, observed: list[Observation], measurements: list[Observation]
+    ix: Any,
+    case_id: str,
+    observed: list[Observation],
+    measurements: list[Observation],
+    content: Callable[[Any], str | None],
 ) -> tuple[list[str], list[str]]:
     """D69-06: a receipt-independent execution is evidence only when ONE
     trusted observation of its instance names its case, saw the collection
@@ -1490,10 +1709,9 @@ def _bind_independent(
         reasons.append(f"instance {iid}: the evidence is not the observed evidence")
     if o.status != "completed" or o.payload.get("complete") is not True:
         missing.append(f"instance {iid}: the observed collection is not complete")
-    content = getattr(ix.evidence, "content_identity", None)
-    if callable(content):  # D72 (D71-07): the completed collection's content, bound
+    if isinstance(ix.evidence, DiagnosticSource):  # D72 (D71-07): the content, bound
         bound_content = o.payload.get("content_digest")
-        now = content()
+        now = content(ix.evidence)  # D123 (W62 U4): the judgement's own reader
         if bound_content is None:
             missing.append(f"instance {iid}: no completed collection content was observed")
         elif now is None:
@@ -1525,6 +1743,18 @@ def reconcile_instances(
     evidence: RunEvidence,
     events: list[dict[str, Any]],
     trust: CollectorTrust | None = None,
+) -> tuple[list[str], list[str], list[CaseExecution], dict[str, Mapping[str, Any]], list[Any]]:
+    """``_reconcile_instances`` with the path readers (``accept_e6``'s)."""
+    return _reconcile_instances(spec, evidence, events, trust, inputs=path_inputs(spec, evidence))
+
+
+def _reconcile_instances(
+    spec: RunSpec,
+    evidence: RunEvidence,
+    events: list[dict[str, Any]],
+    trust: CollectorTrust | None = None,
+    *,
+    inputs: JudgeInputs,
 ) -> tuple[list[str], list[str], list[CaseExecution], dict[str, Mapping[str, Any]], list[Any]]:
     """D68-A2, D70: the three-category population reconciled against the
     authenticated record and the TRUSTED observation stream, BEFORE anything
@@ -1591,8 +1821,8 @@ def reconcile_instances(
     attempts |= {attempt for x in evidence.executions for attempt in x.p1}
     outcome_of: dict[str, P1Outcome | None] = {}
     for attempt in sorted(attempts):
-        j_reasons, j_missing, outcome = journal_outcome(
-            attempt, journal, last_operation, evidence.p1_snapshots
+        j_reasons, j_missing, outcome = _journal_outcome(
+            attempt, journal, last_operation, evidence.p1_snapshots, rebuild=inputs.p1
         )
         reasons.extend(j_reasons)
         missing.extend(j_missing)
@@ -1679,7 +1909,7 @@ def reconcile_instances(
                 f"instance {owner.instance_id}: a receipt-independent case has no receipt"
             )
             continue
-        located = contained_diagnostic(x.diagnostic, evidence)  # W13 (8494cd0)
+        located = inputs.source_problem(x.diagnostic)  # W13 (8494cd0), D123 (W62 U7)
         if located is not None:
             reasons.append(f"case {x.case_id}: {located}")
             continue
@@ -1708,8 +1938,10 @@ def reconcile_instances(
             reasons.append(f"instance {iid}: not its approved case")
         else:
             seen_ind.add(iid)
-            b_reasons, b_missing = _bind_independent(ix, target.case_id, ind_obs, measurements)
-            located = contained_diagnostic(getattr(ix, "evidence", None), evidence)  # W13
+            b_reasons, b_missing = _bind_independent(
+                ix, target.case_id, ind_obs, measurements, inputs.content
+            )
+            located = inputs.source_problem(getattr(ix, "evidence", None))  # W13, D123 (U7)
             if located is not None:
                 b_reasons.append(f"instance {iid}: {located}")
             reasons.extend(b_reasons)
@@ -1771,6 +2003,19 @@ def accept_e6(
 def _accept(
     spec: RunSpec, evidence: RunEvidence, trust: CollectorTrust | None, *, formal: bool
 ) -> Verdict:
+    """The acceptance of ``accept_e6`` (not formal): the judgement over the
+    run's files read by path (``path_inputs``)."""
+    return _judge(spec, evidence, trust, formal=formal, inputs=path_inputs(spec, evidence))
+
+
+def _judge(
+    spec: RunSpec,
+    evidence: RunEvidence,
+    trust: CollectorTrust | None,
+    *,
+    formal: bool,
+    inputs: JudgeInputs,
+) -> Verdict:
     """D64-07, D70: the ONE acceptance entry point of an E-6 run's evidence.
     Everything is derived here: the spec is still its approved document; the
     measurements qualify against it; the main record is authenticated and
@@ -1806,7 +2051,7 @@ def _accept(
     except BoundsError:
         uncertainty = None
     try:
-        events = load_record(evidence.record_path, evidence.key, spec.manifest)
+        events = inputs.events()  # D123 (W62 U1)
     except EvidenceError as exc:
         return Verdict(FAIL, (*reasons, f"main record: {exc}"), values)
     by_case = {c.case_id: c for c in CASES}
@@ -1825,8 +2070,8 @@ def _accept(
                 "allocations, observations or independent executions without an approved population"
             )
     else:
-        contrary, absent, accepted, effective, independents = reconcile_instances(
-            spec, evidence, events, trust
+        contrary, absent, accepted, effective, independents = _reconcile_instances(
+            spec, evidence, events, trust, inputs=inputs
         )
         if spec.run_bounds is None:
             absent.append("the current contract needs approved run bounds")
@@ -1861,15 +2106,7 @@ def _accept(
                 f"an approved-empty diagnostic inventory cannot override the mandatory "
                 f"observations of {', '.join(hidden)}"
             )
-    diag = DiagnosticSource(
-        evidence.record_path,
-        evidence.key,
-        spec.manifest.record_id,
-        spec.diag_scope,
-        spec.run_id,
-        spec.diag_required,
-        spec.diag_approved_empty,
-    ).verify()
+    diag = inputs.run_diagnostic()  # D123 (W62 U2)
     if not diag.complete:
         missing.append("diagnostic: " + "; ".join(diag.problems[:3]))
     if independents:
@@ -1886,6 +2123,7 @@ def _accept(
                 environment_id=spec.qualification.environment_id,
                 diagnostic_binding=(spec.manifest.record_id, spec.diag_scope),
                 provenance=provenance,
+                diagnostic=inputs.diagnostic,  # D123 (W62 U3)
             )
             if (
                 v.result == PASS
@@ -1924,7 +2162,7 @@ def _accept(
         bound = CaseExecution(
             **{**x.__dict__, "traces": tuple(w for w in evidence.traces if w.receipt == x.receipt)}
         )
-        v = evaluate_case(defined, bound, events, approved=effective)
+        v = _evaluate_case(defined, bound, events, approved=effective, diagnostic=inputs.diagnostic)
         if v.result == FAIL:
             reasons.append(f"case {x.case_id}: {'; '.join(v.reasons[:3])}")
         elif v.result != PASS:
