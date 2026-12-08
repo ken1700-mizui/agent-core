@@ -154,6 +154,7 @@ error は fixture の中の PASS の前提が UNCONFIRMED に倒れたもの。�
   - 毎回の tick（watchdog の tick と、要求の前の tick）が、渡された `discard` を tick の残りの時間の中でもう一度試す（`_discard_left`：`_backend` の再試行つき）。終わったものは忘れる。失敗したものは残し、順番の最後に回す（一つが止まり続けても、ほかを待たせない）。時間が尽きたら次の tick に回す（理由を記録）。記録の誤り（`ExecutionRecordError`）は失敗の `discard` と取り違えず、tick を終わらせ、`discard` は残る。
   - 渡された `discard` が終わるまで、同じ receipt の START は DS にも Docker にも頼まずに DEADLINE_UNAVAILABLE で拒む（何も走らない）。
   - 渡された `discard` は新しい START を拒む理由（`backend_unhealthy`）にはしない。作っただけで始めていない container は走らないため（判断を仰ぐ点 8.9）。
+    - （D122 で追記）決定 D122-1 の 9 で、残った `discard` が一つでもある間は、どの receipt の START も拒むことになった。拒む理由は残っていること（`_left_to_discard`）で、`backend_unhealthy` は今も立てない。P122 #2 の試験（`test_p122_2_a_left_discard_that_keeps_failing_never_marks_the_backend`）で決めた。
   - P2 が止まった場合は、今までどおり起動の後の `recover_backend` が記録の知らない container を片付ける。
 - 試験 `test_d121_start_cleanup.py`（14、A `b169902`・`854a8b4`、B `6c3dbfc`・`c7180d0`）：
   - P119 の場面（DS の `register`／`confirm_start` が拒む・答えない、の 4 通り）で `discard` が 10 秒止まる：要求は `REQUEST_BUDGET_MS` の中で DEADLINE_UNAVAILABLE、`discard` の上限は要求の残り、`discard` は watchdog に渡される。
@@ -197,8 +198,14 @@ error は fixture の中の PASS の前提が UNCONFIRMED に倒れたもの。�
 | 15 | 監視の外の `stop`（14 が NOT_A_MEMBER） | sandbox | 下 | D120 `_within_request` | `test_the_stop_of_a_container_found_unsupervised_is_under_the_request`（D121 で足した守り） |
 | 16 | 終わりの観察（`_observe` → `observe`） | sandbox | 下 | D118 `_answering`・`_backend` | D118 の試験 |
 | 17 | 失敗の後の `record.update` | 実行の記録 | 上限なし（local） | — | — |
+| 18 | `record.raise_epoch`（受け入れの前、`backend_unhealthy` を見る前） | 実行の記録 | 上限なし（local。#10・#17 と同じ扱い） | — | — |
+| 19 | 始めた後の `record.update`（`containment`） | 実行の記録 | 上限なし（local） | — | — |
+| 20 | `_report_started` の `record.update`（`supervised`・`supervisor_report`・`stopped_by`） | 実行の記録 | 上限なし（local） | — | — |
+| 21 | `_observe` の `record.finished`・`record.stopped`（#16 の観察の結果） | 実行の記録 | 上限なし（local） | — | — |
 
 DS の 4・5・7・8・14 は、port が `time_limit` を持つ時（本物の `SupervisorClient`）に上限の下にある。持たない port（同じ process の supervisor、試験）には P2 は上限を渡せない（判断を仰ぐ点 8.4）。
+
+（D122 で追記。P122 #4）#18〜#21 は P122（`agent-core-evidence` `claude/p122-evidence` `82b0651`、`reviews/p122/P122_REPORT.md` の INFO #4）が数えていないと指摘した、START の道の local の記録への書き込み。どれも実行の記録（local の file）への書き込みで、#10・#17 と同じく Docker・DS の呼び出しではなく、要求の上限の範囲の外（D118 から）。上限の外の Docker・DS の呼び出しが増えたわけではない（P122 の 3 も同じ結論）。D122 の後の #1 の tick の終わりの順は「期限の強制 → 残った `discard` → 残った `release`」（D122 の文書の P122 #1）。
 
 ## 4. 作業 4：A と B の記録をそろえる（W61 の 3.4）
 
