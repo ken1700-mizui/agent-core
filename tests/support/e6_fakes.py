@@ -771,6 +771,17 @@ def coordinated_run(
     # D76 (D75-C 01d): the coordinated run dispatches through the boundary
     adapters = fake_adapters(w, fault, run_adapter=run_adapter, dispatch_monitor=w.boundary())
     return CoordinatedRun(
-        w, spec, plan, adapters, good_facts(doc), clock, run_adapter, receipts, writer,
-        good_ledger(),
+        w, spec, plan, adapters, saved_facts(good_facts(doc)), clock, run_adapter, receipts,
+        writer, good_ledger(),
     )  # fmt: skip
+
+
+def saved_facts(facts: dict[str, Any]) -> dict[str, Any]:
+    """D122 (D122-1 decision 1): the facts of a new run, whose PF-01 saves
+    the print formats it read (``e6_capabilities.pf01``); the synthetic
+    kernel's are ``DEFAULT_FORMATS``. A run without them is UNCONFIRMED
+    (``e6_tracefs.formats_of``). The judge's ``good_items`` is unchanged."""
+    from support.e6_tracefs import DEFAULT_FORMATS
+
+    facts["items"]["PF-01"]["formats"] = dict(DEFAULT_FORMATS)
+    return facts

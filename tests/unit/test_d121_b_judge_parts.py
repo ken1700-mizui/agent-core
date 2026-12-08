@@ -319,16 +319,19 @@ def test_fc08_judged_without_any_record_stops_at_the_replay_stage(
 
 
 def test_formats_of_reads_what_pf01_saved() -> None:
+    """D122 (D122-1 decision 1): a run whose PF-01 saved no formats gets none
+    (UNCONFIRMED); before D122 the expectation here was ``DEFAULT_FORMATS``
+    for the three facts without formats."""
     saved = {"sched:sched_process_exit": "comm=%s pid=%d prio=%d"}
     assert tf.formats_of({"items": {"PF-01": {"formats": saved}}}) == saved
-    assert tf.formats_of({"items": {"PF-01": {"release": "6.8"}}}) == tf.DEFAULT_FORMATS
-    assert tf.formats_of({"items": {}}) == tf.DEFAULT_FORMATS
-    assert tf.formats_of({}) == tf.DEFAULT_FORMATS
+    assert tf.formats_of({"items": {"PF-01": {"release": "6.8"}}}) == {}
+    assert tf.formats_of({"items": {}}) == {}
+    assert tf.formats_of({}) == {}
     for bad in (["x"], {"e": 1}, {1: "x"}, None, "comm=%s"):
         assert tf.formats_of({"items": {"PF-01": {"formats": bad}}}) == {}
-    copy = tf.formats_of({})
-    copy.clear()  # a copy: the defaults are never changed through it
-    assert tf.formats_of({}) == tf.DEFAULT_FORMATS
+    copy = tf.formats_of({"items": {"PF-01": {"formats": saved}}})
+    copy.clear()  # a copy: the saved facts are never changed through it
+    assert tf.formats_of({"items": {"PF-01": {"formats": saved}}}) == saved
 
 
 @pytest.mark.parametrize(

@@ -497,9 +497,18 @@ def pf05(docker_info_json: str, root: Path | None = None) -> dict[str, Any] | No
 
 
 DAEMON_JSON = "etc/docker/daemon.json"
+# D122 (D122-1 decision 6): the socket's path stays ``/run/docker.sock``;
+# it is examined with ``lstat`` from its directory's descriptor, never through
+# a link (``/var/run`` is usually a link to ``/run``: never followed).
 DOCKER_SOCKET = "/run/docker.sock"
 DOCKER_GROUP = "docker"
 IPC_GROUP = "agentcore-ipc"  # A tools/e5/setup_host.sh 79-86
+# D122 (D122-1 decision 5): the DS group by its explicit name in the approved
+# layout (E5_E6_EXECUTION_PLAN 269, A tools/e5/setup_host.sh 79-84, W53 PL4),
+# never guessed from the DS account's name (D121 took
+# ``expected.users["ds"]``). Compared in the preflight: absent, or not the
+# DS account's own group, the fact is left out and the judge FAILS PF-07.
+DS_GROUP = "agentcore-ds"
 
 
 def pf06(
@@ -567,7 +576,8 @@ def _cap_eff(root: Path, pid: int | None) -> str | None:
 def pf07(root: Path, expected: PreflightExpected, *, ds_pid: int | None) -> dict[str, Any] | None:
     """D121 (W53-W60): the APPROVED accounts (``expected.users``) with their
     UIDs and every group they are in (primary first), the docker,
-    agentcore-ipc and DS (the DS account's own group) group IDs, the Docker
+    agentcore-ipc and DS (``DS_GROUP``, D122: by its explicit name, and only
+    when it is the DS account's own group) group IDs, the Docker
     socket and the authority's store and key (owner, group, mode, ACL fact)
     at the APPROVED paths, and the DS's effective capabilities. An approved
     account or group that does not exist is left out of the facts (the
@@ -599,7 +609,7 @@ def pf07(root: Path, expected: PreflightExpected, *, ds_pid: int | None) -> dict
     for key, gname in (
         ("docker_group_gid", DOCKER_GROUP),
         ("ipc_group_gid", IPC_GROUP),
-        ("ds_group_gid", expected.users.get("ds", "")),
+        ("ds_group_gid", DS_GROUP),
     ):
         row = group.get(gname)
         if row is not None:
@@ -607,6 +617,8 @@ def pf07(root: Path, expected: PreflightExpected, *, ds_pid: int | None) -> dict
             if number is None:
                 return None
             found[key] = number
+    if "ds_group_gid" in found and found["ds_group_gid"] != groups.get("ds", {}).get("primary"):
+        del found["ds_group_gid"]  # D122 (decision 5): not the DS account's own group
     stores: dict[str, Any] = {}
     for what, path in (
         ("authority_store", expected.authority_store_path),
