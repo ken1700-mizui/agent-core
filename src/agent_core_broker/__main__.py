@@ -16,7 +16,7 @@ from pathlib import Path
 
 from agent_core.types.ids import BrokerInstanceId, SiteId
 from agent_core.types.safety import SecretKey
-from agent_core_broker.docker_api import DockerAPI
+from agent_core_broker.docker_api import DockerAPI, DockerError
 from agent_core_broker.docker_backend import DockerProfile, DockerSandbox
 from agent_core_broker.fake import FakeSandbox
 from agent_core_broker.record import ExecutionRecord
@@ -111,7 +111,18 @@ def main(argv: list[str] | None = None) -> int:
         require_bounded_supervisor=True,
     )
     if broker.record_error is None:
-        for line in broker.recover_backend():
+        try:
+            recovered = broker.recover_backend()
+        except DockerError as exc:
+            # D124 (P126 INFO #5): the backend's own answer (a removal the
+            # daemon refused) ends P2 with its reason; nothing is served, so
+            # no START is taken while a leftover may still exist. Any other
+            # exception is not caught here.
+            broker.close()
+            raise SystemExit(
+                f"the backend recovery failed (nothing is served): DockerError: {exc}"
+            ) from exc
+        for line in recovered:
             print(f"recovered: {line}", flush=True)
     note = "" if broker.record_error is None else " (execution record unavailable)"
     broker.serve(args.socket, ready=lambda: print("serving" + note, flush=True))
