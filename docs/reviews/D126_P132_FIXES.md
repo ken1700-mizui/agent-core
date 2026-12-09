@@ -150,9 +150,10 @@
 | 木 | commit | UID 1000 | UID 0 |
 |---|---|---|---|
 | A | `d89930a` | 7454 passed、失敗 0 | 7454 passed、失敗 0 |
-| B | `2c066bc` | B_PENDING | B_PENDING |
+| B | `2c066bc` | 8269 passed、失敗 0 | 8269 passed、失敗 0 |
 
 - A の D125b の時（`a87cf1e`）は 7442。増えた 12 は D126 の試験（R ×5、K ×7）。
+- B の D125b の時は 8237。増えた 32 は D126 の試験（R ×5、K ×7、W ×17、E ×3）。
 - どの pytest も SigIgn `0000000001001000` を記録した。走りごとに自分専用の深い basetemp を使い、終わった後に消した。
 - 1 回目の走りは、A の UID 1000 の途中で自分で止めた（mypy が新しい試験 2 件の書き方を指摘し、試験の file を直すことにしたため）。止めた走りの記録は `evid/regression/stopped/` に残した。上の表は、直した後の最後の commit での走り。
 
@@ -172,7 +173,8 @@
 | — | `7842b2f` | 指示の 4（B）：FC-01 の早い状態（E-1）、`start_fault_receipt` | B だけ |
 | `d89930a` | `688f6c5` | 試験だけ：R-1 の見張りの書き方（mypy） | 同じ |
 | — | `2c066bc` | 試験だけ（B）：W-3 の見張りの書き方（mypy） | B だけ |
-| この文書と STATUS の commit | 同（cherry-pick -x） | 文書だけ | STATUS の文脈で違う見込み |
+| `84550d6` | `6d8b152` | 文書だけ：この文書、D125b・D125 の記録の直し、STATUS | 違う（STATUS の文脈が A・B で違う） |
+| その次の commit | 同（cherry-pick -x） | 文書だけ：B の回帰の結果をこの文書に足す | — |
 
 - B への移しは `cherry-pick -x`。patch-id の一覧は `evid/static/patch_ids.txt`。
 - push は A・B とも普通の push。push の前に remote の head が凍結の SHA のままであることを確かめる。
