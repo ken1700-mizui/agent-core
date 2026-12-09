@@ -698,10 +698,13 @@ class SyntheticLauncher:
         a = replay.assessment
         if not (a.integrity and a.completeness and a.authenticity):
             raise TrustError("the export is not the retained, intact and complete one")
+        evidence = getattr(replay, "evidence", None)
+        if replay.verdict is None or evidence is None:
+            raise TrustError("the independent replay did not reconstruct the run")
         # D125b-1 1: the run's values, made by the fixed decoder from the
         # export -- never from the replay's result (the use only compares the
-        # replay's with them); after the replay's export checks, so that an
-        # export that is not intact is refused as before
+        # replay's with them); after the replay's export checks and its
+        # reconstruction, so that those refusals stay as they were
         try:
             decoded = decode_export(
                 export_dir, **given, preflight_ledger=self._preflight.recorded(run_id) or {}
@@ -712,9 +715,6 @@ class SyntheticLauncher:
             material = run_values.encode(decoded)
         except run_values.RunEvidenceError as exc:
             raise TrustError(f"the run's values cannot be written: {exc}") from exc
-        evidence = getattr(replay, "evidence", None)
-        if replay.verdict is None or evidence is None:
-            raise TrustError("the independent replay did not reconstruct the run")
         sessions = {getattr(o, "session_id", None) for o in evidence.observations}
         if sessions != {grant.collector_session}:
             raise TrustError("the evidence is not of the granted collection session")
