@@ -210,7 +210,12 @@ class CgKills:
     saw the stop of the FC-01 run before it as an unattributed kill). Each
     checked kill that succeeded is stamped with the collector's clock
     (``time.monotonic_ns``) and only those in ``[since_ns, until_ns]`` are
-    returned."""
+    returned.
+
+    D126 (P132 #1): the observer answers a span, nothing more; that EVERY
+    kill of the run is read is the coordinator's duty (a case's window from
+    its preparation; the spans outside every window read as such and
+    failed: ``e6_collect.outside_kills``)."""
 
     cg: Any
     stamped: list[tuple[int, str]] = field(default_factory=list)

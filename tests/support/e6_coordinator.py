@@ -48,6 +48,7 @@ PASS.
 from __future__ import annotations
 
 import copy
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -70,6 +71,7 @@ from support.e6_collect import (
     CollectionResult,
     collect_case_execution,
     describe_failure,
+    outside_kills,
 )
 from support.e6_collect import required_adapters as case_adapters
 from support.e6_evidence import (
@@ -830,6 +832,10 @@ def _run_e6(
     independents: list[IndependentExecution] = []
     cost_attempts: list[str] = []
     disposition, halted_after = CLEAN, None
+    # D126 (P132 #1): the first instant whose kills no collected case has
+    # read yet. A case's window begins at its preparation; what lies between
+    # this instant and that beginning is outside every case's window
+    kills_unread = [time.monotonic_ns()]
     current: list[tuple[str, str]] = []  # D117 (T18-F3): the case being run
     initial = len(outcomes)  # the reconciliation's rows; then one row per planned case
     try:
@@ -848,7 +854,7 @@ def _run_e6(
             outcome = _run_one(
                 spec, p, by_id, guarded, tracked, clock, collector, used_slots, work_limit,
                 _collection_named(diagnostic) if p.diagnostic else None, cost_attempts,
-                formats_of(facts),
+                formats_of(facts), kills_unread[0],
             )  # fmt: skip
             current.clear()
             outcomes.append(outcome)
@@ -859,6 +865,9 @@ def _run_e6(
             collected = outcome.collection.execution if outcome.collection is not None else None
             if outcome.status == "collected" and collected is not None:
                 executions.append(collected)
+                read = outcome.collection.kills_read_until_ns  # type: ignore[union-attr]
+                if read is not None:  # only what an execution carries counts as read
+                    kills_unread[0] = read + 1
         for j in runnable_judged:  # D68 Type C, after the receipt cases
             if disposition in HALTING:
                 outcomes.append(
@@ -903,14 +912,21 @@ def _run_e6(
     # protected, reserved finalization (never outside it). D119 (P117 F1): a
     # failure from here to the acceptance is reported by ``_ended``
     progress.where = "the finalization"
+
+    kills_unreadable: list[str] = []  # D126: a failed reading of the last kills
     final, final_disposition, snapshots = _finalize(
         finish, finalize, tracked, clock, run_end,
         collector=collector,
-        read_final=lambda: _final_readings(
-            adapters.p1_journal_reader, cost_attempts, collector, record_path.parent
+        read_final=lambda: _read_final(
+            adapters, spec.run_id, executions, kills_unread[0], kills_unreadable,
+            cost_attempts, collector, record_path.parent,
         ),
         halted=disposition in HALTING,
     )  # fmt: skip
+    if kills_unreadable and final is None:
+        # D126 (P132 #1): the run finished, but whether a kill followed its
+        # last case is unknown: never the acceptance of what was read
+        final, final_disposition = Verdict(UNCONFIRMED, tuple(kills_unreadable)), ORDINARY
     for ix in independents:  # W13/D72: observed once the collection is complete
         if ix.case_id in JUDGED_AFTER_FINALIZATION and final is None:
             observe_independent(collector, ix)
@@ -998,6 +1014,43 @@ def _interrupted(
         second.e6_report = report()  # type: ignore[attr-defined]
         raise
     interruption.e6_report = report()  # type: ignore[attr-defined]
+
+
+def _kills_after_the_last_case(
+    observer: Any, run_id: str, executions: list[CaseExecution], unread_ns: int
+) -> None:
+    """D126 (P132 #1): the kills the observer saw after the last collected
+    case's window, read once in the run's final reading: outside every
+    case's window, they are recorded in the LAST collected execution (there
+    is no case after them) and FAIL there. A run that collected no case has
+    no execution to carry them and is not asked: it cannot end clean."""
+    if not executions:
+        return
+    found = outside_kills(observer, run_id, unread_ns, time.monotonic_ns())
+    if found:
+        last = executions[-1]
+        executions[-1] = replace(last, kills=(*last.kills, *found))
+
+
+def _read_final(
+    adapters: AdapterSet,
+    run_id: str,
+    executions: list[CaseExecution],
+    unread_ns: int,
+    unreadable: list[str],
+    attempts: Sequence[str],
+    collector: TrustedCollector,
+    where: Path,
+) -> tuple[Any, ...]:
+    """The run's final reading: D126 (P132 #1) first the kills after the
+    last case's window, then P1's journal (``_final_readings``). A failed
+    reading of the kills is recorded in ``unreadable`` (the run is then not
+    accepted: UNCONFIRMED) and never prevents the journal's reading."""
+    try:
+        _kills_after_the_last_case(adapters.kill_observer, run_id, executions, unread_ns)
+    except Exception as exc:  # noqa: BLE001 -- recorded: the run is then UNCONFIRMED
+        unreadable.append(f"the kills after the last case's window were not read: {_describe(exc)}")
+    return _final_readings(adapters.p1_journal_reader, attempts, collector, where)
 
 
 def _final_readings(
@@ -1206,6 +1259,7 @@ def _run_one(
     diagnostic: DiagnosticSource | None,
     cost_attempts: list[str],
     formats: Mapping[str, str],
+    kills_unread_ns: int,
 ) -> CaseOutcome:
     """One receipt case in its protected lifecycle: preparation, the
     approved operation (a DYNAMIC one observed by the trusted collector
@@ -1240,6 +1294,9 @@ def _run_one(
             monitor=monitor if bounded else None, phase_now=phase_now,  # None: refused
         )  # fmt: skip
         holder["prober"] = prober
+        # D126 (P132 #1): the case's kill window begins BEFORE its preparation
+        # (a stop the preparation makes -- FC-01's -- is the case's own)
+        window_ns = time.monotonic_ns()
         if p.prepare is not None:
             gate.step("prepare", p.prepare)
         dynamic = _slot_of(spec, r) if not r.receipt else None
@@ -1325,6 +1382,8 @@ def _run_one(
                 diagnostic=diagnostic,
                 resolve_receipt=p.resolve,
                 formats=formats,
+                since_ns=window_ns,
+                outside_since_ns=kills_unread_ns,
             )
         except BaseException as exc:
             # D76 (D75C-03): the authorization is closed and its invocation

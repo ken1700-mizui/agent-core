@@ -34,9 +34,11 @@ from typing import Any
 
 from support.e6_adapters import AdapterSet, RawTrace
 from support.e6_cases import (
+    KILL_OUTSIDE_EVERY_WINDOW,
     CaseDef,
     CaseExecution,
     DiagnosticSource,
+    KillObservation,
     P1Outcome,
     Probe,
     TraceWindow,
@@ -124,6 +126,9 @@ class CollectionResult:
     # receipt it created or None) -- the harness's view; acceptance re-derives
     # the link from the authenticated record
     allocation: tuple[int, int, str | None] | None = None
+    # D126 (P132 #1): the instant up to which this collection read the kill
+    # observer (the end of the case's window); ``None``: it never read it
+    kills_read_until_ns: int | None = None
 
     @property
     def complete(self) -> bool:
@@ -166,9 +171,18 @@ def collect_case_execution(
     diagnostic: DiagnosticSource | None = None,
     resolve_receipt: Callable[[str], str | None] | None = None,
     formats: Mapping[str, str] | None = None,
+    since_ns: int | None = None,
+    outside_since_ns: int | None = None,
 ) -> CollectionResult:
     """D121 (D117 9 judgment 2): ``formats`` are the print formats PF-01
-    saved (``e6_tracefs.formats_of``); none given: ``DEFAULT_FORMATS``."""
+    saved (``e6_tracefs.formats_of``); none given: ``DEFAULT_FORMATS``.
+
+    D126 (P132 #1): the case's kill window begins at ``since_ns`` -- the
+    coordinator gives the instant BEFORE the case's preparation, so that a
+    stop made there (FC-01's) is the case's own; none given: here. With
+    ``outside_since_ns`` the kills from that instant up to the window's
+    beginning -- outside every case's window -- are recorded too, each as
+    ``outside_kill``: the judge FAILS them whatever their target."""
     blocked = sorted(required_adapters(case) & set(adapters.missing()))
     if blocked:
         return CollectionResult(
@@ -191,10 +205,12 @@ def collect_case_execution(
     windows: list[TraceWindow] = []
     p1: dict[str, P1Outcome] = {}
     units: dict[str, str] = {}
-    kills: tuple[str, ...] = ()
+    kills: tuple[KillObservation | str, ...] = ()
     invocation_before: str | None = None
     raws: dict[str, RawTrace] = {}
-    started_ns = time.monotonic_ns()  # kills are observed from here: this case only
+    # kills are observed from here: this case only (D126: from its preparation)
+    started_ns = time.monotonic_ns() if since_ns is None else since_ns
+    read_until_ns: int | None = None
     try:
         if trace_needed:
             pending.append("trace")
@@ -255,7 +271,13 @@ def collect_case_execution(
             if stray or any(o.attempt_id != k for k, o in found.items()):
                 problems.append("P1 outcomes of another attempt were returned")
             p1 = {k: v for k, v in found.items() if k == request.attempt_id}
-        kills = tuple(adapters.kill_observer.kills(started_ns, time.monotonic_ns()))
+        until_ns = time.monotonic_ns()
+        kills = tuple(adapters.kill_observer.kills(started_ns, until_ns))
+        if outside_since_ns is not None:
+            kills += outside_kills(
+                adapters.kill_observer, request.run_id, outside_since_ns, started_ns - 1
+            )
+        read_until_ns = until_ns
     except Exception as exc:  # noqa: BLE001 -- an interrupted collection is reported
         problems.append(f"collection interrupted: {describe_failure(exc)}"[:300])
     finally:
@@ -283,7 +305,26 @@ def collect_case_execution(
         raw_traces=raws,
         recovery=recovery,
         allocation=allocation,
+        kills_read_until_ns=read_until_ns,
     )
+
+
+def outside_kill(run_id: str, target: str) -> KillObservation:
+    """D126 (P132 #1): a kill of ``target`` the observer saw outside every
+    case's window. Nothing attributes it (no receipt, episode, actor or
+    record position is known: ``None`` and 0); its operation is the mark the
+    judge reads (``KILL_OUTSIDE_EVERY_WINDOW``)."""
+    return KillObservation(run_id, target, None, None, None, None, KILL_OUTSIDE_EVERY_WINDOW, 0)
+
+
+def outside_kills(
+    observer: Any, run_id: str, since_ns: int, until_ns: int
+) -> tuple[KillObservation, ...]:
+    """The kills in ``[since_ns, until_ns]`` as kills outside every case's
+    window (an empty span holds none: the observer is not asked)."""
+    if since_ns > until_ns:
+        return ()
+    return tuple(outside_kill(run_id, t) for t in observer.kills(since_ns, until_ns))
 
 
 def _verified_absent(probe: Any, *args: str) -> bool:
