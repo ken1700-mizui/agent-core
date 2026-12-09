@@ -37,6 +37,7 @@ KEY = b"k" * 32
 LEDGER_ID = "ledger-a"
 DEC = "2026-12"
 OPEN = 0o777  # a parent every user may write in: the case under test
+STICKY = 0o1777  # the same, sticky
 
 
 def _reason(fn: Callable[[], object]) -> str:
@@ -174,6 +175,47 @@ def test_a_sticky_parent_of_p1_is_taken(tmp_path: Path, monkeypatch: pytest.Monk
 def test_a_sticky_parent_of_root_is_taken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     f = _sticky_parent_owned_by(tmp_path, monkeypatch, 0)
     assert f.load() == b"one"
+
+
+P1_UID = 4242  # a P1 that is not root, so P1 and root differ under both UIDs
+
+
+@pytest.mark.parametrize(("owner", "taken"), [(P1_UID, True), (0, True), (P1_UID + 1, False)])
+def test_a_sticky_parent_is_taken_from_p1_or_root_only_when_p1_is_not_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: int, taken: bool
+) -> None:
+    """Added after the dev pass of the mutants (K04, K05): run as root, P1 is root."""
+    parent = _parent(tmp_path)
+    f = SpendCheckpointFile(_private_dir(parent) / "mark.json")
+    f.save(b"one")
+    os.chmod(parent, STICKY)
+    real = os.stat(parent)
+
+    def fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        info = os.stat(path, *args, **kwargs)
+        if (info.st_dev, info.st_ino) == (real.st_dev, real.st_ino):
+            return _with_uid(info, owner)
+        return info
+
+    def fstat(fd: int) -> os.stat_result:
+        return _with_uid(os.fstat(fd), P1_UID)  # the folder and the file are P1's
+
+    monkeypatch.setattr(scf, "os", _Os(stat=fake_stat, fstat=fstat, geteuid=lambda: P1_UID))
+    if taken:
+        assert f.load() == b"one"
+    else:
+        assert _reason(f.load) == "PARENT_NOT_PRIVATE"
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o644])
+def test_a_file_in_the_mark_folders_place_is_unavailable(tmp_path: Path, mode: int) -> None:
+    """Added after the dev pass of the mutants (K15): the folder is opened as a folder."""
+    place = _parent(tmp_path) / "p1"
+    place.write_bytes(b"")
+    os.chmod(place, mode)
+    f = SpendCheckpointFile(place / "mark.json")
+    assert _reason(f.load) == "DIR_UNAVAILABLE"
+    assert _reason(partial(f.save, b"one")) == "DIR_UNAVAILABLE"
 
 
 def test_q15_2_4_a_closed_parent_of_another_uid_is_not_checked(
