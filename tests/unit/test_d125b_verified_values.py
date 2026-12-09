@@ -263,3 +263,28 @@ def test_v_9_the_material_name_is_one_plain_name_of_its_own(material: str) -> No
     assert plain.files() == ("rec", "rec.head", "rec.diag", "rec.diag.head", "j.db")
     named = c6.Layout(record="rec", journals=journals, material=NAME)
     assert named.files() == (*plain.files(), NAME)
+
+
+def test_v_10_no_fixed_decoder_or_a_refusing_one_is_no_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """V-10 (new): the authority makes no bundle when the replay module has
+    no fixed export decoder, or when the decoder refuses the export (a
+    ``TrustError`` naming it); nothing is left retained."""
+    import sys
+
+    from support import e6_trust as trust
+
+    w = d123.world(tmp_path, monkeypatch, "a", max_retained=8)
+    module = sys.modules[trust.REPLAY_MODULE]
+
+    def refuse(directory: Path, **kw: Any) -> Any:
+        raise ValueError("the export cannot be decoded")
+
+    monkeypatch.setattr(module, "decode_export", refuse)
+    with pytest.raises(trust.TrustError, match="fixed decoder refused"):
+        w.verify()
+    monkeypatch.delattr(module, "decode_export")
+    with pytest.raises(trust.TrustError, match="no fixed export decoder"):
+        w.verify()
+    assert list(w.root.iterdir()) == []

@@ -689,15 +689,6 @@ class SyntheticLauncher:
             "key": self._record_key,
             "trust": collector,
         }
-        # D125b-1 1: the run's values, made by the fixed decoder from the
-        # export -- never from the replay's result (the use only compares
-        # the replay's with them)
-        try:
-            material = run_values.encode(decode_export(
-                export_dir, **given, preflight_ledger=self._preflight.recorded(run_id) or {}
-            ))  # fmt: skip
-        except run_values.RunEvidenceError as exc:
-            raise TrustError(f"the run's values cannot be written: {exc}") from exc
         replay = replay_export(
             export_dir,
             **given,
@@ -707,6 +698,20 @@ class SyntheticLauncher:
         a = replay.assessment
         if not (a.integrity and a.completeness and a.authenticity):
             raise TrustError("the export is not the retained, intact and complete one")
+        # D125b-1 1: the run's values, made by the fixed decoder from the
+        # export -- never from the replay's result (the use only compares the
+        # replay's with them); after the replay's export checks, so that an
+        # export that is not intact is refused as before
+        try:
+            decoded = decode_export(
+                export_dir, **given, preflight_ledger=self._preflight.recorded(run_id) or {}
+            )
+        except Exception as exc:
+            raise TrustError(f"the fixed decoder refused the export: {exc}") from exc
+        try:
+            material = run_values.encode(decoded)
+        except run_values.RunEvidenceError as exc:
+            raise TrustError(f"the run's values cannot be written: {exc}") from exc
         evidence = getattr(replay, "evidence", None)
         if replay.verdict is None or evidence is None:
             raise TrustError("the independent replay did not reconstruct the run")
