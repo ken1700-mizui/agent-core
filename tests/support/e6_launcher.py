@@ -616,6 +616,7 @@ def acceptance_pipeline(
     was confirmed for it (W62 D-2)."""
     from agent_core_supervisor.record import FileIdentity, OwnershipPolicy
     from support import e6_c6 as c6
+    from support import e6_run_evidence as run_values
 
     problem = anchor_problem(anchor)
     if problem:
@@ -630,7 +631,9 @@ def acceptance_pipeline(
     except ValueError as exc:  # pragma: no cover -- journal_head_rows returns one
         raise RecordError("not exactly one confirmed P1 journal head") from exc
     layout = c6.Layout(
-        record=RECORD_NAME, journals=(c6.JournalEntry(str(row["journal"]), str(row["tenant"])),)
+        record=RECORD_NAME,
+        journals=(c6.JournalEntry(str(row["journal"]), str(row["tenant"])),),
+        material=run_values.NAME,  # D125b-1 1: the run's values, a layout file
     )
     lock_name = RECORD_NAME + ".lock"
     sizes, digests = dict(bundle.sizes), dict(bundle.retained)

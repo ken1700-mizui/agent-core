@@ -160,7 +160,19 @@ def install_replay(
     evidence (``evidence``), the record files' directory (``files``), the
     journal image to keep (``image``, or None for no journal), extra files to
     write into the retained directory (``extra``) and an optional change of
-    the returned evidence (``change``)."""
+    the returned evidence (``change``). D125b-1 1: the module's fixed export
+    decoder (``decode_export``) gives the run's values the authority writes
+    (the state's evidence with the authority's preflight record), with an
+    optional change of its own (``export_change``); the replay takes the
+    authority's preflight record too, as B's real replay does."""
+
+    def decode_export(directory: Path, **kw: Any) -> Any:
+        state.setdefault("decoded", []).append(directory)
+        evidence = dataclasses.replace(
+            state["evidence"], preflight_ledger=dict(kw["preflight_ledger"])
+        )
+        change: Callable[[Any], Any] | None = state.get("export_change")
+        return evidence if change is None else change(evidence)
 
     def replay_export(directory: Path, *, workdir: Path, **kw: Any) -> Any:
         state.update(kw, directory=directory, workdir=workdir)
@@ -173,6 +185,7 @@ def install_replay(
         for name, data in dict(state.get("extra", {})).items():
             _write(workdir / name, data, 0o600)
         evidence = _relocate(state["evidence"], workdir / RECORD, workdir / JOURNAL)
+        evidence = dataclasses.replace(evidence, preflight_ledger=dict(kw["preflight_ledger"]))
         change: Callable[[Any], Any] | None = state.get("change")
         if change is not None:
             evidence = change(evidence)
@@ -183,6 +196,7 @@ def install_replay(
 
     module = types.ModuleType(module_name)
     module.replay_export = replay_export  # type: ignore[attr-defined]
+    module.decode_export = decode_export  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, module_name, module)
     monkeypatch.setattr(trust, "REPLAY_MODULE", module_name)
 
@@ -264,6 +278,8 @@ def make_world(
         image = lm.journal_head_image(launcher.anchor, launch)
     state.update(evidence=_resigned(evidence, launch.collector), image=image)
     write_envelope(export, spec)
+    if evidence.preflight_ledger:  # the operator's record, kept by the authority (D121)
+        launcher.record_preflight(launch, evidence.preflight_ledger)
     launcher.retain_export(launch, export)  # D124 (W-C3b): the authority computes the digest
     w = types.SimpleNamespace(
         tmp=tmp, spec=spec, launcher=launcher, launch=launch, export=export, inputs=inputs,

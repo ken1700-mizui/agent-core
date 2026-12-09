@@ -122,7 +122,11 @@ def _inner(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, e6.Verdict, str |
 
     def wrapped(spec: Any, evidence: Any, lease: Any, collector: Any, **kw: Any) -> Any:
         verdict = real(spec, evidence, lease, collector, **kw)
-        seen.append((judged[-1], verdict, digest(list(lease.diagnostic_rows()))))
+        # D125b: a replay that differs from the verified values ends the use
+        # before any judgement (FAIL): nothing was judged then
+        seen.append((judged[-1] if judged else None, verdict,
+                     digest(list(lease.diagnostic_rows()))))  # fmt: skip
+        judged.clear()
         return verdict
 
     monkeypatch.setattr(cases, "_judge", judge)

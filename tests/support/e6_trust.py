@@ -650,7 +650,7 @@ class SyntheticLauncher:
             raise TrustError("the authority retained no export digest for this run")
         if self._record_key is None or self._root is None:
             raise TrustError("the authority holds no record key or evidence store")
-        replay_export = _replay_implementation(self._replay_module)
+        replay_export, decode_export = _replay_implementation(self._replay_module)
         if len(self._live) >= self._max:
             raise TrustError(f"the authority retains {self._max} bundles: release one first")
         self._made += 1
@@ -659,7 +659,7 @@ class SyntheticLauncher:
         self._live.add(str(work))
         try:
             return self._bundle(grant, collector, run_id, retained, verified, work, replay_export,
-                                export_dir)  # fmt: skip
+                                export_dir, decode_export)  # fmt: skip
         except BaseException as exc:
             try:
                 self._discard(work)
@@ -677,15 +677,30 @@ class SyntheticLauncher:
         work: Path,
         replay_export: Callable[..., Any],
         export_dir: Path,
+        decode_export: Callable[..., Any],
     ) -> VerifiedRun:
+        from support import e6_run_evidence as run_values  # no import cycle at load
+
+        given = {
+            "approved_spec_digest": grant.spec_digest,
+            "execution_sha": grant.execution_sha,
+            "approval_commit": grant.approval_commit,
+            "expected_digest": retained,
+            "key": self._record_key,
+            "trust": collector,
+        }
+        # D125b-1 1: the run's values, made by the fixed decoder from the
+        # export -- never from the replay's result (the use only compares
+        # the replay's with them)
+        try:
+            material = run_values.encode(decode_export(
+                export_dir, **given, preflight_ledger=self._preflight.recorded(run_id) or {}
+            ))  # fmt: skip
+        except run_values.RunEvidenceError as exc:
+            raise TrustError(f"the run's values cannot be written: {exc}") from exc
         replay = replay_export(
             export_dir,
-            approved_spec_digest=grant.spec_digest,
-            execution_sha=grant.execution_sha,
-            approval_commit=grant.approval_commit,
-            expected_digest=retained,
-            key=self._record_key,
-            trust=collector,
+            **given,
             workdir=work,
             preflight_ledger=self._preflight.recorded(run_id) or {},
         )
@@ -711,6 +726,12 @@ class SyntheticLauncher:
         # D85-B: the retained DIRECTORY object too, so that verification
         # and use read the object retained, never a path reopened
         self._ledger._hold_dir(str(work), _prepare_dir(work))
+        values = work / run_values.NAME
+        if os.path.lexists(values):
+            raise TrustError(f"the replay wrote {run_values.NAME} into the retained evidence")
+        fd = os.open(values, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(material)
         for here, _, files in os.walk(work):
             for name in files:
                 path = Path(here, name)
@@ -978,7 +999,9 @@ def _keep_head_image(
 REPLAY_MODULE = "support.e6_replay"
 
 
-def _replay_implementation(name: str) -> Callable[..., Any]:
+def _replay_implementation(name: str) -> tuple[Callable[..., Any], Callable[..., Any]]:
+    """The module's ``replay_export`` and (D125b-1 1) its fixed export
+    decoder ``decode_export``; a module without both is refused."""
     try:
         module = importlib.import_module(name)
     except ModuleNotFoundError as exc:
@@ -986,9 +1009,12 @@ def _replay_implementation(name: str) -> Callable[..., Any]:
             "no independent replay implementation: a verified bundle is refused"
         ) from exc
     found: Any = getattr(module, "replay_export", None)
+    decoder: Any = getattr(module, "decode_export", None)
     if not callable(found):
         raise TrustError("no independent replay implementation: a verified bundle is refused")
-    return found  # type: ignore[no-any-return]
+    if not callable(decoder):
+        raise TrustError("no fixed export decoder: a verified bundle is refused")
+    return found, decoder
 
 
 @dataclass(frozen=True)
