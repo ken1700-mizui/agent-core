@@ -342,6 +342,12 @@ class Probe:
 # receipt whose identified target it kills.
 APPROVED_KILL_ACTORS = frozenset({"deadline_supervisor"})
 APPROVED_KILL_OPERATIONS = frozenset({"cgroup.kill"})
+# D126 (P132 #1): the ``operation`` of a kill the run's observer saw OUTSIDE
+# every case's window (before a case's preparation began and after the case
+# before it ended, or after the last case). The collection records it in the
+# execution of the case that follows (the last one, for the end of the run);
+# whatever its target, it FAILS: no case's stop can explain it
+KILL_OUTSIDE_EVERY_WINDOW = "outside_every_case_window"
 
 
 @dataclass(frozen=True)
@@ -799,7 +805,9 @@ def kill_problems(
     operation on that receipt's identified target, is accepted; an
     unapproved target, receipt, actor, operation, identity or time FAILS;
     a kill whose attribution is unknown is UNCONFIRMED. ``approved`` is the
-    approved run's manifest receipts (``None``: only the case's own)."""
+    approved run's manifest receipts (``None``: only the case's own).
+    D126: a kill recorded as outside every case's window
+    (``KILL_OUTSIDE_EVERY_WINDOW``) FAILS before any of that."""
     receipts = dict(approved) if approved is not None else {x.receipt: {}}
     own_target, _ = _recorded_identity(events, x.receipt)
     approved_targets = {_recorded_identity(events, r)[0] for r in receipts if r != x.receipt} - {
@@ -808,6 +816,9 @@ def kill_problems(
     reasons: list[str] = []
     missing: list[str] = []
     for kill in x.kills:
+        if not isinstance(kill, str) and kill.operation == KILL_OUTSIDE_EVERY_WINDOW:
+            reasons.append(f"a kill outside every case's window ({kill.target})")  # D126
+            continue
         if isinstance(kill, str):
             if kill == own_target:
                 continue
