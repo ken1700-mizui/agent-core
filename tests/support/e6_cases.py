@@ -863,6 +863,21 @@ def kill_problems(
     return reasons, missing
 
 
+def _window_kills(
+    x: CaseExecution,
+    events: list[dict[str, Any]],
+    approved: Mapping[str, Mapping[str, Any]] | None,
+) -> Verdict:
+    """D126 (P132 #1): the D66-03 classification alone, for an execution
+    whose case is judged elsewhere (the population's groups J and C)."""
+    contrary, unattributed = kill_problems(x, events, approved)
+    if contrary:
+        return Verdict(FAIL, tuple(contrary + unattributed))
+    if unattributed:
+        return Verdict(UNCONFIRMED, tuple(unattributed))
+    return Verdict(PASS)
+
+
 def evaluate_case(
     case: CaseDef,
     x: CaseExecution,
@@ -2256,11 +2271,19 @@ def _judge(
             reasons.append(f"case {x.case_id} has no definition")
             continue
         if defined.group in ("J", "C"):
-            continue  # judged by the population above
-        bound = CaseExecution(
-            **{**x.__dict__, "traces": tuple(w for w in evidence.traces if w.receipt == x.receipt)}
-        )
-        v = _evaluate_case(defined, bound, events, approved=effective, diagnostic=inputs.diagnostic)
+            # judged by the population above. D126 (P132 #1): the kills of
+            # its window are classified all the same (D66-03: never ignored)
+            v = _window_kills(x, events, effective)
+        else:
+            bound = CaseExecution(
+                **{
+                    **x.__dict__,
+                    "traces": tuple(w for w in evidence.traces if w.receipt == x.receipt),
+                }
+            )
+            v = _evaluate_case(
+                defined, bound, events, approved=effective, diagnostic=inputs.diagnostic
+            )
         if v.result == FAIL:
             reasons.append(f"case {x.case_id}: {'; '.join(v.reasons[:3])}")
         elif v.result != PASS:
