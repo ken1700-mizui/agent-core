@@ -48,6 +48,9 @@ G08c (P129; docs/reviews/G08C_P129_FIXES.md):
   (``SagLimits.record_keys``, ``max_record_bytes``); anything else is a body.
 - #6 ``repr(StoreRequest)`` shows the data's size only. Reasons and the audited facts
   never carry the data; a traceback printed with its local variables can (a limit).
+
+G06g (Q15 3-2): a secret of fewer than two kinds of characters once squeezed (a common
+word, words joined by separators, digits alone) is not registered (``SECRET_TOO_WEAK``).
 """
 
 from __future__ import annotations
@@ -80,6 +83,7 @@ from agent_core_textscan.text import (
     json_too_deep,
     looks_like_json,
     normal,
+    secret_problem,
     squeezed,
     still_encoded,
     strip_format_chars,
@@ -384,9 +388,10 @@ def fingerprint(secret: str, key: bytes) -> str:
     squeezed form and that form's keyed hash, as ``"<length>:<hex>"``."""
     if type(key) is not bytes or len(key) < MIN_KEY_BYTES:
         raise SagRefusedError("KEY_TOO_SHORT")
+    problem = secret_problem(secret)
+    if problem is not None:
+        raise SagRefusedError(problem)
     form = squeezed(secret)
-    if len(form) < MIN_SECRET_CHARS:
-        raise SagRefusedError("SECRET_TOO_SHORT")
     return f"{len(form)}:{_keyed(form, key)}"
 
 

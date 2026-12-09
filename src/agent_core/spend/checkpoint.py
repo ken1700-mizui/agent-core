@@ -3,7 +3,8 @@
 A checkpoint is the whole folded state (``SpendLedgerState.to_checkpoint_body``: the
 records, the allocations, envelopes, holds and month stops, ``head_seq`` and
 ``head_hash``, the ledger id and P1's key id) as canonical JSON, with P1's MAC over a
-domain of its own (not a record's or a ``MONTH_RESUME``'s message)::
+domain of its own (not a record's or a ``MONTH_RESUME``'s message), the version and the
+body (G06g, Q15 4-3: the version is under the MAC)::
 
     {"v": 1, "body": {...}, "mac": {"key_id": ..., "value": ...}}
 
@@ -13,8 +14,8 @@ I/O) and, after a restart, reads the ledger on from the mark instead of from seq
 
 ``read_checkpoint``:
 
-- A checkpoint that is not of this form (not JSON, other fields, another version, a
-  MAC of another form) is broken: ``SpendIntegrityError("CHECKPOINT_BROKEN")`` (G06f,
+- A checkpoint that is not of this form (not JSON, other fields, a version other than
+  1, a MAC of another form) is broken: ``SpendIntegrityError("CHECKPOINT_BROKEN")`` (G06f,
   Q14 2-3). It is not read from the start: that would also drop the check that the
   stored ledger is not shorter than the mark (``MARK_MISSING``).
 - A checkpoint of this form whose MAC does not verify was rewritten (or made with
@@ -64,13 +65,14 @@ def _canonical(obj: object) -> bytes:
     ).encode("ascii")
 
 
-def checkpoint_message(body: object) -> bytes:
-    """What P1's MAC covers: the domain and the body's canonical JSON."""
-    return _DOMAIN + _canonical(body)
+def checkpoint_message(version: int, body: object) -> bytes:
+    """What P1's MAC covers: the domain, then the version and the body as canonical
+    JSON (G06g: a mark cannot be read as another version than the one sealed)."""
+    return _DOMAIN + _canonical({"body": body, "v": version})
 
 
 def seal_checkpoint(body: dict[str, Any], signer: Signer) -> bytes:
-    mac = signer.sign(checkpoint_message(body))
+    mac = signer.sign(checkpoint_message(VERSION, body))
     return _canonical({"v": VERSION, "body": body, "mac": mac.model_dump(mode="json")})
 
 
@@ -116,7 +118,7 @@ def read_checkpoint(
     except ValidationError as exc:
         raise SpendIntegrityError("CHECKPOINT_BROKEN", 0) from exc
     body = doc["body"]
-    if not verifier.verify(checkpoint_message(body), mac):
+    if not verifier.verify(checkpoint_message(doc["v"], body), mac):
         raise SpendIntegrityError("CHECKPOINT_SIGNATURE", 0)
     head = body.get("head_seq")
     seq = head if type(head) is int else 0

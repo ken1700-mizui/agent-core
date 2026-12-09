@@ -7,12 +7,16 @@ gives the bytes or ``None`` when there is no file; ``save`` replaces them whole.
 Only P1 may read or write the checkpoint (it holds the folded ledger and is trusted on
 P1's MAC):
 
-- the folder must exist, be a folder of the current effective UID that no other user
-  may enter, read or write (no bit of ``0o077``); P1's deployment makes it;
-- the folder holding that folder (followed if it is a symlink) must let no group or
-  other user write in it (no bit of ``0o022``) unless it is sticky, so no other user
-  can rename P1's folder away (G06f, Q14 2-6); the folders above it are not checked
-  (P1's deployment keeps them closed);
+- a path with a ``..`` part is refused before anything is opened (G06g, Q15 2-2);
+- the folder is opened (``O_DIRECTORY | O_NOFOLLOW``: not a symlink) and, on that
+  descriptor, must be a folder of the current effective UID that no other user may
+  enter, read or write (no bit of ``0o077``); P1's deployment makes it;
+- the folder that really holds it (``..`` of the opened folder, whatever the path
+  says: G06g, Q15 2-2) must let no group or other user write in it (no bit of
+  ``0o022``), or be sticky and belong to P1 or root (G06g, Q15 2-3), so no other user
+  can rename P1's folder away (G06f, Q14 2-6). The owner of a parent that is not
+  sticky, and the folders above it, are not checked: P1's deployment keeps them
+  closed, and the preflight checks it (Q15 2-4);
 - the file is opened without following a symlink and without waiting (``O_NONBLOCK``:
   a FIFO in its place does not hang the load; G06f, Q14 2-5), must be a regular file
   of the current effective UID with no bit of ``0o077`` and one link (``st_nlink`` 1;
@@ -49,19 +53,27 @@ class SpendCheckpointFile:
         self._temporary = self.path.with_name(self.path.name + ".tmp")
 
     def _check_dir(self) -> None:
+        if ".." in self.path.parts:
+            raise CheckpointFileError("BAD_PATH")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         try:
-            info = os.lstat(self.path.parent)
+            directory = os.open(self.path.parent, flags)
         except OSError as exc:
             raise CheckpointFileError("DIR_UNAVAILABLE") from exc
-        if not stat.S_ISDIR(info.st_mode):
-            raise CheckpointFileError("DIR_UNAVAILABLE")
-        if info.st_uid != os.geteuid() or info.st_mode & _PRIVATE:
+        try:
+            info = os.fstat(directory)
+            parent = os.stat("..", dir_fd=directory)
+        except OSError as exc:
+            raise CheckpointFileError("DIR_UNAVAILABLE") from exc
+        finally:
+            os.close(directory)
+        uid = os.geteuid()
+        if info.st_uid != uid or info.st_mode & _PRIVATE:
             raise CheckpointFileError("DIR_NOT_PRIVATE")
-        try:
-            parent = os.stat(self.path.parent.parent)
-        except OSError as exc:
-            raise CheckpointFileError("DIR_UNAVAILABLE") from exc
-        if parent.st_mode & _OTHERS_WRITE and not parent.st_mode & stat.S_ISVTX:
+        if parent.st_mode & stat.S_ISVTX:
+            if parent.st_uid not in (uid, 0):
+                raise CheckpointFileError("PARENT_NOT_PRIVATE")
+        elif parent.st_mode & _OTHERS_WRITE:
             raise CheckpointFileError("PARENT_NOT_PRIVATE")
 
     def load(self) -> bytes | None:

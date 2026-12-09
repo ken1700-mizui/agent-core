@@ -36,7 +36,8 @@ The same rules are in ``agent_core.safety.sag_checks`` (G08); a test keeps them 
 G08c (P129 #1, #2, #4): the text rules are ``agent_core_textscan.text``'s, shared with
 G08 (no copy here). A registered secret is looked for in every window of its length
 of the squeezed text, at every place, so it is found whatever stands next to it, and
-a squeezed secret shorter than ``MIN_SECRET_CHARS`` (8) cannot be registered.
+a squeezed secret shorter than ``MIN_SECRET_CHARS`` (8) cannot be registered, nor
+(G06g) one of fewer than two kinds of characters (``SECRET_TOO_WEAK``).
 Space-like characters count as a space (the U24 rule) and canaries are compared with
 the spaces dropped. A base64 run that decodes to UTF-8 text is also looked at decoded
 (canaries, secrets and patterns; the entropy rule measures the run as written).
@@ -67,6 +68,7 @@ from agent_core_textscan.text import (
     json_strings,
     json_too_deep,
     normal,
+    secret_problem,
     squeezed,
     still_encoded,
     strip_format_chars,
@@ -90,9 +92,10 @@ def fingerprint(secret: str, key: bytes) -> str:
     squeezed form and that form's keyed hash, as ``"<length>:<hex>"``."""
     if len(key) < MIN_KEY_BYTES:
         raise ValueError("KEY_TOO_SHORT")
+    problem = secret_problem(secret)
+    if problem is not None:
+        raise ValueError(problem)
     form = squeezed(secret)
-    if len(form) < MIN_SECRET_CHARS:
-        raise ValueError("SECRET_TOO_SHORT")
     return f"{len(form)}:{_keyed(form, key)}"
 
 

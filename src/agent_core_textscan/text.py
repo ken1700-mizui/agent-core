@@ -24,6 +24,10 @@ The rules are G05's (G06c-G06e, G08b), with G08c's additions:
   and every white space removed) and every window of a registered length, at every
   place, is offered for the caller's keyed comparison (``windows``). A secret is
   found whatever stands next to it, and whatever separators stand inside it (G08b).
+- A secret is registered only when its squeezed form has ``MIN_SECRET_CHARS``
+  characters and ``MIN_SECRET_KINDS`` kinds of them (``secret_problem``; G06g, Q15
+  3-2): lower case, upper case, digits, anything else. A common word, words joined by
+  separators or digits alone match too much ordinary text to be registered.
 - base64 (G08c #4): a run that looks like base64 and decodes (standard, then URL-safe)
   to UTF-8 text is also offered decoded (``base64_texts``); one that does not is left.
 - ``WindowHasher``: the keyed hash of each window, the HMAC's key states kept.
@@ -41,6 +45,7 @@ import unicodedata
 from collections.abc import Iterator
 
 MIN_SECRET_CHARS = 8
+MIN_SECRET_KINDS = 2  # G06g (Q15 3-2)
 MAX_JSON_DEPTH = 64  # PROVISIONAL (G06d, Q10 3)
 # G08b: the separators between the parts of a secret, besides every white space.
 SEPARATORS = " \t\n\r\f\v\"'`{}[](),;&=<>|-_./:"
@@ -206,6 +211,28 @@ def squeezed(text: str) -> str:
     return _SEPARATOR.sub("", text)
 
 
+def _kind(char: str) -> int:
+    if char.islower():
+        return 0
+    if char.isupper():
+        return 1
+    if char.isdigit():
+        return 2
+    return 3
+
+
+def secret_problem(secret: str) -> str | None:
+    """Why a secret cannot be registered, or ``None``: ``SECRET_TOO_SHORT`` (fewer than
+    ``MIN_SECRET_CHARS`` once squeezed), ``SECRET_TOO_WEAK`` (fewer than
+    ``MIN_SECRET_KINDS`` kinds of characters once squeezed; G06g)."""
+    form = squeezed(secret)
+    if len(form) < MIN_SECRET_CHARS:
+        return "SECRET_TOO_SHORT"
+    if len({_kind(c) for c in form}) < MIN_SECRET_KINDS:
+        return "SECRET_TOO_WEAK"
+    return None
+
+
 def windows(text: str, lengths: frozenset[int]) -> Iterator[tuple[int, int, str]]:
     """G08c #2: (start, end, window) for every window of each of ``lengths`` in the
     squeezed text, at every place; start and end are places in ``text``."""
@@ -298,6 +325,7 @@ def looks_like_json(text: str) -> bool:
 __all__ = [
     "MAX_JSON_DEPTH",
     "MIN_SECRET_CHARS",
+    "MIN_SECRET_KINDS",
     "PATTERNS",
     "SEPARATORS",
     "JsonObject",
@@ -315,6 +343,7 @@ __all__ = [
     "json_too_deep",
     "looks_like_json",
     "normal",
+    "secret_problem",
     "squeezed",
     "still_encoded",
     "strip_format_chars",
