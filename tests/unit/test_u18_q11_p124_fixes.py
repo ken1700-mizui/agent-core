@@ -410,13 +410,13 @@ def test_run_facts_and_experiment_runs_read_the_home(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- Q11 low 3, 4, remarks
 
 
-def test_the_plan_format_is_v2() -> None:
+def test_the_plan_format_is_v3() -> None:
+    # U28b: v3 names the Monte Carlo band (U13 decision 6); v1 and v2 are refused
     doc = rw.plan_doc()
-    assert doc.format == "agent-core/analysis-plan/v2"
-    with pytest.raises(ValueError, match="analysis-plan"):
-        AnalysisPlanDoc.model_validate(
-            {**doc.model_dump(), "format": "agent-core/analysis-plan/v1"}
-        )
+    assert doc.format == "agent-core/analysis-plan/v3"
+    for old in ("agent-core/analysis-plan/v1", "agent-core/analysis-plan/v2"):
+        with pytest.raises(ValueError, match="analysis-plan"):
+            AnalysisPlanDoc.model_validate({**doc.model_dump(), "format": old})
 
 
 def test_a_home_without_a_capacity_admission_is_not_composed(tmp_path: Path) -> None:

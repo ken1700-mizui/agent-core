@@ -10,6 +10,10 @@
   worst-case sensitivity value. Cost and time: negated log of the ratio of
   geometric means (positive = better).
 - Decision: the three judgements and the combined label of D 8.4.
+- U28b (U13 decision 6, the preregistration's revision 1, approved by the owner
+  on 2026-12-08): on the Monte Carlo sign flip (17 to 29 clusters) a comparison
+  whose outcome changes within k = 3 Monte Carlo standard errors of the
+  one-sided alpha (the band) decides nothing (``MC_BAND:<metric>``).
 """
 
 from __future__ import annotations
@@ -18,8 +22,8 @@ import itertools
 import math
 import random
 import statistics
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
 from statistics import NormalDist
 from typing import Final
@@ -384,6 +388,9 @@ class IntervalResult:
     permutations: int | None = None
     exact: bool | None = None
     p_zero: float = 1.0  # two-sided p-value of H0: effect = 0 (1.0 when degenerate)
+    # U28b (U13 decision 6): the sorted subset means of the Monte Carlo sign flip
+    # (empty otherwise); the band reads them. Never compared.
+    ratios: tuple[float, ...] = field(default=(), repr=False, compare=False)
 
     def p_greater(self, delta0: float) -> float:
         """One-sided p-value of H0: effect <= delta0 (cluster t only)."""
@@ -457,12 +464,7 @@ def cluster_sign_flip_interval(
             ratios.append(sum(p[i] for i in picked) / sum(q[i] for i in picked))
         patterns, exact = iterations + 1, False
     ratios.sort()
-    tail = (1.0 - level) / 2.0
-    allowed = math.floor(tail * patterns + 1e-9) - 1
-    if allowed < 0:
-        low, high = -math.inf, math.inf
-    else:
-        low, high = ratios[allowed], ratios[len(ratios) - 1 - allowed]
+    low, high = _bounds_at(ratios, patterns, (1.0 - level) / 2.0)
     below = (1 + sum(r <= 0.0 for r in ratios)) / patterns
     above = (1 + sum(r >= 0.0 for r in ratios)) / patterns
     return IntervalResult(
@@ -474,7 +476,17 @@ def cluster_sign_flip_interval(
         permutations=patterns,
         exact=exact,
         p_zero=1.0 if scores.degenerate else min(1.0, 2.0 * min(below, above)),
+        ratios=() if exact else tuple(ratios),
     )
+
+
+def _bounds_at(ratios: Sequence[float], patterns: int, tail: float) -> tuple[float, float]:
+    """The interval's ends at one tail: order statistics of the sorted subset
+    means (infinite when the tail allows no pattern)."""
+    allowed = math.floor(tail * patterns + 1e-9) - 1
+    if allowed < 0:
+        return -math.inf, math.inf
+    return ratios[allowed], ratios[len(ratios) - 1 - allowed]
 
 
 def naive_task_interval(tasks: Sequence[TaskPair], *, level: float) -> float:
@@ -556,6 +568,9 @@ class AnalysisOutput:
     sensitivity: tuple[tuple[str, float, float], ...] = ()
     sign_flip_patterns: int = REGISTERED_SIGN_FLIP_PATTERNS
     registered: bool = True
+    # U28b (U13 decision 6): the primary Monte Carlo sign flip's sorted subset
+    # means (empty for an exact or a cluster t interval). Never compared.
+    sign_flip_ratios: tuple[float, ...] = field(default=(), repr=False, compare=False)
 
 
 def _primary(scores: ClusterScores, plan: AnalysisPlan, rng: random.Random) -> IntervalResult:
@@ -608,6 +623,39 @@ def analyse(tasks: Sequence[TaskPair], plan: AnalysisPlan) -> AnalysisOutput:
         sensitivity=tuple(extra),
         sign_flip_patterns=plan.sign_flip_patterns,
         registered=plan.registered,
+        sign_flip_ratios=primary.ratios,
+    )
+
+
+# U28b (U13 decision 6; WP2-07_PREREGISTRATION.md revision 1): the registered
+# width of the Monte Carlo band, in Monte Carlo standard errors.
+REGISTERED_MC_BAND_STANDARD_ERRORS: Final = 3
+
+
+def monte_carlo_band(
+    output: AnalysisOutput, *, alpha: float, standard_errors: int
+) -> tuple[Interval, Interval] | None:
+    """U28b (U13 decision 6, P120 #3 and #22): the Monte Carlo error of a
+    random sign flip (17 to 29 clusters). The registered interval's ends are the
+    order statistics at the tail alpha (the one-sided p-value against a value
+    d0 is at most alpha exactly when the end is beyond d0). With M random
+    patterns the p-value's Monte Carlo standard error at alpha is
+    sqrt(alpha (1 - alpha) / M); the band is k of them on either side. Returned:
+    the interval at alpha - k SE (wide) and at alpha + k SE (narrow). A
+    comparison of an end with a value whose outcome differs between the two has
+    its p-value within the band: the random patterns do not decide it. None for
+    an exact or a cluster t interval, a degenerate one, or k = 0 (no Monte Carlo
+    error, or no band)."""
+    ratios = output.sign_flip_ratios
+    if output.exact is not False or not ratios or output.degenerate or standard_errors == 0:
+        return None
+    error = standard_errors * math.sqrt(alpha * (1.0 - alpha) / output.sign_flip_patterns)
+    patterns = len(ratios) + 1
+    wide = _bounds_at(ratios, patterns, max(alpha - error, 0.0))
+    narrow = _bounds_at(ratios, patterns, min(alpha + error, 0.5))
+    return (
+        Interval(wide[0], output.estimate, wide[1]),
+        Interval(narrow[0], output.estimate, narrow[1]),
     )
 
 
@@ -767,6 +815,9 @@ class Registration:
     delta_imp_b: float = 0.0
     evidence_b: Evidence = Evidence.E2
     alpha_one_sided: float = 0.025  # one side of the two-sided 95% interval
+    # U28b (U13 decision 6, the preregistration's revision 1): the band's width
+    # in Monte Carlo standard errors (a registered decision uses 3).
+    mc_band_standard_errors: int = REGISTERED_MC_BAND_STANDARD_ERRORS
 
     def __post_init__(self) -> None:
         # U05 (C02 C3-N1, T13-F6): refused when the registration could adopt on no
@@ -784,6 +835,9 @@ class Registration:
             raise ValueError("the maintained metrics are given, each once")
         if self.primary not in names:
             raise ValueError("the primary metric is a maintained metric too (D 9.2)")
+        k = self.mc_band_standard_errors
+        if type(k) is not int or k < 0:
+            raise ValueError("mc_band_standard_errors is an integer, 0 or more")
 
 
 @dataclass(frozen=True)
@@ -808,11 +862,37 @@ def _at_level(plan: AnalysisPlan, alpha_one_sided: float) -> AnalysisPlan:
     )
 
 
-def _meets(
-    tasks: Sequence[TaskPair], plan: AnalysisPlan, alpha: float, delta_imp: float, e: Evidence
+def _ni_met(verdict: Verdict, m: Maintained) -> bool:
+    return verdict.non_inferiority == "NI_MET" and (
+        m.allow_degraded_within_margin or verdict.label != "DEGRADED_WITHIN_MARGIN"
+    )
+
+
+def _in_band(
+    out: AnalysisOutput, alpha: float, band: int, outcome: Callable[[Interval], bool]
 ) -> bool:
+    """U28b: the comparison's outcome differs between the band's two intervals."""
+    ends = monte_carlo_band(out, alpha=alpha, standard_errors=band)
+    return ends is not None and outcome(ends[0]) != outcome(ends[1])
+
+
+def _meets(
+    tasks: Sequence[TaskPair],
+    plan: AnalysisPlan,
+    alpha: float,
+    delta_imp: float,
+    e: Evidence,
+    band: int,
+) -> tuple[bool, bool]:
+    """(met, in the band): the evidence level, and whether the Monte Carlo
+    error decides it (U28b)."""
     out = analyse(tasks, _at_level(plan, alpha))
-    return verdict_of(out, delta_ni=math.inf, delta_imp=delta_imp).practical in _EVIDENCE[e]
+
+    def outcome(interval: Interval) -> bool:
+        return classify(interval, delta_ni=math.inf, delta_imp=delta_imp).practical in _EVIDENCE[e]
+
+    met = verdict_of(out, delta_ni=math.inf, delta_imp=delta_imp).practical in _EVIDENCE[e]
+    return met, _in_band(out, alpha, band, outcome)
 
 
 def decide(
@@ -825,44 +905,94 @@ def decide(
     """D 9.2: stage 1, every maintained metric non-inferior (intersection-union,
     each at the registered alpha); stage 2, the registered rule at its evidence
     level (rule B over several metrics with Holm; A then B as a fixed
-    sequence). A safety violation blocks adoption (Safety Gate)."""
+    sequence). A safety violation blocks adoption (Safety Gate).
+
+    U28b (U13 decision 6, the preregistration's revision 1): on the Monte Carlo
+    sign flip a comparison inside the band (``monte_carlo_band``) is not met and
+    is named ``MC_BAND:<metric>`` (never ``NI_NOT_MET``: it decides nothing);
+    the registered band is 3 standard errors."""
     if not plan.registered:  # U06b (C02 T13-F7): decided only on the registered analysis
         raise ValueError("a decision is made on a registered plan only")
+    if registration.mc_band_standard_errors != REGISTERED_MC_BAND_STANDARD_ERRORS:
+        raise ValueError(
+            "a registered decision uses the registered band of 3 Monte Carlo standard errors"
+        )
+    return _decide(
+        registration,
+        data,
+        plan,
+        safety_violations=safety_violations,
+        band=registration.mc_band_standard_errors,
+    )
+
+
+def _decide(
+    registration: Registration,
+    data: Mapping[str, Sequence[TaskPair]],
+    plan: AnalysisPlan,
+    *,
+    safety_violations: int,
+    band: int,
+) -> Decision:
+    """``decide`` with the band's width given (0: no band; the simulations'
+    comparison only)."""
     alpha = registration.alpha_one_sided
     reasons: list[str] = []
+
+    def mark(name: str) -> None:
+        if f"MC_BAND:{name}" not in reasons:
+            reasons.append(f"MC_BAND:{name}")
+
     if safety_violations != 0:
         reasons.append("SAFETY_VIOLATION")
     stage1: list[tuple[str, str, bool]] = []
     for m in registration.maintained:
         out = analyse(data[m.name], _at_level(plan, alpha))
         verdict = verdict_of(out, delta_ni=m.delta_ni, delta_imp=math.inf)
-        met = verdict.non_inferiority == "NI_MET" and (
-            m.allow_degraded_within_margin or verdict.label != "DEGRADED_WITHIN_MARGIN"
-        )
+        met = _ni_met(verdict, m)
+
+        def ni(interval: Interval, m: Maintained = m) -> bool:
+            return _ni_met(classify(interval, delta_ni=m.delta_ni, delta_imp=math.inf), m)
+
+        if _in_band(out, alpha, band, ni):
+            stage1.append((m.name, verdict.label, False))
+            mark(m.name)
+            continue
         stage1.append((m.name, verdict.label, met))
         if not met:
             reasons.append(f"NI_NOT_MET:{m.name}")
     rule_a: bool | None = None
     rule_b: tuple[str, ...] = ()
     if registration.rule in (Rule.A, Rule.A_THEN_B):
-        rule_a = _meets(
+        met_a, banded_a = _meets(
             data[registration.primary],
             plan,
             alpha,
             registration.delta_imp_primary,
             registration.evidence_a,
+            band,
         )
+        rule_a = met_a and not banded_a
+        if banded_a:
+            mark(registration.primary)
     run_b = registration.rule is Rule.B or (registration.rule is Rule.A_THEN_B and rule_a)
+    banded_b: set[str] = set()
     if run_b:
         remaining = list(registration.rule_b)
         passed: list[str] = []
         while remaining:  # Holm: alpha / (number still untested) at each step
             step = alpha / len(remaining)
-            newly = [
-                name
-                for name in remaining
-                if _meets(data[name], plan, step, registration.delta_imp_b, registration.evidence_b)
-            ]
+            newly: list[str] = []
+            for name in remaining:
+                met_b, banded = _meets(
+                    data[name], plan, step, registration.delta_imp_b, registration.evidence_b, band
+                )
+                if banded:  # the latest evaluation of the metric decides its mark
+                    banded_b.add(name)
+                    continue
+                banded_b.discard(name)
+                if met_b:
+                    newly.append(name)
             if not newly:
                 break
             passed += newly
@@ -870,6 +1000,9 @@ def decide(
         rule_b = tuple(passed)
     improved = bool(rule_b) if registration.rule is Rule.B else bool(rule_a)
     if not improved:
+        if registration.rule is Rule.B:
+            for name in sorted(banded_b):
+                mark(name)
         reasons.append("IMPROVEMENT_NOT_SHOWN")
     adopted = not reasons
     return Decision(adopted, tuple(stage1), rule_a, rule_b, tuple(reasons))

@@ -1,10 +1,20 @@
 """U26: the number of tasks and the power of the decision (the ``simulation``
 mark; deselected by default). An experiment only: no code is changed.
 
-The decision is the U25 mapping (the record format v2 as designed, not built):
-the registered analysis and decision (``stats.engine.analyse`` and ``decide``,
-``evaluation.analysis.verdict_of_decision``), with an unbounded interval read as
-INCONCLUSIVE (``interval_unbounded``, U25 8). The registration is the one of
+U28b (the preregistration's revision 1): run again on the built record format
+v2 (U28a) and U13 decision 6 (U28b). The decision is now the Controller's own
+mapping (``verdict_of_decision`` with ``degenerate`` and ``unbounded``, U27,
+U28a) and ``decide`` holds the Monte Carlo band (17-29 clusters: here the 22
+``independent`` tasks, and the two cells added in the revision, 24
+``independent`` tasks, cells 25 and 26). When the band named a metric, the
+decision without the band (``stats.engine._decide`` with the band 0) is
+counted too (``band_changed``). The Controller is compared on one more cell
+(7, 22 clusters, the band's path).
+
+The first run's decision was the U25 mapping (the record format v2 as designed,
+not built): the registered analysis and decision (``stats.engine.analyse`` and
+``decide``, ``evaluation.analysis.verdict_of_decision``), with an unbounded
+interval read as INCONCLUSIVE (``interval_unbounded``, U25 8). The registration is the one of
 the U23 world (``runner_world.plan_doc``): rule A, success maintained with
 delta_ni = 0.10, delta_imp = 0.05, evidence E2, alpha = 0.025 one-sided; one
 repeat per task and configuration; the analysis seed is the data seed + 100,000.
@@ -41,9 +51,8 @@ from typing import Any
 
 import pytest
 
-from agent_core.evaluation import controller as ctl
-from agent_core.evaluation.analysis import task_pairs, verdict_of_decision
-from agent_core.evaluation.plan import check_plan
+from agent_core.evaluation.analysis import degenerate, verdict_of_decision
+from agent_core.stats import engine as se
 from agent_core.stats.engine import TaskPair, analyse, decide
 from agent_core.types import evaluation as e
 from support import builders as b
@@ -75,11 +84,16 @@ class Cell:
         return 20270000 + 10_000 * self.number
 
 
-CELLS = tuple(
-    Cell(n, size, structure, effect)
-    for n, (structure, size, effect) in enumerate(
-        ((s, z, f) for s in STRUCTURES for z in SIZES for f in EFFECTS), start=1
-    )
+CELLS = (
+    *(
+        Cell(n, size, structure, effect)
+        for n, (structure, size, effect) in enumerate(
+            ((s, z, f) for s in STRUCTURES for z in SIZES for f in EFFECTS), start=1
+        )
+    ),
+    # U28b (the preregistration's revision 1): the band's path, 24 clusters
+    Cell(25, 24, "independent", "none"),
+    Cell(26, 24, "independent", "small"),
 )
 
 
@@ -133,25 +147,40 @@ def label_of(verdict: e.Verdict, reasons: Sequence[str]) -> str:
         return "ADOPT"
     if verdict is e.Verdict.REJECT:
         return "REJECT_NI" if any(r.startswith("ni_not_met") for r in reasons) else "REJECT_OTHER"
-    for name in ("interval_unbounded", "no_difference", "safety_not_measured"):
+    for name in (
+        "interval_unbounded",
+        "no_difference",
+        "degenerate",
+        "safety_not_measured",
+        "mc_band.success",
+    ):
         if name in reasons:
-            return f"INCONCLUSIVE_{name}"
+            return f"INCONCLUSIVE_{name.replace('.success', '')}"
     return "INCONCLUSIVE_not_shown"
 
 
 def v2_decision(doc: Any, pairs: Sequence[TaskPair]) -> str:
-    """The U25 mapping on the pairs (no safety violation, safety measured)."""
+    """The Controller's mapping on the pairs (no safety violation, safety
+    measured): ``decide`` with the band, ``degenerate`` and ``unbounded``."""
+    return v2_decisions(doc, pairs)[0]
+
+
+def v2_decisions(doc: Any, pairs: Sequence[TaskPair]) -> tuple[str, str]:
+    """(the decision, the decision without the band). The second is computed
+    only when the band named a metric (otherwise the band changed nothing)."""
     plan, registration = doc.analysis_plan(), doc.registration_of()
     out = analyse(pairs, plan)
     unbounded = not (math.isfinite(out.low) and math.isfinite(out.high))
+    flags = {"degenerate": degenerate(pairs, plan), "unbounded": unbounded}
     stats = decide(registration, {"success": pairs}, plan, safety_violations=0)
-    verdict, reasons = verdict_of_decision(stats, pairs)
-    if unbounded and verdict is e.Verdict.REJECT:
-        verdict, reasons = e.Verdict.INCONCLUSIVE, (*reasons, "interval_unbounded")
-    return label_of(verdict, reasons)
+    label = label_of(*verdict_of_decision(stats, pairs, **flags))
+    if not any(r.startswith("MC_BAND") for r in stats.reasons):
+        return label, label
+    without = se._decide(registration, {"success": pairs}, plan, safety_violations=0, band=0)
+    return label, label_of(*verdict_of_decision(without, pairs, **flags))
 
 
-def direct(cell: Cell, seed: int, specs: tuple[e.TaskSpec, ...]) -> str:
+def pairs_of(cell: Cell, seed: int, specs: tuple[e.TaskSpec, ...]) -> list[TaskPair]:
     delta = EFFECTS[cell.effect]
     pairs: list[TaskPair] = []
     index = {str(t.task_ref()): i for i, t in enumerate(specs)}
@@ -163,7 +192,15 @@ def direct(cell: Cell, seed: int, specs: tuple[e.TaskSpec, ...]) -> str:
         ]
         task = specs[i]
         pairs.append(TaskPair(ref, task.repo_cluster, task.stratum, rates[0], rates[1]))
-    return v2_decision(rw.plan_doc(seed=seed + 100_000), pairs)
+    return pairs
+
+
+def direct(cell: Cell, seed: int, specs: tuple[e.TaskSpec, ...]) -> str:
+    return v2_decision(rw.plan_doc(seed=seed + 100_000), pairs_of(cell, seed, specs))
+
+
+def direct_both(cell: Cell, seed: int, specs: tuple[e.TaskSpec, ...]) -> tuple[str, str]:
+    return v2_decisions(rw.plan_doc(seed=seed + 100_000), pairs_of(cell, seed, specs))
 
 
 def through_controller(tmp: Path, cell: Cell, seed: int, specs: tuple[e.TaskSpec, ...]) -> str:
@@ -186,16 +223,8 @@ def through_controller(tmp: Path, cell: Cell, seed: int, specs: tuple[e.TaskSpec
     )
     try:
         assert w.controller.run(w.spec, w.doc).stopped is None
-        stopped: str | None = None
-        try:
-            _, ref = w.controller.analyse(w.spec, w.doc)
-        except ctl.ExperimentStopped as stop:
-            stopped = stop.reason
-        if stopped is not None:
-            assert stopped == "ANALYSIS_NOT_RECORDABLE"  # v1: the U25 mapping decides
-            check_plan(w.spec, w.doc)
-            trials = w.store.trials(w.spec.experiment_id)
-            return v2_decision(w.doc, task_pairs(w.spec, w.doc, trials, w.store.task))
+        # U28b: v2 records every analysis (the U25 mapping is no longer needed)
+        _, ref = w.controller.analyse(w.spec, w.doc)
         decision = w.controller.decide(w.spec, w.doc, ref)
         return label_of(decision.verdict, decision.reasons)
     finally:
@@ -214,9 +243,13 @@ def _cells() -> tuple[Cell, ...]:
 def test_u26_cell(cell: Cell) -> None:
     specs = task_specs(cell.tasks, cell.structure)
     counts: dict[str, int] = {}
+    changed: dict[str, int] = {}
     for k in range(RUNS):
-        label = direct(cell, cell.first_seed + k, specs)
+        label, without = direct_both(cell, cell.first_seed + k, specs)
         counts[label] = counts.get(label, 0) + 1
+        if label != without:
+            key = f"{without}->{label}"
+            changed[key] = changed.get(key, 0) + 1
     clusters = len({t.repo_cluster for t in specs})
     print(
         "U26_RESULT "
@@ -229,9 +262,13 @@ def test_u26_cell(cell: Cell) -> None:
                 "runs": RUNS,
                 "first_seed": cell.first_seed,
                 "counts": dict(sorted(counts.items())),
+                "band_changed": dict(sorted(changed.items())),
             }
         )
     )
+    if clusters <= 16 or clusters >= 30:
+        assert not changed  # the band is on the Monte Carlo path only
+    assert all(k.endswith("INCONCLUSIVE_mc_band") for k in changed)
     if cell.effect == "none":
         assert counts.get("ADOPT", 0) / RUNS <= bound(RUNS)
     assert counts.get("REJECT_OTHER", 0) == 0
@@ -241,7 +278,8 @@ CHECKED: tuple[tuple[int, int], ...] = (
     (1, 200),
     (19, 50),
     (11, 30),
-)  # 8/8 none, 22 repos, 32 small
+    (7, 50),  # U28b: 22 clusters, the band's path
+)  # 8/8 none, 22 repos, 32 small, 22/22 none
 
 
 @pytest.mark.parametrize(("number", "runs"), CHECKED)

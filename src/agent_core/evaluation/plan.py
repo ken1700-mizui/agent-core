@@ -7,6 +7,11 @@ JSON) is ``ExperimentSpec.analysis_plan_ref``. The owner keeps the document next
 to the spec (U07 6, item 10); the Results Store does not hold it (no record
 format change). The Controller recomputes the digest before it analyses or
 decides, and refuses a document that does not match or is not registered.
+
+U28b (U13 decision 6, the preregistration's revision 1, approved by the owner
+on 2026-12-08): the registration names the width of the Monte Carlo band
+(``mc_band_standard_errors``; U13 decision 3: "the band's width goes here
+too"). The format is v3; a v2 document (without the band) is refused.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import hmac
 from typing import Literal
 
 from agent_core.stats.engine import (
+    REGISTERED_MC_BAND_STANDARD_ERRORS,
     AnalysisPlan,
     Evidence,
     Maintained,
@@ -29,7 +35,7 @@ from agent_core.types.evaluation import ExperimentSpec
 from agent_core.types.serialization import dump_json
 from agent_core.types.values import Digest
 
-_DOMAIN = b"agent-core/analysis-plan/v2\x00"
+_DOMAIN = b"agent-core/analysis-plan/v3\x00"
 
 
 class AnalysisPlanError(AgentCoreError):
@@ -65,12 +71,13 @@ class RegistrationFields(FrozenModel):
     delta_imp_b: float
     evidence_b: Evidence
     alpha_one_sided: float
+    mc_band_standard_errors: int  # U28b (U13 decision 6)
 
 
 class AnalysisPlanDoc(FrozenModel):
     """The plan of one experiment's analysis and decision (never a store record)."""
 
-    format: Literal["agent-core/analysis-plan/v2"]
+    format: Literal["agent-core/analysis-plan/v3"]
     # U15b: which of the spec's two configurations is the baseline and which the
     # candidate (the spec does not say; its record format is not changed).
     baseline_config: Digest
@@ -88,7 +95,7 @@ class AnalysisPlanDoc(FrozenModel):
         candidate_config: str,
     ) -> AnalysisPlanDoc:
         return cls(
-            format="agent-core/analysis-plan/v2",
+            format="agent-core/analysis-plan/v3",
             baseline_config=baseline_config,
             candidate_config=candidate_config,
             plan=PlanFields(
@@ -118,6 +125,7 @@ class AnalysisPlanDoc(FrozenModel):
                 delta_imp_b=registration.delta_imp_b,
                 evidence_b=registration.evidence_b,
                 alpha_one_sided=registration.alpha_one_sided,
+                mc_band_standard_errors=registration.mc_band_standard_errors,
             ),
         )
 
@@ -150,6 +158,7 @@ class AnalysisPlanDoc(FrozenModel):
             delta_imp_b=r.delta_imp_b,
             evidence_b=r.evidence_b,
             alpha_one_sided=r.alpha_one_sided,
+            mc_band_standard_errors=r.mc_band_standard_errors,
         )
 
 
@@ -165,6 +174,10 @@ def check_plan(spec: ExperimentSpec, doc: AnalysisPlanDoc) -> tuple[AnalysisPlan
         raise AnalysisPlanError("the analysis plan is not the one the spec names")
     if not doc.plan.registered:
         raise AnalysisPlanError("an experiment is analysed on a registered plan only")
+    if doc.registration.mc_band_standard_errors != REGISTERED_MC_BAND_STANDARD_ERRORS:
+        raise AnalysisPlanError(  # U28b: the preregistered band (revision 1)
+            "the analysis plan does not name the registered band of 3 standard errors"
+        )
     configs = {str(c) for c in spec.config_hashes}
     if doc.baseline_config == doc.candidate_config or configs != {
         doc.baseline_config,

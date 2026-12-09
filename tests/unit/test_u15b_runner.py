@@ -5,8 +5,9 @@ decisions on U13 and on U15a's two notices): the analysis and the decision
 catalog's references at the start (S2).
 
 U13 decision 4 (a signed ``AnalysisResult`` v2) and decision 6 (the band near
-the boundary) wait for the owner's approval: the tests that need them are
-marked ``xfail(strict=True)`` (they fail now and must be changed when built).
+the boundary) waited for the owner's approval (given on 2026-12-08): their
+tests were marked ``xfail(strict=True)``; the marks were removed when they were
+built (U28a, U28b).
 
 Synthetic only (XTU, the synthetic gate, a synthetic grader and hidden tests).
 """
@@ -200,11 +201,8 @@ def test_decision_4_a_worse_candidate_is_recorded_and_rejected(tmp_path: Path) -
     w.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="U13 decision 6 (the band near the boundary, 17-29 clusters): awaiting the owner",
-)
 def test_decision_6_the_registered_plan_names_the_monte_carlo_band() -> None:
+    # U28b: approved by the owner on 2026-12-08 (the strict xfail removed)
     doc = rw.plan_doc()
     assert doc.registration.model_dump()["mc_band_standard_errors"] == 3
 

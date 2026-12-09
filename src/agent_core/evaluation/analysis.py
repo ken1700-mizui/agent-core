@@ -20,8 +20,12 @@
 - ``verdict_of_decision``: D 9 (the three gates): the Safety Gate or a
   maintained metric's non-inferiority failing is REJECT (不採用); an improvement
   not shown is INCONCLUSIVE (分からないときは INCONCLUSIVE, D 1 rule 6).
-- **U13 decision 6 (the band near the boundary for 17-29 clusters) waits for
-  the owner's approval**: ``stats.engine.decide`` is used as it is.
+- U28b (U13 decision 6, the preregistration's revision 1, approved by the
+  owner on 2026-12-08): ``stats.engine.decide`` holds the band near the boundary
+  (17-29 clusters, the Monte Carlo sign flip): a comparison inside it is not met
+  and named ``mc_band.<metric>``, never ``ni_not_met``; the decision is
+  INCONCLUSIVE unless the Safety Gate or another metric's clear non-inferiority
+  failure makes it REJECT.
 
 The same functions serve the Controller and the outside check (``tools/
 check_analysis.py``, U13 decision 7), so a recomputation is the same code.
@@ -222,7 +226,10 @@ def verdict_of_decision(
     nothing, whatever the differences: INCONCLUSIVE (``degenerate``), never a
     REJECT for a failed non-inferiority. U28 (U25 8, the preregistration 2.1): an
     interval with an infinite end (``unbounded``: C <= 5) decides nothing either:
-    INCONCLUSIVE (``interval_unbounded``), after the Safety Gate."""
+    INCONCLUSIVE (``interval_unbounded``), after the Safety Gate. U28b (U13
+    decision 6): a comparison inside the Monte Carlo band (``mc_band.<metric>``)
+    is not a failed non-inferiority: without a clear one the decision is
+    INCONCLUSIVE."""
     reasons = tuple(r.lower().replace(":", ".") for r in decision.reasons)
     if decision.adopted:
         if not safety_measured:
