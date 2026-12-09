@@ -43,7 +43,7 @@ def _other_hand(monkeypatch: pytest.MonkeyPatch, plant: Any) -> list[str]:
             plant(Path(os.fspath(path)))
         return real(path, flags, *a, **kw)
 
-    monkeypatch.setattr(trust.os, "open", opened)
+    monkeypatch.setattr(os, "open", opened)  # the authority's ``os`` is this module
     return done
 
 
