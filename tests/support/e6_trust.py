@@ -732,9 +732,17 @@ class SyntheticLauncher:
         # and use read the object retained, never a path reopened
         self._ledger._hold_dir(str(work), _prepare_dir(work))
         values = work / run_values.NAME
-        if os.path.lexists(values):
-            raise TrustError(f"the replay wrote {run_values.NAME} into the retained evidence")
-        fd = os.open(values, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        # D126 (P132 #2): created in ONE step. ``O_CREAT | O_EXCL`` is the
+        # check (it refuses a file, a hard link or a symbolic link already
+        # at the name); a separate check before it was a window in which
+        # another hand could put the file there. Refused as every other
+        # refusal of the bundle: a ``TrustError``
+        try:
+            fd = os.open(values, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError as exc:
+            raise TrustError(
+                f"the replay wrote {run_values.NAME} into the retained evidence"
+            ) from exc
         with os.fdopen(fd, "wb") as out:
             out.write(material)
         for here, _, files in os.walk(work):
