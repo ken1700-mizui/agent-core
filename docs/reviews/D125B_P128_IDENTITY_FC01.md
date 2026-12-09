@@ -9,6 +9,8 @@
 
 確かめた事実と推測を分けて書く。推測や未確認のものは、そう書く（10 章）。
 
+> **D126 の訂正**（P132 の指摘、`docs/reviews/D126_P132_FIXES.md`）：1.2 の表の V-1〜V-10 の赤の数、4 章の `e6_c6.py` の行の書き方、1.1 の A の decoder の説明、7.1 と 11 章の MB-9 の扱いを直した。直した所には「D126」と書いた。
+
 ## 0. まとめ
 
 - **P128 #1**（D125b-1 1）：正式の判定に使う値は、権威が export から決まった decoder で作る `run-evidence.json`（C6 の `Layout` の材料の file）を `Lease.bytes` から作り直したものになった。replay の値は照らすだけで、違えば FAIL。D125 1.1 の表の 6 行は、凍結の木で赤、今は緑（1 章）。
@@ -32,6 +34,7 @@
 - `e6_launcher.acceptance_pipeline` は `material=run-evidence.json` の `Layout` を作る。
 - 権威（`e6_trust._bundle`）：
   1. replay の export の検査と再構成（今までどおり）の後に、replay の module の決まった decoder（`decode_export`）で export から値を作る。decoder が無い module は拒む。decoder の失敗は `TrustError`。
+     - D126 の補い（P132 #5）：A の `e6_formal_world.install_replay` の `decode_export` は**試験の世界の代わり**（state の evidence に権威の preflight の記録を入れて返すだけで、export を読まない）。export を検査して読む本物の decoder は B の `e6_replay.decode_export` だけ。A の V の試験は「権威が書いた file を `Lease.bytes` から読んで判定する」作りを確かめたもので、本物の decoder の確かめは B の R の試験による。
   2. 値を書けなければ `TrustError`。
   3. replay が `run-evidence.json` を置いていたら拒む。`O_EXCL|O_NOFOLLOW`、0600 で書き、他と同じく 0400 にする。
 - 使用（`e6_cases._accept_verified`）：
@@ -46,7 +49,7 @@
 
 | 試験 | 凍結の木 | 今 |
 |---|---|---|
-| A `test_d125b_verified_values.py` V-1〜V-10 | 35 failed、6 passed（V-1 の対照 ×3 と V-8 ×3 は held） | 緑 |
+| A `test_d125b_verified_values.py` V-1〜V-10 | 36 failed、6 passed（V-1 の対照 ×3 と V-8 ×3 は held）。D126 の訂正：前は「35 failed」と書いていた。初めの記録 `evid/red/values_frozenA_uid*.txt` は V-10 を足す前の file のもので、V-10 を含めた記録が無かった。D126 で今の file を凍結の A `8f4b7ce` で走らせ直した（両 UID、D126 の証拠 `evid/red/values_v1_v10_frozenA8f4b7ce_uid*.txt`。V-11・V-12 も合わせると 41 failed、6 passed） | 緑 |
 | A 同 V-11（判定する値が replay の object でない。変異 MB-1 で足した） | 3 failed | 緑 |
 | A 同 V-12（replay が置いた `run-evidence.json` を拒む。変異 MB-9 で足した） | 2 failed（DID NOT RAISE） | 緑 |
 | A `test_d125b_run_evidence_codec.py` C-1〜C-9 | import error（module が無い） | 緑 |
@@ -114,11 +117,11 @@ D125 1.1 の表の 6 行（V-1・V-2、形 a・a1・b。B は R-1・R-2、形 c�
 
 ## 4. D122 の割り込みの走査：`POP_EXCEPT` の行（D125b-1 4）【確認済み】
 
-- 理由（D125 6.3 の再掲）：`e6_c6.py:1137`（`Pipeline._dispose.<locals>.step` の `except BaseException` の中の `return False, None`）の LINE の事象は、最初の命令が `POP_EXCEPT`（offset 170）で、例外の表は 170〜178 を覆っていない。そこで callback が例外を起こすと、`POP_EXCEPT` が走らないまま frame を出て、thread の「処理中の例外」が後の試験に残る。
+- 理由（D125 6.3 の再掲）：`e6_c6.py` の `Pipeline._dispose.<locals>.step` の `except BaseException` の中の `return False, None` の行（D126：行の番号ではなく qualname と行の文で書く。番号は D125b の `Layout` の変更で動いた）の LINE の事象は、最初の命令が `POP_EXCEPT`（offset 170）で、例外の表は 170〜178 を覆っていない。そこで callback が例外を起こすと、`POP_EXCEPT` が走らないまま frame を出て、thread の「処理中の例外」が後の試験に残る。
 - 直し（試験の側、`tests/unit/test_d122_c6_interrupt.py`）：行の始まりの命令が `POP_EXCEPT` の LINE の事象では割り込まず、数えるだけ（`_with_exits` と同じ扱い）。
 - **走査の範囲は 1 か所狭まる**。`test_d125b_the_scan_skips_exactly_one_pop_except_line` が、`e6_c6.py` の全部の code object で該当する所が `[("Pipeline._dispose.<locals>.step", "return False, None")]` だけであることを固定する。
 - `test_d125b_the_scan_leaves_no_handled_exception`：`release-fails` の走査の各走りの後で `sys.exception()` が空であること。
-- 赤：凍結の A で、古い注入（`POP_EXCEPT` を飛ばさない）のまま新しい試験を走らせ、272 番目（`step` の L1137）で例外が残ることを記録した（`evid/red/popexcept_frozenA_old_injector_uid0.txt`）。
+- 赤：凍結の A で、古い注入（`POP_EXCEPT` を飛ばさない）のまま新しい試験を走らせ、272 番目（`Pipeline._dispose.<locals>.step` の `return False, None` の行）で例外が残ることを記録した（`evid/red/popexcept_frozenA_old_injector_uid0.txt`）。
 - D122 の file の全部：A で 24 passed（389 秒）。
 - 本物の signal がこの命令の所で届かないことは推測で、確かめていない（10 章）。
 
@@ -197,7 +200,7 @@ D125 1.1 の表の 6 行（V-1・V-2、形 a・a1・b。B は R-1・R-2、形 c�
 | MB-6 | pipeline が材料の file を名づけない | 殺した | T-1、V ほか |
 | MB-7 | 材料の file を replay の値から作る | 殺した | V-2 ほか |
 | MB-8 | decoder の失敗を無視する | 殺した | V-10 |
-| MB-9 | `O_EXCL` を `O_TRUNC` にする | **生き残った** | — |
+| MB-9 | `O_EXCL` を `O_TRUNC` にする | **生き残った**（D126：同じ意味の変異ではなかった。D126 で作り方を直し、R-1 が殺す） | — |
 | MB-10 | replay が置いた材料の file を拒まない | 殺した | V-12 |
 | MI-1 | identity から domain を除く | 殺した | I-1、D-3 ほか |
 | MI-2 | identity から収集の id を除く | 殺した | I-1、D-3 ほか |
@@ -207,6 +210,7 @@ D125 1.1 の表の 6 行（V-1・V-2、形 a・a1・b。B は R-1・R-2、形 c�
 | MP-1 | `POP_EXCEPT` の行でも割り込む | 殺した | `test_d125b_the_scan_leaves_no_handled_exception` |
 
 - MB-9：`O_EXCL` の直前に `lexists` の拒否（MB-10・V-12 で固定）があるので、1 つの thread の試験では違いが出ない。`O_EXCL` は、その間に別の手が file を置く競りへの 2 つ目の守りで、試験では作っていない。同じ意味の変異として残す。
+  - **D126 の訂正**：この判断は誤りだった（P132 #2）。`lexists` の直後に別の手が file を置くと、元の木は `FileExistsError` で拒み、MB-9 は bundle を作る。D126 で `lexists` の確認をやめ、`O_CREAT|O_EXCL` の 1 回の作成だけにして、既にあれば `TrustError` にした。MB-9 は D126 の R-1 が両 UID で殺す。
 - 最初の走り（`muts_a_uid{0,1000}_first.txt`）で MB-1・MB-3・MB-4・MB-9 が生き残り、MI-1・MI-2 は試験の名前の誤りで何も走らなかった。
   - MB-1 は V-11、MB-9 の調べから V-12 と MB-10 を足した。
   - MB-3・MB-4 は、変異の試験の選び方が V の file だけだった（鍵と facts の照らしは C と N2 の file が固定する）。選び方を直した。
@@ -280,5 +284,5 @@ D125 1.1 の表の 6 行（V-1・V-2、形 a・a1・b。B は R-1・R-2、形 c�
    - CONFIRMED（期待は KILL_UNCONFIRMED だけ）：parent を消すと KILL_UNCONFIRMED になり、`removal` の行は書かれない。FC-01 の証拠は `basis` と `removal` なので、この行は構造として UNCONFIRMED「no removal observation of the case's target」で止まる。
    - ATTACHED：偽の世界では EXPIRED_UNSEEN になり、やはり行が無い。
    - E-6 の FC-01 を KILL_REQUESTED の行で行うか、CONFIRMED・ATTACHED の行の証拠（または期待）を見直すか、設計担当の判断がほしい。D125b は KILL_REQUESTED の行で (d) を作った。
-2. **MB-9 の扱い**（7.1）：`O_EXCL` は `lexists` の拒否の後の 2 つ目の守り（競りへの守り）で、試験では違いが出ない。同じ意味の変異として残してよいか。
+2. **MB-9 の扱い**（7.1）：`O_EXCL` は `lexists` の拒否の後の 2 つ目の守り（競りへの守り）で、試験では違いが出ない。同じ意味の変異として残してよいか。→ **D126 で取り消し**（同じ意味ではない。7.1 の訂正）。
 3. **偽の kill の観測の window**（5.1）：`CgKills` を case の window だけを答える形に変えた（adapter の約束どおり。前は世界の全部の kill）。D124 までの (c)・(d) の結果は変わらない（全体の回帰で確かめた、8 章）。この変更でよいか。
