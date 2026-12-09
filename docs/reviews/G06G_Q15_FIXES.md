@@ -129,7 +129,30 @@
 
 ### 5.3 弱い秘密の誤検知（決定 2）【実験】
 
-（測りの後に書く）
+- 測り方：`/tmp/g06g/tools/measure_weak.py`（証拠の `tools/`）。文の集まりは G08b の 5.3 と同じ `7d2b7c2` の text の file 613 個（8,069,117 字）。秘密は植えていない。弱い秘密は、この集まりで最も多く出る小文字だけの 8 字以上の語 20 個（`evidence` 2289 回、`supervisor`、`reservation`、`synthetic`、`deadline`、`approval`、`required`、`manifest`、`isinstance`、`monkeypatch`、`expected`、`instance`、`parametrize`、`identity`、`operation`、`container`、`approved`、`descriptor`、`recorded`、`registry`）。それぞれの木の `src` で、G08 の `CredentialScanner.scan` と G05 の `FinalEgressInspector.inspect`（text/plain の本文）を当てた。1 回ずつ、root で【確認：`evid/meas/weak_*.txt`】。
+- 当たった file の数（613 のうち）：
+
+| 木 | 20 語を登録した時 | G05 | 登録 |
+|---|---|---|---|
+| `7d2b7c2`（G08b の前） | 469 | 469 | 20 語とも登録できる |
+| `83ef674`（G08b） | 535（+66、+14%） | 535 | 同じ |
+| `a4133be`（G08c） | 542（+7） | 542 | 同じ |
+| `2d5dd45`（G06g） | **0** | 0 | **20 語とも `SECRET_TOO_WEAK` で拒む**（G05・G08 とも） |
+| `2d5dd45`、登録の確かめを外して | 542 | 542 | （探し方そのものは G08c と同じ、を確かめるため） |
+
+- 1 語ずつ（G08）：`synthetic` 198 → 232 → 232、`evidence` 113 → 209 → 209、`deadline` 69 → 151 → 157、`parametrize` 7 → 167 → 174、`instance` 69 → 123 → 225（`7d2b7c2` → `83ef674` → `a4133be`）。G08b で増えたのは、`-`・`_`・`.`・`/`・`:` が区切りになって、`q14-evidence` などの中の語が単独の片になったため【推測：Q15 と同じ読み】。G08c で増えたのは、部分文字列で探すようになり、`isinstance` の中の `instance` なども当たるため【推測】。
+- Q15 の数（467 → 536）とは 2〜1 だけ違う。語の数え方（Q15 の script は見ていない）の違いと読む【推測】。`synthetic`・`evidence`・`deadline` の 1 語ずつの数は Q15 と同じ。
+- G05 の数は G08 と同じだった。G05 は最初の理由で止まるので、ほかの理由で拒んだ file（1〜3 個）の中の一致は数えていない。
+- 登録の確かめの、ほかの形の秘密への影響（`2d5dd45`、種を決めた 50 個ずつ）：
+
+| 形 | 拒んだ数 |
+|---|---|
+| ランダムな英数字 8 字・12〜60 字、base64（28 字＋`=`）、uuid（小文字の hex と `-`）、小文字の hex 40 字、license key（英大文字と数字の 4×4）、`語;英数字 10 字` | 0 / 50 |
+| 数字 8 桁 | 50 / 50（`SECRET_TOO_WEAK`） |
+| 小文字の語 4 つを `-` でつないだ passphrase | 50 / 50 |
+| ランダムな小文字 16 字 | 50 / 50 |
+
+- 前の木（`7d2b7c2`〜`a4133be`）では、どの形も拒まない（長さが 8 字以上なので）。
 
 ### 5.4 変異
 

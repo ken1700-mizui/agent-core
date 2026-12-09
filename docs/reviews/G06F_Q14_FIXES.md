@@ -223,6 +223,11 @@
 4. **親の持ち主を見るか**（7 章の 4）：今は見ない。見るなら「root か P1 の uid」。
 5. **`checkpoint_problem` を消した**：壊れた印を読み直さなくなったので、値を持たなくなった。監査の記録とオーナーへの知らせは、`CHECKPOINT_*` の止め（例外）で出す。
 
+### 8.1 設計担当の決定（G06g-add2、2026-12-09）
+
+- 承認：1（`kept` を残しても `HOLD_SETTLED`）、2（`SpendRefusedError`）、3（`CHECKPOINT_BROKEN`）、5（`checkpoint_problem` の削除）。
+- 4（親の持ち主）：「G06g-add1 のとおり入れる」。G06g-add1 はこの会話に届いていない【確認】。G06g の決定 1 のとおりに入れた（sticky の親は P1 か root の持ち物でなければ拒む。sticky でない親の持ち主は配備の条件と preflight。`docs/reviews/G06G_Q15_FIXES.md`）。
+
 ## 9. 取り込みの時にすること
 
 1. 7 章の 1・2：P3 の側の単調な数と P1 の印の照らしを考える。

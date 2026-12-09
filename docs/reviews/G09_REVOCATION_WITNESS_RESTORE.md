@@ -276,6 +276,12 @@ V は `revocation.py`、H は `witness.py`、R は `restore_gate.py`。試験は
 6. **`envelope_state` を証人に入れない**（2.4 の終わり：R7 で封筒をすべて無効にするので）。
 7. **範囲の形**：名の集まりと全部（`"*"`）。`STOPPED` は全部だけ。名の付け方（`tool:...`・`memory:...` など）は呼ぶ側で決める。
 
+### 9.1 設計担当の決定（G06g-add2、2026-12-09）
+
+- 承認：1（`close_failed` の ack）、2（猶予の過ぎた Lease を数えない）、3（`GENERATION_FLOOR`、無ければ止める）、4（Store が証人より新しい時に止める）。
+- 5（台帳の巻き戻り）：証人の値と比べて大きい方だけを採り（下げない）、直した事実を記録に残して報告に出す。G06g で `RestoreDecision` に `ledger_corrections`・`correction_record()`・`report()` を足した（`docs/reviews/G06G_Q15_FIXES.md` の 10 章）。
+- 6（`envelope_state`）と 7（範囲の形）：今のまま（P131 の結果しだいで見直す）。
+
 ## 10. 取り込みの時にすること
 
 - `RevocationBook` の状態を Journal に記録し、起動の時に読み戻す（8 章の 1）。P1 の消費のトランザクション（E 3.3）で `check_issue` を呼び、返った世代を Permit と Receipt に入れる。
