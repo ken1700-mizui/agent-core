@@ -199,8 +199,9 @@ def test_a_secret_shorter_than_eight_characters_when_squeezed_is_not_registered(
             inspector.fingerprint(short, KEY)
         with pytest.raises(SagRefusedError, match="SECRET_TOO_SHORT"):
             sag.fingerprint(short, KEY)
-    assert inspector.fingerprint("abcd-efgh", KEY).startswith("8:")
-    assert sag.fingerprint("abcd-efgh", KEY).startswith("8:")
+    # G06g (Q15 3-2): eight characters of two kinds; one kind only is SECRET_TOO_WEAK.
+    assert inspector.fingerprint("abcd-EFGH", KEY).startswith("8:")
+    assert sag.fingerprint("abcd-EFGH", KEY).startswith("8:")
 
 
 BAD_FORMS = ("0" * 64, "7:" + "0" * 64, "0:" + "0" * 64, "08:" + "0" * 64, "8:" + "0" * 63,

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 from collections.abc import Callable
 from functools import partial
@@ -452,7 +453,12 @@ def test_a_mark_file_of_another_owner_is_refused(
 ) -> None:
     f = SpendCheckpointFile(_private_dir(tmp_path) / "mark.json")
     f.save(b"one")
-    monkeypatch.setattr(scf, "os", _Os(fstat=lambda fd: _other_uid(os.fstat(fd))))
+
+    def fstat(fd: int) -> os.stat_result:  # G06g: the folder is checked by fstat too
+        info = os.fstat(fd)
+        return _other_uid(info) if stat.S_ISREG(info.st_mode) else info
+
+    monkeypatch.setattr(scf, "os", _Os(fstat=fstat))
     assert _reason(f.load) == "NOT_PRIVATE"
 
 
@@ -463,11 +469,12 @@ def test_a_mark_folder_of_another_owner_is_refused(
     f = SpendCheckpointFile(d / "mark.json")
     f.save(b"one")
 
-    def lstat(path: object) -> os.stat_result:
-        info = os.lstat(path)  # type: ignore[arg-type]
-        return _other_uid(info) if Path(str(path)) == d else info
+    def fstat(fd: int) -> os.stat_result:  # G06g: the folder opened is checked by fstat
+        info = os.fstat(fd)
+        same = (info.st_dev, info.st_ino) == (os.stat(d).st_dev, os.stat(d).st_ino)
+        return _other_uid(info) if same else info
 
-    monkeypatch.setattr(scf, "os", _Os(lstat=lstat))
+    monkeypatch.setattr(scf, "os", _Os(fstat=fstat))
     assert _reason(f.load) == "DIR_NOT_PRIVATE"
     assert _reason(partial(f.save, b"two")) == "DIR_NOT_PRIVATE"
 
