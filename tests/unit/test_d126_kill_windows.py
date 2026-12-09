@@ -99,7 +99,7 @@ def _world(
 
     monkeypatch.setattr(rw, "run_of", run_of)
     if where == "after":
-        real = coord.collect_case_execution
+        real = collect_mod.collect_case_execution  # the name the coordinator calls
 
         def collect(case: Any, request: Any, adapters: Any, **kw: Any) -> Any:
             result = real(case, request, adapters, **kw)
