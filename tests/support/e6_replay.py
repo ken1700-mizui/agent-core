@@ -26,6 +26,7 @@ covered the original path -- was corrected by D71-07.)
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import os
 import shutil
@@ -228,6 +229,177 @@ def _lifecycle(spec: Any, observations: Any, trust: CollectorTrust, clocks: Any)
     return lifecycle.lifecycle_verdict(spec, stream.valid)
 
 
+class _RefusedError(Exception):
+    """The export is not replayed: ``replay`` is the answer to give."""
+
+    def __init__(self, replay: Replay) -> None:
+        super().__init__(replay.problems[0] if replay.problems else "not replayed")
+        self.replay = replay
+
+
+def _checked(
+    directory: Path,
+    *,
+    approved_spec_digest: str,
+    execution_sha: str,
+    approval_commit: str,
+    expected_digest: str | None,
+    preflight_ledger: Mapping[str, Any] | None,
+) -> tuple[Any, ExportAssessment, dict[str, Any]]:
+    """The approved spec, the export's assessment and the authority's
+    preflight record, or ``_RefusedError`` (see ``replay_export``)."""
+    try:
+        runspec = _json(directory, RUNSPEC)
+        spec = e6.load_run_spec(
+            runspec, execution_sha=execution_sha, approved=frozenset({approved_spec_digest})
+        )
+    except (ReplayError, e6.BoundsError, TypeError, KeyError) as exc:
+        a = ExportAssessment(False, False, False, None, (f"the approved spec: {exc}",))
+        refused = Replay(a, None, None, (f"not replayed: the approved spec ({exc})",))
+        raise _RefusedError(refused) from exc
+    assessment = assess_export(
+        spec,
+        directory,
+        execution_sha=execution_sha,
+        approval_commit=approval_commit,
+        expected_digest=expected_digest,
+    )
+    if not (assessment.integrity and assessment.completeness and assessment.authenticity):
+        raise _RefusedError(Replay(
+            assessment, None, assessment.execution_verdict,
+            ("not replayed: the export is not intact, complete and authentic",),
+        ))  # fmt: skip
+    given_ledger: object = {} if preflight_ledger is None else preflight_ledger
+    if not isinstance(given_ledger, Mapping):
+        raise _RefusedError(Replay(
+            assessment, None, assessment.execution_verdict,
+            ("not replayed: the out-of-VM preflight record is not a mapping",),
+        ))  # fmt: skip
+    ledger = copy.deepcopy(dict(given_ledger))
+    try:
+        linkage = _json(directory, LINKAGE)
+        named = linkage.get("preflight_ledger_sha256") if isinstance(linkage, Mapping) else None
+        given = preflight_fingerprint(ledger)
+    except (ReplayError, TypeError, ValueError) as exc:
+        raise _RefusedError(
+            Replay(assessment, None, assessment.execution_verdict, (f"not replayed: {exc}",))
+        ) from exc
+    if named != given:
+        raise _RefusedError(Replay(
+            assessment, None, assessment.execution_verdict,
+            ("not replayed: the out-of-VM preflight record is not the one the run named",),
+        ))  # fmt: skip
+    return spec, assessment, ledger
+
+
+def _evidence(
+    directory: Path,
+    record_path: Path,
+    key: bytes,
+    ledger: dict[str, Any],
+    snapshot_dir: Path,
+) -> tuple[cases.RunEvidence, Any]:
+    """The run's evidence reconstructed from the export (its diagnostic
+    sources bound to ``record_path`` and ``key``, P1's snapshot rebuilt in
+    ``snapshot_dir``) and the exported clock relation."""
+    observations = tuple(
+        Observation(**{**d, "payload": MappingProxyType(d["payload"])})
+        for d in _json(directory, OBSERVATIONS)
+    )
+    facts = _json(directory, FACTS)
+    formats = formats_of(facts)
+    windows: dict[str, cases.TraceWindow] = {}
+    executions: list[cases.CaseExecution] = []
+    for d in _json(directory, EXECUTIONS):
+        own = tuple(windows.setdefault(w, _window(directory, w, formats)) for w in d["windows"])
+        executions.append(
+            cases.CaseExecution(
+                d["run_id"],
+                d["case_id"],
+                d["receipt"],
+                d["state"],
+                probes=_decode(d["probes"], record_path, key),
+                kills=_decode(d["kills"], record_path, key),
+                diagnostic=_decode(d["diagnostic"], record_path, key),
+                traces=own,
+                p1=_decode(d["p1"], record_path, key),
+                unit_results=_decode(d["unit_results"], record_path, key),
+                instance_id=d["instance_id"],
+            )
+        )
+    independents = tuple(
+        ind.IndependentExecution(
+            d["run_id"],
+            d["instance_id"],
+            d["case_id"],
+            _decode(d["evidence"], record_path, key),
+        )
+        for d in _json(directory, INDEPENDENTS)
+    )
+    clocks = _json(directory, CLOCKS)
+    snapshots = _snapshots(directory, snapshot_dir, observations)
+    evidence = cases.RunEvidence(
+        record_path,
+        key,
+        facts,
+        tuple(executions),
+        tuple(windows.values()),
+        independents=independents,
+        observations=observations,
+        p1_snapshots=snapshots,
+        preflight_ledger=ledger,
+    )
+    return evidence, clocks
+
+
+# D125b-1 1: the decoder's evidence names no file (the material file holds
+# no path; the use never opens one)
+_NO_FILE = Path("/nonexistent/e6-decode")
+
+
+def decode_export(
+    directory: Path,
+    *,
+    approved_spec_digest: str,
+    execution_sha: str,
+    approval_commit: str,
+    expected_digest: str | None,
+    key: bytes,
+    trust: CollectorTrust,
+    preflight_ledger: Mapping[str, Any] | None = None,
+) -> cases.RunEvidence:
+    """D125b-1 1: the FIXED export decoder the authority writes the run's
+    values with (``run-evidence.json``). It checks the export exactly as
+    ``replay_export`` does (the approved spec, integrity, completeness,
+    authenticity and the preflight record's fingerprint) and decodes the
+    same files the same way, but judges nothing, copies no record and
+    leaves no file: its path fields name no file and P1's snapshot is
+    rebuilt (for its digest) in a private place removed before it returns.
+    ``ReplayError`` when the export is not replayable. ``trust`` is taken
+    for the same call shape as the replay (the decoder authenticates the
+    export through ``assess_export``, not the stream)."""
+    del trust  # the same keywords as replay_export; the stream is not judged here
+    try:
+        _, _, ledger = _checked(
+            directory, approved_spec_digest=approved_spec_digest, execution_sha=execution_sha,
+            approval_commit=approval_commit, expected_digest=expected_digest,
+            preflight_ledger=preflight_ledger,
+        )  # fmt: skip
+    except _RefusedError as exc:
+        raise ReplayError(str(exc)) from exc
+    with tempfile.TemporaryDirectory(prefix="e6-decode-") as scratch:
+        try:
+            evidence, _ = _evidence(directory, _NO_FILE / "record", key, ledger, Path(scratch))
+        except (ExportError, P1EvidenceError, KeyError, TypeError, ValueError) as exc:
+            raise ReplayError(f"the export cannot be decoded: {exc}") from exc
+    return dataclasses.replace(
+        evidence,
+        p1_snapshots=tuple(
+            dataclasses.replace(snap, path=_NO_FILE / "p1") for snap in evidence.p1_snapshots
+        ),
+    )
+
+
 def replay_export(
     directory: Path,
     *,
@@ -258,45 +430,14 @@ def replay_export(
     judgment 2): the trace windows are read with the print formats the
     exported PF-01 saved (``formats_of``), as the collection read them."""
     problems: list[str] = []
-    runspec: Any = None
     try:
-        runspec = _json(directory, RUNSPEC)
-        spec = e6.load_run_spec(
-            runspec, execution_sha=execution_sha, approved=frozenset({approved_spec_digest})
-        )
-    except (ReplayError, e6.BoundsError, TypeError, KeyError) as exc:
-        a = ExportAssessment(False, False, False, None, (f"the approved spec: {exc}",))
-        return Replay(a, None, None, (f"not replayed: the approved spec ({exc})",))
-    assessment = assess_export(
-        spec,
-        directory,
-        execution_sha=execution_sha,
-        approval_commit=approval_commit,
-        expected_digest=expected_digest,
-    )
-    if not (assessment.integrity and assessment.completeness and assessment.authenticity):
-        return Replay(
-            assessment, None, assessment.execution_verdict,
-            ("not replayed: the export is not intact, complete and authentic",),
+        spec, assessment, ledger = _checked(
+            directory, approved_spec_digest=approved_spec_digest, execution_sha=execution_sha,
+            approval_commit=approval_commit, expected_digest=expected_digest,
+            preflight_ledger=preflight_ledger,
         )  # fmt: skip
-    given_ledger: object = {} if preflight_ledger is None else preflight_ledger
-    if not isinstance(given_ledger, Mapping):
-        return Replay(
-            assessment, None, assessment.execution_verdict,
-            ("not replayed: the out-of-VM preflight record is not a mapping",),
-        )  # fmt: skip
-    ledger = copy.deepcopy(dict(given_ledger))
-    try:
-        linkage = _json(directory, LINKAGE)
-        named = linkage.get("preflight_ledger_sha256") if isinstance(linkage, Mapping) else None
-        given = preflight_fingerprint(ledger)
-    except (ReplayError, TypeError, ValueError) as exc:
-        return Replay(assessment, None, assessment.execution_verdict, (f"not replayed: {exc}",))
-    if named != given:
-        return Replay(
-            assessment, None, assessment.execution_verdict,
-            ("not replayed: the out-of-VM preflight record is not the one the run named",),
-        )  # fmt: skip
+    except _RefusedError as refused:
+        return refused.replay
     owned = workdir is None
     if workdir is not None:
         _check_workdir(workdir)
@@ -305,59 +446,13 @@ def replay_export(
         for exported, local in _RECORD.items():
             _private_copy(work / local, read_source(directory / exported, 256 << 20))
         record_path = work / "deadline-supervisor.log"
-        observations = tuple(
-            Observation(**{**d, "payload": MappingProxyType(d["payload"])})
-            for d in _json(directory, OBSERVATIONS)
-        )
-        facts = _json(directory, FACTS)
-        formats = formats_of(facts)
-        windows: dict[str, cases.TraceWindow] = {}
-        executions: list[cases.CaseExecution] = []
-        for d in _json(directory, EXECUTIONS):
-            own = tuple(windows.setdefault(w, _window(directory, w, formats)) for w in d["windows"])
-            executions.append(
-                cases.CaseExecution(
-                    d["run_id"],
-                    d["case_id"],
-                    d["receipt"],
-                    d["state"],
-                    probes=_decode(d["probes"], record_path, key),
-                    kills=_decode(d["kills"], record_path, key),
-                    diagnostic=_decode(d["diagnostic"], record_path, key),
-                    traces=own,
-                    p1=_decode(d["p1"], record_path, key),
-                    unit_results=_decode(d["unit_results"], record_path, key),
-                    instance_id=d["instance_id"],
-                )
-            )
-        independents = tuple(
-            ind.IndependentExecution(
-                d["run_id"],
-                d["instance_id"],
-                d["case_id"],
-                _decode(d["evidence"], record_path, key),
-            )
-            for d in _json(directory, INDEPENDENTS)
-        )
-        clocks = _json(directory, CLOCKS)
-        snapshots = _snapshots(directory, work, observations)
-        evidence = cases.RunEvidence(
-            record_path,
-            key,
-            facts,
-            tuple(executions),
-            tuple(windows.values()),
-            independents=independents,
-            observations=observations,
-            p1_snapshots=snapshots,
-            preflight_ledger=ledger,
-        )
+        evidence, clocks = _evidence(directory, record_path, key, ledger, work)
         case_verdict = cases.accept_e6(spec, evidence, trust=trust)
         # D72 (D71-05): the WHOLE-RUN verdict from the original evidence --
         # the authenticated lifecycle observations, the approved bounds and
         # the validated clock relation -- never from the submitted report
         verdict = lifecycle.whole_run_verdict(
-            case_verdict, _lifecycle(spec, observations, trust, clocks)
+            case_verdict, _lifecycle(spec, evidence.observations, trust, clocks)
         )
     except (ReplayError, ExportError, P1EvidenceError, KeyError, TypeError, ValueError) as exc:
         return Replay(assessment, None, assessment.execution_verdict, (f"not replayed: {exc}",))
