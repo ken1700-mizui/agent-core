@@ -1651,9 +1651,24 @@ def _accept_verified(
 
     if type(lease) is not Lease:
         raise TypeError("the formal judgement takes a C6 Lease only")
+    from support import e6_run_evidence as run_values
+
     key = evidence.key if record_key is None else record_key
+    # D125b-1 1: the values judged are rebuilt from the verified bytes of the
+    # authority's material file; the replay's are only compared with them
+    try:
+        verified = run_values.decode(lease.bytes(run_values.NAME), key=key, place=_UNOPENABLE)
+    except KeyError:
+        return Verdict(FAIL, (f"the verified copy holds no {run_values.NAME}",))
+    except run_values.RunEvidenceError as exc:
+        return Verdict(FAIL, (f"the verified run values are not readable: {exc}",))
+    differ = run_values.differences(verified, evidence, key=key)
+    if differ:
+        return Verdict(
+            FAIL, (f"the replay's evidence is not the verified evidence: {', '.join(differ)}",)
+        )
     inputs = _verified_inputs(spec, lease, key, journal)
-    return _judge(spec, _unopenable(evidence), trust, formal=True, inputs=inputs)
+    return _judge(spec, _unopenable(verified), trust, formal=True, inputs=inputs)
 
 
 def contained_diagnostic(source: Any, evidence: RunEvidence) -> str | None:

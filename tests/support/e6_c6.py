@@ -219,14 +219,25 @@ class JournalEntry:
 @dataclass(frozen=True)
 class Layout:
     """The DS layout of the retained directory: ``<record>``, ``.head``,
-    ``.diag``, ``.diag.head``, ``.lock``, and the journal images."""
+    ``.diag``, ``.diag.head``, ``.lock``, the journal images, and (D125b-1)
+    the authority's run-values material file when one is named."""
 
     record: str
     journals: tuple[JournalEntry, ...]
+    material: str | None = None
 
     def __post_init__(self) -> None:
         if not self.journals or any(type(j) is not JournalEntry for j in self.journals):
             raise TypeError("the layout names at least one JournalEntry")
+        if self.material is not None:
+            m = self.material
+            if type(m) is not str or not m or m in (".", "..") or "/" in m or "\x00" in m:
+                raise TypeError("the material file is one plain name")
+            r = self.record
+            taken = {r, r + ".head", r + ".diag", r + ".diag.head", r + ".lock"}
+            taken.update(j.name for j in self.journals)
+            if m in taken:
+                raise TypeError("the material file collides with a layout file")
 
     @property
     def lock(self) -> str:
@@ -234,7 +245,8 @@ class Layout:
 
     def files(self) -> tuple[str, ...]:
         r = self.record
-        return (r, r + ".head", r + ".diag", r + ".diag.head", *(j.name for j in self.journals))
+        names = (r, r + ".head", r + ".diag", r + ".diag.head", *(j.name for j in self.journals))
+        return names if self.material is None else (*names, self.material)
 
 
 @dataclass(frozen=True)

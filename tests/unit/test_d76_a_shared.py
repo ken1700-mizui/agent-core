@@ -472,8 +472,14 @@ def stub_replay(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             assessment=ok, verdict=e6.Verdict(e6.PASS, ()), evidence=evidence
         )
 
+    def decode_export(directory: Path, **kw: Any) -> Any:
+        # D125b-1 1: the fixed decoder the authority writes the run's values
+        # with (the stand-in: the run's evidence and the authority's record)
+        return dataclasses.replace(state["evidence"], preflight_ledger=dict(kw["preflight_ledger"]))
+
     module = types.ModuleType("d76_stub_replay")
     module.replay_export = replay_export  # type: ignore[attr-defined]
+    module.decode_export = decode_export  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "d76_stub_replay", module)
     monkeypatch.setattr(trust, "REPLAY_MODULE", "d76_stub_replay")
     return state
