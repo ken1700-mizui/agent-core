@@ -263,6 +263,51 @@ def now_ns() -> int:
     return time.monotonic_ns()
 
 
+def start_fault_receipt(
+    w: FC08World, fault: ReceiptId, attempt: AttemptId, upto: str = "KILL_REQUESTED"
+) -> None:
+    """FC-01's fixed receipt brought to ``upto`` on the world's supervisor
+    (fixture setup: explicitly authorized). ``CONFIRMED``: reserved,
+    registered, its start confirmed; ``ATTACHED``: also started and
+    attached; ``KILL_REQUESTED`` (the coordinated run's, D125b): its
+    deadline passed too. D126 (4): the two earlier states are for the
+    supervisor-level test of FC-01's limit (``test_d126_fc01_early_states``);
+    the coordinated plan of ``fc08_run`` runs KILL_REQUESTED only."""
+    from agent_core.types.ids import BrokerInstanceId
+    from agent_core.types.supervisor import Registration
+    from agent_core_broker.fake import container_id_of, fake_pid, program_ref
+
+    if upto not in ("CONFIRMED", "ATTACHED", "KILL_REQUESTED"):
+        raise ValueError(f"no FC-01 start state {upto!r}")
+    setup = DispatchAuthorization("setup-fc01", "sandbox_run", ("reserve", "sandbox_run"))
+    with w.monitor.authorized(setup):
+        reserved = w.ds.reserve(fault)
+        w.fake.create(fault, program_ref("hang"), 5_000, cgroup_parent=reserved.cgroup_parent)
+        w.ds.register(
+            Registration(
+                receipt_id=fault,
+                attempt_id=attempt,
+                container_id=container_id_of(fault),
+                deadline_ms=5_000,
+                grace_ms=1_000,
+                p2_instance=b.new_id(BrokerInstanceId),
+            )
+        )
+        w.ds.confirm_start(fault)
+        if upto != "CONFIRMED":
+            w.fake.start_created(fault)
+    if upto != "CONFIRMED":
+        w.ds.started(fault, fake_pid(fault))
+    for _ in range(8 if upto == "KILL_REQUESTED" else 0):
+        # the deadline passes: the supervisor requests the kill
+        w.boot.ms += 2_000
+        w.ds.tick()
+        if _state_of(w.ds, str(fault)) == "KILL_REQUESTED":
+            break
+    if _state_of(w.ds, str(fault)) != upto:
+        raise AssertionError(f"FC-01's receipt is {_state_of(w.ds, str(fault))}")
+
+
 @dataclass
 class FC08Run:
     world: FC08World
@@ -359,7 +404,7 @@ def fc08_run(
     requires: the judgement's removal reader (W62 U5) has its evidence."""
     from agent_core.types.ids import BrokerInstanceId
     from agent_core.types.supervisor import Registration
-    from agent_core_broker.fake import container_id_of, fake_pid, program_ref
+    from agent_core_broker.fake import container_id_of, program_ref
     from agent_core_supervisor.diagnostic import DiagnosticWriter, RequiredObservation
     from support import e6_evidence as e6
     from support.e6_adapters import AdapterSet
@@ -540,29 +585,7 @@ def fc08_run(
         w.ds.confirm_start(closure)
 
     def register_fault_case() -> None:  # fixture setup: explicitly authorized
-        setup = DispatchAuthorization("setup-fc01", "sandbox_run", ("reserve", "sandbox_run"))
-        with w.monitor.authorized(setup):
-            reserved = w.ds.reserve(fault)
-            w.fake.create(fault, program_ref("hang"), 5_000, cgroup_parent=reserved.cgroup_parent)
-            w.ds.register(
-                Registration(
-                    receipt_id=fault,
-                    attempt_id=fault_attempt,
-                    container_id=container_id_of(fault),
-                    deadline_ms=5_000,
-                    grace_ms=1_000,
-                    p2_instance=b.new_id(BrokerInstanceId),
-                )
-            )
-            w.ds.confirm_start(fault)
-            w.fake.start_created(fault)
-        w.ds.started(fault, fake_pid(fault))
-        for _ in range(8):  # the deadline passes: the supervisor requests the kill
-            w.boot.ms += 2_000
-            w.ds.tick()
-            if _state_of(w.ds, str(fault)) == "KILL_REQUESTED":
-                return
-        raise AssertionError(f"FC-01's receipt is {_state_of(w.ds, str(fault))}")
+        start_fault_receipt(w, fault, fault_attempt)
 
     def fc01(probe: Any) -> None:
         probe()  # admission during the stop (the parent is already removed)
