@@ -110,16 +110,17 @@ def run_of(where: Path, form: str) -> f08.FC08Run:
     evidence (``PlannedCase.diagnostic``: an execution WITH a diagnostic,
     through the coordinator, the export codec and the replay).
 
-    D124 limit: C-01's approved evidence has no ``removal`` item, so the
-    judgement's removal reader (W62 U5, ``e6_cases`` ``removal``) is not
-    reached by (d); a removal case (FC-01) needs its own fake drive (see the
-    D124 document)."""
+    D125b (D125-1 1): (d) also runs a FIXED FC-01 (``fc08_run``
+    ``fault_case``) whose approved evidence has ``removal``; its execution
+    carries the run's diagnostic too, so the judgement's removal reader
+    (W62 U5, ``e6_cases`` ``removal``) is reached by (d). (D124: C-01 alone
+    has no ``removal`` item.)"""
     if form == "c":
         return f08.fc08_run(where, standalone=True)
     if form != "d":
         raise ValueError(f"no evidence form {form!r}")
-    run = f08.fc08_run(where)
-    run.plan[0] = dataclasses.replace(run.plan[0], diagnostic=True)
+    run = f08.fc08_run(where, fault_case=True)
+    run.plan[:2] = [dataclasses.replace(p, diagnostic=True) for p in run.plan[:2]]
     return run
 
 

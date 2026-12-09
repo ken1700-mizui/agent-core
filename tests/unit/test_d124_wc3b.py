@@ -365,7 +365,13 @@ def test_s_1_the_use_performs_no_operation_on_evidence_files_real_replay(
     w = rw.make_real_world(tmp_path, form=form)
     bundle = w.verify()
     if form == "d":
-        assert [x.diagnostic is not None for x in bundle.evidence.executions] == [True, False]
+        # D125b (D125-1 1): (d) also runs the FC-01 fault case, whose
+        # execution carries the diagnostic (C-01, FC-01, FC-08)
+        assert [x.diagnostic is not None for x in bundle.evidence.executions] == [
+            True,
+            True,
+            False,
+        ]
     trace = tr.install(monkeypatch)
     v = w.formal(bundle)
     tr.stop()

@@ -113,6 +113,12 @@ class StartFault:
         if fault != "remove_parent":
             raise ValueError(f"no FC-08 fault {fault!r}")
         w = self.world
+        if target:
+            # D125b (D125-1 1): a FIXED case's target is known before its
+            # drive (FC-01): its parent is removed now. Nothing stays armed.
+            FakeFaultAdapter(w.cg, w.fake).apply("remove_parent", target)
+            self.applied.append(target)
+            return
         real_start = w.fake.start
         self.armed = True
 
@@ -129,7 +135,7 @@ class StartFault:
         self.armed = False
 
     def is_active(self, fault: str, target: str) -> bool:
-        return self.armed
+        return False if target else self.armed
 
 
 @dataclass
@@ -197,10 +203,29 @@ class JournalP1:
 
 @dataclass
 class CgKills:
+    """The kills the fake cgroups saw, IN the case's window.
+
+    D125b (D125-1 1): before, every kill of the world was returned whatever
+    the window, so a case saw the kills of the cases run before it (FC-08
+    saw the stop of the FC-01 run before it as an unattributed kill). Each
+    checked kill that succeeded is stamped with the collector's clock
+    (``time.monotonic_ns``) and only those in ``[since_ns, until_ns]`` are
+    returned."""
+
     cg: Any
+    stamped: list[tuple[int, str]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        real = self.cg.kill_checked
+
+        def kill_checked(target: str, ino: int) -> None:
+            real(target, ino)  # a refused kill raises: nothing was killed
+            self.stamped.append((time.monotonic_ns(), target))
+
+        self.cg.kill_checked = kill_checked
 
     def kills(self, since_ns: int, until_ns: int) -> tuple[str, ...]:
-        return harness.kills_of(self.cg)
+        return tuple(t for at, t in self.stamped if since_ns <= at <= until_ns)
 
 
 def fc08_drive(w: FC08World) -> Any:
@@ -217,6 +242,16 @@ def fc08_drive(w: FC08World) -> Any:
         probe()
 
     return drive
+
+
+def _state_of(ds: Supervisor, receipt: str) -> str | None:
+    """The receipt's last recorded state (the supervisor's own record)."""
+    states = [
+        e.get("state")
+        for e in ds.record_entries()
+        if e.get("receipt_id") == receipt and e.get("kind") == "state"
+    ]
+    return states[-1] if states else None
 
 
 def now_ns() -> int:
@@ -291,7 +326,12 @@ class FC08Run:
 
 
 def fc08_run(
-    where: Path, *, change_doc: Any = None, run_fail: str = "", standalone: bool = False
+    where: Path,
+    *,
+    change_doc: Any = None,
+    run_fail: str = "",
+    standalone: bool = False,
+    fault_case: bool = False,
 ) -> FC08Run:
     """D68-B2: a synthetic run of TWO approved instances on one supervisor:
     a fixed C-01 closure (registered first: admission is refused once FC-08's
@@ -301,10 +341,20 @@ def fc08_run(
 
     D70 (15C) ``standalone``: FC-08 ALONE, without the C-01 closure: no
     fixed receipt, and a diagnostic collection whose EMPTY inventory the
-    spec approves explicitly (``diag_approved_empty``)."""
+    spec approves explicitly (``diag_approved_empty``).
+
+    D125b (D125-1 1) ``fault_case``: a third, FIXED instance of FC-01 run
+    between the closure and FC-08, through the coordinator's fault adapter:
+    its receipt is started and its deadline passes (KILL_REQUESTED, the
+    prepare); the fault removes its parent (``StartFault`` with a known
+    target); the drive probes admission during the stop and lets the
+    supervisor confirm it (KILLED, ``ended_namespace_init``). The supervisor
+    then removes the closed target's parent and writes the ``removal`` row
+    of THAT receipt and target (site ``closed_target``), which the spec
+    requires: the judgement's removal reader (W62 U5) has its evidence."""
     from agent_core.types.ids import BrokerInstanceId
     from agent_core.types.supervisor import Registration
-    from agent_core_broker.fake import container_id_of, program_ref
+    from agent_core_broker.fake import container_id_of, fake_pid, program_ref
     from agent_core_supervisor.diagnostic import DiagnosticWriter, RequiredObservation
     from support import e6_evidence as e6
     from support.e6_adapters import AdapterSet
@@ -330,6 +380,18 @@ def fc08_run(
         }
         for site in ("closed_target", "release")
     ]
+    fault, fault_attempt = b.new_id(ReceiptId), b.new_id(AttemptId)
+    fault_probe = str(b.new_id(ReceiptId))
+    if fault_case:
+        required.append(
+            {
+                "kind": "removal",
+                "target": parent_name(fault),
+                "episode": str(fault),
+                "site": "closed_target",
+                "fields": ["result", "start_ns", "return_ns"],
+            }
+        )
     # D70: every adapter call is a metered gate step: SYNTHETIC budgets
     bounds = dict(
         spec_doc()["cases"]["FC-01"],
@@ -403,6 +465,38 @@ def fc08_run(
             "finalization": dict(bounds),
         },
     )
+    if fault_case:
+        doc["cases"]["FC-01"] = dict(bounds, category="fault_injection")
+        doc["manifest"]["receipts"][str(fault)] = {
+            "attempt_id": str(fault_attempt),
+            "case_id": "FC-01",
+            "expect": "fault_case",
+        }
+        doc["population"]["instances"].insert(
+            1,
+            {
+                "instance_id": "i-fc01",
+                "case_id": "FC-01",
+                "category": "fixed",
+                "receipts": [str(fault)],
+                "max_allocations": 1,
+            },
+        )
+        doc["population"]["allocations"].append(
+            {
+                "slot_id": "s-fc01-probe",
+                "instance_id": "i-fc01",
+                "bind": {"receipt_id": fault_probe},
+                "operation": "reserve",
+                "phase": "during_stop",
+                "expect": "refused",
+                "mode": "conditional",
+                "side_effects": "none",
+                "population_expect": None,
+                "cleanup": "none",
+                "required_evidence": ["record_positions"],
+            }
+        )
     if standalone:
         doc["manifest"]["receipts"] = {}
         doc["population"]["instances"] = [
@@ -439,6 +533,36 @@ def fc08_run(
             )
         )
         w.ds.confirm_start(closure)
+
+    def register_fault_case() -> None:  # fixture setup: explicitly authorized
+        setup = DispatchAuthorization("setup-fc01", "sandbox_run", ("reserve", "sandbox_run"))
+        with w.monitor.authorized(setup):
+            reserved = w.ds.reserve(fault)
+            w.fake.create(fault, program_ref("hang"), 5_000, cgroup_parent=reserved.cgroup_parent)
+            w.ds.register(
+                Registration(
+                    receipt_id=fault,
+                    attempt_id=fault_attempt,
+                    container_id=container_id_of(fault),
+                    deadline_ms=5_000,
+                    grace_ms=1_000,
+                    p2_instance=b.new_id(BrokerInstanceId),
+                )
+            )
+            w.ds.confirm_start(fault)
+            w.fake.start_created(fault)
+        w.ds.started(fault, fake_pid(fault))
+        for _ in range(8):  # the deadline passes: the supervisor requests the kill
+            w.boot.ms += 2_000
+            w.ds.tick()
+            if _state_of(w.ds, str(fault)) == "KILL_REQUESTED":
+                return
+        raise AssertionError(f"FC-01's receipt is {_state_of(w.ds, str(fault))}")
+
+    def fc01(probe: Any) -> None:
+        probe()  # admission during the stop (the parent is already removed)
+        w.boot.ms += 2_000
+        w.ds.tick()  # the supervisor confirms the stop and removes the closed target
 
     def c01(probe: Any) -> None:
         w.boot.ms += 60_000
@@ -477,6 +601,25 @@ def fc08_run(
             resolve=w.receipt_of,
         ),
     ]
+    if fault_case:
+        plan.insert(
+            1,
+            PlannedCase(
+                CaseRequest(
+                    run_id=doc["run_id"],
+                    case_id="FC-01",
+                    receipt=str(fault),
+                    state="KILL_REQUESTED",
+                    target=parent_name(fault),
+                    boot_id="boot-a",
+                    attempt_id=str(fault_attempt),
+                    probes=("reserve",),
+                    instance_id="i-fc01",
+                ),
+                fc01,
+                prepare=register_fault_case,
+            ),
+        )
     if standalone:
         plan = plan[1:]
     clock = FakeClock()

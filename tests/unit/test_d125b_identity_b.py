@@ -60,10 +60,14 @@ def test_n2_7_relocation_through_the_export_keeps_identity_content_and_the_clean
     copy, has the same identity and content; the formal acceptance ends
     clean (DIAG matched through the C4-verified bytes)."""
     w = rw.make_real_world(tmp_path, form="d")
-    (original,) = _sources(w.report.evidence)
+    # D125b (D125-1 1): form (d) has two executions with the run's one
+    # diagnostic source (C-01 and the FC-01 fault case): the same source
+    original, again = _sources(w.report.evidence)
+    assert again == original
     assert original.collection_id == _genesis_id(original.record_path)
     bundle = w.verify()
-    (moved,) = _sources(bundle.evidence)
+    moved, again = _sources(bundle.evidence)
+    assert again == moved
     assert moved.record_path != original.record_path
     # compared as the judgement compares them (the digest: the codec gives a
     # RequiredObservation's fields back as a list)
