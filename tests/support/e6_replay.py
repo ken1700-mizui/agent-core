@@ -121,6 +121,7 @@ def _decode(value: Any, record_path: Path, key: bytes) -> Any:
             value["run_id"],
             tuple(_decode(r, record_path, key) for r in value["required"]),
             bool(value["approved_empty"]),
+            str(value["collection_id"]),  # D125b-1 2
         )
     if kind in _TYPES:
         return _TYPES[kind](

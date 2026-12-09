@@ -428,6 +428,7 @@ def _encode(value: Any) -> Any:
             "run_id": value.run_id,
             "required": [_encode(r) for r in value.required],
             "approved_empty": value.approved_empty,
+            "collection_id": value.collection_id,  # D125b-1 2: part of its identity
         }
     if isinstance(value, (bytes, bytearray)):
         raise ExportError("bytes are never exported (a key?)")

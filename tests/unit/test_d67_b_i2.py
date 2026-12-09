@@ -138,10 +138,15 @@ def test_d66_10_c_the_diagnostic_case(tmp_path: Path) -> None:
         spec.diag_scope,
         spec.run_id,
         spec.diag_required,
+        # D125b (D125b-1 2): the source names the collection it was made from
+        # (the genesis's diag_id); one naming none is not complete
+        collection_id=cases.diagnostic_collection_id(evidence.record_path),
     )
     assert judge_case(JUDGED["DIAG-01"], good).result == e6.PASS
     stale = dataclasses.replace(good, run_id="run-other")
     assert judge_case(JUDGED["DIAG-01"], stale).result == e6.UNCONFIRMED
+    unnamed = dataclasses.replace(good, collection_id="")
+    assert judge_case(JUDGED["DIAG-01"], unnamed).result == e6.UNCONFIRMED
 
 
 def _judged_run(tmp_path: Path, judged: list[PlannedJudgment], **kw: Any) -> Any:

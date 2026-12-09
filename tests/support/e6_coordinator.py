@@ -62,6 +62,7 @@ from support.e6_cases import (
     RunEvidence,
     accept_e6,
     binding_of,
+    diagnostic_collection_id,
 )
 from support.e6_collect import (
     RECOVERY_UNVERIFIED,
@@ -846,7 +847,8 @@ def _run_e6(
             current[:] = [(r.case_id, r.receipt)]
             outcome = _run_one(
                 spec, p, by_id, guarded, tracked, clock, collector, used_slots, work_limit,
-                diagnostic if p.diagnostic else None, cost_attempts, formats_of(facts),
+                _collection_named(diagnostic) if p.diagnostic else None, cost_attempts,
+                formats_of(facts),
             )  # fmt: skip
             current.clear()
             outcomes.append(outcome)
@@ -1475,3 +1477,12 @@ def _report(
         halted_after=halted_after,
         evidence=evidence,
     )
+
+
+def _collection_named(source: DiagnosticSource) -> DiagnosticSource:
+    """D125b-1 2: the run's diagnostic source names the collection of its
+    record's ``.diag`` (the DS opened it with its genesis before the cases).
+    ``EvidenceError`` when it cannot be read: the case is not collected."""
+    if source.collection_id:
+        return source
+    return replace(source, collection_id=diagnostic_collection_id(source.record_path))
