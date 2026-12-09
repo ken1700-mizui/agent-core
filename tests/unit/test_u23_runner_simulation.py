@@ -265,13 +265,19 @@ def test_no_effect_through_the_runner_stays_within_the_preregistered_error_rate(
 
 
 def test_few_clusters_decide_nothing(tmp_path: Path) -> None:
-    """U28b (U25 8, 9.2): 4 clusters, an unbounded interval: INCONCLUSIVE."""
+    """U28b (U25 8, 9.2): 4 clusters, an unbounded interval: INCONCLUSIVE.
+
+    The reason is ``interval_unbounded``, or ``degenerate`` when no cluster
+    differs from another (the mapping looks at it first: WP2-07
+    PREREGISTRATION 6.3; corrected in 6.4 after the formal run, the design
+    lead's decision: 6 of the 200 are ``degenerate``)."""
     verdicts: dict[str, int] = {}
     for k in range(EXTRA_RUNS):
         result = _experiment(tmp_path / f"c{k}", FIRST_SEED + k, T8C4)
-        verdicts[result.verdict] = verdicts.get(result.verdict, 0) + 1
         assert result.verdict == e.Verdict.INCONCLUSIVE.value, result.reasons
-        assert "interval_unbounded" in result.reasons
+        reason = result.reasons[-1]
+        assert reason in ("interval_unbounded", "degenerate"), result.reasons
+        verdicts[f"{result.verdict}:{reason}"] = verdicts.get(f"{result.verdict}:{reason}", 0) + 1
     print(f"U23 few_clusters: runs={EXTRA_RUNS} verdicts={sorted(verdicts.items())}")
 
 
