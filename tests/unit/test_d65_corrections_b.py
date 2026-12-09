@@ -856,10 +856,18 @@ def test_d64_07_removal_is_derived_from_a_verified_collection(tmp_path: Path) ->
         spec.diag_scope,
         spec.run_id,
         spec.diag_required,
+        # D125b-1 2: the source names its collection (the .diag's genesis id)
+        collection_id=cases.diagnostic_collection_id(evidence.record_path),
     )
 
     def problem(x: cases.CaseExecution) -> str | None:
         return cases._evidence_problem("removal", [], x, events)
+
+    unnamed = dataclasses.replace(source, collection_id="")
+    assert (
+        problem(cases.CaseExecution(spec.run_id, "FC-01", stop, "ATTACHED", diagnostic=unnamed))
+        or ""
+    ).startswith("no complete diagnostic collection")
 
     assert (
         problem(cases.CaseExecution(spec.run_id, "FC-01", stop, "ATTACHED", diagnostic=source))

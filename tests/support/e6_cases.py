@@ -13,7 +13,9 @@ a missing, unexpected or contradictory observation is never PASS.
 from __future__ import annotations
 
 import hmac
+import json
 import os
+import re
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -387,6 +389,42 @@ class TraceWindow:
     supervisor_members: frozenset[tuple[int, int]] = frozenset()
 
 
+# D125b-1 2 (W49 3.2 2): the domain of a diagnostic source's identity
+DIAGNOSTIC_IDENTITY_DOMAIN = "agent-core/e6-diagnostic-source/v2"
+_COLLECTION_ID = re.compile(r"[0-9a-f]{32}")
+_MAX_GENESIS_BYTES = 1 << 16
+
+
+def genesis_collection_id(data: bytes) -> str:
+    """D125b-1 2: the id of a diagnostic collection -- the ``diag_id`` of
+    the genesis line (line 0) of its ``.diag`` bytes. The caller gives bytes
+    whose chain and MACs were verified (C4, at C6 stage 8) or reads its own
+    record (the path judgement, whose ``verify`` checks the chain).
+    ``EvidenceError`` unless line 0 is one genesis row with a 32-hex id."""
+    first = data[:_MAX_GENESIS_BYTES].split(b"\n", 1)[0]
+    try:
+        line = json.loads(first.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise EvidenceError(f"the diagnostic genesis is not a line: {exc}") from exc
+    row = line.get("row") if isinstance(line, dict) else None
+    if not (isinstance(row, dict) and line.get("seq") == 0 and row.get("kind") == "genesis"):
+        raise EvidenceError("the diagnostic file does not begin with its genesis")
+    found = row.get("diag_id")
+    if not (isinstance(found, str) and _COLLECTION_ID.fullmatch(found)):
+        raise EvidenceError("the diagnostic genesis names no collection id")
+    return found
+
+
+def diagnostic_collection_id(record_path: Path) -> str:
+    """The collection id of the ``.diag`` beside a record (path judgement)."""
+    try:
+        with open(str(record_path) + ".diag", "rb") as f:
+            data = f.read(_MAX_GENESIS_BYTES)
+    except OSError as exc:
+        raise EvidenceError(f"the diagnostic file cannot be read: {exc}") from exc
+    return genesis_collection_id(data)
+
+
 @dataclass(frozen=True)
 class DiagnosticSource:
     """Where the diagnostic collection is; it is verified here, never
@@ -401,9 +439,12 @@ class DiagnosticSource:
     # D70 §15B: the approved spec's explicit approval of an EMPTY inventory
     # (an absent inventory is never approved-empty)
     approved_empty: bool = False
+    # D125b-1 2: the collection it is (the ``diag_id`` of its ``.diag``
+    # genesis); a source naming none is no collection's
+    collection_id: str = ""
 
     def verify(self) -> DiagnosticVerdict:
-        return verify_diagnostic(
+        verdict = verify_diagnostic(
             self.record_path,
             self.key,
             self.record_id,
@@ -412,6 +453,21 @@ class DiagnosticSource:
             approved_empty=self.approved_empty,
             run_id=self.run_id,
         )
+        if not verdict.complete:
+            return verdict
+        try:
+            same = hmac.compare_digest(
+                diagnostic_collection_id(self.record_path), self.collection_id
+            )
+        except EvidenceError as exc:
+            return DiagnosticVerdict(complete=False, problems=(str(exc),), rows=())
+        if not same:
+            return DiagnosticVerdict(
+                complete=False,
+                problems=("the diagnostic source names another collection",),
+                rows=(),
+            )
+        return verdict
 
     def evidence_identity(self) -> dict[str, Any]:
         """W13 (8494cd0), D72 (D71-07): what this diagnostic evidence IS,
@@ -421,9 +477,11 @@ class DiagnosticSource:
         empty. Its CONTENT is bound separately (``content_identity``), its
         location by acceptance (``contained_diagnostic``)."""
         return {
+            "domain": DIAGNOSTIC_IDENTITY_DOMAIN,
             "record_id": self.record_id,
             "scope": self.scope,
             "run_id": self.run_id,
+            "collection_id": self.collection_id,
             "required": list(self.required),
             "approved_empty": self.approved_empty,
         }
@@ -1510,9 +1568,13 @@ def path_inputs(spec: RunSpec, evidence: RunEvidence) -> JudgeInputs:
         return load_record(evidence.record_path, evidence.key, spec.manifest)
 
     def run_diagnostic() -> DiagnosticVerdict:
+        try:  # D125b-1 2: the run's own collection (its record's .diag)
+            collection = diagnostic_collection_id(evidence.record_path)
+        except EvidenceError as exc:
+            return DiagnosticVerdict(complete=False, problems=(str(exc),), rows=())
         return DiagnosticSource(
             evidence.record_path, evidence.key, spec.manifest.record_id, spec.diag_scope,
-            spec.run_id, spec.diag_required, spec.diag_approved_empty,
+            spec.run_id, spec.diag_required, spec.diag_approved_empty, collection,
         ).verify()  # fmt: skip
 
     def content(source: Any) -> str | None:
@@ -1573,13 +1635,21 @@ def _verified_inputs(
     with the authority's record key (U7, D-5); the collection's rows are the
     ones C4 verified for the approved query (U2-U5); P1 is rebuilt from the
     verified image through C5 (U6)."""
+    from support.e6_launcher import RECORD_NAME
     from support.e6_p1_journal import P1EvidenceError, reconstruct_verified
 
     record_id = lease.record_id
     rows = tuple(lease.diagnostic_rows())
     approved = DiagnosticVerdict(complete=True, problems=(), rows=rows)
+    # D125b-1 2: the collection is the one C4 verified (the genesis of the
+    # lease's ``.diag`` bytes), never one a source names
+    try:
+        collection: str | None = genesis_collection_id(lease.bytes(RECORD_NAME + ".diag"))
+    except (KeyError, EvidenceError):
+        collection = None
     identity = digest({
-        "record_id": spec.manifest.record_id, "scope": spec.diag_scope, "run_id": spec.run_id,
+        "domain": DIAGNOSTIC_IDENTITY_DOMAIN, "record_id": spec.manifest.record_id,
+        "scope": spec.diag_scope, "run_id": spec.run_id, "collection_id": collection,
         "required": list(spec.diag_required), "approved_empty": spec.diag_approved_empty,
     })  # fmt: skip
 
@@ -1592,6 +1662,8 @@ def _verified_inputs(
     def source_problem(source: Any) -> str | None:
         if not isinstance(source, DiagnosticSource):
             return None
+        if collection is None:
+            return "the verified copy holds no diagnostic collection"
         try:
             same = digest(source.evidence_identity()) == identity
         except ObservationError:
