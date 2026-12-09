@@ -604,12 +604,18 @@ def test_d_2_a_v1_bundle_and_a_body_without_the_launch_or_sizes_fail(
 
 
 # the DIAG-01 evidence digest computed once on the tree before W-C3 (A 1a51f1b)
-D3_DIGEST = "ff08ae030ce3718f00ff1178d3be9991994964022e081acf8eefc85e70a10210"
+D3_DIGEST_BEFORE_D125B = "ff08ae030ce3718f00ff1178d3be9991994964022e081acf8eefc85e70a10210"
+# D125b (changed expectation, D125b-1 2 / W49 3.2 2): the identity now holds
+# the domain and the collection's id, so the pinned digest changed; computed
+# once on A after the change, with the collection id below
+D3_DIGEST = "f29e94ffd6534f118614846ab90e10c4da5847007c01b1852a23b77a8d7b9210"
 
 
 def test_d_3_the_diag_01_evidence_digest_is_unchanged() -> None:
     """D-3: the DIAG-01 observation's ``evidence_digest`` (the source's type
-    name and identity) is the value computed before W-C3."""
+    name and identity) is a fixed value, the same at another path and key.
+    D125b: re-pinned (the identity gained the domain and the collection; the
+    value before D125b is no longer produced)."""
     required = (
         RequiredObservation(kind="removal", target="r-1", episode="e-1", site="release",
                             count=1, fields=("result", "start_ns", "return_ns")),
@@ -617,9 +623,12 @@ def test_d_3_the_diag_01_evidence_digest_is_unchanged() -> None:
     source = cases.DiagnosticSource(
         record_path=Path("/nonexistent/d123/deadline-supervisor.log"), key=b"k" * 32,
         record_id="0123456789abcdef0123456789abcdef", scope="s1", run_id="run-1",
-        required=required,
+        required=required, collection_id="fedcba9876543210fedcba9876543210",
     )  # fmt: skip
     assert digest(source) == D3_DIGEST
+    assert digest(source) != D3_DIGEST_BEFORE_D125B
+    moved = dataclasses.replace(source, record_path=Path("/elsewhere/x.log"), key=b"o" * 32)
+    assert digest(moved) == D3_DIGEST
 
 
 # ---------------------------------------------------------------- J (P1 journal)

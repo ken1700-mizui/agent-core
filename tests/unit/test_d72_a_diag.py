@@ -45,6 +45,8 @@ def _diag_run(where: Path, **source: Any) -> tuple[e6.RunSpec, cases.RunEvidence
             "scope": spec.diag_scope,
             "run_id": spec.run_id,
             "required": spec.diag_required,
+            # D125b-1 2: the collection the source is (its .diag's genesis id)
+            "collection_id": cases.diagnostic_collection_id(where / "deadline-supervisor.log"),
         }
         fields.update(source)
         ix = IndependentExecution(
