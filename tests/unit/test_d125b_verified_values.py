@@ -327,3 +327,20 @@ def test_v_10_no_fixed_decoder_or_a_refusing_one_is_no_bundle(
     with pytest.raises(trust.TrustError, match="no fixed export decoder"):
         w.verify()
     assert list(w.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("planted", [b"{}", b""])
+def test_v_12_a_replay_that_writes_the_run_values_is_no_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planted: bytes
+) -> None:
+    """V-12 (new): the run values are the authority's alone: when the
+    replay leaves a ``run-evidence.json`` in the retained directory, the
+    authority refuses (a ``TrustError`` naming it) and never writes over it;
+    nothing is left retained."""
+    from support import e6_trust as trust
+
+    w = d123.world(tmp_path, monkeypatch, "a", max_retained=8)
+    w.state["extra"] = {NAME: planted}
+    with pytest.raises(trust.TrustError, match=f"the replay wrote {NAME}"):
+        w.verify()
+    assert list(w.root.iterdir()) == []
