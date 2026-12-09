@@ -306,15 +306,42 @@ def _with_exits(code: Any) -> frozenset[int]:
     return _EXITS[code]
 
 
+_POP_EXCEPTS: dict[Any, frozenset[int]] = {}
+
+
+def _pop_excepts(code: Any) -> frozenset[int]:
+    """D125b-1 4: the offsets of the LINE events whose line begins with
+    ``POP_EXCEPT`` (the end of a handler: in ``e6_c6.py`` one place,
+    ``_dispose``'s ``step``, ``return False, None``). The exception table
+    does not cover that instruction: an exception raised from a LINE
+    callback there leaves the frame without ``POP_EXCEPT``, and the
+    thread's handled exception is never restored (it stays for the later
+    tests, D125 6.3). No interruption is injected there; the scan narrows
+    by that one place. That a real signal is not delivered there either
+    (``POP_EXCEPT`` checks no eval breaker) is inferred from CPython 3.12,
+    not verified."""
+    found = _POP_EXCEPTS.get(code)
+    if found is not None:
+        return found
+    starts = {offset for offset, line in dis.findlinestarts(code) if line}
+    _POP_EXCEPTS[code] = frozenset(
+        i.offset for i in dis.get_instructions(code)
+        if i.offset in starts and i.opname == "POP_EXCEPT"
+    )  # fmt: skip
+    return _POP_EXCEPTS[code]
+
+
 class Inject:
     """LINE events of every code object of ``e6_c6.py`` in this thread,
     counted; ``hit(code, line, n)`` true raises ``KeyboardInterrupt`` there
     (once). ``seen`` keeps every (qualname, line) the run reached. The
     events that begin a ``with`` statement's normal exit are not counted and
-    never interrupted (``_with_exits``; ``exits`` counts them)."""
+    never interrupted (``_with_exits``; ``exits`` counts them); neither are
+    those whose line begins with ``POP_EXCEPT`` (D125b-1 4,
+    ``_pop_excepts``; ``pop_excepts`` counts them)."""
 
     def __init__(self, hit: Callable[[Any, int, int], bool] | None) -> None:
-        self.hit, self.n, self.exits = hit, 0, 0
+        self.hit, self.n, self.exits, self.pop_excepts = hit, 0, 0, 0
         self.where: str | None = None
         self.seen: set[tuple[str, int]] = set()
         self.thread = threading.current_thread()
@@ -330,9 +357,13 @@ class Inject:
             if threading.current_thread() is not self.thread:
                 return None
             self.seen.add((code.co_qualname, line))
-            if sys._getframe(1).f_lasti in _with_exits(code):
+            lasti = sys._getframe(1).f_lasti
+            if lasti in _with_exits(code):
                 self.exits += 1
                 return None  # not a delivery point (``_with_exits``)
+            if lasti in _pop_excepts(code):
+                self.pop_excepts += 1
+                return None  # not interrupted (``_pop_excepts``, D125b-1 4)
             self.n += 1
             if self.where is None and self.hit is not None and self.hit(code, line, self.n):
                 self.where = f"{code.co_qualname}:L{line}"
@@ -484,6 +515,48 @@ def test_d122_p119_2_3_4_an_interruption_at_every_line_event(
         if bad:
             fails.append(f"#{at} {inj.where}: {'; '.join(bad)}")
     assert fails == [], f"{name}: {len(fails)} of {base.n}\n" + "\n".join(fails)
+
+
+def _module_codes() -> list[Any]:
+    out, todo = [], [compile(Path(FILE).read_text(), FILE, "exec")]
+    while todo:
+        code = todo.pop()
+        out.append(code)
+        todo.extend(c for c in code.co_consts if hasattr(c, "co_code"))
+    return out
+
+
+def test_d125b_the_scan_skips_exactly_one_pop_except_line() -> None:
+    """D125b-1 4 (new): the LINE events the scan does not interrupt because
+    their line begins with ``POP_EXCEPT`` are exactly one place of
+    ``e6_c6.py``: ``_dispose``'s ``step``, ``return False, None`` (the
+    scan's range narrows by that one place)."""
+    text = Path(FILE).read_text().splitlines()
+    places = []
+    for code in _module_codes():
+        lines = dict(dis.findlinestarts(code))
+        for offset in _pop_excepts(code):
+            places.append((code.co_qualname, text[lines[offset] - 1].strip()))
+    assert places == [("Pipeline._dispose.<locals>.step", "return False, None")]
+
+
+def test_d125b_the_scan_leaves_no_handled_exception(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """D125b-1 4 (new): the scan of the scenario that reaches the
+    ``POP_EXCEPT`` line (``release-fails``) leaves no handled exception in
+    the thread after any of its runs (D125 6.3: before, the run at that line
+    left ``RuntimeError('synthetic: release fails')``); the line is reached
+    and counted, never interrupted."""
+    base, bad0, _ = run(tmp_path_factory.mktemp("base"), "release-fails", None)
+    assert bad0 == []
+    left = []
+    for at in range(1, base.n + 1):
+        inj, bad, _ = run(tmp_path_factory.mktemp(f"i{at}"), "release-fails", _at_event(at))
+        assert bad == [], (at, inj.where, bad)
+        if sys.exception() is not None:
+            left.append(f"#{at} {inj.where}: {sys.exception()!r}")
+    assert (left, base.pop_excepts >= 1) == ([], True)
 
 
 # ------------------------------------------------------------------ coverage
