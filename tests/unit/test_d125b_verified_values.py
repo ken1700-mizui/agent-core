@@ -248,6 +248,45 @@ def test_v_8_the_use_judges_the_rebuilt_values(
     assert len(ev.executions) == len(bundle.evidence.executions)
 
 
+@pytest.mark.parametrize("form", FORMS)
+def test_v_11_the_judged_values_are_rebuilt_not_the_replays_objects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """V-11 (new): the values the formal judgement judges are the ones
+    decoded from the lease's bytes: none of their facts, executions or
+    observations is an object of the replay's ``RunEvidence`` (judging the
+    replay's values after an equal comparison would hand them over)."""
+    from support import e6_cases as cases
+    from support import e6_run_evidence as run_values
+
+    judged: list[Any] = []
+    decoded: list[Any] = []
+    real, real_decode = cases._judge, run_values.decode
+
+    def spy(spec: Any, evidence: Any, *a: Any, **k: Any) -> Any:
+        if k.get("formal"):
+            judged.append(evidence)
+        return real(spec, evidence, *a, **k)
+
+    def decode(data: bytes, **kw: Any) -> Any:
+        decoded.append(real_decode(data, **kw))
+        return decoded[-1]
+
+    monkeypatch.setattr(cases, "_judge", spy)
+    monkeypatch.setattr(run_values, "decode", decode)
+    w = d123.world(tmp_path, monkeypatch, form)
+    bundle = w.verify()
+    assert d123.verdict(w.formal(bundle)) == d123.CLEAN
+    (ev,), (rebuilt,) = judged, decoded
+    replay = bundle.evidence
+    assert ev.facts is rebuilt.facts
+    assert ev.facts is not replay.facts
+    mine = {id(x) for x in (*ev.executions, *ev.observations)}
+    theirs = {id(x) for x in (*replay.executions, *replay.observations)}
+    assert mine
+    assert not mine & theirs
+
+
 @pytest.mark.parametrize(
     "material", ["", ".", "..", "a/b", "x\x00", "rec", "rec.head", "rec.diag", "rec.lock", "j.db"]
 )
