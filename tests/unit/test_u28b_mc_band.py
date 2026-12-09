@@ -271,10 +271,29 @@ def test_the_safety_gate_stays_reject_beside_the_band() -> None:
     assert verdict_of_decision(d, data["success"])[0] is e.Verdict.REJECT
 
 
+# Rates of three or more repeats (no tie at 0): the lower end at alpha is inside
+# the band of 0, so a non-inferiority margin of 1e-9 and rule A's improvement
+# are both decided inside it (found by a search: seed 22, U28b evidence).
+TWICE = (
+    (0.96, 1.0), (1.0, 1.0), (0.18, 0.56), (0.35, 0.72), (0.89, 1.0), (0.32, 1.0),
+    (0.6, 1.0), (0.92, 0.88), (0.71, 1.0), (0.59, 0.86), (0.31, 0.61), (0.58, 1.0),
+    (0.94, 1.0), (0.57, 0.06), (0.7, 0.67), (0.96, 0.95), (0.31, 0.55), (0.65, 0.16),
+    (0.14, 0.43), (0.19, 0.0), (0.05, 0.11), (0.93, 1.0),
+)  # fmt: skip
+
+
 def test_the_band_does_not_name_a_metric_twice() -> None:
     data = {"success": pairs_of(NI_IN_BAND)}
     d = decide(REG, data, PLAN, safety_violations=0)
     assert d.reasons.count("MC_BAND:success") == 1
+    pairs = [TaskPair(f"t{i}", f"cluster_{i}", "small", b, c) for i, (b, c) in enumerate(TWICE)]
+    reg = Registration(rule=Rule.A, maintained=(Maintained("success", 1e-9),))
+    d = decide(reg, {"success": pairs}, PLAN, safety_violations=0)
+    assert d.stage1[0][2] is False  # inside the band for non-inferiority
+    assert d.rule_a is False  # and for rule A
+    assert d.reasons == ("MC_BAND:success", "IMPROVEMENT_NOT_SHOWN")
+    without = unbanded(reg, {"success": pairs})
+    assert without.reasons != d.reasons
 
 
 def _rule_b(*names: str) -> Registration:
