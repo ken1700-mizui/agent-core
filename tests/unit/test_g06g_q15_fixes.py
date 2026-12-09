@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -209,13 +210,41 @@ def test_a_sticky_parent_is_taken_from_p1_or_root_only_when_p1_is_not_root(
 
 @pytest.mark.parametrize("mode", [0o600, 0o644])
 def test_a_file_in_the_mark_folders_place_is_unavailable(tmp_path: Path, mode: int) -> None:
-    """Added after the dev pass of the mutants (K15): the folder is opened as a folder."""
+    """A file is not a folder, whatever its mode (it is not looked at as a folder)."""
     place = _parent(tmp_path) / "p1"
     place.write_bytes(b"")
     os.chmod(place, mode)
     f = SpendCheckpointFile(place / "mark.json")
     assert _reason(f.load) == "DIR_UNAVAILABLE"
     assert _reason(partial(f.save, b"one")) == "DIR_UNAVAILABLE"
+
+
+def test_a_fifo_in_the_mark_folders_place_is_refused_at_once(tmp_path: Path) -> None:
+    """Added after the dev pass of the mutants (K15): the folder is opened with
+    ``O_DIRECTORY``, so a FIFO in its place does not make the open wait for a writer."""
+    place = _parent(tmp_path) / "p1"
+    os.mkfifo(place, 0o600)
+    f = SpendCheckpointFile(place / "mark.json")
+    box: dict[str, object] = {}
+
+    def load() -> None:
+        try:
+            box["result"] = f.load()
+        except CheckpointFileError as exc:
+            box["result"] = exc.reason
+
+    worker = threading.Thread(target=load, daemon=True)
+    worker.start()
+    worker.join(2.0)
+    if worker.is_alive():
+        try:  # let the waiting open go, so the test does not hang
+            fd = os.open(place, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        worker.join(5.0)
+        pytest.fail("the load waited for a writer")
+    assert box["result"] == "DIR_UNAVAILABLE"
 
 
 def test_q15_2_4_a_closed_parent_of_another_uid_is_not_checked(
