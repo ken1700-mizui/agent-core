@@ -229,7 +229,23 @@ D125 1.1 の表の 6 行（V-1・V-2、形 a・a1・b。B は R-1・R-2、形 c�
 
 ## 8. 回帰と静的な検査
 
-（8 章は全体の回帰の結果で埋める）
+### 8.1 全体の回帰【確認済み、`evid/regression/`】
+
+走らせ方：D125 と同じ（UID ごとにその UID が持つ git clone の中で `tests/` 全体、worktree の locked venv、`-p sigplug -rfE`、走りごとに自分専用の深い basetemp、終わったら消した）。sigdfl の下。
+
+| 木 | HEAD | UID 1000 | UID 0 |
+|---|---|---|---|
+| A | `a87cf1e` | 7442 passed、**失敗 0** | 7442 passed、**失敗 0** |
+| B | `926ecca` | 8237 passed、**失敗 0** | 8237 passed、**失敗 0** |
+
+- どの pytest の process も SigIgn は `0000000001001000`。
+- 最初の走らせ方（後ろの走りの 30 分の上限）で A の UID 0 の走りが途中で止められた。その記録は `a_whole_uid0_stopped_at_limit.txt` に残した（失敗ではない）。残りの 3 つを nohup で走らせ直した（RULE-LIGHT-1）。nohup の下の runner は SIGHUP を無視して始まった（`0000000001001001`）。sigdfl が既定に戻した（`0000000001001000`、`runner.txt`）。
+- 途中の B の広い走り（D125b の試験と e6 の試験、2927 件）で、`test_d67_b_i2.py` の D66-10(c) が 1 件失敗した。収集を名づけない source が完全でなくなったため（2 章の表、B `55347f2` で直した）。その traceback にも D122 の走査の「処理中の例外」の連なりが出ていた（4 章の直しの前の B）。
+
+### 8.2 静的な検査【確認済み、`evid/static/`】
+
+- A `a87cf1e`・B `926ecca`：ruff check、ruff format、mypy（strict。A 440・B 509 の file）、lint-imports（10 kept、0 broken）がどれも通る。
+- 守る部品の diff は 0 行。`e6_c6.py` は `Layout` の件だけ（6.2）。
 
 ## 9. commit・SHA・patch-id
 
