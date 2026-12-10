@@ -290,3 +290,13 @@ V は `revocation.py`、H は `witness.py`、R は `restore_gate.py`。試験は
 - 復元の手順（Restore Manager）で `decide_restore` を呼び、通った時に：証人に復元を記録する、hold をすべて `UNKNOWN` にする、承認と封筒を無効にする、新しい世代にする、失われた期間の Run を隔離する、停止の状態は `STOPPED` のまま。
 - P1 の鍵の署名（`WitnessVerifier`）を、Spend Ledger の鍵の扱い（G01 7.2 の 3）とそろえる。
 - 9 章の判断の結果を反映する。
+
+## 11. G10 での変更（2026-12-10、P131 の直し）
+
+この文書の上の章は G09 の時のまま。P131（`claude/p131-evidence` `b47f592`）の直しで、次が変わった。くわしくは `docs/reviews/G10_P131_FIXES.md`。
+
+- 2.2・6 章の 3（失効）：`close_failed` を挙げた PEP の ack は、その後も数えない。`EGRESS_BLOCKED`（その世代まで）か `PROCESS_STOPPED` だけが確かめになる（G10 の 3.1）。
+- 2.4 の 3（証人の巻き戻り）：`decide_restore` は、P1 側の証人の先頭の印 `seen_head`（`WitnessHeadMark`）を必ず受ける。印より後ろ・印と違う証人は止める。印が無い・目録の位置より古い時は `WITNESS_HEAD_UNCONFIRMED`。復元の世代が floor を越えていれば `WITNESS_ROLLED_BACK`（G10 の 3.5）。
+- 2.4 の 2・5、6 章の 6（台帳）：台帳の hash は、届くすべての checkpoint で比べる（最後の 1 か所ではない）。月の `confirmed` が下がる・同じ台帳の seq に 2 つの hash がある証人は `WITNESS_INVALID`（G10 の 3.6）。
+- 2.4 の 7（世代）：新しい世代は「証人の floor + 1」。
+- 10 章（取り込みの時）に足すこと：G10 の 9 章。
