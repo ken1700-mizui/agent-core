@@ -218,7 +218,7 @@ class Broker:
         diagnostics_without_supervisor: bool = False,
         boot: BootClock = system_boot_clock,
         inbox: Path | None = None,
-        require_bounded_supervisor: bool = False,
+        require_bounded_supervisor: bool = True,
     ) -> None:
         # S-R04 (D21): where P1 places input bundles (named by workspace_ref).
         self._inbox = inbox
@@ -231,9 +231,12 @@ class Broker:
         self._diagnostics_only = diagnostics_without_supervisor
         # D122 (D122-1 decision 4): a supervisor port without ``time_limit``
         # (an in-process supervisor: tests only) cannot be bounded by the
-        # request; where it is required (the E-6 path: P2's own launch,
-        # ``python -m agent_core_broker``), every START is refused with it,
-        # before anything is created or registered.
+        # request; every START is refused with it, before anything is
+        # created or registered. D128 (B5): the requirement is the DEFAULT
+        # (D122: an option that only P2's own launch, ``python -m
+        # agent_core_broker``, turned on); only a caller that says
+        # ``require_bounded_supervisor=False`` -- the tests' in-process
+        # broker -- takes an unbounded port.
         self._unbounded_supervisor = (
             require_bounded_supervisor
             and supervisor is not None
@@ -309,7 +312,7 @@ class Broker:
         diagnostics_without_supervisor: bool = False,
         boot: BootClock = system_boot_clock,
         inbox: Path | None = None,
-        require_bounded_supervisor: bool = False,
+        require_bounded_supervisor: bool = True,
     ) -> Broker:
         """A broker whose record cannot be opened (missing, broken, held by another
         broker) still answers, refusing everything."""
