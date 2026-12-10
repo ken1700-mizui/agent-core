@@ -56,7 +56,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path, PurePath
 from typing import Any
 
-from support.e6_adapters import AdapterSet, _Unavailable
+from support.e6_adapters import AdapterSet, UnavailableKillObserver, _Unavailable, is_missing
 from support.e6_cases import (
     CASES,
     CaseExecution,
@@ -807,15 +807,25 @@ def _run_e6(
         # cases are: without the observer it is refused here, at the start
         needed.add("kill_observer")
     missing = tuple(sorted(needed & set(adapters.missing())))
-    if missing:
+    # D129 (B5-recheck): a formal plan handed a kill observer whose earlier
+    # reading has not returned is refused here too (any other run goes on
+    # without asking it: every reading of the run fails, ``_RefusedKills``)
+    busy = (
+        (KILL_OBSERVER_BUSY,)
+        if trust.provenance == FORMAL_PROVENANCE
+        and isinstance(adapters.kill_observer, _RefusedKills)
+        else ()
+    )
+    if missing or busy:
         blocked = [
-            CaseOutcome(p.request.case_id, p.request.receipt, "blocked", missing) for p in runnable
+            CaseOutcome(p.request.case_id, p.request.receipt, "blocked", (*missing, *busy))
+            for p in runnable
         ]
         return RunReport(
             spec.run_id,
             spec.digest,
             BLOCKED,
-            tuple(f"E6_ADAPTER_MISSING: {n}" for n in missing),
+            (*(f"E6_ADAPTER_MISSING: {n}" for n in missing), *busy),
             tuple(outcomes + blocked),
             missing_adapters=missing,
         )
@@ -1066,6 +1076,35 @@ class KillReadTimeoutError(Exception):
     """D128 (B5): a reading of the kills did not return within its limit."""
 
 
+# D129 (B5-recheck): what a reading says while an earlier call of its
+# observer is out, and why a formal plan handed such an observer is refused
+READING_OUT = "an earlier reading has not returned"
+KILL_OBSERVER_BUSY = (
+    "E6_KILL_OBSERVER_BUSY: an earlier reading of the kill observer has not returned"
+)
+# D129 (B5-recheck): the kill observers one of whose readings passed its
+# limit and has not returned, by the OBSERVER (its id) -- not by the wrapper
+# of one run: the next ``run_e6`` handed the same observer finds it here.
+# Only the reading's thread is kept: while it lives it holds the observer
+# (so the id names no other object), and a call that returned is dropped at
+# the next look (the registry itself never keeps an observer alive).
+_READINGS_OUT: dict[int, threading.Thread] = {}
+_READINGS_LOCK = threading.Lock()
+
+
+def _reading_out(observer: Any) -> bool:
+    """Whether a reading of ``observer`` that passed its limit is still out."""
+    with _READINGS_LOCK:
+        for key in [k for k, thread in _READINGS_OUT.items() if not thread.is_alive()]:
+            del _READINGS_OUT[key]
+        return id(observer) in _READINGS_OUT
+
+
+def _note_reading_out(observer: Any, thread: threading.Thread) -> None:
+    with _READINGS_LOCK:
+        _READINGS_OUT[id(observer)] = thread
+
+
 class _TimeLimitedKills:
     """D128 (B5): the kill observer, with every ``kills`` call ended for
     its caller after ``KILL_READ_LIMIT_S``. The gate of a protected step
@@ -1076,25 +1115,28 @@ class _TimeLimitedKills:
     collected, or the final reading is not read) and the answer that comes
     later is dropped. While such a call has not returned the observer is not
     asked again (refused at once: the run waits the limit once, not once per
-    reading). The observer's answer and its own failure pass unchanged."""
+    reading). The observer's answer and its own failure pass unchanged.
+
+    D129 (B5-recheck): the call that is out is remembered by the observer
+    (``_READINGS_OUT``), so no other wrapper of it asks it either; and the
+    observer's ``kills`` attribute is looked up on the reading's thread,
+    inside the limit (a lookup may not return any more than a call)."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self._out: threading.Thread | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     def kills(self, since_ns: int, until_ns: int) -> Any:
-        if self._out is not None and self._out.is_alive():
-            raise KillReadTimeoutError(f"{KILL_READ_TIMEOUT}: an earlier reading has not returned")
-        self._out = None
+        inner = self._inner
+        if _reading_out(inner):
+            raise KillReadTimeoutError(f"{KILL_READ_TIMEOUT}: {READING_OUT}")
         held: dict[str, Any] = {}
-        read = self._inner.kills  # the observer's own, as it is at this call
 
         def call() -> None:
             try:
-                held["answer"] = read(since_ns, until_ns)
+                held["answer"] = inner.kills(since_ns, until_ns)  # looked up here, as it is now
             except BaseException as exc:  # noqa: BLE001 -- raised again in the caller
                 held["failure"] = exc
 
@@ -1103,19 +1145,39 @@ class _TimeLimitedKills:
         thread.start()
         thread.join(limit)
         if thread.is_alive():
-            self._out = thread
+            _note_reading_out(inner, thread)
             raise KillReadTimeoutError(f"{KILL_READ_TIMEOUT} ({limit:g} s)")
         if "failure" in held:
             raise held["failure"]
         return held["answer"]
 
 
+class _RefusedKills:
+    """D129 (B5-recheck): the kill observer of a run that was handed an
+    observer whose earlier reading was still out when the run began. The
+    observer is not asked in this run at all (also after that call
+    returned): every reading of the run is a failed reading that says so. A
+    formal plan is not started with it (``KILL_OBSERVER_BUSY``)."""
+
+    def kills(self, since_ns: int, until_ns: int) -> Any:
+        raise KillReadTimeoutError(
+            f"{KILL_READ_TIMEOUT}: {READING_OUT} (it was out when the run began)"
+        )
+
+
 def _kills_time_limited(adapters: AdapterSet) -> AdapterSet:
-    """The adapters with the kill observer's readings time-limited (a
-    missing observer stays the missing adapter)."""
-    if isinstance(adapters.kill_observer, _Unavailable):
+    """The run's adapters with its kill observer decided, in this order
+    (D129): a missing one (``None`` too) is the unavailable placeholder and
+    is never wrapped; one whose earlier reading is still out is refused for
+    the whole run; any other has its readings time-limited (D128)."""
+    observer = adapters.kill_observer
+    if isinstance(observer, _Unavailable):
         return adapters
-    return replace(adapters, kill_observer=_TimeLimitedKills(adapters.kill_observer))
+    if is_missing(observer):
+        return replace(adapters, kill_observer=UnavailableKillObserver())
+    if _reading_out(observer):
+        return replace(adapters, kill_observer=_RefusedKills())
+    return replace(adapters, kill_observer=_TimeLimitedKills(observer))
 
 
 @dataclass

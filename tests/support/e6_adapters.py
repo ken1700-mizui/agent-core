@@ -185,6 +185,12 @@ class UnavailableFaultAdapter(_Unavailable):
         raise self._missing()
 
 
+def is_missing(adapter: Any) -> bool:
+    """D129 (B5-recheck): an adapter that is not there -- the unavailable
+    placeholder, or ``None`` in its place."""
+    return adapter is None or isinstance(adapter, _Unavailable)
+
+
 @dataclass(frozen=True)
 class AdapterSet:
     """Every adapter a real E-6 run needs. The default is all unavailable:
@@ -201,10 +207,9 @@ class AdapterSet:
     dispatch_monitor: Any = field(default_factory=lambda: UnavailableDispatchMonitor())
 
     def missing(self) -> list[str]:
-        """The adapters that are still blockers, by name."""
-        return sorted(
-            f.name for f in fields(self) if isinstance(getattr(self, f.name), _Unavailable)
-        )
+        """The adapters that are still blockers, by name (D129: ``None`` in
+        an adapter's place is one)."""
+        return sorted(f.name for f in fields(self) if is_missing(getattr(self, f.name)))
 
     def require(self) -> None:
         """Raise one ``AdapterMissingError`` naming every blocker."""
