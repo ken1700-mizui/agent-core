@@ -29,7 +29,8 @@ Now (``e6_coordinator``):
 - S-7: a kill in a late ``finish`` fails the run.
 - S-8: a kill found while the finalization's verdict stands: FAIL.
 - S-9, S-10: nothing is read in a halted run (it is FAIL already).
-- S-11: a run without a kill observer (no receipt case ran) is not asked.
+- S-11: a run without a kill observer (no receipt case ran) is not asked
+  (D128: and says that its kills were not read).
 
 Synthetic only: temporary directories and fakes."""
 
@@ -410,8 +411,12 @@ def test_s_10_a_halted_runs_late_finish_is_not_read(
 def test_s_11_a_run_without_a_kill_observer_is_not_asked(tmp_path: Path) -> None:
     """S-11 (new): a run whose plan has no receipt case needs no kill
     observer (every receipt case needs one) and may have none. Its final
-    readings do not ask the missing adapter: no reason says the kills were
-    not read. Control: with an observer that fails, the same run says so."""
+    readings do not ask the missing adapter: the judge's verdict has no
+    failed reading. D128 (B5; the expectation changed: D127 expected no
+    reason at all, so a run whose kills nobody read ended without a word of
+    it): the run's report says once that its kills were not read
+    (``KILLS_NOT_OBSERVED``). Control: with an observer that fails, the
+    same run says so in the verdict (UNCONFIRMED)."""
     judged = [PlannedJudgment("i-ISO-NNP", lambda: {"NoNewPrivs": "1"})]
 
     def run(place: Path, observer: Any) -> Any:
@@ -421,8 +426,8 @@ def test_s_11_a_run_without_a_kill_observer_is_not_asked(tmp_path: Path) -> None
 
     report = run(tmp_path / "none", UnavailableKillObserver())
     assert report.acceptance is not None
-    said = (*report.reasons, *report.acceptance.reasons)
-    assert not any("were not read" in r for r in said), said
+    assert not any("were not read" in r for r in report.acceptance.reasons), report.acceptance
+    assert [r for r in report.reasons if "were not read" in r] == [coord.KILLS_NOT_OBSERVED]
 
     class Failing:
         def kills(self, since_ns: int, until_ns: int) -> tuple[str, ...]:

@@ -48,6 +48,7 @@ PASS.
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -634,6 +635,8 @@ def run_e6(
     # D127 (P133 #1): the kills are counted from the run's start (nothing of
     # ``run_e6`` precedes this instant)
     progress = _Progress(kills_unread_ns=time.monotonic_ns())
+    # D128 (B5): no reading of the kills waits for its observer without end
+    adapters = _kills_time_limited(adapters)
     once = _Once(finish)
     try:
         report = _run_e6(
@@ -799,6 +802,10 @@ def _run_e6(
         # admission probe is never dispatched without one either
         if not p.request.receipt or p.request.probes:
             needed.add("dispatch_monitor")
+    if trust.provenance == FORMAL_PROVENANCE:
+        # D128 (B5): a formal plan's kills are always observed, whatever its
+        # cases are: without the observer it is refused here, at the start
+        needed.add("kill_observer")
     missing = tuple(sorted(needed & set(adapters.missing())))
     if missing:
         blocked = [
@@ -936,6 +943,10 @@ def _run_e6(
         # D126 (P132 #1): the run finished, but whether a kill followed its
         # last case is unknown: never the acceptance of what was read
         final, final_disposition = Verdict(UNCONFIRMED, tuple(last_kills.unreadable)), ORDINARY
+    elif last_kills.unreadable and final is not None:
+        # D128 (B5): the finalization's verdict stands (the run did not
+        # finish well); the failed reading is still named with it
+        final = Verdict(final.result, (*final.reasons, *last_kills.unreadable))
     if last_kills.outside and (final is not None or not executions):
         # D127 (P133 #1): a kill in no case's window that the acceptance
         # will not judge (the finalization's verdict stands in its place, or
@@ -962,9 +973,13 @@ def _run_e6(
         preflight_ledger=copy.deepcopy(dict(preflight_ledger or {})),
     )
     if final is not None:
-        return _report(spec, outcomes, final, disposition, halted_after, evidence)
+        return _report(
+            spec, outcomes, final, disposition, halted_after, evidence, said=last_kills.skipped
+        )
     acceptance = accept_e6(spec, evidence, trust=trust)
-    return _report(spec, outcomes, acceptance, disposition, halted_after, evidence)
+    return _report(
+        spec, outcomes, acceptance, disposition, halted_after, evidence, said=last_kills.skipped
+    )
 
 
 def _interrupted(
@@ -1034,6 +1049,74 @@ def _interrupted(
 # the judge's reason (``e6_cases.kill_problems``), for a kill no execution carries
 KILL_OUTSIDE = "a kill outside every case's window"
 
+# D128 (B5): a formal plan is one whose collector the launcher granted as
+# ``real`` (``e6_observations.PROVENANCES``; the only provenance
+# ``e6_trust.formal_acceptance`` can pass)
+FORMAL_PROVENANCE = "real"
+# D128 (B5): the reason of a run that is not formal and has no kill observer
+KILLS_NOT_OBSERVED = "the kills were not read: the run has no kill observer"
+# D128 (B5): how long ONE reading of the kills waits for its observer, in
+# real seconds (not the run's clock: the wait is a real one), and what a
+# reading that passed it says
+KILL_READ_LIMIT_S = 10.0
+KILL_READ_TIMEOUT = "the reading of the kills passed its time limit"
+
+
+class KillReadTimeoutError(Exception):
+    """D128 (B5): a reading of the kills did not return within its limit."""
+
+
+class _TimeLimitedKills:
+    """D128 (B5): the kill observer, with every ``kills`` call ended for
+    its caller after ``KILL_READ_LIMIT_S``. The gate of a protected step
+    (``_Gate``) checks before a call and accounts after it, but cannot end
+    one: an observer that never returns would keep the run from ending. The
+    call runs on its own (daemon) thread; a caller that waited the limit
+    gets ``KillReadTimeoutError`` (a failed reading: the case is not
+    collected, or the final reading is not read) and the answer that comes
+    later is dropped. While such a call has not returned the observer is not
+    asked again (refused at once: the run waits the limit once, not once per
+    reading). The observer's answer and its own failure pass unchanged."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._out: threading.Thread | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def kills(self, since_ns: int, until_ns: int) -> Any:
+        if self._out is not None and self._out.is_alive():
+            raise KillReadTimeoutError(f"{KILL_READ_TIMEOUT}: an earlier reading has not returned")
+        self._out = None
+        held: dict[str, Any] = {}
+        read = self._inner.kills  # the observer's own, as it is at this call
+
+        def call() -> None:
+            try:
+                held["answer"] = read(since_ns, until_ns)
+            except BaseException as exc:  # noqa: BLE001 -- raised again in the caller
+                held["failure"] = exc
+
+        limit = KILL_READ_LIMIT_S
+        thread = threading.Thread(target=call, name="e6-kill-reading", daemon=True)
+        thread.start()
+        thread.join(limit)
+        if thread.is_alive():
+            self._out = thread
+            raise KillReadTimeoutError(f"{KILL_READ_TIMEOUT} ({limit:g} s)")
+        if "failure" in held:
+            raise held["failure"]
+        return held["answer"]
+
+
+def _kills_time_limited(adapters: AdapterSet) -> AdapterSet:
+    """The adapters with the kill observer's readings time-limited (a
+    missing observer stays the missing adapter)."""
+    if isinstance(adapters.kill_observer, _Unavailable):
+        return adapters
+    return replace(adapters, kill_observer=_TimeLimitedKills(adapters.kill_observer))
+
 
 @dataclass
 class _LastKills:
@@ -1044,7 +1127,8 @@ class _LastKills:
     FAIL) and named in ``outside``; a reading that failed is named in
     ``unreadable`` and leaves its span unread (the next reading asks it
     again). A run without a kill observer ran no receipt case (every one
-    needs it) and is not asked."""
+    needs it) and is not a formal run (D128: refused at its start); it is
+    not asked, and the skipped reading is named once (``skipped``)."""
 
     observer: Any
     run_id: str
@@ -1052,9 +1136,12 @@ class _LastKills:
     progress: _Progress
     outside: list[str] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
 
     def read(self, what: str) -> None:
         if isinstance(self.observer, _Unavailable):
+            if not self.skipped:
+                self.skipped.append(KILLS_NOT_OBSERVED)
             return
         try:
             until = time.monotonic_ns()
@@ -1092,7 +1179,8 @@ def _kills_of_a_late_finish(
     late.read("the kills of the late finish")
     if late.outside:
         return replace(report, verdict=FAIL, reasons=(*report.reasons, *late.outside))
-    return replace(report, reasons=(*report.reasons, *late.unreadable))
+    skipped = tuple(r for r in late.skipped if r not in report.reasons)
+    return replace(report, reasons=(*report.reasons, *late.unreadable, *skipped))
 
 
 def _read_final(
@@ -1557,7 +1645,11 @@ def _report(
     disposition: str = CLEAN,
     halted_after: str | None = None,
     evidence: Any = None,
+    said: Sequence[str] = (),
 ) -> RunReport:
+    """The run's report. ``said`` (D128, B5: a run without a kill observer
+    skipped its final readings of the kills) is added to the reasons and
+    changes no verdict."""
     failing = [
         o
         for o in outcomes
@@ -1586,7 +1678,7 @@ def _report(
         spec.run_id,
         spec.digest,
         verdict,
-        tuple(reasons),
+        (*reasons, *said),
         tuple(outcomes),
         acceptance,
         disposition=disposition,
