@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Any
 
 import pytest
 import test_d67_a_population as d67  # type: ignore[import-not-found]
@@ -88,4 +89,40 @@ def test_k_4_the_kills_of_a_population_cases_window_are_classified_too(
     verdict = d70._accept(spec, changed)
     assert verdict.result == e6.FAIL, verdict
     why = f"case {case_id}: a cgroup other than the recorded one was killed"
+    assert any(why in r for r in verdict.reasons), verdict.reasons
+
+
+@pytest.mark.parametrize("case_id", ["C-01", "J-01"])
+def test_k_5_an_unattributed_kill_of_an_approved_target_in_a_population_cases_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_id: str
+) -> None:
+    """K-5 (D127; P133 #2, kills P133's Q1 and Q1b): the other branch of
+    D66-03 in the window of a population case. A bare kill (no attribution)
+    of ANOTHER approved receipt's recorded target is never accepted and is
+    not a contradiction either: the run is UNCONFIRMED and the reason names
+    the kill whose attribution is missing."""
+    spec, evidence, _ = harness.population_run(tmp_path / "ds")
+    others: dict[str, set[str]] = {}
+    real = cases.kill_problems
+
+    def kill_problems(x: Any, events: Any, approved: Any = None) -> Any:
+        own, _ = cases._recorded_identity(events, x.receipt)
+        seen = {cases._recorded_identity(events, r)[0] for r in dict(approved or {})}
+        others[x.case_id] = {t for t in seen if t is not None and t != own}
+        return real(x, events, approved)
+
+    monkeypatch.setattr(cases, "kill_problems", kill_problems)
+    control = d70._accept(spec, evidence)
+    assert not any("the kill of" in r for r in control.reasons), control
+    target = sorted(others[case_id])[0]  # an approved receipt's target, not the case's own
+    changed = dataclasses.replace(
+        evidence,
+        executions=tuple(
+            dataclasses.replace(x, kills=(target,)) if x.case_id == case_id else x
+            for x in evidence.executions
+        ),
+    )
+    verdict = d70._accept(spec, changed)
+    assert verdict.result == e6.UNCONFIRMED, verdict
+    why = f"case {case_id}: no attribution of the kill of {target}"
     assert any(why in r for r in verdict.reasons), verdict.reasons
