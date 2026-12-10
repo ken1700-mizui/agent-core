@@ -457,15 +457,25 @@ class _Registry:
             self.experiments[record.experiment_id].decided = True
 
 
+_SEQ_DIGITS = 19  # an entry's number is an SQLite integer: 2**63 - 1 at most
+
+
 def _v2_from(stored: dict[str, str]) -> int | None:
     """U29 (Q16 1-2): the file's ``v2_from_seq``, None when it has none. The
     value is an entry's number as the store writes it (``str(seq)``, from 1): a
-    text that is not one ('0', '-1', ' 4', '4.0', 'abc') is an integrity error,
-    so with the checks of ``_verify`` it names the file's first v2 entry."""
+    text that is not one ('0', '-1', ' 4', '4.0', 'abc', more digits than an
+    entry's number has) is an integrity error, so with the checks of ``_verify``
+    it names the file's first v2 entry."""
     raw = stored.get("v2_from_seq")
     if raw is None:
         return None
-    if not (raw.isascii() and raw.isdigit() and raw == str(int(raw)) and int(raw) >= 1):
+    if not (
+        len(raw) <= _SEQ_DIGITS  # U30 (P134 #5): before ``int``, which refuses long texts
+        and raw.isascii()
+        and raw.isdigit()
+        and raw == str(int(raw))
+        and int(raw) >= 1
+    ):
         raise ResultsStoreIntegrityError("the file's v2_from_seq is not an entry's number")
     return int(raw)
 

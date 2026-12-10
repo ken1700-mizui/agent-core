@@ -33,13 +33,21 @@ U29 (P130 #2, #3, #5):
   root's or this user's, and writable by its group or others only when it is
   sticky (as ``/tmp``): no other user can put another directory in the path.
   Checked when the store is made.
+- U30 (P134 #2, #4): so is every part of the path as it was given: each
+  directory passed on the way, each link (root's or this user's, in a directory
+  that passes the check, leading through directories that pass it). A link in
+  a directory another user can change is refused: a store made again on the
+  same path would be another store. The path is checked before anything is
+  made, so a refusal leaves no directory.
 - The root's identity (``st_dev``, ``st_ino``) is kept when the store is made
   and compared at every use: a root replaced later (a renamed parent, a link put
   in its place, by this user too) is refused, never used as the store.
 - A file is read only while it has one name (``st_nlink`` 1): a hard link from
   outside the store is refused. A process that dies between a write's link and
   the removal of its temporary name leaves two names; that file is refused
-  until the temporary name is removed by hand (closed side).
+  until the temporary name is removed by hand (closed side). For the same
+  reason a second process reading the store during another's write is refused
+  for that moment (P134 #3): the store is used by one process, in turn.
 """
 
 from __future__ import annotations
@@ -57,6 +65,7 @@ from typing import Final
 _FORMAT: Final = b"agent-core/trial-artifact/v1\x00"
 _HEX: Final = frozenset("0123456789abcdef")
 MAX_ARTIFACT_BYTES: Final = 64 * 1024 * 1024
+_MAX_LINKS: Final = 40  # as the system: a path of more links is a loop
 
 
 class ArtifactError(Exception):
@@ -164,17 +173,76 @@ def _ancestor_safe(info: os.stat_result, me: int) -> bool:
     return not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)
 
 
+def _link_safe(info: os.stat_result, me: int) -> bool:
+    """U30 (P134 #2): a link in the store's path that no user other than ``me``
+    (and root) can point elsewhere: root's or ``me``'s. (The directory it sits
+    in is checked as every directory of the path is.)"""
+    return info.st_uid in (0, me)
+
+
 def _checked_parent(root: Path) -> Path:
-    """U29 (P130 #3): the real path of the root's parent (made when missing),
-    every directory of it down from ``/`` checked (``_ancestor_safe``)."""
-    root.parent.mkdir(parents=True, exist_ok=True)
-    parent = Path(os.path.realpath(root.parent))
+    """U29 (P130 #3), U30 (P134 #2, #4): the real path of the root's parent,
+    made when missing. The path given is walked part by part from ``/`` as the
+    system resolves it; every part met is checked before anything is made:
+
+    - a directory passed (also one a link leads through, and the parents of a
+      link's destination) is ``_ancestor_safe``;
+    - a link is ``_link_safe`` and leads to something that exists;
+    - anything else is refused.
+
+    The parts that do not exist yet are made last, 0755 at most (never writable
+    by the group or others, whatever the umask). A refusal leaves nothing."""
     me = os.geteuid()  # the process itself (``_me`` is the seam of the store's own files)
-    for directory in (parent, *parent.parents):
+    given = root.parent if root.parent.is_absolute() else Path.cwd() / root.parent
+    pending = list(reversed(given.parts[1:]))
+    real = Path("/")
+    missing: list[str] = []
+    links = 0
+
+    def passed(directory: Path) -> None:
         info = os.lstat(directory)
         if not stat.S_ISDIR(info.st_mode) or not _ancestor_safe(info, me):
             raise ArtifactError("an ancestor of the artifact store can be changed by another user")
-    return parent
+
+    passed(real)
+    while pending:
+        part = pending.pop()
+        if missing:
+            if part == "..":
+                raise ArtifactError("the artifact store's path leaves a directory not made yet")
+            missing.append(part)
+            continue
+        if part == "..":
+            real = real.parent  # ``real`` holds no link: its parent was passed on the way down
+            continue
+        try:
+            info = os.lstat(real / part)
+        except FileNotFoundError:
+            missing.append(part)
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            links += 1
+            if links > _MAX_LINKS or not os.path.exists(real / part):
+                raise ArtifactError("a link in the artifact store's path leads nowhere")
+            if not _link_safe(info, me):
+                raise ArtifactError(
+                    "a link in the artifact store's path can be changed by another user"
+                )
+            target = PurePosixPath(os.readlink(real / part))
+            if target.is_absolute():
+                real = Path("/")
+            pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise ArtifactError("a part of the artifact store's path is not a directory")
+        real = real / part
+        passed(real)
+    for part in missing:  # U30 (P134 #4): only now, the whole path checked
+        real = real / part
+        with suppress(FileExistsError):
+            os.mkdir(real, 0o755)
+        passed(real)
+    return real
 
 
 def _open_dir(name: str | Path, dir_fd: int | None = None) -> int:

@@ -876,6 +876,25 @@ def _in_band(
     return ends is not None and outcome(ends[0]) != outcome(ends[1])
 
 
+def _ni_in_band(out: AnalysisOutput, alpha: float, band: int, m: Maintained) -> bool:
+    """U30 (P134 #1): stage 1 compares each end of the interval with its own
+    value: the lower end with ``-delta_ni`` and, when a degradation within the
+    margin is not allowed, the upper end with 0. The metric is in the band when
+    either comparison's answer differs between the band's two intervals: the
+    wide one failing at its lower end and the narrow one at its upper end are
+    two comparisons in the band, not one outcome outside it. A lower end that
+    fails on both intervals is a clear failure of non-inferiority (D 8.4: a
+    degradation within the margin needs non-inferiority, so the upper end is not
+    compared)."""
+    ends = monte_carlo_band(out, alpha=alpha, standard_errors=band)
+    if ends is None:
+        return False
+    wide, narrow = (classify(i, delta_ni=m.delta_ni, delta_imp=math.inf) for i in ends)
+    if wide.non_inferiority != narrow.non_inferiority:  # the lower end against -delta_ni
+        return True
+    return _ni_met(wide, m) != _ni_met(narrow, m)  # the upper end against 0
+
+
 def _meets(
     tasks: Sequence[TaskPair],
     plan: AnalysisPlan,
@@ -910,7 +929,9 @@ def decide(
     U28b (U13 decision 6, the preregistration's revision 1): on the Monte Carlo
     sign flip a comparison inside the band (``monte_carlo_band``) is not met and
     is named ``MC_BAND:<metric>`` (never ``NI_NOT_MET``: it decides nothing);
-    the registered band is 3 standard errors."""
+    the registered band is 3 standard errors. U30 (P134 #1): a maintained
+    metric's comparison is judged end by end (``_ni_in_band``), so an ADOPT
+    meets it on the wide and on the narrow interval."""
     if not plan.registered:  # U06b (C02 T13-F7): decided only on the registered analysis
         raise ValueError("a decision is made on a registered plan only")
     if registration.mc_band_standard_errors != REGISTERED_MC_BAND_STANDARD_ERRORS:
@@ -950,11 +971,7 @@ def _decide(
         out = analyse(data[m.name], _at_level(plan, alpha))
         verdict = verdict_of(out, delta_ni=m.delta_ni, delta_imp=math.inf)
         met = _ni_met(verdict, m)
-
-        def ni(interval: Interval, m: Maintained = m) -> bool:
-            return _ni_met(classify(interval, delta_ni=m.delta_ni, delta_imp=math.inf), m)
-
-        if _in_band(out, alpha, band, ni):
+        if _ni_in_band(out, alpha, band, m):  # U30: end by end
             stage1.append((m.name, verdict.label, False))
             mark(m.name)
             continue
