@@ -11,15 +11,21 @@ Stop (``blocked``; no execution, no spending, no external send, E 21.3 and 21.4)
 - the witness cannot be reached (``WITNESS_UNREACHABLE``), or its records do not hold
   together (``WITNESS_INVALID``: seq from 1 without gaps, the chain of hashes, P1's
   signatures, each release after its one allocation and only once, allocation ids once,
-  policy versions growing, checkpoint ledger seqs and generation floors not going back);
-- the witness is behind or apart from what the backup saw (``WITNESS_ROLLED_BACK``,
-  ``WITNESS_FORKED``);
+  policy versions growing, checkpoint ledger seqs and generation floors not going back,
+  one hash per checkpointed ledger seq, and no month's confirmed amount going down
+  from one checkpoint to a later one, a month left out counting as 0; G10, P131 #5);
+- the witness is behind or apart from what the backup saw, or from P1's own mark of
+  the witness head (``WitnessHeadMark``: kept outside the backup, only ever raised;
+  G10, P131 #4), or a restored generation is above the witnessed floor, which is
+  written before a generation is raised (``WITNESS_ROLLED_BACK``, ``WITNESS_FORKED``);
+- P1 has no mark of the witness head, or one older than what the backup saw: the
+  newest head cannot be confirmed (``WITNESS_HEAD_UNCONFIRMED``; G10);
 - R3: the current Policy Store is behind the witness, apart from it, or ahead of it
   (a change the witness never saw), or the witness has no policy version
   (``POLICY_ROLLED_BACK``, ``POLICY_FORKED``, ``POLICY_NOT_WITNESSED``);
-- R6: the restored Spend Ledger has the witnessed checkpoint's seq with another hash
-  (``LEDGER_FORKED``), or has records while the witness has no checkpoint
-  (``NO_COST_CHECKPOINT``);
+- R6: the restored Spend Ledger has the seq of a witnessed checkpoint (any of them,
+  not only the last; G10, P131 #5) with another hash (``LEDGER_FORKED``), or has
+  records while the witness has no checkpoint (``NO_COST_CHECKPOINT``);
 - R11: the witness has no generation floor (``NO_GENERATION_FLOOR``), or a new
   generation would pass the int64 ceiling (``GENERATION_EXHAUSTED``).
 
@@ -34,8 +40,9 @@ Otherwise it is open, with:
   gave it), kept as a record (``correction_record``) and reported (``report``).
   Allocations whose run is not in the restored journal are runs of the lost period.
 - R7: every restored SpendApproval and envelope is void (also when blocked).
-- R11: each generation becomes ``max(restored, witnessed floor) + 1``: the restored
-  value + 1 could equal one already used in the lost period.
+- R11: each generation becomes the witnessed floor + 1: the restored value + 1 could
+  equal one already used in the lost period (and the restored value is never above
+  the floor: that stops, above).
 
 When blocked, none of the corrections is handed out.
 """
@@ -67,6 +74,9 @@ from agent_core.ports.witness import (
 from agent_core.types.values import MAX_INT64, Epoch, PolicyVersion
 
 _Hash = Annotated[str, StringConstraints(strict=True, pattern=r"^sha256:[0-9a-f]{64}$")]
+_ROLLED_BACK = "WITNESS_ROLLED_BACK"
+_FORKED = "WITNESS_FORKED"
+_UNCONFIRMED = "WITNESS_HEAD_UNCONFIRMED"
 _GENERATIONS = ("owner_epoch", "access_epoch", "revocation_gen", "worker_gen")
 
 
@@ -80,6 +90,17 @@ class PolicyHead(_Model):
     version_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_INT64)]
     policy_version: PolicyVersion
     policy_hash: _Hash
+
+
+class WitnessHeadMark(_Model):
+    """P1's own mark of the newest witness record it knows (G10, P131 #4): the seq and
+    the hash of that record. P1 keeps it outside what a backup restores and only ever
+    raises it (where it is kept, and that it is raised before a record is appended,
+    are wiring). There is no mark of an empty witness: P1 has none (``None``) until
+    it wrote a record."""
+
+    seq: Annotated[int, Field(strict=True, ge=1, le=MAX_INT64)]
+    record_hash: _Hash
 
 
 class Generations(_Model):
@@ -207,6 +228,8 @@ def _holds_together(records: tuple[WitnessRecord, ...], verifier: WitnessVerifie
     released: set[str] = set()
     policy_seq = 0
     ledger_seq = 0
+    ledger_hashes: dict[int, str] = {}
+    confirmed: dict[str, int] = {}
     floor: GenerationFloorBody | None = None
     for i, record in enumerate(records, start=1):
         if record.seq != i or record.prev_hash != prev:
@@ -232,6 +255,13 @@ def _holds_together(records: tuple[WitnessRecord, ...], verifier: WitnessVerifie
             if body.ledger_seq < ledger_seq:
                 return False
             ledger_seq = body.ledger_seq
+            if ledger_hashes.setdefault(ledger_seq, body.ledger_hash) != body.ledger_hash:
+                return False  # two hashes for one ledger seq
+            # What was confirmed is never taken back; a hold may go down (settled).
+            now = {total.month: total.confirmed for total in body.months}
+            if any(now.get(month, 0) < amount for month, amount in confirmed.items()):
+                return False
+            confirmed = now
         else:
             if floor is not None and any(
                 getattr(body, name) < getattr(floor, name) for name in _GENERATIONS
@@ -242,8 +272,15 @@ def _holds_together(records: tuple[WitnessRecord, ...], verifier: WitnessVerifie
 
 
 def decide_restore(
-    restored: RestoredState, *, witness: WitnessPort, verifier: WitnessVerifier
+    restored: RestoredState,
+    *,
+    witness: WitnessPort,
+    verifier: WitnessVerifier,
+    seen_head: WitnessHeadMark | None,
 ) -> RestoreDecision:
+    """``seen_head`` is P1's own mark of the witness head, or ``None`` when P1 has
+    none (the gate then stops: the newest head cannot be confirmed)."""
+
     def stop(reasons: tuple[str, ...], head: int) -> RestoreDecision:
         # R7 holds whatever happens; nothing that would let the restored state run does.
         return RestoreDecision(
@@ -262,15 +299,9 @@ def decide_restore(
         return stop(("WITNESS_INVALID",), head)
 
     blocked: list[str] = []
-    # E 21.1 / 29.3: the witness must not be behind or apart from what the backup saw.
-    at_backup = restored.witness_seq_at_backup
-    if head < at_backup:
-        blocked.append("WITNESS_ROLLED_BACK")
-    elif at_backup and witness_hash(records[at_backup - 1]) != restored.witness_hash_at_backup:
-        blocked.append("WITNESS_FORKED")
-
     policy: PolicyVersionBody | None = None
     checkpoint: CostCheckpointBody | None = None
+    checkpoints: dict[int, str] = {}
     floor: GenerationFloorBody | None = None
     allocations: dict[str, SpendAllocationBody] = {}
     used: dict[str, int] = {}
@@ -280,12 +311,33 @@ def decide_restore(
             policy = body
         elif isinstance(body, CostCheckpointBody):
             checkpoint = body
+            checkpoints[body.ledger_seq] = body.ledger_hash
         elif isinstance(body, SpendAllocationBody):
             allocations[body.allocation_id] = body
         elif isinstance(body, SpendReleaseBody):
             used[body.allocation_id] = body.amount_used
         else:
             floor = body
+
+    # E 21.1 / 21.4 / 29.3: the witness must not be behind or apart from anything P1
+    # knows of it: what the backup saw, P1's own mark of the head (G10: a witness that
+    # lost its tail above the backup's position), and the generations P1 had, whose
+    # floor is witnessed before they are raised.
+    at_backup = restored.witness_seq_at_backup
+    known: list[tuple[int, str | None]] = []
+    if at_backup:
+        known.append((at_backup, restored.witness_hash_at_backup))
+    if seen_head is not None:
+        known.append((seen_head.seq, seen_head.record_hash))
+    above_floor = floor is not None and any(
+        getattr(restored.generations, name) > getattr(floor, name) for name in _GENERATIONS
+    )
+    if above_floor or any(head < seq for seq, _ in known):
+        blocked.append(_ROLLED_BACK)
+    if any(seq <= head and witness_hash(records[seq - 1]) != ref for seq, ref in known):
+        blocked.append(_FORKED)
+    if seen_head is None or seen_head.seq < at_backup:
+        blocked.append(_UNCONFIRMED)
 
     # R3: the current Policy Store against the witnessed version.
     store = restored.policy_store
@@ -302,20 +354,20 @@ def decide_restore(
     if checkpoint is None:
         if ledger.head_seq > 0:
             blocked.append("NO_COST_CHECKPOINT")
+    elif any(
+        ledger.hash_at(seq) != ref for seq, ref in checkpoints.items() if seq <= ledger.head_seq
+    ):
+        blocked.append("LEDGER_FORKED")  # at any checkpoint the ledger reaches (G10)
     elif ledger.head_seq < checkpoint.ledger_seq:
         rolled_back = True
-    elif ledger.hash_at(checkpoint.ledger_seq) != checkpoint.ledger_hash:
-        blocked.append("LEDGER_FORKED")
 
     # R11: past every generation the restored state or the witness has seen.
     new: Generations | None = None
     if floor is None:
         blocked.append("NO_GENERATION_FLOOR")
     else:
-        values = {
-            name: max(getattr(restored.generations, name), getattr(floor, name)) + 1
-            for name in _GENERATIONS
-        }
+        # No restored generation is above the floor here (that stopped, above).
+        values = {name: getattr(floor, name) + 1 for name in _GENERATIONS}
         if max(values.values()) > MAX_INT64:
             blocked.append("GENERATION_EXHAUSTED")
         else:

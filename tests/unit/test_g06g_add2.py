@@ -33,6 +33,7 @@ from agent_core.runtime.restore_gate import (
     PolicyHead,
     RestoreDecision,
     RestoredState,
+    WitnessHeadMark,
     decide_restore,
 )
 from agent_core.safety import sag_checks as sag
@@ -108,7 +109,11 @@ def _decide(*extra: WitnessBody, **kw: Any) -> RestoreDecision:
         "generations": Generations(owner_epoch=5, access_epoch=6, revocation_gen=9, worker_gen=2),
     }
     base.update(kw)
-    return decide_restore(RestoredState(**base), witness=witness, verifier=witness.signer)
+    # G10 (P131 #4): P1's own mark of the witness head, here the witness's own head.
+    mark = WitnessHeadMark(seq=witness.head_seq, record_hash=witness.head_hash)
+    return decide_restore(
+        RestoredState(**base), witness=witness, verifier=witness.signer, seen_head=mark
+    )
 
 
 def _correction(month: str, restored: int, corrected: int, source: str) -> object:

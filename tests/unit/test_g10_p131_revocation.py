@@ -236,7 +236,7 @@ def test_evidence_made_without_validation_is_not_counted_for_such_a_pep() -> Non
     book = _book()
     gen = _unclosed(book)
     forged = Evidence.model_construct(
-        kind="LEASE_EXPIRED",
+        kind="LEASE_EXPIRED",  # type: ignore[arg-type]
         pep_instance_id=PEP,
         revocation_gen=gen,
         started_before=(),

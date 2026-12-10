@@ -247,12 +247,15 @@ def test_a_fifo_in_the_mark_folders_place_is_refused_at_once(tmp_path: Path) -> 
     assert box["result"] == "DIR_UNAVAILABLE"
 
 
-def test_q15_2_4_a_closed_parent_of_another_uid_is_not_checked(
+def test_q15_2_4_a_closed_parent_of_another_uid_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The known limit (decision 1: a deployment condition, checked in the preflight)."""
+    """G10 (G06g-add1) changed this expectation: G06g pinned the limit here (the
+    load was taken; the owner was a deployment condition). The owner is now asked
+    of a parent that is not sticky too. More in ``test_g10_add1_parent_owner.py``."""
     f = _sticky_parent_owned_by(tmp_path, monkeypatch, os.geteuid() + 1, 0o755)
-    assert f.load() == b"one"
+    assert _reason(f.load) == "PARENT_NOT_PRIVATE"
+    assert _reason(partial(f.save, b"two")) == "PARENT_NOT_PRIVATE"
 
 
 def test_the_mark_folder_is_checked_on_the_folder_opened(

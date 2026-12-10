@@ -84,7 +84,8 @@ _ENTROPY_BITS = 4.0
 
 
 def _keyed(squeezed_text: str, key: bytes) -> str:
-    return hmac.new(key, _FP_DOMAIN + squeezed_text.encode(), hashlib.sha256).hexdigest()
+    data = squeezed_text.encode("utf-8", "surrogatepass")  # as a window is read (G10)
+    return hmac.new(key, _FP_DOMAIN + data, hashlib.sha256).hexdigest()
 
 
 def fingerprint(secret: str, key: bytes) -> str:
@@ -183,8 +184,11 @@ class FinalEgressInspector:
         return None
 
     def _is_registered(self, window: str) -> bool:
-        """``_keyed`` as bytes (a window is hashed at every place)."""
-        return self._hasher.digest(window.encode()) in self._digests[len(window)]
+        """``_keyed`` as bytes (a window is hashed at every place). A lone surrogate
+        (a JSON string may hold one) is read as G08 reads it, not refused by the
+        codec (G10, P131 #2): the only refusal of ``inspect`` is ``EgressRefusedError``."""
+        data = window.encode("utf-8", "surrogatepass")
+        return self._hasher.digest(data) in self._digests[len(window)]
 
     def _finding_in(self, where: str, form: str, *, measure: bool) -> str | None:
         folded = _canary_form(form)

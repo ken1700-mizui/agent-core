@@ -30,6 +30,7 @@ from agent_core.runtime.restore_gate import (
     PolicyHead,
     RestoreDecision,
     RestoredState,
+    WitnessHeadMark,
     decide_restore,
 )
 from agent_core.types.values import MAX_INT64
@@ -137,8 +138,22 @@ def _restored(witness: FakeWitness, **kw: Any) -> RestoredState:
     return RestoredState(**base)
 
 
+def _mark(witness: FakeWitness) -> WitnessHeadMark | None:
+    """G10 (P131 #4): P1's own mark of the witness head, here the witness's own head
+    (none while the witness is empty). ``tests/unit/test_g10_p131_restore.py`` has the
+    scenes where the two differ."""
+    if not witness.head_seq:
+        return None
+    return WitnessHeadMark(seq=witness.head_seq, record_hash=witness.head_hash)
+
+
 def _decide(witness: FakeWitness, **kw: Any) -> RestoreDecision:
-    return decide_restore(_restored(witness, **kw), witness=witness, verifier=witness.signer)
+    return decide_restore(
+        _restored(witness, **kw),
+        witness=witness,
+        verifier=witness.signer,
+        seen_head=_mark(witness),
+    )
 
 
 def _blocked(decision: RestoreDecision, *reasons: str) -> None:
@@ -220,10 +235,13 @@ def test_the_floor_is_the_largest_of_the_three_counts() -> None:
 
 
 def test_the_latest_checkpoint_is_used() -> None:
-    witness = _witness(cp(30, {DEC: (200, 10)}))
+    # G10 (P131 #5): November is kept in the later checkpoint (G09 left it out; a
+    # month whose confirmed amount vanishes now counts as one that went down).
+    witness = _witness(cp(30, {DEC: (200, 10), NOV: (500, 0)}))
     d = _decide(witness, ledger=Ledger(29))
     assert d.ledger_rolled_back is True
     assert d.usage_floor[DEC] == 210
+    _blocked(_decide(_witness(cp(30, {DEC: (200, 10)}))), "WITNESS_INVALID")
     d = _decide(witness, ledger=Ledger(30))
     assert d.ledger_rolled_back is False
 
@@ -286,14 +304,22 @@ def test_old_approvals_permits_and_receipts_are_not_usable() -> None:
     assert d.accepts_approval("ap-new")
 
 
-def test_generations_take_the_restored_value_when_it_is_larger() -> None:
+def test_a_restored_generation_larger_than_the_floor_stops() -> None:
+    """G10 (P131 #4) changed this expectation: G09 took the larger value + 1 (51, 7,
+    10, 71). The floor is witnessed before a generation is raised, so a restored
+    generation above it shows a witness that went back."""
     witness = _witness()
     d = _decide(
         witness,
         generations=Generations(owner_epoch=50, access_epoch=1, revocation_gen=9, worker_gen=70),
     )
+    _blocked(d, "WITNESS_ROLLED_BACK")
+    d = _decide(
+        witness,
+        generations=Generations(owner_epoch=5, access_epoch=1, revocation_gen=9, worker_gen=0),
+    )
     assert d.new_generations == Generations(
-        owner_epoch=51, access_epoch=7, revocation_gen=10, worker_gen=71
+        owner_epoch=6, access_epoch=7, revocation_gen=10, worker_gen=3
     )
 
 
@@ -387,7 +413,9 @@ def test_records_that_do_not_hold_together_stop(extra: list[WitnessBody]) -> Non
 
 
 def test_equal_and_growing_values_hold_together() -> None:
-    witness = _witness(cp(20, {DEC: (60, 30)}), fl(), fl(owner=6), pv(4))
+    # G10 (P131 #5): November is kept in the second checkpoint (G09 left it out; a
+    # month whose confirmed amount vanishes now counts as one that went down).
+    witness = _witness(cp(20, {DEC: (60, 30), NOV: (500, 0)}), fl(), fl(owner=6), pv(4))
     d = _decide(
         witness, policy_store=PolicyHead(version_seq=4, policy_version="p-4", policy_hash=h(1004))
     )
@@ -397,8 +425,9 @@ def test_equal_and_growing_values_hold_together() -> None:
 def test_a_rolled_back_or_forked_witness_stops() -> None:
     witness = _witness()
     restored = _restored(witness)
+    mark = _mark(witness)
     witness.truncate(7)
-    d = decide_restore(restored, witness=witness, verifier=witness.signer)
+    d = decide_restore(restored, witness=witness, verifier=witness.signer, seen_head=mark)
     _blocked(d, "WITNESS_ROLLED_BACK", "POLICY_NOT_WITNESSED")
     witness = _witness()
     d = _decide(witness, witness_hash_at_backup=witness_hash(witness.records[6]))
@@ -412,7 +441,8 @@ def test_a_rolled_back_or_forked_witness_stops() -> None:
 def test_an_empty_witness_with_an_empty_backup() -> None:
     witness = FakeWitness()
     d = _decide(witness, ledger=Ledger(0), months=())
-    _blocked(d, "POLICY_NOT_WITNESSED", "NO_GENERATION_FLOOR")
+    # G10 (P131 #4): an empty witness has no head for P1 to have marked.
+    _blocked(d, "WITNESS_HEAD_UNCONFIRMED", "POLICY_NOT_WITNESSED", "NO_GENERATION_FLOOR")
     with pytest.raises(ValueError, match=r"^BAD_BACKUP_WITNESS_REF$"):
         _restored(witness, witness_seq_at_backup=0, witness_hash_at_backup=h(1))
     with pytest.raises(ValueError, match=r"^BAD_BACKUP_WITNESS_REF$"):
@@ -478,24 +508,27 @@ def test_no_generation_floor_stops() -> None:
 
 
 def test_the_generation_ceiling() -> None:
-    witness = _witness()
+    # G10 (P131 #4): the ceiling is reached through the witnessed floor (G09 put it in
+    # the restored generations, which may no longer be above the floor).
     gens = Generations(owner_epoch=5, access_epoch=6, revocation_gen=MAX_INT64, worker_gen=2)
-    _blocked(_decide(witness, generations=gens), "GENERATION_EXHAUSTED")
+    _blocked(_decide(_witness(fl(rev=MAX_INT64)), generations=gens), "GENERATION_EXHAUSTED")
+    _blocked(_decide(_witness(fl(rev=MAX_INT64))), "GENERATION_EXHAUSTED")
+    _blocked(_decide(_witness(), generations=gens), "WITNESS_ROLLED_BACK")
     gens = Generations(owner_epoch=5, access_epoch=6, revocation_gen=MAX_INT64 - 1, worker_gen=2)
-    assert _decide(witness, generations=gens).new_generations == Generations(
+    assert _decide(
+        _witness(fl(rev=MAX_INT64 - 1)), generations=gens
+    ).new_generations == Generations(
         owner_epoch=6, access_epoch=7, revocation_gen=MAX_INT64, worker_gen=3
     )
 
 
 def test_every_reason_is_listed() -> None:
-    witness = _witness()
+    # G10 (P131 #4): the ceiling comes from the witnessed floor (see the test above).
+    witness = _witness(fl(owner=MAX_INT64))
     d = _decide(
         witness,
         witness_hash_at_backup=h(5),
         policy_store=PolicyHead(version_seq=1, policy_version="p-1", policy_hash=h(1001)),
         ledger=Ledger(25, fork_at=20),
-        generations=Generations(
-            owner_epoch=MAX_INT64, access_epoch=0, revocation_gen=0, worker_gen=0
-        ),
     )
     _blocked(d, "WITNESS_FORKED", "POLICY_ROLLED_BACK", "LEDGER_FORKED", "GENERATION_EXHAUSTED")

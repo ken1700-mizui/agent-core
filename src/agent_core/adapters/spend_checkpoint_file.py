@@ -12,11 +12,11 @@ P1's MAC):
   descriptor, must be a folder of the current effective UID that no other user may
   enter, read or write (no bit of ``0o077``); P1's deployment makes it;
 - the folder that really holds it (``..`` of the opened folder, whatever the path
-  says: G06g, Q15 2-2) must let no group or other user write in it (no bit of
-  ``0o022``), or be sticky and belong to P1 or root (G06g, Q15 2-3), so no other user
-  can rename P1's folder away (G06f, Q14 2-6). The owner of a parent that is not
-  sticky, and the folders above it, are not checked: P1's deployment keeps them
-  closed, and the preflight checks it (Q15 2-4);
+  says: G06g, Q15 2-2) must belong to P1 or root, sticky or not (G10, G06g-add1;
+  Q15 2-3, 2-4), and let no group or other user write in it (no bit of ``0o022``)
+  unless it is sticky, so no other user can rename P1's folder away (G06f, Q14
+  2-6). The folders above it are not checked: P1's deployment keeps them closed,
+  and the preflight checks it;
 - the file is opened without following a symlink and without waiting (``O_NONBLOCK``:
   a FIFO in its place does not hang the load; G06f, Q14 2-5), must be a regular file
   of the current effective UID with no bit of ``0o077`` and one link (``st_nlink`` 1;
@@ -70,10 +70,9 @@ class SpendCheckpointFile:
         uid = os.geteuid()
         if info.st_uid != uid or info.st_mode & _PRIVATE:
             raise CheckpointFileError("DIR_NOT_PRIVATE")
-        if parent.st_mode & stat.S_ISVTX:
-            if parent.st_uid not in (uid, 0):
-                raise CheckpointFileError("PARENT_NOT_PRIVATE")
-        elif parent.st_mode & _OTHERS_WRITE:
+        if parent.st_uid not in (uid, 0):
+            raise CheckpointFileError("PARENT_NOT_PRIVATE")
+        if not parent.st_mode & stat.S_ISVTX and parent.st_mode & _OTHERS_WRITE:
             raise CheckpointFileError("PARENT_NOT_PRIVATE")
 
     def load(self) -> bytes | None:

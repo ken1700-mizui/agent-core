@@ -28,8 +28,11 @@ The rules are G05's (G06c-G06e, G08b), with G08c's additions:
   characters and ``MIN_SECRET_KINDS`` kinds of them (``secret_problem``; G06g, Q15
   3-2): lower case, upper case, digits, anything else. A common word, words joined by
   separators or digits alone match too much ordinary text to be registered.
-- base64 (G08c #4): a run that looks like base64 and decodes (standard, then URL-safe)
-  to UTF-8 text is also offered decoded (``base64_texts``); one that does not is left.
+- base64 (G08c #4; G10, P131 #3): a run of base64 characters is also offered decoded
+  (``base64_texts``): under each alphabet (standard, URL-safe), from each of the four
+  places a base64 text can start at in it (characters glued in front), in the text
+  as written and in the text without its white space (a text broken into lines).
+  Bytes that are not UTF-8 become U+FFFD.
 - ``WindowHasher``: the keyed hash of each window, the HMAC's key states kept.
 - JSON: ``json_too_deep`` (one pass, no recursion), ``JsonObject`` (every pair kept)
   and ``json_strings`` (every key and string, no recursion).
@@ -46,6 +49,9 @@ from collections.abc import Iterator
 
 MIN_SECRET_CHARS = 8
 MIN_SECRET_KINDS = 2  # G06g (Q15 3-2)
+# G10: the shortest piece of a partly decoded base64 run that is looked at. Nothing
+# shorter can be found: a canary and a registered secret have 8 characters or more.
+MIN_BASE64_TEXT = MIN_SECRET_CHARS
 MAX_JSON_DEPTH = 64  # PROVISIONAL (G06d, Q10 3)
 # G08b: the separators between the parts of a secret, besides every white space.
 SEPARATORS = " \t\n\r\f\v\"'`{}[](),;&=<>|-_./:"
@@ -81,7 +87,12 @@ _ASCII_SPACES = {i: " " for i in range(128) if chr(i).isspace()}
 _PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
 _BACKSLASH_U = re.compile(r"\\u([0-9A-Fa-f]{4})")
 _SHA256_BLOCK = 64
-_BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
+_MIN_BASE64_RUN = 12
+_BASE64_RUNS = (  # (a run of the alphabet, its two characters beyond letters and digits)
+    (re.compile(rf"[A-Za-z0-9+/]{{{_MIN_BASE64_RUN},}}"), b"+/"),
+    (re.compile(rf"[A-Za-z0-9_-]{{{_MIN_BASE64_RUN},}}"), b"-_"),
+)
+_NOT_TEXT = "\ufffd"  # what bytes that are not UTF-8 decode to
 
 
 # ------------------------------------------------------------------ format characters
@@ -184,23 +195,44 @@ def still_encoded(text: str) -> bool:
 
 
 def base64_texts(text: str) -> Iterator[str]:
-    """G08c #4: each run that looks like base64 and decodes (standard alphabet, else
-    URL-safe) to UTF-8 text, decoded. A run that does not is left as it is."""
-    for m in _BASE64_RUN.finditer(text):
-        body = m.group().rstrip("=")
-        if len(body) % 4 == 1:
-            continue  # no base64 text has this length
-        padded = body + "=" * (-len(body) % 4)
-        urlsafe = "-" in body or "_" in body
-        if urlsafe and ("+" in body or "/" in body):
-            continue  # two alphabets: not base64
-        # The run holds only its alphabet and is padded, so decoding cannot fail.
-        raw = (base64.urlsafe_b64decode if urlsafe else base64.b64decode)(padded)
-        try:
-            decoded = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            continue  # not UTF-8 text: an expected answer, the run is read as written only
-        yield decoded
+    """G08c #4, G10 (P131 #3): the base64 runs of the text, decoded, each text once.
+
+    A run is ``_MIN_BASE64_RUN`` or more characters of one alphabet (standard, or
+    URL-safe); a run of letters and digits only reads the same under both. The base64
+    text may start anywhere in its run (``key_<base64>``, ``Zq<base64>``), so each run
+    is decoded from its first four places: one of them is the start of a group of
+    four. It may be broken by white space (lines of 76 characters, a line break put
+    in by hand), so the runs of the text without its space-like characters are read
+    too; the text as written is read as well, because gluing the next word on would
+    change a run's last group.
+
+    A reading that is UTF-8 text is given whole. Of one that is not (what stood in
+    front, or a run that is no base64 text), the pieces of ``MIN_BASE64_TEXT`` or more
+    characters between the bytes that are not UTF-8 are given.
+    """
+    seen: set[str] = set()
+    flat = drop_spaces(text)[0]
+    for source in (text,) if flat == text else (text, flat):
+        for pattern, altchars in _BASE64_RUNS:
+            for m in pattern.finditer(source):
+                run = m.group()
+                for start in range(4):
+                    body = run[start:]
+                    body = body[: len(body) - (len(body) % 4 == 1)]  # no text has this length
+                    # Only the alphabet, padded: decoding cannot fail.
+                    raw = base64.b64decode(body + "=" * (-len(body) % 4), altchars=altchars)
+                    try:
+                        pieces = [raw.decode("utf-8")]
+                    except UnicodeDecodeError:  # expected: not all of the run is text
+                        pieces = [
+                            piece
+                            for piece in raw.decode("utf-8", "replace").split(_NOT_TEXT)
+                            if len(piece) >= MIN_BASE64_TEXT
+                        ]
+                    for piece in pieces:
+                        if piece not in seen:
+                            seen.add(piece)
+                            yield piece
 
 
 # ------------------------------------------------------------------ registered secrets
