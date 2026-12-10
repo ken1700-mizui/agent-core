@@ -21,6 +21,25 @@ its parent's descriptor. A file is opened without blocking and read only when
 it is a regular file (a FIFO is refused, not waited on). A temporary file's
 name holds the process id and a random part, so one left by a crashed process
 never blocks a write.
+
+U29 (P130 #2, #3, #5):
+
+- A worktree the store cannot keep by the worktree's own fault is refused with
+  ``ArtifactRefusedError``: beyond ``MAX_ARTIFACT_BYTES``, or a name that has no
+  canonical form (a backslash, a NUL, a ``..`` part, an absolute or unnormalised
+  path, a name that is not UTF-8 text). The loop executor records the agent's
+  FAIL for it; every other failure stays the evaluation side's.
+- Every ancestor of the root (the real path of its parent, up to ``/``) is
+  root's or this user's, and writable by its group or others only when it is
+  sticky (as ``/tmp``): no other user can put another directory in the path.
+  Checked when the store is made.
+- The root's identity (``st_dev``, ``st_ino``) is kept when the store is made
+  and compared at every use: a root replaced later (a renamed parent, a link put
+  in its place, by this user too) is refused, never used as the store.
+- A file is read only while it has one name (``st_nlink`` 1): a hard link from
+  outside the store is refused. A process that dies between a write's link and
+  the removal of its temporary name leaves two names; that file is refused
+  until the temporary name is removed by hand (closed side).
 """
 
 from __future__ import annotations
@@ -52,6 +71,12 @@ class ArtifactMissingError(ArtifactError):
     """No such artifact or binding."""
 
 
+class ArtifactRefusedError(ArtifactError):
+    """U29 (P130 #2): the worktree cannot be kept by its own fault (too large, a
+    name without a canonical form). Nothing is stored; the trial is the agent's
+    FAIL (not gradable), never an invalid trial."""
+
+
 def _path_ok(path: str) -> bool:
     if not path or path.startswith("/") or "\x00" in path or "\\" in path:
         return False
@@ -65,9 +90,14 @@ def canonical(files: Mapping[str, bytes]) -> bytes:
     out = bytearray(_FORMAT)
     for path in sorted(files):
         data = files[path]
-        if not _path_ok(path) or type(data) is not bytes:
+        if type(data) is not bytes:
             raise ArtifactError("an artifact holds relative paths and bytes only")
-        name = path.encode("utf-8")
+        if not _path_ok(path):
+            raise ArtifactRefusedError("a name of the worktree has no canonical form")
+        try:
+            name = path.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate (a name that was not UTF-8)
+            raise ArtifactRefusedError("a name of the worktree is not UTF-8 text") from None
         out += len(name).to_bytes(4, "big") + name + len(data).to_bytes(8, "big") + data
     return bytes(out)
 
@@ -125,6 +155,28 @@ def _private(info: os.stat_result) -> bool:
     return info.st_uid == _me() and stat.S_IMODE(info.st_mode) & 0o077 == 0
 
 
+def _ancestor_safe(info: os.stat_result, me: int) -> bool:
+    """U29 (P130 #3): a directory above the store that no user other than ``me``
+    (and root) can change: root's or ``me``'s, and writable by its group or
+    others only when sticky."""
+    if info.st_uid not in (0, me):
+        return False
+    return not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)
+
+
+def _checked_parent(root: Path) -> Path:
+    """U29 (P130 #3): the real path of the root's parent (made when missing),
+    every directory of it down from ``/`` checked (``_ancestor_safe``)."""
+    root.parent.mkdir(parents=True, exist_ok=True)
+    parent = Path(os.path.realpath(root.parent))
+    me = os.geteuid()  # the process itself (``_me`` is the seam of the store's own files)
+    for directory in (parent, *parent.parents):
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or not _ancestor_safe(info, me):
+            raise ArtifactError("an ancestor of the artifact store can be changed by another user")
+    return parent
+
+
 def _open_dir(name: str | Path, dir_fd: int | None = None) -> int:
     try:
         fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
@@ -142,7 +194,8 @@ class FileArtifactStore:
     """``ArtifactStorePort`` over a private directory."""
 
     def __init__(self, root: Path) -> None:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = _checked_parent(root) / root.name  # U29: no link above the root
+        root.mkdir(mode=0o700, exist_ok=True)
         info = os.lstat(root)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != _me():
             raise ArtifactError("the artifact store is not a directory of this user")
@@ -150,6 +203,9 @@ class FileArtifactStore:
         self._root = root
         rfd = _open_dir(root)
         try:
+            made = os.fstat(rfd)
+            # U29 (P130 #3): the directory this store is; compared at every use
+            self._identity = (made.st_dev, made.st_ino)
             for sub in _SUBS:
                 with suppress(FileExistsError):
                     os.mkdir(sub, 0o700, dir_fd=rfd)
@@ -166,9 +222,13 @@ class FileArtifactStore:
 
     @contextmanager
     def _dir(self, sub: str) -> Iterator[int]:
-        """The descriptor of ``sub``, opened from the root's, both checked."""
+        """The descriptor of ``sub``, opened from the root's, both checked. U29
+        (P130 #3): the root is the directory the store was made on."""
         rfd = _open_dir(self._root)
         try:
+            now = os.fstat(rfd)
+            if (now.st_dev, now.st_ino) != self._identity:
+                raise ArtifactError("the artifact store's root is not the directory it was made on")
             sfd = _open_dir(sub, rfd)
         finally:
             os.close(rfd)
@@ -220,6 +280,9 @@ class FileArtifactStore:
         if not _private(info):
             os.close(fd)
             raise ArtifactMismatchError("a file of the store is not this user's and private")
+        if info.st_nlink != 1:  # U29 (P130 #5): a hard link from outside the store
+            os.close(fd)
+            raise ArtifactMismatchError("a file of the store has a second name")
         with os.fdopen(fd, "rb") as f:
             data = f.read(MAX_ARTIFACT_BYTES + 1)
         if len(data) > MAX_ARTIFACT_BYTES:
@@ -231,8 +294,8 @@ class FileArtifactStore:
     def put(self, files: Mapping[str, bytes]) -> str:
         """Store a worktree's files; their digest (the same files, the same digest)."""
         blob = canonical(files)
-        if len(blob) > MAX_ARTIFACT_BYTES:
-            raise ArtifactError("too large")
+        if len(blob) > MAX_ARTIFACT_BYTES:  # U29 (P130 #2): the worktree's own fault
+            raise ArtifactRefusedError("too large")
         digest = "sha256:" + hashlib.sha256(blob).hexdigest()
         if not self._write_once("blobs", _hex_of(digest), blob):
             self.get(digest)  # an existing one must be the same artifact
@@ -286,6 +349,7 @@ __all__ = [
     "ArtifactError",
     "ArtifactMismatchError",
     "ArtifactMissingError",
+    "ArtifactRefusedError",
     "FileArtifactStore",
     "artifact_digest",
     "canonical",

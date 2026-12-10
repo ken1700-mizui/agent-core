@@ -134,10 +134,24 @@ def _blank(ch: str) -> bool:
     return ch.isspace() or ch == _BRAILLE_BLANK or unicodedata.category(ch) == "Zs"
 
 
+# U29 (P130 #4, the design lead's decision): characters outside the property that
+# show nothing either: the object replacement character and the Khitan small
+# script filler (Mn). Combining characters and U+1D159 are not among them.
+_ALSO_INVISIBLE = frozenset({"\ufffc", "\U00016fe4"})
+# Format, control; U29: unassigned (noncharacters too), private use, surrogate.
+_INVISIBLE_CATEGORIES = frozenset({"Cf", "Cc", "Cn", "Co", "Cs"})
+
+
 def _invisible(ch: str) -> bool:
     """U24: a character the checks treat as a word break and the carried text
-    leaves out: Default_Ignorable_Code_Point, format (Cf) or control (Cc)."""
-    return default_ignorable(ch) or unicodedata.category(ch) in ("Cf", "Cc")
+    leaves out: Default_Ignorable_Code_Point, format (Cf) or control (Cc). U29
+    (P130 #4): and a code point that is unassigned (Cn), of private use (Co) or
+    a surrogate (Cs), U+FFFC and U+16FE4."""
+    return (
+        default_ignorable(ch)
+        or unicodedata.category(ch) in _INVISIBLE_CATEGORIES
+        or ch in _ALSO_INVISIBLE
+    )
 
 
 class SummaryRejectedError(AgentCoreError):
@@ -539,11 +553,13 @@ def verify_summary(
     open_error = any(
         f.category is FactCategory.OPEN_ERROR and f.status is FactStatus.OPEN for f in fact_list
     )
-    decided = {
-        _plain(f.canonical_text)
+    decisions = tuple(
+        f.canonical_text
         for f in fact_list
         if f.category is FactCategory.KEY_DECISION and f.status is FactStatus.OPEN
-    }
+    )
+    decided = {_plain(text) for text in decisions}
+    decided_joined = {_joined(text) for text in decisions}  # U29: the same form as the claim's
     for claim in summary.claims():
         if any(s not in known for s in claim.sources):
             raise SummaryRejectedError("a claim names a source that is not in the context")
@@ -572,7 +588,12 @@ def verify_summary(
                     raise SummaryRejectedError(
                         "a summary states a decision the Journal does not record"
                     )
-            elif not _decisions_recorded(plain, decided):
+            # U29 (P130 #1): and with the invisible characters removed (a decision
+            # word split by one), as 7a and 7b (i) read the claim.
+            elif not (
+                _decisions_recorded(plain, decided)
+                and _decisions_recorded(_joined(claim.text), decided_joined)
+            ):
                 raise SummaryRejectedError(
                     "a summary states a decision the Journal does not record"
                 )

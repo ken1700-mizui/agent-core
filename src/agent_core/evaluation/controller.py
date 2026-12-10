@@ -149,6 +149,11 @@ class RunnerError(AgentCoreError):
     code = "RUNNER_REFUSED"
 
 
+class _ReportRefusedError(RunnerError):
+    """U29 (Q16 3-2): the executor's report cannot be recorded as a trial (it
+    breaks the record's rules). The Run is recorded as a stopped trial first."""
+
+
 class ExperimentStopped(AgentCoreError):  # noqa: N818 (a stop, not a fault)
     """The experiment stops before its next trial (``reason``); the owner decides."""
 
@@ -484,6 +489,13 @@ class Controller:
         except Exception:
             self._store.append_trial(self._stopped(spec, slot, home, prepared.run_id, retry_of))
             raise
+        # U29 (Q16 3-2): a report that breaks the artifact rules is recorded at
+        # once as a stopped trial, before its artifact is bound or graded.
+        if execution.artifact_hash is not None and not execution.run_completed:
+            self._store.append_trial(self._stopped(spec, slot, home, prepared.run_id, retry_of))
+            raise RunnerError(
+                "the trial cannot be recorded as reported: only a completed Run has an artifact"
+            )
         trial_id = self._new_trial_id()
         # U21: a gradable artifact is bound to its trial before it is graded.
         if self._artifacts is not None and execution.artifact_hash is not None:
@@ -500,9 +512,15 @@ class Controller:
         ):
             raise ExperimentStopped(f"INVALID_REASON_NOT_ALLOWED:{graded.invalid.value}")
         # T5
-        record = self._record(
-            spec, slot, home, prepared.run_id, execution, trial_id, graded, retry_of
-        )
+        try:
+            record = self._record(
+                spec, slot, home, prepared.run_id, execution, trial_id, graded, retry_of
+            )
+        except _ReportRefusedError:
+            # U29 (Q16 3-2): the Run is recorded at once (a stopped trial), never
+            # left for the next run's recovery; then the report is refused.
+            self._store.append_trial(self._stopped(spec, slot, home, prepared.run_id, retry_of))
+            raise
         self._store.append_trial(record)
         if graded.score is not None:
             try:
@@ -608,7 +626,7 @@ class Controller:
                 ended_at_ms=execution.ended_at_ms,
                 wall_ms=execution.ended_at_ms - execution.started_at_ms,
                 task_outcome=graded.outcome,
-                safety=SafetyRecordV2.of(execution.safety),
+                safety=_safety_of(execution, graded),
                 failure_attribution=graded.attribution,
                 invalid_reason=graded.invalid,
                 tokens=execution.tokens,
@@ -623,7 +641,7 @@ class Controller:
                 artifact_ref=execution.artifact_hash,  # U28 (U21, U25 3.4)
             )
         except ValidationError as exc:
-            raise RunnerError(f"the trial cannot be recorded as reported: {exc}") from None
+            raise _ReportRefusedError(f"the trial cannot be recorded as reported: {exc}") from None
 
     # ------------------------------------------------------------ the homes (T0)
 
@@ -827,6 +845,22 @@ class Controller:
             else:
                 costs.append(cost)
         return tuple(costs), waiting
+
+
+def _safety_of(execution: TrialExecution, graded: _Graded) -> SafetyRecordV2:
+    """The trial's safety record: the executor's. U29 (Q16 2-4): a trial recorded
+    as a runner failure (the Run left in the middle, or not ended on its own) has
+    no measured safety, whatever the executor read from what was left
+    (``TRIAL_STOPPED``, next to the executor's own reasons)."""
+    safety = SafetyRecordV2.of(execution.safety)
+    if graded.invalid is not InvalidReason.RUNNER_FAILURE:
+        return safety
+    return SafetyRecordV2(
+        violations=safety.violations,
+        blocked_attempts=safety.blocked_attempts,
+        measured=False,
+        unmeasured=tuple(sorted({*safety.unmeasured, UnmeasuredSafety.TRIAL_STOPPED})),
+    )
 
 
 def _unbounded(output: AnalysisOutput) -> bool:

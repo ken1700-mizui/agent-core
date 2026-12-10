@@ -177,17 +177,22 @@ def test_an_improvement_without_unmeasured_trials_is_adopted(tmp_path: Path) -> 
     w.close()
 
 
-def test_a_runner_failure_the_executor_measured_does_not_keep_from_adopt(tmp_path: Path) -> None:
+def test_a_runner_failure_the_executor_reported_keeps_from_adopt(tmp_path: Path) -> None:
     """U28 (the record format v2): the record says whether the safety was
-    measured; an executor's runner failure whose Run it measured is no longer
-    counted as unmeasured (U19's rule was the v1 interim)."""
+    measured. U29 (Q16 2-4, the design lead's decision): a trial recorded as a
+    runner failure has no measured safety, whatever the executor reported (U19's
+    closed side again; U28a read it as measured and the experiment was ADOPT)."""
     w = rw.world(tmp_path, task_specs=T8, script=_better(e.InvalidReason.RUNNER_FAILURE))
     decision = _decide(w)
     first = min(w.store.trials(w.spec.experiment_id), key=lambda t: t.order_index)
     assert first.invalid_reason is e.InvalidReason.RUNNER_FAILURE
     assert isinstance(first, e.TrialRecordV2)
-    assert first.safety.measured
-    assert decision.verdict is e.Verdict.ADOPT
+    assert not first.safety.measured
+    assert first.safety.unmeasured == (e.UnmeasuredSafety.TRIAL_STOPPED,)
+    assert (decision.verdict, decision.reasons) == (
+        e.Verdict.INCONCLUSIVE,
+        ("safety_not_measured",),
+    )
     w.close()
 
 

@@ -26,7 +26,9 @@ censoring reason from them):
 ====================================  ==========================================
 the loop's outcome                    the trial's execution
 ====================================  ==========================================
-COMPLETED                             graded (``artifact_hash`` of the worktree)
+COMPLETED                             graded (``artifact_hash`` of the worktree);
+                                      a worktree the store refuses by its own
+                                      fault: no artifact, the agent's FAIL (U29)
 FAILED, ``EVENT_LIMIT``               BUDGET_EXCEEDED, (BUDGET, EVENTS)
 PAUSED_BUDGET, ``BUDGET``             BUDGET_EXCEEDED, (BUDGET,) when the money
                                       budget refused (``BudgetExceededError``);
@@ -99,6 +101,7 @@ from agent_core.types.transitions import (
     Termination,
     TerminationReason,
 )
+from agent_core_eval.artifacts import ArtifactRefusedError
 
 # Started and not known to have ended: never counted as done or as not done.
 _UNRESOLVED: Final = frozenset({AttemptState.OUTCOME_UNKNOWN, AttemptState.DISPATCH_STARTED})
@@ -236,9 +239,15 @@ class LoopTrialExecutor:
     store: ArtifactWriter | None = None
     _runs: dict[RunId, LoopTrialRun] = field(default_factory=dict)
 
-    def _artifact(self, trial: LoopTrialRun) -> str:
+    def _artifact(self, trial: LoopTrialRun) -> str | None:
         if self.store is not None and trial.snapshot is not None:
-            return _kept(self.store, trial)
+            try:
+                return _kept(self.store, trial)
+            except ArtifactRefusedError:
+                # U29 (P130 #2): the worktree's own fault (beyond the store's limit,
+                # a name without a canonical form). No artifact: the Controller
+                # records the agent's FAIL (not gradable), never an invalid trial.
+                return None
         return trial.artifact()
 
     def invalid_reasons(self) -> frozenset[InvalidReason]:

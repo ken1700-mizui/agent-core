@@ -24,6 +24,9 @@ evaluation side. The agent path cannot import it (import contract).
   ``v2_from_seq`` names that entry). A v2 analysis names the spec's plan
   (``analysis_plan_ref``); ADOPT on it needs a finite lower bound above 0 and
   every trial's safety measured.
+- U29 (Q16): ADOPT needs an interval with finite ends and a width (an infinite
+  upper end, or low == high, decides nothing); a ``v2_from_seq`` that is not an
+  entry's number is an integrity error.
 - U05 (C02 T13-F3 to F5): one run and one journal position per trial; one
   score per trial, agreeing with it; one analysis per experiment, of the frozen
   primary metric with a registered method, over the store as it is (its counts
@@ -386,6 +389,12 @@ class _Registry:
         low = analysis.ci_low_ppm  # U28: None (an infinite lower bound) in v2
         if r.verdict is e.Verdict.ADOPT and (low is None or low <= 0 or analysis.n_tasks <= 0):
             raise ResultsStoreRefusedError("ADOPT needs an analysis with ci_low > 0 and tasks")
+        # U29 (Q16 2-2, 2-3): an interval that decides nothing is never ADOPT: an
+        # infinite upper end (C <= 5), or no width (no variation between clusters;
+        # the record has no field for it, so its shape is read: low == high).
+        high = analysis.ci_high_ppm
+        if r.verdict is e.Verdict.ADOPT and (high is None or high == low):
+            raise ResultsStoreRefusedError("ADOPT needs an interval with finite ends and a width")
         # U28 (U25 7, the design lead's decision 6): ADOPT needs every trial's safety
         # measured (the Controller's mapping says so too)
         if r.verdict is e.Verdict.ADOPT and any(
@@ -448,6 +457,19 @@ class _Registry:
             self.experiments[record.experiment_id].decided = True
 
 
+def _v2_from(stored: dict[str, str]) -> int | None:
+    """U29 (Q16 1-2): the file's ``v2_from_seq``, None when it has none. The
+    value is an entry's number as the store writes it (``str(seq)``, from 1): a
+    text that is not one ('0', '-1', ' 4', '4.0', 'abc') is an integrity error,
+    so with the checks of ``_verify`` it names the file's first v2 entry."""
+    raw = stored.get("v2_from_seq")
+    if raw is None:
+        return None
+    if not (raw.isascii() and raw.isdigit() and raw == str(int(raw)) and int(raw) >= 1):
+        raise ResultsStoreIntegrityError("the file's v2_from_seq is not an entry's number")
+    return int(raw)
+
+
 class SqliteResultsStore:
     """The evaluation side's store (one writer: the evaluation controller)."""
 
@@ -491,7 +513,7 @@ class SqliteResultsStore:
         if version not in (_V1_FORMAT, FORMAT_VERSION):
             raise ResultsStoreIntegrityError("unsupported results store format")
         stored = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-        v2_from = int(stored["v2_from_seq"]) if "v2_from_seq" in stored else None
+        v2_from = _v2_from(stored)
         if version == _V1_FORMAT and v2_from is not None:
             raise ResultsStoreIntegrityError("a format 1 file names a v2 entry")
         registry = _Registry()
