@@ -64,10 +64,15 @@ def make_broker(
     boot: Any = None,
     supervisor: Any = "fake",
     inbox: Path | None = None,
+    require_bounded_supervisor: bool = False,
 ) -> Broker:
     """``supervisor="fake"`` (the default): the real Deadline Supervisor with
     cgroups emulated over the FakeSandbox (``broker.ds``, ``broker.ds_cgroups``);
-    ``None``: no supervisor (every start refused); any other value is passed."""
+    ``None``: no supervisor (every start refused); any other value is passed.
+    D128 (B5): ``Broker.open`` requires a port its requests can bound unless
+    told otherwise; this in-process supervisor has no ``time_limit``, so the
+    tests' broker says ``require_bounded_supervisor=False`` here, by name
+    (a test of the requirement passes True)."""
     from support import supervisor_world as dsw
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -98,6 +103,7 @@ def make_broker(
         allowed_profiles=frozenset({PROFILE}),
         supervisor=supervisor,
         inbox=inbox,
+        require_bounded_supervisor=require_bounded_supervisor,
         **({} if boot is None else {"boot": boot}),
     )
     broker.ds = supervisor  # type: ignore[attr-defined]
