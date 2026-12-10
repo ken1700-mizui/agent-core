@@ -7,6 +7,8 @@
 > 入力：D128 の指示文（`evid/instruction/D128_instruction.txt`）。Codex の B5 の報告そのものは、この会話では受け取っていない。指示文に書かれた指摘の要約だけを使った（全文との照合はしていない）。
 > 費用 $0。CI・有料 API・本物のモデル・外部 VM・E-5/E-6 の実行・特権の試験・PR はしていない。秘密は書いていない。守る部品・`tests/prototypes/c6_foundation`・`e6_c6.py` は変えていない（7.3）。
 
+> D129 の追記（2026-12-10）：Codex の B5-recheck の直しを 11 章に足した。1.2 の表のうち、戻っていない呼び出しの覚え方と属性の取得の場所は 11 章の形に変わった。10 章の続きは 11.6。
+
 確かめた事実と推測を分けて書く。推測や未確認のものは、そう書く（9 章）。
 
 ## 0. まとめ
@@ -214,3 +216,93 @@
 4. **既定を必須に変えたこと**（2 章）：D123-1 の 1（`main` だけで True のままでよい）の後の変更。OWNER_DECISIONS に注を足すなら、文案：「D123-1 の 1 の注（D128 の指示。元の行は変えていない）：D128 で `Broker.open` の既定を True（必須）に変えた。明示して外すのは試験の `make_broker` だけ。W-C11 の確かめは残る。」
 5. **開発の診断の道**（2.3）：`--diagnostics-without-supervisor` を正式の単位で使わないことを、コードで拒む形にするか（たとえば E-6 の launcher が P2 の起動の引数を確かめる）、W-C11 の確かめで足りるか。
 6. **kill のほかの adapter の戻らない呼び出し**（1.3）：同じ形（期限付きの包み）をほかの adapter にも広げるか。広げるなら、どの adapter にどの期限か。
+
+## 11. D129 の追記：B5-recheck の直し（2026-12-10）
+
+> この章は D129 の記録（DRAFT）。凍結の木：A `bc4c008`、B `3f33651`（始める前に remote がこの SHA のままであることを確かめた）。
+> 入力：D129 の指示文（`claude/d129-evidence` の `evid/instruction/`）。Codex の B5-recheck の報告そのものは受け取っていない。指示文の 3 項目に対して直した。
+> 変えたのは B だけの file（`tests/support/e6_coordinator.py`、`tests/support/e6_adapters.py`）。A のコードは変えていない。`src` も変えていない。
+
+### 11.1 まとめ
+
+| 指示 | したこと |
+|---|---|
+| 1.（中）`kill_observer=None` | None を「無い adapter」として扱う（`e6_adapters.is_missing`、`AdapterSet.missing`）。`run_e6` は包む前に欠落を決める（None はその run の中で「無い観測器」の置き物に替わる）。正式の計画は始めで BLOCKED、正式でない run は今までどおり省いたことを理由に残す |
+| 2.（中）run をまたぐ再利用 | 期限切れで残っている読み取りを、包みではなく**観測器そのもの**で覚える（module の登録 `_READINGS_OUT`）。残っている間に同じ観測器を渡した `run_e6` は始めで拒む：正式の計画は BLOCKED（`E6_KILL_OBSERVER_BUSY`）、それ以外はその run の間じゅう観測器に聞かず、読み取りは全部「読めなかった」になる（理由が残る）。遅い戻り値はどこにも渡らない |
+| 3.（低）属性の取得 | 観測器の `kills` の属性の取得も、読み取りの thread の中（期限の中）で行う |
+
+- D128 の 1.2 の表のうち、「戻っていない呼び出しがある間」の覚え方（包みが覚える）と、属性の取得の場所は、この章の形に変わった。
+- 既存の試験で期待を変えたものは無い。
+
+### 11.2 直しの形
+
+- **None**：D128 の木では、None を観測器として包んでいた（`_TimeLimitedKills(None)`）。包みは「無い adapter」ではないので、正式の計画でも始めで拒まれず、読み取りが失敗して UNCONFIRMED で終わっていた。receipt の case のある計画は、始まってから最初の収集で落ちていた。今は：
+  - `e6_adapters.is_missing(adapter)`：None か、無い adapter の置き物なら True。`AdapterSet.missing()` はこれで数える（kill の観測器に限らず、どの adapter の None も欠落）。
+  - `_kills_time_limited`（`run_e6` の最初）：欠落を先に決める。None は `UnavailableKillObserver()` に替える（包まない）。後の道は D128 の「無い観測器」と同じ。
+- **残っている読み取りの覚え**：`_READINGS_OUT` は「観測器の id → その読み取りの thread」。thread が生きている間は thread が観測器を持っているので、id が別の物を指すことはない。戻った呼び出しは、次に見る時に登録から消える。登録そのものは観測器を持たない（弱い参照も要らない形にした。10 章の続きの 8）。
+  - 包み（`_TimeLimitedKills.kills`）は、聞く前にこの登録を見る。同じ観測器の別の包みも聞かない。
+  - `run_e6` の最初（`_kills_time_limited`）で登録を見て、残っていれば、その run の観測器を `_RefusedKills` に替える。`_RefusedKills.kills` はいつも `KillReadTimeoutError`（「…: an earlier reading has not returned (it was out when the run began)」）。その run の間に前の呼び出しが戻っても、その run は観測器に聞かない。
+  - 正式の計画（出どころが `real`）でこの状態なら、adapter の不足と同じ return で BLOCKED（理由 `KILL_OBSERVER_BUSY`、case は `blocked` でその理由を持つ）。`finish` は呼ばれない。`_run_e6` の return の数は変えていない。
+  - 遅い戻り値は、その呼び出しだけの入れ物に入り、誰も読まない。
+- **属性の取得**：`inner.kills(since, until)` の全部（属性の取得と呼び出し）を thread の中で行う。取得が戻らなければ期限で打ち切られ、観測器は「残っている」と覚えられる。取得が例外を返せば、その例外がそのまま読み取りの失敗になる。
+
+### 11.3 試験（`tests/unit/test_d129_kill_observer_recheck.py`、B だけ、15 件）
+
+| 試験 | 中身 |
+|---|---|
+| N-1 ×2 | None は欠落（`is_missing`、`missing`、`require`）。None は包まれず、無い観測器の置き物になる |
+| N-2 | 正式の計画＋None：始めで BLOCKED（`E6_ADAPTER_MISSING: kill_observer`）、`finish` は呼ばれない |
+| N-3 | 正式でない run＋None：拒まれず、省いた理由が 1 回。置き物の時と同じ結果 |
+| N-4 | receipt の case の計画＋None：BLOCKED（前は始まってから落ちていた） |
+| X-1 | 1 つの包みで期限切れ → 同じ観測器の別の包みは聞かない。戻った後は聞き直し、遅い答えは渡らない。登録は空になる |
+| X-2 | 弱い参照も新しい属性も許さない観測器（`__slots__`）でも覚える |
+| X-3 | 正式でない run に、読み取りが残っている観測器を渡す：run の `finish` の中で前の呼び出しが戻っても、その run は 1 回も聞かない。終わりの読み取り 2 つが理由付きで失敗（UNCONFIRMED）。遅い答えは報告にも証拠にも無い。戻った後の次の run は聞き直し、遅い答えを受け取らない |
+| X-4 | 正式の計画に同じ観測器：BLOCKED（`KILL_OBSERVER_BUSY`）、`finish` は呼ばれず、観測器は聞かれない。対照：戻った後は拒まれない |
+| X-5 | 通しの道：1 回目の `run_e6` の中で期限切れ → 残っている間の 2 回目の `run_e6`（正式）は BLOCKED |
+| X-6 | receipt の case のある正式でない run に同じ観測器：どの case も収集されず FAIL、case が理由を持つ。観測器は聞かれない |
+| X-7 | receipt の case のある正式の計画：BLOCKED、case は `blocked` で理由を持つ |
+| G-1 | 属性の取得は読み取りの thread の中。戻らない取得は期限で打ち切られ、覚えられる。例外を返す取得はその例外を通す |
+| G-2 | 取得が戻らない観測器の run：待たずに終わる、UNCONFIRMED、期限切れの文 |
+| G-3 | 取得が例外を返す観測器の run：読めなかった扱い（UNCONFIRMED）、観測器自身の文 |
+
+- 赤：凍結の B `3f33651` で 15 件全部 failed（両 UID）。試験を 13 件 → 14 件 → 15 件と足したので、赤は最終の file で取り直した（最初の 13 件の記録は `evid/red/first/`、13 failed）。新しい名前（`is_missing`、`_reading_out`）が無くて落ちる試験もある（N-1 の 1 件、X-1、X-2）。ほかは振る舞いで落ちる（例：N-2 は BLOCKED でなく UNCONFIRMED、N-4 は FAIL、X-3 は観測器が 3 回聞かれる、X-4・X-5 は UNCONFIRMED、X-7 は BLOCKED でなく PASS、G-1 は期限切れにならない、G-3 は取得が MainThread）。
+- 緑：直しの後、coordinator と adapter を使う B の 41 file・586 件が緑（`evid/green/coord_set_before_commit_uid0.txt`）。
+
+### 11.4 変異（変えた所だけ、両 UID）
+
+B `5c54dd0` で 15 個。両 UID で全部 KILLED。どの pytest も SigIgn `0000000001001000`（`evid/mutants/muts_b_uid{0,1000}.txt`）。
+
+| 変異 | 中身 | 殺した試験 |
+|---|---|---|
+| M1 | `is_missing` が None を欠落と見ない | N-1〜N-4 |
+| M2 | `AdapterSet.missing` が None を数えない | N-1 |
+| M3、M3b | None を包む（D128 の形）／None のまま残す | N-1〜N-4／N-1、N-3 |
+| M4 | 包みが登録を見ない | X-1、X-2、X-5、G-2、D128 の L-1・L-3・L-4 |
+| M5、M5b | 期限切れを覚えない／別の id で覚える | X-1〜X-7、G-1、G-2、L-1・L-3・L-4 |
+| M6 | `run_e6` が始めで拒まない（包み直す） | X-3、X-4、X-5、X-7 |
+| M7 | 正式の計画を busy で拒まない | X-4、X-5、X-7 |
+| M7b | busy がどの run も BLOCKED にする | X-3、X-6 |
+| M8 | 拒まれた観測器が「kill は無い」と答える | X-3、X-6 |
+| M9 | 属性の取得を期限の外で行う（D128 の形） | G-1〜G-3 |
+| M10 | 戻った呼び出しが登録に残る | X-1、X-3、X-4、L-1 |
+| M11、M12 | BLOCKED の報告／case が理由を持たない | X-4、X-5、X-7／X-7 |
+
+### 11.5 回帰と静的な検査
+
+| 木 | commit | UID 1000 | UID 0 |
+|---|---|---|---|
+| B | `5c54dd0` | 8325 passed、失敗 0 | 8325 passed、失敗 0 |
+
+- B の D128 の時（`28ae4ad`）は 8310。増えた 15 は N・X・G の 15 件。git clone の中、走りごとに自分専用の深い basetemp、SigIgn `0000000001001000`。
+- **A の全体の回帰は走らせていない**：A のコードは D128 の `40a86d7`（7462 passed、両 UID）から変えていない。この単位の A の commit は文書だけ。文書を読む試験は A・B の文書の commit で走らせた（`evid/green/doc_tests_*`）。
+- ruff check、ruff format --check、mypy（strict）、lint-imports（10 kept・0 broken）は B で通った（`evid/static/static_b.txt`）。
+- 守る部品：`src`、`tests/prototypes`（c6_foundation を含む）、`e6_harness.py`・`e6_observations.py`・`e6_evidence.py`、`e6_c6.py`、`e6_trust.py` の差分は 0 行。`_Gate` の本文は同じ（`evid/static/protected.txt`）。
+- commit：B `5c54dd0`（コードと試験、B だけ）。文書は A が先、B に cherry-pick -x。
+
+### 11.6 未確認のこと・判断を仰ぐ点（10 章の続き）
+
+7. **正式でない run に busy の観測器**：その run の間じゅう聞かない形にした（前の呼び出しが途中で戻っても聞かない）。読み取りは全部失敗になり、receipt の case があれば FAIL、無ければ UNCONFIRMED。「途中で戻れば聞き直す」形もあるが、指示の「始めで拒む」に合わせた。
+8. **登録の形**：指示の例は弱い参照だったが、「観測器の id → 読み取りの thread」だけを持つ形にした。thread が生きている間は thread が観測器を持つので id は別の物を指さず、登録は観測器を生かし続けない。弱い参照を許さない観測器（`__slots__`）でも同じに働く（X-2）。
+9. **登録は 1 つの process の中だけ**【確認済み：作り】。別の process の `run_e6` には伝わらない。残った thread は daemon なので、process が終われば一緒に消える。launcher が run ごとに process を分けるなら、run をまたぐ再利用は同じ process の中でだけ起きる【未確認：実の launcher の作り。W-C11〜13】。
+10. **観測器の「同じ」の決め方**：`run_e6` に渡された object そのもの（identity）で見る。同じ実の観測（同じ tracefs）を指す別の object を渡した時は、別の観測器として扱う【確認済み：作り】。実の adapter を作る時に、1 つの実の観測に 1 つの object とするかを決める必要がある【未確認：W-C11〜13】。
+11. **None の扱いの範囲**：`AdapterSet.missing` はどの adapter の None も欠落と数える。None を置き物に替えるのは kill の観測器だけ。ほかの adapter の None は、計画が要る時は BLOCKED、要らない時はそのまま残る（呼ばれない）。
