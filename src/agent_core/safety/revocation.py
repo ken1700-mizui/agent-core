@@ -9,6 +9,9 @@ three kinds of evidence (E 30.1):
 - ``ACK``: the PEP's acknowledgement (G06's ``Ack``) of that generation or a newer one.
   An ack that lists a connection it could not close does not count: that connection
   may still send. Its started and unclosed attempts go to reconciliation (E 3.2).
+  From then on no ack of that PEP instance counts (G10, P131 #1): a later ack, which
+  lists nothing, does not show that the connection was closed. Only the two kinds
+  below confirm a revocation for such a PEP.
 - ``PROCESS_STOPPED``: a trusted Supervisor stopped the PEP's process and saw it end.
   The PEP is gone: no revocation waits for it again, and its role may take a new one.
 - ``EGRESS_BLOCKED``: the Supervisor confirmed that the firewall rule denying the P3
@@ -122,6 +125,7 @@ class RevocationBook:
         self._stopped: set[str] = set()
         self._confirmed: dict[str, int] = {}  # running instance -> newest confirmed gen
         self._reconcile: dict[str, None] = {}
+        self._unclosed: set[str] = set()  # running instances whose ack listed close_failed
 
     @property
     def revocation_gen(self) -> int:
@@ -205,7 +209,14 @@ class RevocationBook:
         if evidence.kind is EvidenceKind.PROCESS_STOPPED:
             self._stopped.add(pep)
             del self._live[role]
-        elif evidence.close_failed:
+            self._unclosed.discard(pep)
+        elif evidence.close_failed or (
+            evidence.kind is not EvidenceKind.EGRESS_BLOCKED and pep in self._unclosed
+        ):
+            # A connection the PEP could not close may still send. Its later acks do
+            # not say it was closed: only a stop or an egress block is evidence.
+            if evidence.close_failed:
+                self._unclosed.add(pep)
             return ConfirmResult(counted=False, reason="ACK_CLOSE_FAILED", enforced=())
         else:
             self._confirmed[pep] = max(self._confirmed[pep], evidence.revocation_gen)
