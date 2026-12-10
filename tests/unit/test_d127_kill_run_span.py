@@ -29,6 +29,7 @@ Now (``e6_coordinator``):
 - S-7: a kill in a late ``finish`` fails the run.
 - S-8: a kill found while the finalization's verdict stands: FAIL.
 - S-9, S-10: nothing is read in a halted run (it is FAIL already).
+- S-11: a run without a kill observer (no receipt case ran) is not asked.
 
 Synthetic only: temporary directories and fakes."""
 
@@ -41,13 +42,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import test_d68_b_integration as d68  # type: ignore[import-not-found]
 import test_d126_kill_windows as d126  # type: ignore[import-not-found]
 
 from support import e6_collect as collect_mod
 from support import e6_coordinator as coord
 from support import e6_evidence as e6
+from support import e6_fakes as fk
 from support import e6_lifecycle as lifecycle
 from support import e6_real_world as rw
+from support.e6_adapters import UnavailableKillObserver
+from support.e6_judged import PlannedJudgment
 
 STRAY, OUTSIDE = d126.STRAY, d126.OUTSIDE
 FIRST = {"c": "FC-08", "d": "C-01"}  # the first case of each form
@@ -400,3 +405,30 @@ def test_s_10_a_halted_runs_late_finish_is_not_read(
     assert report.disposition == coord.UNSAFE
     assert all(until < h["marks"]["finished_ns"] for _, until in h["asked"])
     assert not any(OUTSIDE in r for r in report.reasons)
+
+
+def test_s_11_a_run_without_a_kill_observer_is_not_asked(tmp_path: Path) -> None:
+    """S-11 (new): a run whose plan has no receipt case needs no kill
+    observer (every receipt case needs one) and may have none. Its final
+    readings do not ask the missing adapter: no reason says the kills were
+    not read. Control: with an observer that fails, the same run says so."""
+    judged = [PlannedJudgment("i-ISO-NNP", lambda: {"NoNewPrivs": "1"})]
+
+    def run(place: Path, observer: Any) -> Any:
+        c = fk.coordinated_run(place, change_doc=d68._with_independent("ISO-NNP"))
+        adapters = dataclasses.replace(c.adapters, kill_observer=observer)
+        return d68._coord(c, plan=[], adapters=adapters, judged=judged)
+
+    report = run(tmp_path / "none", UnavailableKillObserver())
+    assert report.acceptance is not None
+    said = (*report.reasons, *report.acceptance.reasons)
+    assert not any("were not read" in r for r in said), said
+
+    class Failing:
+        def kills(self, since_ns: int, until_ns: int) -> tuple[str, ...]:
+            raise RuntimeError("synthetic: the observer did not answer")
+
+    control = run(tmp_path / "failing", Failing())
+    assert control.acceptance is not None
+    assert control.acceptance.result == e6.UNCONFIRMED
+    assert any("were not read" in r for r in control.acceptance.reasons), control.acceptance
