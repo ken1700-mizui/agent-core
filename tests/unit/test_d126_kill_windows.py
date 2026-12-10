@@ -230,9 +230,12 @@ def test_w_6_an_observer_that_cannot_answer_at_the_end_is_never_a_clean_run(
     why = "the kills after the last case's window were not read"
     verdict = w.report.acceptance  # the finalization's verdict, in the acceptance's place
     assert verdict.result == e6.UNCONFIRMED
-    assert len(verdict.reasons) == 1
+    # D127: the kills are read once more after ``finish``; the observer that
+    # is gone fails that reading too, and both are named (before D127: one)
+    assert len(verdict.reasons) == 2
     assert why in verdict.reasons[0]
-    assert "the observer is gone" in verdict.reasons[0]
+    assert "the kills until the end of the run's finish were not read" in verdict.reasons[1]
+    assert all("the observer is gone" in r for r in verdict.reasons)
 
 
 class _Log:

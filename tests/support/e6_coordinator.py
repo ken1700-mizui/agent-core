@@ -631,8 +631,10 @@ def run_e6(
     before the start (the specification changed, no bounds or population,
     no trust, a missing adapter, the preparation's budget) calls nothing and
     reports why."""
+    # D127 (P133 #1): the kills are counted from the run's start (nothing of
+    # ``run_e6`` precedes this instant)
+    progress = _Progress(kills_unread_ns=time.monotonic_ns())
     once = _Once(finish)
-    progress = _Progress()
     try:
         report = _run_e6(
             spec, plan, adapters=adapters, record_path=record_path, key=key, facts=facts,
@@ -652,6 +654,7 @@ def run_e6(
             report, reasons=(*report.reasons, f"the run's finish failed: {_describe(failure)}")
         )
         raise
+    report = _kills_of_a_late_finish(report, adapters.kill_observer, spec.run_id, progress)
     return report
 
 
@@ -686,6 +689,10 @@ class _Progress:
     initial: int = 0
     collector: TrustedCollector | None = None
     where: str = "the preparation"
+    # D126 (P132 #1), D127 (P133 #1): the first instant whose kills nobody
+    # has read yet -- the run's start, then one past each reading that an
+    # execution carries (a collected case's) and each final reading
+    kills_unread_ns: int = 0
 
 
 def _ended(
@@ -832,10 +839,9 @@ def _run_e6(
     independents: list[IndependentExecution] = []
     cost_attempts: list[str] = []
     disposition, halted_after = CLEAN, None
-    # D126 (P132 #1): the first instant whose kills no collected case has
-    # read yet. A case's window begins at its preparation; what lies between
-    # this instant and that beginning is outside every case's window
-    kills_unread = [time.monotonic_ns()]
+    # D126 (P132 #1): a case's window begins at its preparation; what lies
+    # between ``progress.kills_unread_ns`` (D127: from the run's start) and
+    # that beginning is outside every case's window
     current: list[tuple[str, str]] = []  # D117 (T18-F3): the case being run
     initial = len(outcomes)  # the reconciliation's rows; then one row per planned case
     try:
@@ -854,7 +860,7 @@ def _run_e6(
             outcome = _run_one(
                 spec, p, by_id, guarded, tracked, clock, collector, used_slots, work_limit,
                 _collection_named(diagnostic) if p.diagnostic else None, cost_attempts,
-                formats_of(facts), kills_unread[0],
+                formats_of(facts), progress.kills_unread_ns,
             )  # fmt: skip
             current.clear()
             outcomes.append(outcome)
@@ -867,7 +873,7 @@ def _run_e6(
                 executions.append(collected)
                 read = outcome.collection.kills_read_until_ns  # type: ignore[union-attr]
                 if read is not None:  # only what an execution carries counts as read
-                    kills_unread[0] = read + 1
+                    progress.kills_unread_ns = read + 1
         for j in runnable_judged:  # D68 Type C, after the receipt cases
             if disposition in HALTING:
                 outcomes.append(
@@ -913,20 +919,29 @@ def _run_e6(
     # failure from here to the acceptance is reported by ``_ended``
     progress.where = "the finalization"
 
-    kills_unreadable: list[str] = []  # D126: a failed reading of the last kills
+    # D126, D127: the final readings of the kills (before ``finish`` and
+    # after it): what they found outside every case's window, and a reading
+    # that failed
+    last_kills = _LastKills(adapters.kill_observer, spec.run_id, executions, progress)
     final, final_disposition, snapshots = _finalize(
-        finish, finalize, tracked, clock, run_end,
+        lambda: _finish_and_read(finish, last_kills, halted=disposition in HALTING),
+        finalize, tracked, clock, run_end,
         collector=collector,
         read_final=lambda: _read_final(
-            adapters, spec.run_id, executions, kills_unread[0], kills_unreadable,
-            cost_attempts, collector, record_path.parent,
+            adapters, last_kills, cost_attempts, collector, record_path.parent
         ),
         halted=disposition in HALTING,
     )  # fmt: skip
-    if kills_unreadable and final is None:
+    if last_kills.unreadable and final is None:
         # D126 (P132 #1): the run finished, but whether a kill followed its
         # last case is unknown: never the acceptance of what was read
-        final, final_disposition = Verdict(UNCONFIRMED, tuple(kills_unreadable)), ORDINARY
+        final, final_disposition = Verdict(UNCONFIRMED, tuple(last_kills.unreadable)), ORDINARY
+    if last_kills.outside and (final is not None or not executions):
+        # D127 (P133 #1): a kill in no case's window that the acceptance
+        # will not judge (the finalization's verdict stands in its place, or
+        # no collected execution carries the kill) fails the run here
+        final = Verdict(FAIL, (*last_kills.outside, *(final.reasons if final else ())))
+        final_disposition = ORDINARY if final_disposition == CLEAN else final_disposition
     for ix in independents:  # W13/D72: observed once the collection is complete
         if ix.case_id in JUDGED_AFTER_FINALIZATION and final is None:
             observe_independent(collector, ix)
@@ -1016,40 +1031,82 @@ def _interrupted(
     interruption.e6_report = report()  # type: ignore[attr-defined]
 
 
-def _kills_after_the_last_case(
-    observer: Any, run_id: str, executions: list[CaseExecution], unread_ns: int
-) -> None:
-    """D126 (P132 #1): the kills the observer saw after the last collected
-    case's window, read once in the run's final reading: outside every
-    case's window, they are recorded in the LAST collected execution (there
-    is no case after them) and FAIL there. A run that collected no case has
-    no execution to carry them and is not asked: it cannot end clean."""
-    if not executions:
-        return
-    found = outside_kills(observer, run_id, unread_ns, time.monotonic_ns())
-    if found:
-        last = executions[-1]
-        executions[-1] = replace(last, kills=(*last.kills, *found))
+# the judge's reason (``e6_cases.kill_problems``), for a kill no execution carries
+KILL_OUTSIDE = "a kill outside every case's window"
+
+
+@dataclass
+class _LastKills:
+    """D126 (P132 #1), D127 (P133 #1): the run's final readings of the
+    kills. Each reads from the first unread instant to now: what it finds is
+    outside every case's window (there is no case after it), is recorded in
+    the LAST collected execution (the export and the replay judge it there:
+    FAIL) and named in ``outside``; a reading that failed is named in
+    ``unreadable`` and leaves its span unread (the next reading asks it
+    again). A run without a kill observer ran no receipt case (every one
+    needs it) and is not asked."""
+
+    observer: Any
+    run_id: str
+    executions: list[CaseExecution]
+    progress: _Progress
+    outside: list[str] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
+
+    def read(self, what: str) -> None:
+        if isinstance(self.observer, _Unavailable):
+            return
+        try:
+            until = time.monotonic_ns()
+            found = outside_kills(self.observer, self.run_id, self.progress.kills_unread_ns, until)
+        except Exception as exc:  # noqa: BLE001 -- recorded: the run is then UNCONFIRMED
+            self.unreadable.append(f"{what} were not read: {_describe(exc)}")
+            return
+        self.progress.kills_unread_ns = until + 1
+        if found and self.executions:
+            last = self.executions[-1]
+            self.executions[-1] = replace(last, kills=(*last.kills, *found))
+        self.outside.extend(f"{KILL_OUTSIDE} ({k.target})" for k in found)
+
+
+def _finish_and_read(finish: Callable[[], None], last_kills: _LastKills, *, halted: bool) -> None:
+    """D127 (P133 #1): the run's ``finish`` and, after it returned, the
+    kills since the final reading -- ONE step of the protected finalization
+    (no operation is added to its approved count). Nothing is read in a
+    halted run (it is never accepted: FAIL)."""
+    finish()
+    if not halted:
+        last_kills.read("the kills until the end of the run's finish")
+
+
+def _kills_of_a_late_finish(
+    report: RunReport, observer: Any, run_id: str, progress: _Progress
+) -> RunReport:
+    """D127 (P133 #1): after a LATE ``finish`` (the finalization did not
+    call it; the evidence is sealed and the run is not accepted) the kills
+    since the last reading are in no execution: the run FAILS and names
+    them. A halted run is FAIL already and is not read."""
+    if report.disposition in HALTING:
+        return report
+    late = _LastKills(observer, run_id, [], progress)
+    late.read("the kills of the late finish")
+    if late.outside:
+        return replace(report, verdict=FAIL, reasons=(*report.reasons, *late.outside))
+    return replace(report, reasons=(*report.reasons, *late.unreadable))
 
 
 def _read_final(
     adapters: AdapterSet,
-    run_id: str,
-    executions: list[CaseExecution],
-    unread_ns: int,
-    unreadable: list[str],
+    last_kills: _LastKills,
     attempts: Sequence[str],
     collector: TrustedCollector,
     where: Path,
 ) -> tuple[Any, ...]:
     """The run's final reading: D126 (P132 #1) first the kills after the
     last case's window, then P1's journal (``_final_readings``). A failed
-    reading of the kills is recorded in ``unreadable`` (the run is then not
-    accepted: UNCONFIRMED) and never prevents the journal's reading."""
-    try:
-        _kills_after_the_last_case(adapters.kill_observer, run_id, executions, unread_ns)
-    except Exception as exc:  # noqa: BLE001 -- recorded: the run is then UNCONFIRMED
-        unreadable.append(f"the kills after the last case's window were not read: {_describe(exc)}")
+    reading of the kills is recorded (the run is then not accepted:
+    UNCONFIRMED) and never prevents the journal's reading."""
+    last_kills.read("the kills after the last case's window")
     return _final_readings(adapters.p1_journal_reader, attempts, collector, where)
 
 
