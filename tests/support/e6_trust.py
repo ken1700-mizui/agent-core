@@ -1300,14 +1300,36 @@ def formal_acceptance(
     ledger: ExportLedger,
 ) -> Verdict:
     """D69-10, D72 (D71-08): formal E-6 acceptance evaluates ONE verified
-    bundle: a grant authenticated by the owner anchor for exactly this
-    approved spec and code, the bundle authenticated by the same anchor, its
-    evidence the one it binds (re-digested), the export digest the
-    authority retained for this run, the granted collector (key,
-    provenance, session), a COMPLETE replay verdict, the current population
-    and run bounds -- and an anchor that is not synthetic, which does not
-    exist (``E6_NO_TRUSTED_LAUNCHER``). A RunEvidence handed in beside an
-    approved digest string is not accepted: there is no such parameter."""
+    bundle. In this order, each failing check ending the judgement:
+
+    - the anchor, by its exact type (``anchor_kind``, D114): an
+      ``OwnerAnchor`` (which exists only synthetic) or a ``LauncherAnchor``
+      the trusted launcher issued and still stands behind; anything else is
+      FAIL;
+    - a grant authenticated by that anchor, the bundle authenticated by the
+      same anchor, its evidence the one it binds (re-digested); the grant
+      for exactly this approved spec and code; the granted collector (key,
+      provenance, session); the granted inputs; the current population and
+      run bounds: FAIL otherwise;
+    - the export digest the authority retained for this run, and a COMPLETE
+      replay verdict (PASS): UNCONFIRMED otherwise, with the replay's
+      reasons;
+    - with an ``OwnerAnchor`` the judgement ends here, UNCONFIRMED
+      (``E6_NO_TRUSTED_LAUNCHER``, D123): a synthetic anchor never reaches
+      the use;
+    - with a ``LauncherAnchor``: once per bundle (D123), the retained
+      evidence used through the C6 pipeline only (``_formal_use``, D123:
+      the evidence used is the evidence verified), whose verdict is
+      returned when it is not PASS;
+    - PASS (``qualifying``) only for a collector of ``real`` provenance
+      (a synthetic one: UNCONFIRMED) that the launcher issued for THIS
+      launch in its deployed separation (``e6_launcher.qualification``,
+      D114).
+
+    A RunEvidence handed in beside an approved digest string is not
+    accepted: there is no such parameter. (D128: this text follows the
+    implementation; before, it said a non-synthetic anchor "does not
+    exist", which the ``LauncherAnchor`` path replaced in D114 and D123.)"""
     values: dict[str, Any] = {"mode": "formal", "qualifying": False}
     try:  # D114 (T17-F4): the anchor by its exact type, before anything else
         kind = anchor_kind(anchor)
