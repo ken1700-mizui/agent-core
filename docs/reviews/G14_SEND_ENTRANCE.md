@@ -142,6 +142,8 @@ import の契約は 14 個とも守られている。`agent_core.runtime` は `a
 
 ## 8. 残る務め（部品にできなかった所）
 
+（G15 の追記：下の 1 は G15 で閉じた（Receipt に P1 の印。鍵は試験用の HMAC）。2 は途中まで（「再起動の後だ」と告げられた台帳の取っ手は拒む。告げられなかった取っ手は残る）。`docs/reviews/G15_RECEIPT_MARK.md` の 3〜6 章。）
+
 1. **P3 の戸口は、P1 の段が済んだことを確かめられない。** `PepEntrance.send` が求めるのは、自分の EgressCheck の印と、形の合った Receipt。押さえ・承認・SAG が済んだことは、P1 の `SendEntrance` を通ることでしか保たれない。PEP の口を直接持つ呼び手は、自分で `check` を呼び、Receipt を作って送れる（試験では `FakeP3.push` がこれをする。世代・期限・PEP の id・要求の hash は確かめられる）。閉じるには、P1 が署名した Permit／Receipt を P3 が検証する形（A の trusted な台帳と鍵）が要る。
 2. **台帳は、自分が復元された物かどうかを知らない**（G13 から同じ）。入口を通らずに `SpendLedger.hold_call` を直接呼べば、復元した台帳でも、封じられていない割り当てには押さえが取れる。入口は印を求めるが、台帳そのものは求めない（台帳は Phase 2 の src）。
 3. **印は Python の決まりごと。** `Checked`・`FirstStart` は、module の中の値が無いと作れないが、同じ process の中で module の中を触る code は止められない。関門を自分で作る呼び手、transport を直接持つ呼び手も、部品では止まらない（配線と、OS の権限の務め）。
