@@ -174,6 +174,9 @@ class RestoreDecision:
     ledger_seq_restored: int = 0
     ledger_seq_witnessed: int = 0
     ledger_corrections: tuple[LedgerCorrection, ...] = ()
+    # G12: the hash of the witness record at ``witness_head`` when the gate is open:
+    # what a ``USAGE_FLOOR`` record of the Spend Ledger names (None when blocked).
+    witness_head_hash: str | None = None
 
     @property
     def open(self) -> bool:
@@ -418,4 +421,5 @@ def decide_restore(
         new_generations=new,
         void_approvals=restored.approval_ids,
         void_envelopes=restored.envelope_ids,
+        witness_head_hash=witness_hash(records[head - 1]) if head else None,
     )

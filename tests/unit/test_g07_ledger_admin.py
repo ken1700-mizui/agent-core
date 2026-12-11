@@ -1109,7 +1109,15 @@ def test_the_new_files_use_no_socket() -> None:
         assert "_socket" not in text
 
 
-def test_the_stopped_list_is_the_three_safe_side_records() -> None:
-    assert frozenset({"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP"}) == ledger_admin.STOPPED_ALLOWED
+def test_the_stopped_list_is_the_safe_side_records() -> None:
+    # G12 changed this expectation: USAGE_FLOOR is a fourth safe-side record. It only
+    # raises a month's count, and a restore, which writes it, runs while stopped. The
+    # two records that start something new (ALLOCATE, and G12's CALL_HOLD) stay out.
+    assert (
+        frozenset({"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP", "USAGE_FLOOR"})
+        == ledger_admin.STOPPED_ALLOWED
+    )
     assert EnvelopeClose(envelope_id="e").kind in ledger_admin.STOPPED_ALLOWED
     assert Allocate.model_fields["kind"].default not in ledger_admin.STOPPED_ALLOWED
+    assert "CALL_HOLD" not in ledger_admin.STOPPED_ALLOWED
+    assert {"CALL_HOLD", "USAGE_FLOOR"} <= ledger_admin.ENTRY_KINDS

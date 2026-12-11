@@ -103,6 +103,10 @@ def _req(**kw: Any) -> StoreRequest:
         "profile": Profile.STANDARD,
     }
     base.update(kw)
+    if (base["target"], base["form"]) == (Target.REQUEST_RECORD, Form.BODY) and "head" not in base:
+        # G12: a request's body is shown with its head (REQUEST_HEAD_REQUIRED without);
+        # these tests are about the other rules, so a clean head goes with it.
+        base["head"] = b"POST /v1/messages\n"
     return StoreRequest(**base)
 
 

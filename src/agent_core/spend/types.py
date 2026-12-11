@@ -111,6 +111,34 @@ class HoldSettle(_Frozen):
     kept: Amount
 
 
+class CallHold(_Frozen):
+    """Hold ``amount`` of ``alloc_id`` for one call before it is sent (G12): the call's
+    largest cost. It counts as the allocation's ``pending_unknown`` from this record on;
+    the ``CHARGE`` after the call sets the allocation's totals as before. ``month`` is the
+    budget month the call is made in and must be the allocation's. A hold is asked
+    for, not a record of what has happened: the ledger refuses it (a stopped month, an
+    allocation without that much left, a month that would pass its cap)."""
+
+    kind: Literal["CALL_HOLD"] = "CALL_HOLD"
+    alloc_id: Ident
+    hold_id: Ident
+    month: Month
+    amount: Amount
+
+
+class UsageFloor(_Frozen):
+    """A restore found that ``month`` was used up to ``floor`` (G12, the restore gate's
+    ``usage_floor``): the witness record ``witness_seq`` with the hash ``witness_hash``
+    is the head the decision was made at. The month's usage is raised to ``floor`` if
+    it is below, and counted on from there; it is never lowered."""
+
+    kind: Literal["USAGE_FLOOR"] = "USAGE_FLOOR"
+    month: Month
+    floor: Amount
+    witness_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    witness_hash: Hash
+
+
 class Signature(_Frozen):
     key_id: Ident
     value: SignatureValue
@@ -155,6 +183,8 @@ AnyBody = (
     | HoldSettle
     | MonthStop
     | MonthResume
+    | CallHold
+    | UsageFloor
 )
 
 Body = Annotated[
@@ -166,7 +196,9 @@ Body = Annotated[
     | HoldNextMonth
     | HoldSettle
     | MonthStop
-    | MonthResume,
+    | MonthResume
+    | CallHold
+    | UsageFloor,
     Field(discriminator="kind"),
 ]
 
@@ -189,6 +221,10 @@ def idempotency_key(body: AnyBody) -> str:
         return f"month_stop:{body.month}:{body.stop_no}"
     if isinstance(body, MonthResume):
         return f"month_resume:{body.month}:{body.stop_no}"
+    if isinstance(body, CallHold):
+        return f"call_hold:{body.hold_id}"
+    if isinstance(body, UsageFloor):
+        return f"usage_floor:{body.month}:{body.witness_seq}"
     return f"release:{body.release_id}"
 
 

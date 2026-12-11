@@ -26,6 +26,7 @@ from agent_core.safety.revocation import (
 from agent_core.types.values import MAX_INT64
 from agent_core_egress.gate import Receipt, SendGate
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
+from pre3a_support.gate_requests import KEY, SEALED, registry
 
 C = RevocationCause
 K = EvidenceKind
@@ -93,6 +94,8 @@ def test_a_lease_expiry_is_not_evidence() -> None:
         transport=FakeTransport(),
         margin=0.5,
         instances=FakePepInstances(),
+        registry=registry(),
+        key=KEY,
     )
     gate.grant_lease(3.0)
     gate_clock.advance(3600.0)  # the PEP's Lease ran out long ago; no ack came
@@ -336,6 +339,8 @@ def test_refusals_carry_no_input() -> None:
 
 def _receipt(n: int, gen: int) -> Receipt:
     return Receipt(
+        request_hash=SEALED.request_hash,  # G12: the Receipt names its request
+        destination_id=SEALED.request.destination_id,
         receipt_id=f"rcpt-{n}",
         permit_id=f"permit-{n}",
         attempt_id=f"att-{n}",
@@ -357,10 +362,12 @@ def test_g06_acks_drive_the_two_steps() -> None:
         transport=transport,
         margin=0.5,
         instances=FakePepInstances(),
+        registry=registry(),
+        key=KEY,
     )
     gate.grant_lease(3.0)
     gate.accept_receipt(_receipt(1, book.check_issue("tool:a")))
-    assert gate.send("rcpt-1", "fake-model", b"x").written
+    assert gate.send("rcpt-1", SEALED).written
     gate.accept_receipt(_receipt(2, book.check_issue("tool:a")))
 
     rec = book.record(C.PERMISSION_REVOKED, {"tool:a"})
@@ -377,6 +384,6 @@ def test_g06_acks_drive_the_two_steps() -> None:
     assert result.enforced == (8,)
     assert book.to_reconcile == ("att-1",)
     # the receipt issued before the revocation is dead at the PEP
-    assert gate.send("rcpt-2", "fake-model", b"x").reason == "RECEIPT_NOT_ISSUED"
+    assert gate.send("rcpt-2", SEALED).reason == "RECEIPT_NOT_ISSUED"
     gate.accept_receipt(_receipt(3, book.check_issue("tool:a")))
-    assert gate.send("rcpt-3", "fake-model", b"x").written
+    assert gate.send("rcpt-3", SEALED).written

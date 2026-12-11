@@ -12,6 +12,13 @@ refused with ``SpendRefusedError``.
   adds no plan.
 - Revoking an approval, or a restore that advances the approval epoch (E.Z23),
   voids its ``AVAILABLE`` and ``BOUND`` bindings. ``CONSUMED`` stays as it is.
+- A Run whose ``ALLOCATE`` the Spend Ledger refused ends ``VOID``
+  (``allocation_refused``, G12): the binding is not used again and the Run's id is
+  spent. Only such a plan may come again in a new approval (``register`` replaces the
+  ``VOID`` binding with an ``AVAILABLE`` one of the new approval); a plan voided by a
+  withdrawn approval or a restore, and every other plan, stays taken
+  (``RUN_PLAN_EXISTS``). A binding is started only by its own approval
+  (``BINDING_OF_ANOTHER_APPROVAL``).
 - The book's epoch floor (the last advanced epoch) refuses an older approval at
   ``register`` and a ``current_epoch`` below it at ``start`` and ``retry`` (G06b).
 """
@@ -92,6 +99,8 @@ class BindingBook:
         self._by_plan: dict[str, RunPlanBinding] = {}
         self._run_to_plan: dict[str, str] = {}
         self._epoch_floor = 0
+        self._refused_plans: set[str] = set()  # G12: VOID by a refused ALLOCATE
+        self._spent_runs: set[str] = set()  # G12: Runs of replaced bindings
 
     # ---------------------------------------------------------------- reads
 
@@ -116,11 +125,17 @@ class BindingBook:
         if approval.approval_epoch < self._epoch_floor:
             raise SpendRefusedError("EPOCH_STALE")
         for plan in approval.run_plans:
-            if plan.run_plan_id in self._by_plan:
+            if plan.run_plan_id in self._by_plan and plan.run_plan_id not in self._refused_plans:
                 raise SpendRefusedError("RUN_PLAN_EXISTS")
         self._approvals[approval.approval_id] = approval
         made = []
         for plan in approval.run_plans:
+            old = self._by_plan.get(plan.run_plan_id)
+            if old is not None:  # G12: the plan of a refused ALLOCATE, approved again
+                self._refused_plans.discard(plan.run_plan_id)
+                if old.run_id is not None:
+                    del self._run_to_plan[old.run_id]
+                    self._spent_runs.add(old.run_id)
             b = RunPlanBinding(
                 run_plan_id=plan.run_plan_id,
                 run_id=None,
@@ -158,8 +173,10 @@ class BindingBook:
             raise SpendRefusedError("COST_ABOVE_PLAN")
         binding = self._by_plan[plan.run_plan_id]
         _refuse_dead(binding)
+        if binding.approval_id != approval.approval_id:
+            raise SpendRefusedError("BINDING_OF_ANOTHER_APPROVAL")  # G12: approved again
         if binding.state is BindingState.AVAILABLE:
-            if request.run_id in self._run_to_plan:
+            if request.run_id in self._run_to_plan or request.run_id in self._spent_runs:
                 raise SpendRefusedError("RUN_ALREADY_BOUND")
             bound = replace(binding, run_id=request.run_id, bound_at=now, state=BindingState.BOUND)
             self._by_plan[plan.run_plan_id] = bound
@@ -190,6 +207,20 @@ class BindingBook:
         done = replace(binding, state=BindingState.CONSUMED)
         self._by_plan[binding.run_plan_id] = done
         return done
+
+    def allocation_refused(self, run_id: str) -> RunPlanBinding:
+        """G12: the Spend Ledger refused the ``ALLOCATE`` of the bound Run ``run_id``
+        (a ``SpendRefusedError``; not a store error, whose outcome is not known). The
+        binding ends ``VOID``: no start, retry or consume takes it, and its plan may come
+        again only in a new approval."""
+        binding = self.binding_for_run(run_id)
+        if binding is None:
+            raise SpendRefusedError("NOT_BOUND")
+        _refuse_dead(binding)
+        dead = replace(binding, state=BindingState.VOID)
+        self._by_plan[binding.run_plan_id] = dead
+        self._refused_plans.add(binding.run_plan_id)
+        return dead
 
     def void_approval(self, approval_id: str) -> tuple[RunPlanBinding, ...]:
         if approval_id not in self._approvals:

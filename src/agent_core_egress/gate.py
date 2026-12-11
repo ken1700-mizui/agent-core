@@ -29,10 +29,22 @@ releasing the lock, every attempt that reached DISPATCH_STARTED. No write that h
 not started when the stop took the lock starts after its acknowledgement.
 ``resume`` lifts the stop, also under the write lock. The Lease ends by time and is
 checked before every write.
+
+What is sent (G12; C1 9.2 (1), C2 5.6): a Receipt names the request it was issued for
+(``request_hash``, the keyed hash of the CanonicalRequest) and its destination. The
+gate takes the sealed request, not bytes. Inside the gate, after the claim, it
+computes the hash again from the request it is about to send, before any credential
+goes in, and compares it with the Receipt's (and with the seal's own); the request's
+destination must be the Receipt's. Then the gate itself builds the bytes under the
+destination's rules (``build_http11``; the credential goes in at its registered place
+only) and opens the Receipt's destination. A request that fails any of this is not
+sent and its Receipt is spent (``NOT_DISPATCHED``). There is no entrance that takes
+bytes or a destination from the caller.
 """
 
 from __future__ import annotations
 
+import hmac
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -42,7 +54,17 @@ from typing import Annotated, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from agent_core_egress.destination import DestinationRegistry
 from agent_core_egress.errors import EgressRefusedError
+from agent_core_egress.request import (
+    MIN_KEY_BYTES,
+    CanonicalRequest,
+    Credential,
+    Hex64,
+    SealedRequest,
+    build_http11,
+    request_hash,
+)
 from agent_core_egress.transport import (
     Connection,
     Transport,
@@ -101,7 +123,8 @@ _TERMINAL = frozenset(
 
 class Receipt(BaseModel):
     """Issued by P1's consumption transaction (E 3.3). The expiries are seconds on
-    this PEP's monotonic clock."""
+    this PEP's monotonic clock. ``request_hash`` and ``destination_id`` (G12) name the
+    one request it lets out: the keyed hash of its CanonicalRequest and where it goes."""
 
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
 
@@ -112,6 +135,8 @@ class Receipt(BaseModel):
     revocation_gen: Annotated[int, Field(strict=True, ge=0)]
     expires_mono: _Mono
     approval_expires_mono: _Mono
+    request_hash: Hex64
+    destination_id: _Id
 
 
 @dataclass(frozen=True)
@@ -292,12 +317,16 @@ class SendGate:
         transport: Transport,
         margin: float,
         instances: PepInstanceRegistry,
+        registry: DestinationRegistry,
+        key: bytes,
         max_write_calls: int = 64,
         on_read_wait: Callable[[], object] | None = None,
         on_write_wait: Callable[[], object] | None = None,
     ) -> None:
         if margin < 0:
             raise ValueError("NEGATIVE_MARGIN")
+        if type(key) is not bytes or len(key) < MIN_KEY_BYTES:
+            raise ValueError("KEY_TOO_SHORT")
         if instances.claim(pep_instance_id) is not True:
             raise EgressRefusedError("PEP_INSTANCE_REUSED")
         self._pep = pep_instance_id
@@ -305,6 +334,8 @@ class SendGate:
         self._clock = clock
         self._transport = transport
         self._margin = margin
+        self._registry = registry
+        self._key = key  # the request-hash key (C2 6.2: P3 holds a copy to verify)
         self._max_write_calls = max_write_calls
         self._lock = _RWLock(on_read_wait, on_write_wait)
         self._table = threading.Lock()  # the receipt table's CAS
@@ -411,32 +442,67 @@ class SendGate:
             self._states[receipt_id] = ReceiptState.CLAIMED
             return receipt
 
-    def begin(self, receipt_id: str, destination_id: str, wire: bytes) -> Dispatch:
-        """E 3.2 (send side): claim, check, record DISPATCH_STARTED, start the first call."""
+    def _bytes_for(
+        self, receipt: Receipt, sealed: SealedRequest, credential: Credential | None
+    ) -> bytes | str:
+        """G12: the bytes of the Receipt's request, built here, or why it is not sent.
+        The hash is computed again from the request these bytes are built from, before
+        the credential goes in (C1 9.2 (1))."""
+        request = sealed.request
+        if request.destination_id != receipt.destination_id:
+            return "DESTINATION_MISMATCH"
+        computed = request_hash(request, self._key)
+        named = hmac.compare_digest(computed, receipt.request_hash)
+        if not (named and hmac.compare_digest(computed, sealed.request_hash)):
+            return "REQUEST_MISMATCH"
+        try:
+            dest = self._registry.get(receipt.destination_id)
+            return build_http11(dest, request, credential)
+        except EgressRefusedError as exc:
+            return exc.reason
+
+    def begin(
+        self, receipt_id: str, sealed: SealedRequest, credential: Credential | None = None
+    ) -> Dispatch:
+        """E 3.2 (send side): claim, check, build the Receipt's request (G12), record
+        DISPATCH_STARTED, start the first call. The gate takes a sealed request only
+        (``BAD_REQUEST`` otherwise, before the claim)."""
+        if type(sealed) is not SealedRequest or type(sealed.request) is not CanonicalRequest:
+            raise EgressRefusedError("BAD_REQUEST")
+        if credential is not None and type(credential) is not Credential:
+            raise EgressRefusedError("BAD_REQUEST")
         with self._lock.read():
             claimed = self._claim(receipt_id)
             if isinstance(claimed, str):
-                d = Dispatch(self, None, receipt_id, wire)
+                d = Dispatch(self, None, receipt_id, b"")
                 d.state, d.reason = AttemptState.ABORTED_BEFORE_DISPATCH, claimed
                 return d
-            d = Dispatch(self, claimed, receipt_id, wire)
-            problem = None
+            problem: str | None = None
+            wire = b""
             if claimed.pep_instance_id != self._pep:
                 problem = "PEP_MISMATCH"
             if problem is None:
                 problem = self._problem(claimed, generation=True)
+            if problem is None:
+                built = self._bytes_for(claimed, sealed, credential)
+                if isinstance(built, str):
+                    problem = built
+                else:
+                    wire = built
             if problem is not None:
                 with self._table:
                     self._states[receipt_id] = ReceiptState.NOT_DISPATCHED
+                d = Dispatch(self, claimed, receipt_id, b"")
                 d.state, d.reason = AttemptState.ABORTED_BEFORE_DISPATCH, problem
                 return d
+            d = Dispatch(self, claimed, receipt_id, wire)
             with self._table:
                 self._states[receipt_id] = ReceiptState.USED
             self._started.append(d)
             self._by_attempt.setdefault(d.attempt_id, d)
             d.state = AttemptState.DISPATCH_STARTED
             try:
-                d.connection = self._transport.open(destination_id)
+                d.connection = self._transport.open(claimed.destination_id)
             except TransportFailedError:
                 d.state, d.reason = AttemptState.FAILED_DEFINITE, "OPEN_FAILED"
             except Exception as exc:  # noqa: BLE001 - kept in ``error``; the attempt ends unknown
@@ -446,9 +512,11 @@ class SendGate:
                 raise
             return d
 
-    def send(self, receipt_id: str, destination_id: str, wire: bytes) -> Dispatch:
+    def send(
+        self, receipt_id: str, sealed: SealedRequest, credential: Credential | None = None
+    ) -> Dispatch:
         """Begin and write until done or ended. No automatic retry (E 30.3)."""
-        d = self.begin(receipt_id, destination_id, wire)
+        d = self.begin(receipt_id, sealed, credential)
         while not d.step():
             pass
         return d

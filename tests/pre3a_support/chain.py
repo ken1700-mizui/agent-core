@@ -1,20 +1,22 @@
 """G11: a fake P1 and a fake P3 joined from the pre-3a parts (G02-G10), for the chain tests.
 
-docs/reviews/G11_CHAIN.md. Nothing here is a new rule: every decision is taken by a part
-under ``src``. This file only carries values from one part to the next, in the order of
-C2 4.3 and E 34.3. Where the parts have no mouth of their own for that, the helper is
-marked ``GAP-n``; the numbers are the document's list of missing mouths. Fakes only: no
-socket to anything outside the process, no file, no real clock.
+docs/reviews/G11_CHAIN.md, docs/reviews/G12_GAP_FIXES.md. G12 closed five of the missing
+mouths (GAP-4/6 at the gate, GAP-5, GAP-7, GAP-9, GAP-19): the checks this file did in
+their place are gone and the parts decide. Nothing here is a new rule: every decision
+is taken by a part under ``src``. This file only carries values from one part to the
+next, in the order of C2 4.3 and E 34.3. Where the parts have no mouth of their own for
+that, the helper is marked ``GAP-n``; the numbers are the document's list of missing
+mouths. Fakes only: no socket to anything outside the process, no file, no real clock.
 
 One approved call passes, in order::
 
     CallGate (month)            -> stage MONTH
-    the glue's budget look      -> stage BUDGET   (GAP-5)
     canonicalize                -> stage BUILD
-    SAG admit                   -> stage SAG
+    SAG admit (head and body)   -> stage SAG
     ExactApproval check         -> stage APPROVAL
     EgressCheck                 -> stage EGRESS
     (the request record is kept)
+    SpendLedger.hold_call       -> stage HOLD     (the ledger's own reason, G12)
     RevocationBook.check_issue  -> stage PERMIT
     Final Egress Inspector      -> stage INSPECT
     SendGate                    -> stage GATE, or sent
@@ -70,6 +72,7 @@ from agent_core.safety.sag_checks import (
     StoreRequest,
     Target,
     admit,
+    request_head,
 )
 from agent_core.safety.sag_checks import fingerprint as sag_fingerprint
 from agent_core.spend.admin_client import LedgerAdminStore
@@ -82,7 +85,7 @@ from agent_core.spend.month import BudgetMonthConfig, CallGate, budget_month
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState
 from agent_core.spend.store import SpendLedgerStore
-from agent_core.spend.types import MonthStop, SignedEntry
+from agent_core.spend.types import Allocate, MonthStop, SignedEntry
 from agent_core.types.errors import ApprovalRejectedError
 from agent_core.types.ids import ApprovalId, SiteId, TenantId, UserId
 from agent_core.types.safety import ApproverRole, ExactApproval, SecretKey, SignedApproval
@@ -97,7 +100,7 @@ from agent_core_egress.destination import (
     Purpose,
 )
 from agent_core_egress.errors import EgressRefusedError
-from agent_core_egress.gate import Ack, Dispatch, Receipt, SendGate
+from agent_core_egress.gate import Ack, AttemptState, Dispatch, Receipt, SendGate
 from agent_core_egress.inspector import FinalEgressInspector
 from agent_core_egress.inspector import fingerprint as inspector_fingerprint
 from agent_core_egress.ledger_admin import LedgerAdminService
@@ -105,11 +108,9 @@ from agent_core_egress.request import (
     CanonicalRequest,
     Credential,
     SealedRequest,
-    build_http11,
     canonicalize,
     request_hash,
     seal,
-    verify_seal,
 )
 from pre3a_support.admin_fakes import FakeAudit, FakeBackend, SocketPairLink
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
@@ -148,6 +149,8 @@ SEAL_KEY = b"k" * 32
 _SCAN_KEY = b"s" * 32
 _AUDIT_KEY = b"a" * 32
 _INSPECT_KEY = b"i" * 32
+# Attempt ends at which nothing left the host: the call's hold is given back.
+_NOTHING_SENT = frozenset({AttemptState.ABORTED_BEFORE_DISPATCH, AttemptState.FAILED_DEFINITE})
 _LIMITS = SagLimits(
     max_bytes={t: 4096 for t in Target},
     max_retention_days={t: 30 for t in Target},
@@ -331,10 +334,10 @@ class Backup:
 
 
 class FakeP3:
-    """The Gateway side of one PEP instance. GAP-4: the parts have EgressCheck, the
-    inspector, the HTTP build and the gate, but no one entry that takes a sealed request
-    and a Receipt and runs them in order; the gate itself sends any bytes it is handed.
-    Here the wire is only ever built from a sealed request this instance has checked."""
+    """The Gateway side of one PEP instance. GAP-4 (what is left of it): the parts have
+    EgressCheck, the inspector and the gate, but no one entry that runs them in order.
+    Since G12 the gate builds the bytes itself from the sealed request and sends only the
+    request and the destination its Receipt names, so this class keeps no table."""
 
     def __init__(
         self,
@@ -361,9 +364,9 @@ class FakeP3:
             transport=transport,
             margin=0.5,
             instances=instances,
+            registry=registry,
+            key=SEAL_KEY,
         )
-        self._checked: dict[str, Destination] = {}
-        self._receipt_request: dict[str, str] = {}
 
     def check(
         self,
@@ -374,7 +377,7 @@ class FakeP3:
         access_epoch: int,
         current_access_epoch: int,
     ) -> Destination:
-        dest = egress_check(
+        return egress_check(
             self.registry,
             sealed,
             key=SEAL_KEY,
@@ -385,13 +388,6 @@ class FakeP3:
             current_access_epoch=current_access_epoch,
             approval=approval,
         )
-        self._checked[sealed.request_hash] = dest
-        return dest
-
-    def accept(self, receipt: Receipt, request_hash_hex: str) -> None:
-        """GAP-6: the Receipt names no request; this side table ties them."""
-        self.gate.accept_receipt(receipt)
-        self._receipt_request[receipt.receipt_id] = request_hash_hex
 
     def inspect(self, sealed: SealedRequest) -> None:
         self.inspector.inspect(sealed.request)
@@ -399,19 +395,11 @@ class FakeP3:
     def send(self, sealed: SealedRequest, receipt_id: str, *, begin_only: bool = False) -> Dispatch:
         """``begin_only`` starts the attempt and leaves the writes to the caller
         (``Dispatch.step``), so a test can act while a request is partly written."""
-        verify_seal(sealed, SEAL_KEY)
-        dest = self._checked.get(sealed.request_hash)
-        if dest is None:
-            raise EgressRefusedError("NOT_CHECKED")
-        if self._receipt_request.get(receipt_id) != sealed.request_hash:
-            raise EgressRefusedError("RECEIPT_FOR_ANOTHER_REQUEST")
-        wire = build_http11(
-            dest, sealed.request, Credential(destination_id=dest.destination_id, value="fake")
-        )
+        credential = Credential(destination_id=sealed.request.destination_id, value="fake")
         self.gate.grant_lease(3.0)  # the Supervisor's Lease (E 3.4), renewed for each send
         if begin_only:
-            return self.gate.begin(receipt_id, dest.destination_id, wire)
-        return self.gate.send(receipt_id, dest.destination_id, wire)
+            return self.gate.begin(receipt_id, sealed, credential)
+        return self.gate.send(receipt_id, sealed, credential)
 
 
 @dataclass
@@ -466,7 +454,6 @@ class Chain:
         self.approvals: dict[str, SpendApproval] = {}
         self.envelope_ids: set[str] = set()
         self.run_ids: set[str] = set()
-        self.usage_correction: dict[str, int] = {}
         self.policy = PolicyHead(version_seq=1, policy_version="p-1", policy_hash=POLICY_HASH)
         self.generations = generations or Generations(
             owner_epoch=5, access_epoch=6, revocation_gen=9, worker_gen=2
@@ -698,16 +685,7 @@ class Chain:
         ).binding
         month = budget_month(self.wall.now(), self.config)
         body = allocation_for(self.book, binding, alloc_id=f"alloc-{run_id}", month=month)
-        # GAP-9: a restore's correction has no way into the ledger's own check. The
-        # ledger's own rules are asked first, so its reasons stay its own.
-        state = self.state()
-        state.check(body)
-        extra = self.usage_correction.get(month, 0)
-        cap = state.month_cap(month)
-        if extra and cap is not None and state.month_usage(month) + extra + body.amount_max > cap:
-            raise SpendRefusedError("OVER_MONTH_CAP_AFTER_RESTORE")
-        # GAP-14: allocation_for gives an Allocate body; the ledger takes its fields.
-        self.ledger.allocate(**body.model_dump(exclude={"kind"}))
+        self._allocate(run_id, body)
         # The witness learns of the allocation as soon as it is in the ledger (E 29.1).
         self._witness(
             SpendAllocationBody(
@@ -721,6 +699,17 @@ class Chain:
         self.run_ids.add(run_id)
         self.witness_checkpoint()
         return binding
+
+    def _allocate(self, run_id: str, body: Allocate) -> None:
+        """The ledger decides (a restore's correction is in it since G12: USAGE_FLOOR).
+        When it refuses, the Run's binding is ended as void (G12, was GAP-19), so the
+        plan can be bound again under a new approval."""
+        try:
+            # GAP-14: allocation_for gives an Allocate body; the ledger takes its fields.
+            self.ledger.allocate(**body.model_dump(exclude={"kind"}))
+        except SpendRefusedError:
+            self.book.allocation_refused(run_id)
+            raise
 
     def finish_run(self, run_id: str) -> None:
         """RELEASE what the Run did not use, consume its binding, tell the witness."""
@@ -769,19 +758,6 @@ class Chain:
             window = self.call_gate.check(timedelta(seconds=CALL_SECONDS))
         except SpendRefusedError as exc:
             return end("MONTH", exc.reason)
-        # GAP-5: nothing under src refuses a call of a stopped month or one above what
-        # its allocation has left; the Spend Ledger only sees ALLOCATE and CHARGE.
-        state = self.state()
-        view = state.allocation(alloc_id)
-        if view is None:
-            return end("BUDGET", "NO_ALLOCATION")
-        if state.month_stopped(view.month):
-            return end("BUDGET", "MONTH_STOPPED")
-        if view.month != window.month:
-            return end("BUDGET", "ALLOCATION_OF_ANOTHER_MONTH")
-        charged = view.actual_confirmed + view.pending_unknown
-        if view.release_done or charged + cost > view.amount_max:
-            return end("BUDGET", "ABOVE_ALLOCATION")
         # C2 4.3, step by step.
         try:
             request = self.build(body, path, destination_id)
@@ -793,7 +769,14 @@ class Chain:
                 StoreRequest(
                     target=Target.REQUEST_RECORD,
                     form=Form.BODY,
-                    data=request.body,  # GAP-7: what of the request the SAG is shown
+                    data=request.body,
+                    # G12 (was GAP-7): the SAG is shown the head as well as the body
+                    head=request_head(
+                        method=request.method,
+                        path=request.path,
+                        query=request.query,
+                        headers=request.headers,
+                    ),
                     labels=egress_labels(labels),
                     encryption_key_id="run-key-1",
                     lineage_ref="lineage-1",
@@ -839,7 +822,9 @@ class Chain:
         order.advance(RequestStep.EGRESS_CHECKED)
         self.request_records.append(hash_hex)
         order.advance(RequestStep.RECORD_STORED)
-        return self._permit_and_send(order, sealed, exact, end, alloc_id, cost, begin_only)
+        return self._permit_and_send(
+            order, sealed, exact, end, alloc_id, cost, begin_only, window.month
+        )
 
     def _permit_and_send(
         self,
@@ -850,13 +835,26 @@ class Chain:
         alloc_id: str,
         cost: int,
         begin_only: bool,
+        month: str,
     ) -> CallResult:
+        # The id names the PEP instance (used once, also over a restore): a hold id of
+        # before a restore never comes again (the ledger refuses a reused one).
+        call_id = self._next(f"call-{self.p3.pep_instance_id}")
+        # G12 (was GAP-5): the ledger holds the call's largest cost, and refuses a
+        # stopped month, another month, a released or unknown allocation and a cost above
+        # what is left. Taken before the approval is used; given back if nothing is sent.
+        try:
+            self.ledger.hold_call(alloc_id=alloc_id, hold_id=call_id, month=month, amount=cost)
+        except SpendRefusedError as exc:
+            return end("HOLD", exc.reason)
+        self._call_pending[call_id] = cost
+        held = CallResult("", "", None, call_id=call_id, alloc_id=alloc_id, max_cost=cost)
         scope = f"egress:{sealed.request.destination_id}"  # GAP-8: the scope's name
         try:
             gen = self.revocations.check_issue(scope)
         except RevocationRefusedError as exc:
+            self._charge(held, confirmed=0, pending=0, phase="not-sent")
             return end("PERMIT", exc.reason)
-        call_id = self._next("call")
         # The approval is used now, whatever happens after (max_uses 1).
         self.exact_uses[exact.approval_id] = self.exact_uses.get(exact.approval_id, 0) + 1
         now_mono = self.mono.now()
@@ -868,13 +866,16 @@ class Chain:
             pep_instance_id=self.p3.pep_instance_id,
             revocation_gen=gen,
             expires_mono=now_mono + CALL_SECONDS,
-            approval_expires_mono=now_mono + left_s,  # GAP-6: wall time to the gate's clock
+            approval_expires_mono=now_mono + left_s,  # GAP-6 (rest): wall time to the gate's clock
+            request_hash=sealed.request_hash,
+            destination_id=sealed.request.destination_id,
         )
-        self.p3.accept(receipt, sealed.request_hash)
+        self.p3.gate.accept_receipt(receipt)
         order.advance(RequestStep.PERMIT_CONSUMED)
         try:
             self.p3.inspect(sealed)
         except EgressRefusedError as exc:
+            self._charge(held, confirmed=0, pending=0, phase="not-sent")
             return end("INSPECT", exc.reason)
         order.advance(RequestStep.INSPECTED)
         assert order.may_send()
@@ -882,6 +883,9 @@ class Chain:
         if dispatch.written:
             order.advance(RequestStep.SENT)
         stage = "SENT" if dispatch.written else ("STARTED" if dispatch.unfinished else "GATE")
+        if stage == "GATE" and dispatch.state in _NOTHING_SENT:
+            # nothing left the host: the hold is given back (the approval stays used)
+            self._charge(held, confirmed=0, pending=0, phase="not-sent")
         return CallResult(
             stage=stage,
             reason=dispatch.reason or "",
@@ -919,7 +923,7 @@ class Chain:
 
     def answer_lost(self, result: CallResult) -> None:
         """No answer can be read, or the write ended unknown: OUTCOME_UNKNOWN, and the
-        call's largest cost stays held."""
+        call's largest cost stays held (the hold taken before the permit)."""
         assert result.dispatch is not None
         if result.dispatch.written:
             result.dispatch.receive_failed()
@@ -969,8 +973,9 @@ class Chain:
 
     def restore(self, backup: Backup) -> tuple[RestoreDecision, Chain]:
         """P1 is lost and comes back from ``backup``. Returns the gate's decision and
-        the restored P1 with the decision applied (GAP-9, GAP-13, GAP-17: applying it is
-        the caller's work; the parts only decide)."""
+        the restored P1 with the decision applied (GAP-13, GAP-17: applying it is the
+        caller's work; the parts only decide). The ledger's correction is written into
+        the ledger itself (G12, was GAP-9)."""
         restored = Chain(
             durable=self.durable,
             entries=backup.entries,
@@ -1011,9 +1016,14 @@ class Chain:
         restored._witness_floor(decision.new_generations)  # the floor first, then the raise
         restored.generations = decision.new_generations
         restored.book.advance_epoch(restored.approval_epoch)
-        restored.usage_correction = {
-            c.month: c.corrected - c.restored for c in decision.ledger_corrections
-        }
+        assert decision.witness_head_hash is not None or not decision.ledger_corrections
+        for c in decision.ledger_corrections:  # R6: raised in the ledger, tied to the witness
+            restored.ledger.record_usage_floor(
+                month=c.month,
+                floor=c.corrected,
+                witness_seq=decision.witness_head,
+                witness_hash=decision.witness_head_hash or "",
+            )
         for envelope_id in sorted(decision.void_envelopes):  # R7
             if state.envelope_state(envelope_id) == "OPEN":
                 restored.ledger.close_envelope(envelope_id=envelope_id)

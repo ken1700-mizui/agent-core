@@ -36,6 +36,7 @@ from agent_core.runtime.restore_gate import (
 from agent_core.types.values import MAX_INT64
 from agent_core_egress.gate import Receipt, SendGate
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
+from pre3a_support.gate_requests import KEY, SEALED, registry
 from pre3a_support.witness_fakes import FakeWitness, HmacWitnessSigner
 
 DEC = "2026-12"
@@ -280,6 +281,8 @@ def test_old_approvals_permits_and_receipts_are_not_usable() -> None:
         transport=transport,
         margin=0.5,
         instances=FakePepInstances(),
+        registry=registry(),
+        key=KEY,
     )
     gate.grant_lease(3.0)
     n = 0
@@ -288,6 +291,8 @@ def test_old_approvals_permits_and_receipts_are_not_usable() -> None:
             n += 1
             gate.accept_receipt(
                 Receipt(
+                    request_hash=SEALED.request_hash,  # G12: the Receipt names its request
+                    destination_id=SEALED.request.destination_id,
                     receipt_id=f"r{n}",
                     permit_id=f"p{n}",
                     attempt_id=f"a{n}",
@@ -297,7 +302,7 @@ def test_old_approvals_permits_and_receipts_are_not_usable() -> None:
                     approval_expires_mono=1200.0,
                 )
             )
-            used += gate.send(f"r{n}", "fake-model", b"x").written
+            used += gate.send(f"r{n}", SEALED).written
     assert used == 0
     assert transport.events == []
     assert d.accepts_permit(9, 10)

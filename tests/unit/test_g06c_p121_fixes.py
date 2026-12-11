@@ -43,6 +43,8 @@ from agent_core_egress.inspector import FinalEgressInspector
 from agent_core_egress.request import CanonicalRequest, Credential, build_http11, canonicalize
 from agent_core_egress.transport import TransportFailedError
 from pre3a_support.egress_fakes import FakeClock, FakeConnection, FakePepInstances, FakeTransport
+from pre3a_support.gate_requests import KEY as SEAL_KEY
+from pre3a_support.gate_requests import SEALED, registry, sealed
 from pre3a_support.spend_fakes import FakeSpendStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -151,7 +153,6 @@ def _raw(dest: Destination, **kw: Any) -> CanonicalRequest:
 
 PEP = "pep-1"
 DEST = "fake-model"
-WIRE = b"POST /v1/messages HTTP/1.1\r\nhost: fake.local.test:8443\r\n\r\n"
 MARGIN = 0.5
 
 
@@ -164,6 +165,8 @@ def _receipt(n: int, **kw: Any) -> Receipt:
         "revocation_gen": 7,
         "expires_mono": 1100.0,
         "approval_expires_mono": 1200.0,
+        "request_hash": SEALED.request_hash,  # G12: the Receipt names its request
+        "destination_id": SEALED.request.destination_id,
     }
     base.update(kw)
     return Receipt(**base)
@@ -179,6 +182,8 @@ def _gate(**kw: Any) -> tuple[SendGate, FakeTransport, FakeClock]:
         "transport": transport,
         "margin": MARGIN,
         "instances": FakePepInstances(),
+        "registry": registry(),  # G12: the gate builds the bytes itself
+        "key": SEAL_KEY,
     }
     args.update(kw)
     gate = SendGate(**args)
@@ -305,10 +310,10 @@ def test_a_second_receipt_with_the_same_attempt_id_is_refused() -> None:
     assert exc.value.reason == "ATTEMPT_EXISTS"
     with pytest.raises(KeyError):
         gate.receipt_state("rcpt-2")
-    refused = gate.begin("rcpt-2", DEST, WIRE)
+    refused = gate.begin("rcpt-2", SEALED)
     assert (refused.state, refused.reason) == (S.ABORTED_BEFORE_DISPATCH, "UNKNOWN_RECEIPT")
     gate.accept_receipt(_receipt(2))  # the refused Receipt left nothing behind
-    assert gate.begin("rcpt-1", DEST, WIRE).state is S.DISPATCH_STARTED
+    assert gate.begin("rcpt-1", SEALED).state is S.DISPATCH_STARTED
     assert _opens(transport) == 1
     assert gate.dispatch("att-X").receipt_id == "rcpt-1"
 
@@ -321,9 +326,9 @@ def _two_with_one_attempt() -> tuple[SendGate, FakeTransport, Any, Any]:
     gate._attempts.clear()  # white box: simulate a missed door check
     gate.accept_receipt(_receipt(2, attempt_id="att-X"))
     transport.write_scripts.extend([[3], [3]])
-    d1 = gate.begin("rcpt-1", DEST, WIRE)
+    d1 = gate.begin("rcpt-1", SEALED)
     assert d1.step() is False
-    d2 = gate.begin("rcpt-2", DEST, WIRE)
+    d2 = gate.begin("rcpt-2", SEALED)
     assert d2.step() is False
     return gate, transport, d1, d2
 
@@ -357,7 +362,7 @@ def test_a_close_that_raises_any_error_is_reported() -> None:
     gate, transport, _ = _gate()
     gate.accept_receipt(_receipt(1))
     transport.write_scripts.append([3])
-    d = gate.begin("rcpt-1", DEST, WIRE)
+    d = gate.begin("rcpt-1", SEALED)
     d.step()
 
     def os_error(conn: Any) -> None:
@@ -377,7 +382,7 @@ def test_a_dispatch_the_revocation_missed_writes_nothing_after_the_ack() -> None
     gate, transport, _ = _gate()
     gate.accept_receipt(_receipt(1))
     transport.write_scripts.append([3, 3, 3])
-    d = gate.begin("rcpt-1", DEST, WIRE)
+    d = gate.begin("rcpt-1", SEALED)
     assert d.step() is False
     gate._started.clear()  # white box: simulate a dispatch the revocation misses
     ack = gate.revoke(8)
@@ -448,7 +453,7 @@ def _random_run(seed: int, collide: bool) -> tuple[int, int, int, int, int]:
                 st = gate.receipt_state(rid)
             except KeyError:
                 st = None
-            d = gate.begin(rid, DEST, WIRE)
+            d = gate.begin(rid, SEALED)
             if st is not ReceiptState.ISSUED and d.state is not S.ABORTED_BEFORE_DISPATCH:
                 reuse_accepted += 1
             if d.connection is not None:
@@ -497,7 +502,7 @@ def test_random_orders_keep_the_gate_claims() -> None:
 def test_threads_send_against_revocation() -> None:
     """P121 item 3 (threads): after each ack, no write by an older generation."""
     late = reuse = 0
-    long_wire = WIRE * 40
+    long_request = sealed("x" * 2400)  # G12: a request of about 2.5 kB, as WIRE * 40 was
     old = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
@@ -509,7 +514,7 @@ def test_threads_send_against_revocation() -> None:
             acks: list[tuple[int, int]] = []
             start = threading.Barrier(9)
             for i in range(1, 9):
-                gate.accept_receipt(_receipt(i))
+                gate.accept_receipt(_receipt(i, request_hash=long_request.request_hash))
                 transport.write_scripts.append([rnd.choice([1, 2, "block"]) for _ in range(4000)])
 
             def sender(
@@ -520,12 +525,12 @@ def test_threads_send_against_revocation() -> None:
             ) -> None:
                 nonlocal reuse
                 start.wait()
-                d = gate.begin(f"rcpt-{i}", DEST, long_wire)
+                d = gate.begin(f"rcpt-{i}", long_request)
                 if d.connection is not None:
                     _tag(d, "s")
                     while not d.step():
                         pass
-                if gate.begin(f"rcpt-{i}", DEST, WIRE).state is not S.ABORTED_BEFORE_DISPATCH:
+                if gate.begin(f"rcpt-{i}", long_request).state is not S.ABORTED_BEFORE_DISPATCH:
                     with lock:
                         reuse += 1
 
@@ -601,6 +606,8 @@ def _one_shot_gate(transport: Any) -> SendGate:
         transport=transport,
         margin=MARGIN,
         instances=FakePepInstances(),
+        registry=registry(),
+        key=SEAL_KEY,
     )
     gate.grant_lease(3.0)
     gate.accept_receipt(_receipt(1))
@@ -610,7 +617,7 @@ def _one_shot_gate(transport: Any) -> SendGate:
 def test_an_open_that_raises_another_error_is_outcome_unknown() -> None:
     err = OSError("fake open error")
     gate = _one_shot_gate(_OneShot(exc=err))
-    d = gate.begin("rcpt-1", DEST, WIRE)
+    d = gate.begin("rcpt-1", SEALED)
     assert (d.state, d.reason, d.error) == (S.OUTCOME_UNKNOWN, "TRANSPORT_ERROR", err)
     assert gate.receipt_state("rcpt-1") is ReceiptState.USED
     assert d.step() is True
@@ -622,7 +629,7 @@ def test_a_write_that_raises_another_error_is_outcome_unknown_and_closed(first: 
     err = BrokenPipeError()
     conn = _Conn(err, first)
     gate = _one_shot_gate(_OneShot(conn))
-    d = gate.send("rcpt-1", DEST, WIRE)
+    d = gate.send("rcpt-1", SEALED)
     assert (d.state, d.reason, d.error, d.bytes_sent) == (
         S.OUTCOME_UNKNOWN,
         "TRANSPORT_ERROR",
@@ -636,7 +643,7 @@ def test_a_write_that_raises_another_error_is_outcome_unknown_and_closed(first: 
 def test_an_interrupt_during_a_write_ends_the_attempt_and_is_raised_again() -> None:
     conn = _Conn(KeyboardInterrupt(), 0)
     gate = _one_shot_gate(_OneShot(conn))
-    d = gate.begin("rcpt-1", DEST, WIRE)
+    d = gate.begin("rcpt-1", SEALED)
     with pytest.raises(KeyboardInterrupt):
         d.step()
     assert (d.state, d.reason) == (S.OUTCOME_UNKNOWN, "TRANSPORT_ERROR")
@@ -660,7 +667,7 @@ def test_a_failed_write_is_definite_only_when_nothing_was_sent(
     gate, transport, _ = _gate()
     transport.write_scripts.append(script)
     gate.accept_receipt(_receipt(1))
-    d = gate.send("rcpt-1", DEST, WIRE)
+    d = gate.send("rcpt-1", SEALED)
     assert (d.state, d.reason, d.bytes_sent) == (state, "WRITE_FAILED", sent)
 
 
@@ -681,7 +688,7 @@ def test_an_adapter_that_wrote_and_then_failed_is_outcome_unknown() -> None:
 
     lying = _Lying()
     gate = _one_shot_gate(_OneShot(lying))
-    d = gate.send("rcpt-1", DEST, WIRE)
+    d = gate.send("rcpt-1", SEALED)
     assert (d.state, d.reason, d.bytes_sent) == (S.OUTCOME_UNKNOWN, "WRITE_FAILED", 0)
     assert len(lying.received) == 5
     assert TransportFailedError("x").nothing_sent is False
@@ -691,7 +698,7 @@ def test_an_open_failure_is_still_definite() -> None:
     gate, transport, _ = _gate()
     transport.open_faults.append("fail")
     gate.accept_receipt(_receipt(1))
-    d = gate.send("rcpt-1", DEST, WIRE)
+    d = gate.send("rcpt-1", SEALED)
     assert (d.state, d.reason) == (S.FAILED_DEFINITE, "OPEN_FAILED")
 
 
@@ -703,7 +710,7 @@ def test_a_pep_instance_id_is_used_once() -> None:
     old = _receipt(1)
     gate, _, _ = _gate(transport=transport, instances=instances)
     gate.accept_receipt(old)
-    assert gate.send("rcpt-1", DEST, WIRE).state is S.REQUEST_SENT_POSSIBLY
+    assert gate.send("rcpt-1", SEALED).state is S.REQUEST_SENT_POSSIBLY
     for start in (0.0, 1000.0):
         with pytest.raises(EgressRefusedError) as exc:
             SendGate(
@@ -713,11 +720,13 @@ def test_a_pep_instance_id_is_used_once() -> None:
                 transport=transport,
                 margin=MARGIN,
                 instances=instances,
+                registry=registry(),
+                key=SEAL_KEY,
             )
         assert exc.value.reason == "PEP_INSTANCE_REUSED"
     other, _, _ = _gate(pep_instance_id="pep-2", transport=transport, instances=instances)
     other.accept_receipt(old)
-    d = other.begin("rcpt-1", DEST, WIRE)
+    d = other.begin("rcpt-1", SEALED)
     assert (d.state, d.reason) == (S.ABORTED_BEFORE_DISPATCH, "PEP_MISMATCH")
     assert _opens(transport) == 1
     assert instances.calls == [PEP, PEP, PEP, "pep-2"]

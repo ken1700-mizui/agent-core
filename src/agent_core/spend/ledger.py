@@ -36,6 +36,11 @@ mark before it answers ``UNAVAILABLE``, so a ledger of any size loads over enoug
 windows. A checkpoint that cannot be loaded or saved is
 ``SpendStoreError("CHECKPOINT_UNAVAILABLE")``.
 
+``hold_call`` (G12) writes a ``CALL_HOLD``: the hold of one call before it is sent. The
+ledger refuses it in a stopped month, above the allocation's rest or above the month's
+cap; the call may be sent only when it returns. ``record_usage_floor`` (G12) writes a
+restore's ``USAGE_FLOOR`` and then the month stop it may owe.
+
 ``settle_unsent_hold`` (G06e) settles, with ``kept=0``, a hold the ledger shows was
 not sent (``HoldView.unsent``); any other hold is ``HOLD_MAY_HAVE_BEEN_SENT``.
 """
@@ -66,6 +71,7 @@ from agent_core.spend.store import (
 from agent_core.spend.types import (
     Allocate,
     Body,
+    CallHold,
     Charge,
     EnvelopeClose,
     EnvelopeOpen,
@@ -76,12 +82,14 @@ from agent_core.spend.types import (
     Release,
     Signature,
     SignedEntry,
+    UsageFloor,
     idempotency_key,
 )
 
 MAX_ATTEMPTS = 3
 
 _STOP_PENDING = {
+    "USAGE_FLOOR": "FLOORED_STOP_PENDING",
     "CHARGE": "CHARGED_STOP_PENDING",
     "HOLD_NEXT_MONTH": "HELD_STOP_PENDING",
     "HOLD_SETTLE": "SETTLED_STOP_PENDING",
@@ -259,6 +267,30 @@ class SpendLedger:
             Release(alloc_id=alloc_id, release_id=release_id, release_amount=release_amount)
         )
 
+    def hold_call(self, *, alloc_id: str, hold_id: str, month: str, amount: int) -> SignedEntry:
+        """G12: hold ``amount`` (the call's largest cost) of ``alloc_id`` for one call made
+        in the budget month ``month``, before it is sent. The call may be sent only when
+        this returns. ``SpendRefusedError`` when the ledger does not give the hold:
+        ``UNKNOWN_ALLOCATION``, ``ALLOCATION_RELEASED``, ``HOLD_MONTH_MISMATCH``,
+        ``MONTH_STOPPED``, ``ABOVE_ALLOCATION`` or ``OVER_MONTH_CAP``; nothing is written.
+        The hold is the allocation's ``pending_unknown`` from then on: the ``CHARGE``
+        after the call sets the totals (an answered call's real cost, a call that was
+        not sent without its hold, a call whose outcome is unknown with it kept)."""
+        return self._write(CallHold(alloc_id=alloc_id, hold_id=hold_id, month=month, amount=amount))
+
+    def record_usage_floor(
+        self, *, month: str, floor: int, witness_seq: int, witness_hash: str
+    ) -> SignedEntry:
+        """G12: record that a restore found ``month`` used up to ``floor`` (the restore
+        gate's ``usage_floor``), decided at the witness head ``witness_seq`` /
+        ``witness_hash``. The month's count is raised to the floor if it is below and
+        never lowered; the same record again is found by its key (month and witness
+        seq) and adds nothing, and another floor under that key is a
+        ``SpendConflictError``. The month stop it may owe is written after it."""
+        return self._write_then_stops(
+            UsageFloor(month=month, floor=floor, witness_seq=witness_seq, witness_hash=witness_hash)
+        )
+
     def hold_next_month(
         self, *, hold_id: str, alloc_id: str, month: str, call_id: str, amount: int
     ) -> SignedEntry:
@@ -371,7 +403,7 @@ class SpendLedger:
 
     def _write_then_stops(
         self,
-        body: Charge | HoldNextMonth | HoldSettle,
+        body: Charge | HoldNextMonth | HoldSettle | UsageFloor,
         guard: Callable[[SpendLedgerState], None] | None = None,
     ) -> SignedEntry:
         entry = self._write(body, guard)

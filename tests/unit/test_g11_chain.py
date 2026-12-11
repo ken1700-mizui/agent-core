@@ -9,8 +9,11 @@ every refusal asserted here names the stage and the part's own reason.
 
 The seven scenes of the instruction are ``test_s1_`` to ``test_s7_``. ``test_gap_``
 tests fix today's behaviour where a mouth is missing between two parts (the document's
-list), so the list is checked, not only written. No socket leaves the process, no file
-is written, no real clock is read.
+list), so the list is checked, not only written. G12 (docs/reviews/G12_GAP_FIXES.md)
+closed GAP-4/6 at the gate, GAP-5, GAP-7, GAP-9 and GAP-19: their tests are now
+``test_closed_`` and assert the opposite of what G11 found, by the part alone; the scenes
+pass by the parts' own checks (stage ``HOLD`` is the Spend Ledger's refusal). No socket
+leaves the process, no file is written, no real clock is read.
 """
 
 from __future__ import annotations
@@ -33,8 +36,9 @@ from agent_core.safety.sag_checks import Label, RequestStep
 from agent_core.spend.binding import BindingState
 from agent_core.spend.chain import entry_hash
 from agent_core.spend.errors import SpendRefusedError
+from agent_core.spend.ledger import SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
-from agent_core.spend.types import MonthStop, SignedEntry
+from agent_core.spend.types import MonthStop, SignedEntry, UsageFloor
 from agent_core.types.safety import SecretKey
 from agent_core_egress.check import Approval
 from agent_core_egress.destination import DataLabel
@@ -46,12 +50,13 @@ from agent_core_egress.gate import (
     SendGate,
     may_retry_automatically,
 )
-from agent_core_egress.request import request_hash, seal
+from agent_core_egress.request import SealedRequest, request_hash, seal
 from pre3a_support.chain import (
     CANARY,
     DEC,
     DEST,
     JAN,
+    LEDGER_ID,
     OTHER_DEST,
     PATH,
     SEAL_KEY,
@@ -64,6 +69,8 @@ from pre3a_support.chain import (
     action_digest,
     bare,
     body_of,
+    owner_signer,
+    p1_signer,
 )
 from pre3a_support.egress_fakes import FakeConnection, FakePepInstances, FakeTransport
 
@@ -107,6 +114,17 @@ def _attempt(result: CallResult) -> AttemptState:
     return result.dispatch.state
 
 
+def _sealed(
+    chain: Chain, body: bytes, max_cost: int, *, path: str = PATH, dest: str = DEST
+) -> SealedRequest:
+    """The sealed request the chain makes of ``body`` (the same seal as ``Chain.call``)."""
+    request = chain.build(body, path, dest)
+    action = action_digest(dest, request_hash(request, SEAL_KEY), max_cost)
+    return seal(
+        request, labels=frozenset({DataLabel.INTERNAL}), action_hash=bare(action), key=SEAL_KEY
+    )
+
+
 def _reason(call: Callable[[], object]) -> str:
     with pytest.raises(SpendRefusedError) as exc:
         call()
@@ -138,8 +156,9 @@ def test_s1_an_approved_call_passes_every_gate_and_its_charge_matches_the_ledger
     chain.answer(result, actual=25)
     assert _attempt(result) is AttemptState.COMPLETED
     chain.finish_run("run-1")
-    # the ledger: one allocation, one charge of the real cost, the rest released
-    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE", "CHARGE", "RELEASE"]
+    # the ledger: one allocation, the call's hold (G12), one charge of the real cost
+    # in the hold's place, the rest released
+    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE", "CALL_HOLD", "CHARGE", "RELEASE"]
     state = chain.state()
     view = state.allocation("alloc-run-1")
     assert view is not None
@@ -294,13 +313,16 @@ def test_s2_a_run_above_its_plan_and_a_call_above_its_allocation_stop() -> None:
     # a call approved for more than the allocation has left
     big = chain.owner_approves(BODY, max_cost=101)
     result = chain.call("run-1", big, body=BODY)
-    assert (result.stage, result.reason) == ("BUDGET", "ABOVE_ALLOCATION")
+    # G12: the Spend Ledger itself refuses the hold (it was the glue's look in G11)
+    assert (result.stage, result.reason) == ("HOLD", "ABOVE_ALLOCATION")
+    assert chain.exact_uses == {}  # refused before the approval was used
     first = chain.call("run-1", chain.owner_approves(BODY, max_cost=70), body=BODY)
     chain.answer(first, actual=70)
     second_body = body_of("a second draft")
     second = chain.call("run-1", chain.owner_approves(second_body, max_cost=31), body=second_body)
-    assert (second.stage, second.reason) == ("BUDGET", "ABOVE_ALLOCATION")
+    assert (second.stage, second.reason) == ("HOLD", "ABOVE_ALLOCATION")
     assert len(_wire(chain)) == 1
+    assert _kinds(chain).count("CALL_HOLD") == 1  # a refused hold leaves no record
 
 
 # ---------------------------------------------------------------- scene 3: the month's limits
@@ -314,11 +336,26 @@ def test_s3_an_allocation_above_the_month_cap_or_the_envelope_stops() -> None:
     assert _kinds(chain).count("ALLOCATE") == 2
     binding = chain.book.binding_for_plan("plan-3")
     assert binding is not None
-    # the refused Run holds its plan (GAP-19): it cannot be bound to another run id
-    assert binding.state is BindingState.BOUND
+    # G12 (was GAP-19, where the refused Run kept its plan BOUND for good): the binding
+    # of a Run whose ALLOCATE was refused ends void
+    assert binding.state is BindingState.VOID
     result = chain.call("run-3", chain.owner_approves(BODY, max_cost=10), body=BODY)
-    assert (result.stage, result.reason) == ("BUDGET", "NO_ALLOCATION")
+    assert (result.stage, result.reason) == ("HOLD", "UNKNOWN_ALLOCATION")
     assert _nothing_left(chain)
+    # the void binding is of no use, under the old approval, for any run id
+    assert _reason(lambda: chain.start_run("plan-3", "run-3")) == "BINDING_VOID"
+    assert _reason(lambda: chain.start_run("plan-3", "run-3b")) == "BINDING_VOID"
+    # the same plan is bound again only under a new approval of the owner
+    chain.owner_spend_approval(("plan-3", 50), approval_id="appr-2")
+    assert _reason(lambda: chain.start_run("plan-3", "run-3b")) == "BINDING_OF_ANOTHER_APPROVAL"
+    assert (
+        _reason(lambda: chain.start_run("plan-3", "run-3", approval_id="appr-2"))
+        == "RUN_ALREADY_BOUND"
+    )
+    again = chain.start_run("plan-3", "run-3b", approval_id="appr-2")
+    assert (again.approval_id, again.state) == ("appr-2", BindingState.BOUND)
+    assert chain.state().month_usage(DEC) == 250
+    assert chain.call("run-3b", chain.owner_approves(BODY, max_cost=10), body=BODY).sent
 
 
 def _overrun(chain: Chain) -> SignedEntry:
@@ -342,8 +379,10 @@ def test_s3_a_stopped_month_passes_nothing_until_the_owner_resumes_it() -> None:
     body = body_of("run 2's draft")
     approved = chain.owner_approves(body, max_cost=40)
     held = chain.call("run-2", approved, body=body)
-    assert (held.stage, held.reason) == ("BUDGET", "MONTH_STOPPED")
+    # G12 (was GAP-5): the ledger refuses the hold of a stopped month
+    assert (held.stage, held.reason) == ("HOLD", "MONTH_STOPPED")
     assert len(_wire(chain)) == sent_before
+    assert approved.approval_id not in chain.exact_uses  # and the approval is not used
     # a resume that the owner did not sign changes nothing
     forged = HmacSha256Signer(key=b"z" * 32, key_id="owner-spend-1")
     with pytest.raises(SpendRefusedError) as exc:
@@ -359,8 +398,7 @@ def test_s3_a_stopped_month_passes_nothing_until_the_owner_resumes_it() -> None:
     chain.owner_resumes(stop)
     assert not chain.state().month_stopped(DEC)
     assert chain.call("run-2", approved, body=body).sent
-    # plan 3 was bound by the refused start (GAP-19); a fourth plan would need a new approval
-    assert _kinds(chain)[-1] == "MONTH_RESUME"
+    assert _kinds(chain)[-2:] == ["MONTH_RESUME", "CALL_HOLD"]
 
 
 def test_s3_a_month_over_its_cap_stays_stopped_and_the_next_month_is_open() -> None:
@@ -382,7 +420,8 @@ def test_s3_a_month_over_its_cap_stays_stopped_and_the_next_month_is_open() -> N
     assert state.allocation("alloc-run-3").month == JAN  # type: ignore[union-attr]
     # December's Run does not go on in January (E 39: a new Run, approval and ALLOCATE)
     old = chain.call("run-1", chain.owner_approves(BODY, max_cost=1), body=BODY)
-    assert (old.stage, old.reason) == ("BUDGET", "MONTH_STOPPED")
+    # the ledger names the month first: the hold is for January, the allocation December's
+    assert (old.stage, old.reason) == ("HOLD", "HOLD_MONTH_MISMATCH")
 
 
 def test_s3_no_call_starts_too_close_to_the_month_boundary() -> None:
@@ -411,8 +450,7 @@ def test_s4_a_lost_answer_is_unknown_keeps_the_hold_and_is_not_sent_again() -> N
     assert view is not None
     assert (view.actual_confirmed, view.pending_unknown, view.usage) == (0, 40, 100)
     # nothing sends it again: not the gate, not the approval, not the retry rule
-    wire = _wire(chain)[0]
-    again = chain.p3.gate.send(result.receipt_id, DEST, wire)
+    again = chain.p3.gate.send(result.receipt_id, _sealed(chain, BODY, 40))
     assert (again.state, again.reason) == (
         AttemptState.ABORTED_BEFORE_DISPATCH,
         "RECEIPT_NOT_ISSUED",
@@ -493,7 +531,11 @@ def test_s4_a_send_that_definitely_failed_holds_nothing_but_uses_the_approval() 
         AttemptState.FAILED_DEFINITE,
         "OPEN_FAILED",
     )
-    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE"]
+    # the hold taken before the permit is given back: nothing left the host
+    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE", "CALL_HOLD", "CHARGE"]
+    view = chain.state().allocation("alloc-run-1")
+    assert view is not None
+    assert (view.actual_confirmed, view.pending_unknown) == (0, 0)
     # no automatic second try: the owner approves again for a new attempt
     assert chain.call("run-1", approved, body=BODY).reason == "USED"
     assert chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY).sent
@@ -676,8 +718,16 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
     assert decision.blocked == ()
     # R6: the restored ledger is behind; the month counts what the witness saw
     assert decision.ledger_rolled_back
-    assert restored.state().month_usage(DEC) == 25
     assert dict(decision.usage_floor) == {DEC: 85}
+    # G12 (was GAP-9): the correction is a record of the ledger, tied to the witness head
+    assert restored.state().month_usage(DEC) == 85
+    floor = restored.raw_store.entries[len(backup.entries)].body
+    assert isinstance(floor, UsageFloor)
+    assert (floor.month, floor.floor) == (DEC, 85)
+    assert (floor.witness_seq, floor.witness_hash) == (
+        decision.witness_head,
+        decision.witness_head_hash,
+    )
     assert [(c.month, c.restored, c.corrected) for c in decision.ledger_corrections] == [
         (DEC, 25, 85)
     ]
@@ -698,6 +748,7 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
     assert new.owner_epoch == old_gens.owner_epoch + 1
     assert not decision.accepts_permit(old_gens.owner_epoch, old_gens.access_epoch)
     assert restored.p3.gate.revocation_gen == new.revocation_gen
+    old_request = _sealed(restored, BODY, 40)
     stale = Receipt(
         receipt_id="rcpt-old",
         permit_id="permit-old",
@@ -706,10 +757,12 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
         revocation_gen=old_gens.revocation_gen,
         expires_mono=restored.mono.now() + 60,
         approval_expires_mono=restored.mono.now() + 60,
+        request_hash=old_request.request_hash,
+        destination_id=DEST,
     )
     restored.p3.gate.accept_receipt(stale)
     restored.p3.gate.grant_lease(3.0)
-    assert restored.p3.gate.send("rcpt-old", DEST, b"x").reason == "REVOKED_GEN"
+    assert restored.p3.gate.send("rcpt-old", old_request).reason == "REVOKED_GEN"
     with pytest.raises(EgressRefusedError) as exc:
         SendGate(
             pep_instance_id=chain.p3.pep_instance_id,  # the PEP id from before the crash
@@ -718,6 +771,8 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
             transport=FakeTransport(),
             margin=0.5,
             instances=restored.durable.instances,
+            registry=restored.registry,
+            key=SEAL_KEY,
         )
     assert exc.value.reason == "PEP_INSTANCE_REUSED"
     assert old_gate.revocation_gen < new.revocation_gen
@@ -728,20 +783,29 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
         )
     assert stale_epoch.value.reason == "EPOCH_STALE"
     # the owner approves anew: a new envelope and a new approval in the new epoch
-    restored.owner_opens_envelope("envl-2", amount=275, monthly_cap=300)
+    # The ledger counts the lost Run 2 (60) itself now: the month is at 85, so an
+    # envelope of 275 does not fit under the cap of 300 (in G11 the ledger took it and
+    # only the glue's own sum refused the Run), 215 does.
+    assert (
+        _reason(lambda: restored.owner_opens_envelope("envl-2", amount=275, monthly_cap=300))
+        == "OVER_MONTH_CAP"
+    )
+    restored.envelope_ids.discard("envl-2")
+    restored.owner_opens_envelope("envl-2", amount=215, monthly_cap=300)
     restored.owner_spend_approval(
         ("plan-4", 100), ("plan-5", 100), ("plan-6", 60), ("plan-7", 15), approval_id="appr-2"
     )
     restored.start_run("plan-4", "run-4", approval_id="appr-2")
     restored.start_run("plan-5", "run-5", approval_id="appr-2")
-    # The restored ledger counts 25 + 200 = 225 and would take 60 more under the cap of
-    # 300. With the lost Run 2 (60) the month is at 285: 60 more is refused, 15 fits.
-    assert restored.state().month_usage(DEC) == 225
+    # 85 + 200 = 285: 60 more is refused by the ledger, 15 fits.
+    assert restored.state().month_usage(DEC) == 285
     assert (
         _reason(lambda: restored.start_run("plan-6", "run-6", approval_id="appr-2"))
-        == "OVER_MONTH_CAP_AFTER_RESTORE"
+        == "OVER_MONTH_CAP"
     )
+    assert restored.book.binding_for_plan("plan-6").state is BindingState.VOID  # type: ignore[union-attr]
     restored.start_run("plan-7", "run-7", approval_id="appr-2")
+    assert restored.state().month_usage(DEC) == 300
     body = body_of("a draft after the restore")
     result = restored.call("run-4", restored.owner_approves(body, max_cost=40), body=body)
     assert result.sent
@@ -757,7 +821,7 @@ def test_s6_an_exact_approval_from_before_the_crash_is_not_valid_again() -> None
     _decision, restored = chain.restore(backup)
     restored.owner_resumes_after_restore()
     result = restored.call("run-1", used, body=BODY)
-    assert (result.stage, result.reason) == ("BUDGET", "ABOVE_ALLOCATION")  # run 1 is released
+    assert (result.stage, result.reason) == ("HOLD", "ALLOCATION_RELEASED")  # the ledger's own
     assert _nothing_left(restored)
 
 
@@ -809,16 +873,33 @@ def test_s7_a_registered_secret_in_the_body_stops_at_the_sag(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", sorted(SECRET_PATHS))
-def test_s7_a_registered_secret_in_the_path_stops_at_the_inspector(name: str) -> None:
+def test_s7_a_registered_secret_in_the_path_stops_at_the_sag(name: str) -> None:
+    """G12, decision point 6 (was GAP-7 and GAP-21 for the path): in G11 the SAG saw the
+    body only, so a secret in the path stopped at the inspector, after the one-time
+    approval was used. The request record now carries its head: the SAG stops it first."""
     chain = _running()
     path, reason = SECRET_PATHS[name]
     approved = chain.owner_approves(BODY, max_cost=10, path=path)
     result = chain.call("run-1", approved, body=BODY, path=path)
-    assert (result.stage, result.reason) == ("INSPECT", reason)
-    assert result.order is RequestStep.PERMIT_CONSUMED  # C2 4.3: the inspector is after it
+    assert (result.stage, result.reason, result.order) == (
+        "SAG",
+        "CREDENTIAL_FOUND",
+        RequestStep.REFUSED,
+    )
     assert _nothing_left(chain)
     assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE"]
-    assert chain.exact_uses == {approved.approval_id: 1}  # the approval is spent (GAP-21)
+    assert chain.exact_uses == {}  # the approval is not used
+    assert chain.request_records == []
+    (facts,) = chain.sag_audit.records
+    assert not facts.allowed
+    assert {f.view.startswith("head_") for f in facts.findings} == {True}
+    record = repr(facts.to_record())
+    assert SECRET not in record
+    assert CANARY not in record
+    # the Gateway's own inspector still refuses the same request without the SAG
+    with pytest.raises(EgressRefusedError) as exc:
+        chain.p3.inspect(_sealed(chain, BODY, 10, path=path))
+    assert exc.value.reason == reason
 
 
 def test_s7_a_base64_secret_in_the_path_stops() -> None:
@@ -827,9 +908,12 @@ def test_s7_a_base64_secret_in_the_path_stops() -> None:
     result = chain.call(
         "run-1", chain.owner_approves(BODY, max_cost=10, path=path), body=BODY, path=path
     )
-    assert result.stage == "INSPECT"
-    assert result.reason.startswith("INSPECT:")
+    assert (result.stage, result.reason) == ("SAG", "CREDENTIAL_FOUND")
+    assert chain.exact_uses == {}
     assert _nothing_left(chain)
+    with pytest.raises(EgressRefusedError) as exc:
+        chain.p3.inspect(_sealed(chain, BODY, 10, path=path))
+    assert exc.value.reason.startswith("INSPECT:")
 
 
 def test_s7_the_same_text_without_the_secret_passes() -> None:
@@ -842,66 +926,109 @@ def test_s7_the_same_text_without_the_secret_passes() -> None:
 # ---------------------------------------------------------------- the missing mouths, as they are
 
 
-def test_gap_the_gate_alone_sends_any_bytes_for_a_valid_receipt() -> None:
-    """GAP-4, GAP-6: a Receipt names no request and no destination; the gate sends what
-    it is handed. Only the caller ties the checked request to the wire."""
-    chain = _running()
-    receipt = Receipt(
-        receipt_id="rcpt-free",
-        permit_id="permit-free",
-        attempt_id="att-free",
-        pep_instance_id=chain.p3.pep_instance_id,
-        revocation_gen=chain.p3.gate.revocation_gen,
-        expires_mono=chain.mono.now() + 60,
-        approval_expires_mono=chain.mono.now() + 60,
+def _free_receipt(chain: Chain, receipt_id: str, sealed: SealedRequest) -> None:
+    """A valid Receipt for ``sealed``, handed to the gate without the chain's steps."""
+    chain.p3.gate.accept_receipt(
+        Receipt(
+            receipt_id=receipt_id,
+            permit_id=f"permit-{receipt_id}",
+            attempt_id=f"att-{receipt_id}",
+            pep_instance_id=chain.p3.pep_instance_id,
+            revocation_gen=chain.p3.gate.revocation_gen,
+            expires_mono=chain.mono.now() + 60,
+            approval_expires_mono=chain.mono.now() + 60,
+            request_hash=sealed.request_hash,
+            destination_id=sealed.request.destination_id,
+        )
     )
-    chain.p3.gate.accept_receipt(receipt)
     chain.p3.gate.grant_lease(3.0)
-    assert chain.p3.gate.send("rcpt-free", OTHER_DEST, b"never approved").written
-    # the glue's entry (FakeP3.send) does refuse a request it has not checked
-    approved = chain.owner_approves(BODY, max_cost=10)
-    sealed = seal(
-        chain.build(BODY),
-        labels=frozenset(),
-        action_hash=bare(approved.signed.approval.action_hash),
-        key=SEAL_KEY,
-    )
+
+
+def test_closed_the_gate_alone_sends_only_the_request_and_destination_of_its_receipt() -> None:
+    """G12 closed GAP-4 (the gate's entrance) and GAP-6. G11 found: a Receipt named no
+    request and no destination, and the gate sent ``b"never approved"`` to another
+    destination for any valid Receipt. Now the gate, called directly, builds the bytes
+    itself and sends only what its Receipt names, once."""
+    chain = _running()
+    gate = chain.p3.gate
+    approved = _sealed(chain, BODY, 10)
+    # other bytes: refused, and the Receipt is spent
+    _free_receipt(chain, "rcpt-1", approved)
+    other = gate.send("rcpt-1", _sealed(chain, body_of("never approved"), 10))
+    assert (other.state, other.reason) == (AttemptState.ABORTED_BEFORE_DISPATCH, "REQUEST_MISMATCH")
+    assert gate.receipt_state("rcpt-1") is ReceiptState.NOT_DISPATCHED
+    assert gate.send("rcpt-1", approved).reason == "RECEIPT_NOT_ISSUED"
+    # another destination, with the approved body
+    _free_receipt(chain, "rcpt-2", approved)
+    elsewhere = gate.send("rcpt-2", _sealed(chain, BODY, 10, dest=OTHER_DEST))
+    assert elsewhere.reason == "DESTINATION_MISMATCH"
+    # raw bytes are not taken at all
+    _free_receipt(chain, "rcpt-3", approved)
     with pytest.raises(EgressRefusedError) as exc:
-        chain.p3.send(sealed, "rcpt-free")
-    assert exc.value.reason == "NOT_CHECKED"
+        gate.send("rcpt-3", b"never approved")  # type: ignore[arg-type]
+    assert exc.value.reason == "BAD_REQUEST"
+    assert _nothing_left(chain)
+    # the Receipt's own request goes out, to its destination, and only once
+    assert gate.send("rcpt-3", approved).written
+    (wire,) = _wire(chain)
+    assert wire.endswith(b"\r\n\r\n" + BODY)
+    assert chain.p3.transport.connections[0].destination_id == DEST
+    assert gate.send("rcpt-3", approved).reason == "RECEIPT_NOT_ISSUED"
+    assert len(_wire(chain)) == 1
 
 
-def test_gap_the_ledger_alone_takes_a_call_of_a_stopped_month() -> None:
-    """GAP-5: the stop refuses ALLOCATE and ENVELOPE_OPEN; a CHARGE of a Run that already
-    has its allocation is still written. Refusing the send is the caller's work."""
+def test_closed_the_ledger_alone_refuses_the_hold_of_a_stopped_month() -> None:
+    """G12 closed GAP-5. G11 found: nothing under ``src`` refused a call of a stopped
+    month; the glue looked itself. Now the Spend Ledger refuses the hold a call needs
+    (CALL_HOLD). A CHARGE is a record of what happened and is still written."""
     chain = _running()
     chain.start_run("plan-2", "run-2")
     _overrun(chain)
     assert chain.state().month_stopped(DEC)
+    entries = len(chain.raw_store.entries)
+    hold = lambda: chain.ledger.hold_call(  # noqa: E731
+        alloc_id="alloc-run-2", hold_id="hold-x", month=DEC, amount=1
+    )
+    assert _reason(hold) == "MONTH_STOPPED"
+    assert len(chain.raw_store.entries) == entries
     chain.ledger.charge(
         alloc_id="alloc-run-2", charge_id="c-x", actual_confirmed=50, pending_unknown=0
     )
     assert chain.state().allocation("alloc-run-2").actual_confirmed == 50  # type: ignore[union-attr]
 
 
-def test_gap_the_ledger_alone_forgets_what_the_restore_gate_corrected() -> None:
-    """GAP-9: the restore gate hands out a usage floor and corrections; the Spend Ledger
-    has no record or argument that takes them. Without the caller's own sum, the month
-    takes 25 + 275 although 60 more were spent before the crash."""
+def test_closed_the_ledger_alone_keeps_what_the_restore_gate_corrected() -> None:
+    """G12 closed GAP-9. G11 found: the ledger had no record for the restore gate's
+    correction, and took 25 + 275 under a cap of 300 although 60 more were spent before
+    the crash. Now the correction is a USAGE_FLOOR record: a ledger read again from the
+    stored records alone has the corrected count and refuses."""
     chain, backup = _history()
     decision, restored = chain.restore(backup)
     restored.owner_resumes_after_restore()
     assert dict(decision.usage_floor) == {DEC: 85}
-    restored.owner_opens_envelope("envl-2", amount=275, monthly_cap=300)
-    restored.ledger.allocate(
-        alloc_id="alloc-direct",
-        run_plan_id="plan-x",
-        run_id="run-x",
-        env_id="env-a",
-        month=DEC,
-        amount_max=275,
+    alone = SpendLedger(
+        store=restored.raw_store,
+        signer=p1_signer(),
+        owner_verifier=owner_signer(),
+        ledger_id=LEDGER_ID,
     )
-    assert restored.state().month_usage(DEC) == 300  # 85 + 275 = 360 in truth
+    assert alone.state().month_usage(DEC) == 85
+    assert alone.state().usage_floor_extra(DEC) == 60
+    open_275 = lambda: alone.open_envelope(  # noqa: E731
+        envelope_id="envl-2", env_id="env-a", month=DEC, amount=275, monthly_cap=300
+    )
+    assert _reason(open_275) == "OVER_MONTH_CAP"
+    # the same correction again is the same record: it does not count twice
+    entries = len(restored.raw_store.entries)
+    assert decision.witness_head_hash is not None
+    alone.record_usage_floor(
+        month=DEC,
+        floor=85,
+        witness_seq=decision.witness_head,
+        witness_hash=decision.witness_head_hash,
+    )
+    assert len(restored.raw_store.entries) == entries
+    assert alone.state().month_usage(DEC) == 85
 
 
 def test_gap_a_permit_of_another_scope_is_issued_before_the_pep_has_the_generation() -> None:

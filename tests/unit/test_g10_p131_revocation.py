@@ -28,6 +28,7 @@ from agent_core.safety.revocation import (
 from agent_core_egress.gate import Receipt, SendGate
 from agent_core_egress.transport import TransportFailedError
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
+from pre3a_support.gate_requests import KEY, SEALED, registry
 
 C = RevocationCause
 K = EvidenceKind
@@ -80,11 +81,15 @@ def test_p131_the_next_revocations_ack_does_not_enforce_the_unclosed_one() -> No
         transport=transport,
         margin=0.5,
         instances=FakePepInstances(),
+        registry=registry(),
+        key=KEY,
     )
     gate.grant_lease(3.0)
     transport.write_scripts.append([2])
     gate.accept_receipt(
         Receipt(
+            request_hash=SEALED.request_hash,  # G12: the Receipt names its request
+            destination_id=SEALED.request.destination_id,
             receipt_id="rcpt-1",
             permit_id="permit-1",
             attempt_id="att-1",
@@ -94,7 +99,7 @@ def test_p131_the_next_revocations_ack_does_not_enforce_the_unclosed_one() -> No
             approval_expires_mono=1200.0,
         )
     )
-    gate.begin("rcpt-1", "fake-model", b"POST / HTTP/1.1\r\n\r\nxxxxxxxx").step()
+    gate.begin("rcpt-1", SEALED).step()
 
     def broken_close(_conn: Any) -> None:
         raise TransportFailedError("FAKE_CLOSE_FAILURE")

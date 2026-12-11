@@ -49,6 +49,14 @@ G08c (P129; docs/reviews/G08C_P129_FIXES.md):
 - #6 ``repr(StoreRequest)`` shows the data's size only. Reasons and the audited facts
   never carry the data; a traceback printed with its local variables can (a limit).
 
+G12 (G11 decision point 6): a request record is shown with its head. ``request_head``
+gives the one form of a request's method, path, query and headers; a ``StoreRequest``
+of ``REQUEST_RECORD`` carries it in ``head``. The head is scanned as the data is (its
+findings' views start with ``head_``; paths are measured a segment at a time), counts
+for the size and the encoding rules and is part of the audited hash. A body for
+``REQUEST_RECORD`` without a head is refused (``REQUEST_HEAD_REQUIRED``), so a secret in
+a path is found here, before the request's approval is used.
+
 G06g (Q15 3-2): a secret of fewer than two kinds of characters once squeezed (a common
 word, words joined by separators, digits alone) is not registered (``SECRET_TOO_WEAK``).
 """
@@ -63,7 +71,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Collection, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Protocol
 
@@ -99,6 +107,7 @@ ENTROPY_BITS = 4.0
 MAX_FINDINGS = 32
 _FP_DOMAIN = b"agent-core/sag/fingerprint/v2\n"
 _DATA_DOMAIN = b"agent-core/sag/data/v1\n"
+_RECORD_DOMAIN = b"agent-core/sag/request-record/v1\n"  # G12: a head and its data
 _ACTION_DOMAIN = b"agent-core/sag/action/v1\n"
 _FINDING_DOMAIN = b"agent-core/sag/finding/v1\n"
 
@@ -196,7 +205,9 @@ def _count(value: object) -> bool:
 @dataclass(frozen=True, slots=True, repr=False)
 class StoreRequest:
     """C2 4.1's ``store(target, data, labels, purpose, lineage)``: ``data`` is the
-    plain bytes before encryption. Its repr shows the data's size only (G08c #6)."""
+    plain bytes before encryption. Its repr shows the data's size only (G08c #6).
+    ``head`` (G12) is a request record's head (``request_head``); only
+    ``REQUEST_RECORD`` has one."""
 
     target: Target
     form: Form
@@ -206,12 +217,15 @@ class StoreRequest:
     lineage_ref: str | None
     retention_days: int
     profile: Profile
+    head: bytes = b""
 
     def __post_init__(self) -> None:
         ok = (
             type(self.target) is Target
             and type(self.form) is Form
             and type(self.data) is bytes
+            and type(self.head) is bytes
+            and (not self.head or self.target is Target.REQUEST_RECORD)
             and type(self.labels) is frozenset
             and all(type(label) is Label for label in self.labels)
             and _optional_ref(self.encryption_key_id)
@@ -225,7 +239,8 @@ class StoreRequest:
     def __repr__(self) -> str:
         return (
             f"StoreRequest(target={self.target!r}, form={self.form!r}, "
-            f"data=<{len(self.data)} bytes>, labels={self.labels!r}, "
+            f"data=<{len(self.data)} bytes>, head=<{len(self.head)} bytes>, "
+            f"labels={self.labels!r}, "
             f"encryption_key_id={self.encryption_key_id!r}, lineage_ref={self.lineage_ref!r}, "
             f"retention_days={self.retention_days!r}, profile={self.profile!r})"
         )
@@ -548,10 +563,15 @@ def _facts(
     audit_key: bytes,
 ) -> SagAuditFacts:
     unique = tuple(dict.fromkeys(reasons))
-    data_hash = _hmac(audit_key, _DATA_DOMAIN, req.data)
+    size = len(req.data) + len(req.head)
+    if req.head:  # G12: the head is part of what was decided
+        framed = len(req.head).to_bytes(8, "big") + req.head + req.data
+        data_hash = _hmac(audit_key, _RECORD_DOMAIN, framed)
+    else:
+        data_hash = _hmac(audit_key, _DATA_DOMAIN, req.data)
     names = tuple(sorted(label.value for label in labels))
     action = json.dumps(
-        [req.target.value, req.form.value, req.profile.value, names, len(req.data), data_hash],
+        [req.target.value, req.form.value, req.profile.value, names, size, data_hash],
         separators=(",", ":"),
     ).encode()
     return SagAuditFacts(
@@ -561,7 +581,7 @@ def _facts(
         form=req.form,
         profile=req.profile,
         labels=names,
-        size=len(req.data),
+        size=size,
         data_hash=data_hash,
         action_hash=_hmac(audit_key, _ACTION_DOMAIN, action),
         findings=findings,
@@ -578,7 +598,7 @@ def check_store(
         raise SagRefusedError("KEYS_NOT_SEPARATE")
     labels = req.labels or frozenset({Label.CONFIDENTIAL, Label.UNCLASSIFIED})
     # 0. size first: a write over the target's limit is not read further.
-    if len(req.data) > limits.max_bytes[req.target]:
+    if len(req.data) + len(req.head) > limits.max_bytes[req.target]:
         return _facts(req, labels, ["TOO_LARGE"], (), audit_key)
     reasons: list[str] = []
     # G08c #5: in live_smoke a RECORD is one only in the owner's record shape; any
@@ -591,10 +611,18 @@ def check_store(
         reasons.append("CREDENTIAL_LABEL")
     # 2. credentials, in every form.
     findings = scanner.scan(req.data, audit_key, form=Form.BODY if body else Form.RECORD)
+    if req.head:  # G12: a request's head is read as its data is (paths by segment)
+        in_head = scanner.scan(req.head, audit_key, form=Form.RECORD)
+        findings += tuple(replace(f, view="head_" + f.view) for f in in_head)
+        findings = findings[:MAX_FINDINGS]
     if findings:
         reasons.append("CREDENTIAL_FOUND")
     # G08c #1: G05's reading (too deep JSON; still encoded after one decoding).
     reasons.extend(_text_problems(req.data))
+    if req.head:
+        reasons.extend(_text_problems(req.head))
+    elif req.target is Target.REQUEST_RECORD and body:
+        reasons.append("REQUEST_HEAD_REQUIRED")  # G12: never a request without its head
     # 3. the target's rules (C2 4.2).
     if req.target in _RECORDS_ONLY:
         if body:
@@ -617,6 +645,33 @@ def check_store(
     if req.profile is Profile.LIVE_SMOKE and body:
         reasons.append("LIVE_SMOKE_BODY")
     return _facts(req, labels, reasons, findings, audit_key)
+
+
+def request_head(
+    *,
+    method: str,
+    path: str,
+    query: tuple[tuple[str, str], ...],
+    headers: tuple[tuple[str, str], ...],
+) -> bytes:
+    """G12: the head of a request record, in one form: the method and the path on the
+    first line, then a line ``name=value`` for each query pair and a line
+    ``name: value`` for each header, in the request's order (the values as they are in
+    the request, before any encoding for the wire). A part that is not a string or
+    holds a line break is refused (``BAD_REQUEST``)."""
+    pairs = [*query, *headers] if type(query) is tuple and type(headers) is tuple else None
+    if pairs is None or any(type(p) is not tuple or len(p) != 2 for p in pairs):
+        raise SagRefusedError("BAD_REQUEST")
+    parts = [method, path, *(part for pair in pairs for part in pair)]
+    if any(type(p) is not str or "\n" in p or "\r" in p for p in parts):
+        raise SagRefusedError("BAD_REQUEST")
+    lines = [f"{method} {path}"]
+    lines += [f"{name}={value}" for name, value in query]
+    lines += [f"{name}: {value}" for name, value in headers]
+    try:
+        return "".join(line + "\n" for line in lines).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SagRefusedError("BAD_REQUEST") from exc
 
 
 def admit(

@@ -60,6 +60,7 @@ from agent_core_egress.gate import Ack, AttemptState, Dispatch, Receipt, Receipt
 from agent_core_egress.ledger_admin import BackendReadError, LedgerAdminService, PeerCred
 from pre3a_support.admin_fakes import FakeAudit, FakeBackend, SocketPairLink
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
+from pre3a_support.gate_requests import KEY, SEALED, registry
 from pre3a_support.spend_fakes import FakeSpendStore
 
 DEC = "2026-12"
@@ -628,13 +629,14 @@ def test_fold_refuses_a_stored_hold_above_the_allocation() -> None:
 
 PEP = "pep-1"
 DEST = "fake-model"
-WIRE = b"POST /v1/messages HTTP/1.1\r\nhost: fake.local.test:8443\r\n\r\n"
 WAIT = 10.0  # a safety bound on event waits only; no test logic depends on time
 AS = AttemptState
 
 
 def _receipt(n: int) -> Receipt:
     return Receipt(
+        request_hash=SEALED.request_hash,  # G12: the Receipt names its request
+        destination_id=SEALED.request.destination_id,
         receipt_id=f"rcpt-{n}",
         permit_id=f"permit-{n}",
         attempt_id=f"att-{n}",
@@ -654,6 +656,8 @@ def _gate(**kw: Any) -> tuple[SendGate, FakeTransport]:
         transport=transport,
         margin=0.5,
         instances=FakePepInstances(),
+        registry=registry(),
+        key=KEY,
         **kw,
     )
     gate.grant_lease(3.0)
@@ -663,7 +667,7 @@ def _gate(**kw: Any) -> tuple[SendGate, FakeTransport]:
 def _partial(gate: SendGate, transport: FakeTransport, n: int) -> Dispatch:
     transport.write_scripts.append([3])
     gate.accept_receipt(_receipt(n))
-    d = gate.begin(f"rcpt-{n}", DEST, WIRE)
+    d = gate.begin(f"rcpt-{n}", SEALED)
     assert d.step() is False
     assert d.bytes_sent == 3
     return d
@@ -690,7 +694,7 @@ def test_stop_waits_for_a_send_inside_the_gate_and_nothing_starts_after_the_ack(
 
     transport.on_open = inside_open
     transport.context = "att-1"
-    d1 = gate.begin("rcpt-1", DEST, WIRE)
+    d1 = gate.begin("rcpt-1", SEALED)
     assert acked.wait(WAIT)
     assert observed == [False]  # the stop waited for the send inside the gate
     assert acks[0].started_before == ("att-1",)
@@ -698,7 +702,7 @@ def test_stop_waits_for_a_send_inside_the_gate_and_nothing_starts_after_the_ack(
     events_at_ack = len(transport.events)
     assert d1.step() is True
     transport.context = "att-2"
-    d2 = gate.begin("rcpt-2", DEST, WIRE)
+    d2 = gate.begin("rcpt-2", SEALED)
     assert (d2.state, d2.reason) == (AS.ABORTED_BEFORE_DISPATCH, "STOPPED")
     assert gate.receipt_state("rcpt-2") is ReceiptState.NOT_DISPATCHED
     assert len(transport.events) == events_at_ack
@@ -708,7 +712,7 @@ def test_stop_waits_for_a_send_inside_the_gate_and_nothing_starts_after_the_ack(
 def test_stop_closes_the_unfinished_writes_and_acks_every_started_attempt() -> None:
     gate, transport = _gate()
     gate.accept_receipt(_receipt(1))
-    done = gate.send("rcpt-1", DEST, WIRE)
+    done = gate.send("rcpt-1", SEALED)
     assert done.written
     d2 = _partial(gate, transport, 2)
     ack = gate.stop()
@@ -737,11 +741,11 @@ def test_a_stopped_gate_sends_again_only_after_resume() -> None:
     gate, _ = _gate()
     assert gate.stop() == Ack(revocation_gen=7, started_before=(), close_failed=())
     gate.accept_receipt(_receipt(1))
-    d1 = gate.begin("rcpt-1", DEST, WIRE)
+    d1 = gate.begin("rcpt-1", SEALED)
     assert (d1.state, d1.reason) == (AS.ABORTED_BEFORE_DISPATCH, "STOPPED")
     gate.resume()
     gate.accept_receipt(_receipt(2))
-    assert gate.send("rcpt-2", DEST, WIRE).written
+    assert gate.send("rcpt-2", SEALED).written
     assert not hasattr(gate, "set_stopped")
 
 
