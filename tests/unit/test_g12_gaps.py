@@ -180,6 +180,22 @@ def test_the_gate_takes_no_bytes_from_its_caller(raw: object) -> None:
     assert gate.receipt_state("rcpt-1") is ReceiptState.ISSUED  # refused before the claim
 
 
+@pytest.mark.parametrize("credential", ["fake-credential-value", b"x-api-key: v", {"value": "v"}])
+def test_the_gate_takes_a_credential_object_only(credential: object) -> None:
+    """Added after mutant G7 (the type check removed) survived: anything that is not a
+    ``Credential`` is refused before the claim, so the Receipt is not lost to an error
+    in the middle of the build."""
+    gate, transport = _gate()
+    gate.accept_receipt(_receipt())
+    with pytest.raises(EgressRefusedError, match="BAD_REQUEST"):
+        gate.send("rcpt-1", SEALED, credential)  # type: ignore[arg-type]
+    with pytest.raises(EgressRefusedError, match="BAD_REQUEST"):
+        gate.begin("rcpt-1", SEALED, credential)  # type: ignore[arg-type]
+    assert transport.events == []
+    assert gate.receipt_state("rcpt-1") is ReceiptState.ISSUED  # refused before the claim
+    assert gate.send("rcpt-1", SEALED).written
+
+
 def test_the_old_call_with_a_destination_and_bytes_sends_nothing() -> None:
     gate, transport = _gate()
     gate.accept_receipt(_receipt())
