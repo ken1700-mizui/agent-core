@@ -1,0 +1,938 @@
+"""G11 (pre-3a): the parts of G02-G10 joined into one chain, with Fakes only.
+
+docs/reviews/G11_CHAIN.md. One owner-approved call goes: SpendApproval and
+RunPlanBinding (G03) -> ALLOCATE (G02) -> the month boundary (G04) -> the SAG checks
+(G08) -> the sealed request and EgressCheck (G05) -> the send gate (G06) -> the hold and
+CHARGE (G02, G06b-g) -> revocation in two steps (G09, G10) -> the restore gate (G09,
+G10). ``pre3a_support.chain`` carries values between the parts and decides nothing;
+every refusal asserted here names the stage and the part's own reason.
+
+The seven scenes of the instruction are ``test_s1_`` to ``test_s7_``. ``test_gap_``
+tests fix today's behaviour where a mouth is missing between two parts (the document's
+list), so the list is checked, not only written. No socket leaves the process, no file
+is written, no real clock is read.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Callable
+from datetime import UTC, datetime
+
+import pytest
+
+from agent_core.ports.witness import CostCheckpointBody, SpendReleaseBody, witness_hash
+from agent_core.runtime.restore_gate import WitnessHeadMark
+from agent_core.safety.revocation import (
+    Evidence,
+    EvidenceKind,
+    RevocationCause,
+    RevocationState,
+)
+from agent_core.safety.sag_checks import Label, RequestStep
+from agent_core.spend.binding import BindingState
+from agent_core.spend.chain import entry_hash
+from agent_core.spend.errors import SpendRefusedError
+from agent_core.spend.signer import HmacSha256Signer
+from agent_core.spend.types import MonthStop, SignedEntry
+from agent_core.types.safety import SecretKey
+from agent_core_egress.check import Approval
+from agent_core_egress.destination import DataLabel
+from agent_core_egress.errors import EgressRefusedError
+from agent_core_egress.gate import (
+    AttemptState,
+    Receipt,
+    ReceiptState,
+    SendGate,
+    may_retry_automatically,
+)
+from agent_core_egress.request import request_hash, seal
+from pre3a_support.chain import (
+    CANARY,
+    DEC,
+    DEST,
+    JAN,
+    OTHER_DEST,
+    PATH,
+    SEAL_KEY,
+    SECRET,
+    ApprovedCall,
+    Backup,
+    CallResult,
+    Chain,
+    FakeP3,
+    action_digest,
+    bare,
+    body_of,
+)
+from pre3a_support.egress_fakes import FakeConnection, FakePepInstances, FakeTransport
+
+TEXT = "the draft the owner read and approved"
+BODY = body_of(TEXT)
+SCOPE = f"egress:{DEST}"
+
+
+def _world(*, via_admin: bool = False, cap: int = 300, envelope: int = 300) -> Chain:
+    """A started P1: three run plans of 100 approved, one envelope for December."""
+    chain = Chain(via_admin=via_admin)
+    chain.boot()
+    chain.owner_spend_approval(("plan-1", 100), ("plan-2", 100), ("plan-3", 100))
+    chain.owner_opens_envelope("envl-1", amount=envelope, monthly_cap=cap)
+    return chain
+
+
+def _running(**kw: object) -> Chain:
+    chain = _world(**kw)  # type: ignore[arg-type]
+    chain.start_run("plan-1", "run-1")
+    return chain
+
+
+def _kinds(chain: Chain) -> list[str]:
+    return [entry.body.kind for entry in chain.raw_store.entries]
+
+
+def _wire(chain: Chain) -> list[bytes]:
+    return [bytes(conn.received) for conn in chain.p3.transport.connections]
+
+
+def _nothing_left(chain: Chain) -> bool:
+    """No call reached the transport: not one open, not one byte."""
+    return chain.p3.transport.events == []
+
+
+def _attempt(result: CallResult) -> AttemptState:
+    """The attempt's state now (read through a call, so a type checker does not hold on
+    to an earlier value)."""
+    assert result.dispatch is not None
+    return result.dispatch.state
+
+
+def _reason(call: Callable[[], object]) -> str:
+    with pytest.raises(SpendRefusedError) as exc:
+        call()
+    return exc.value.reason
+
+
+# ---------------------------------------------------------------- scene 1: the good path
+
+
+@pytest.mark.parametrize("via_admin", [False, True], ids=["store", "admin-channel"])
+def test_s1_an_approved_call_passes_every_gate_and_its_charge_matches_the_ledger(
+    via_admin: bool,
+) -> None:
+    chain = _running(via_admin=via_admin)
+    approved = chain.owner_approves(BODY, max_cost=40)
+    result = chain.call("run-1", approved, body=BODY)
+    assert (result.stage, result.order) == ("SENT", RequestStep.SENT)
+    assert _attempt(result) is AttemptState.REQUEST_SENT_POSSIBLY
+    # exactly the approved body went out, once, to the approved destination
+    (wire,) = _wire(chain)
+    assert wire.endswith(b"\r\n\r\n" + BODY)
+    assert chain.p3.transport.connections[0].destination_id == DEST
+    assert chain.p3.gate.receipt_state(result.receipt_id) is ReceiptState.USED
+    assert chain.exact_uses == {approved.approval_id: 1}
+    assert len(chain.sag_audit.records) == 1
+    assert chain.sag_audit.records[0].allowed
+    assert chain.request_records == [approved.request_hash]
+
+    chain.answer(result, actual=25)
+    assert _attempt(result) is AttemptState.COMPLETED
+    chain.finish_run("run-1")
+    # the ledger: one allocation, one charge of the real cost, the rest released
+    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE", "CHARGE", "RELEASE"]
+    state = chain.state()
+    view = state.allocation("alloc-run-1")
+    assert view is not None
+    assert (view.actual_confirmed, view.pending_unknown, view.released) == (25, 0, 75)
+    assert (state.month_usage(DEC), state.month_total(DEC)) == (25, 25)
+    assert not state.month_stopped(DEC)
+    binding = chain.book.binding_for_run("run-1")
+    assert binding is not None
+    assert binding.state is BindingState.CONSUMED
+    # the witness: the release with what was used, and a checkpoint of the ledger's head
+    bodies = [record.body for record in chain.witness.records]
+    assert SpendReleaseBody(kind="SPEND_RELEASE", allocation_id="alloc-run-1", amount_used=25) in (
+        bodies
+    )
+    last = bodies[-1]
+    assert isinstance(last, CostCheckpointBody)
+    head = chain.raw_store.entries[-1]
+    assert (last.ledger_seq, last.ledger_hash) == (head.seq, entry_hash(head))
+    assert [(m.month, m.confirmed, m.held) for m in last.months] == [(DEC, 25, 0)]
+    assert chain.durable.mark == WitnessHeadMark(
+        seq=chain.witness.head_seq, record_hash=chain.witness.head_hash
+    )
+    if via_admin:  # G07: every ledger write went through the admin channel, as P1's uid
+        outcomes = [r for r in chain.admin_audit.records if r.stage == "OUTCOME"]
+        assert {r.kind for r in outcomes if r.kind} == set(_kinds(chain))
+        assert all(r.answer != "REFUSED" for r in outcomes)
+
+
+def test_s1_an_approval_passes_once() -> None:
+    chain = _running()
+    approved = chain.owner_approves(BODY, max_cost=40)
+    assert chain.call("run-1", approved, body=BODY).sent
+    again = chain.call("run-1", approved, body=BODY)
+    assert (again.stage, again.reason) == ("APPROVAL", "USED")
+    assert len(_wire(chain)) == 1
+
+
+def test_s1_a_signature_that_is_not_the_owners_does_not_pass() -> None:
+    chain = _running()
+    approved = chain.owner_approves(BODY, max_cost=40)
+    other = Chain()  # another world with the same fake owner key would sign the same
+    other.owner_channel = type(chain.owner_channel)(SecretKey(b"x" * 32))
+    forged = other.owner_approves(BODY, max_cost=40)
+    result = chain.call(
+        "run-1",
+        ApprovedCall(forged.signed, approved.destination_id, approved.request_hash, 40),
+        body=BODY,
+    )
+    assert (result.stage, result.reason) == ("APPROVAL", "FORGED")
+    assert _nothing_left(chain)
+
+
+def test_s1_two_runs_two_calls_and_the_ledger_adds_up() -> None:
+    chain = _running()
+    chain.start_run("plan-2", "run-2")
+    costs = {"run-1": 30, "run-2": 55}
+    for run_id, actual in costs.items():
+        body = body_of(f"draft for {run_id}")
+        result = chain.call(run_id, chain.owner_approves(body, max_cost=60), body=body)
+        assert result.sent
+        chain.answer(result, actual=actual)
+        chain.finish_run(run_id)
+    state = chain.state()
+    assert state.month_usage(DEC) == 85
+    assert state.envelope_remaining("envl-1") == 300 - 85
+    assert [
+        w.endswith(body_of(f"draft for {r}")) for w, r in zip(_wire(chain), costs, strict=True)
+    ] == [
+        True,
+        True,
+    ]
+
+
+def test_s1_two_calls_of_one_run_are_charged_as_their_sum() -> None:
+    chain = _running()
+    for text, actual in (("the first draft", 30), ("the second draft", 20)):
+        body = body_of(text)
+        result = chain.call("run-1", chain.owner_approves(body, max_cost=40), body=body)
+        chain.answer(result, actual=actual)
+    view = chain.state().allocation("alloc-run-1")
+    assert view is not None
+    assert (view.actual_confirmed, view.pending_unknown) == (50, 0)
+    chain.finish_run("run-1")
+    assert chain.state().month_usage(DEC) == 50
+    assert _kinds(chain).count("CHARGE") == 2
+
+
+# ---------------------------------------------------------------- scene 2: not what was approved
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"body": body_of(TEXT + "!")},
+        {"body": body_of(TEXT.replace("draft", "drafT"))},
+        {"destination_id": OTHER_DEST},
+        {"path": "/v1/files/a"},
+        {"max_cost": 41},
+    ],
+    ids=["one-more-letter", "one-letter-changed", "other-destination", "other-path", "more-cost"],
+)
+def test_s2_a_call_that_differs_from_the_approved_one_stops(change: dict[str, object]) -> None:
+    chain = _running()
+    approved = chain.owner_approves(BODY, max_cost=40)
+    args: dict[str, object] = {"body": BODY}
+    args.update(change)
+    result = chain.call("run-1", approved, **args)  # type: ignore[arg-type]
+    assert (result.stage, result.reason) == ("APPROVAL", "WRONG_ACTION")
+    assert result.order is RequestStep.SAG_ADMITTED
+    assert _nothing_left(chain)
+    assert chain.exact_uses == {}
+    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE"]
+    # the approval is not burnt: the approved call itself still passes
+    assert chain.call("run-1", approved, body=BODY).sent
+    assert _wire(chain)[0].endswith(BODY)
+
+
+def test_s2_the_gateway_refuses_on_its_own_when_p1_did_not() -> None:
+    """Defence in depth: EgressCheck compares the sealed request with the approval, also
+    when the caller never ran the P1 check."""
+    chain = _running()
+    approved = chain.owner_approves(BODY, max_cost=40)
+    owner_saw = Approval(
+        action_hash=bare(approved.signed.approval.action_hash),
+        request_hash=approved.request_hash,
+    )
+    internal = frozenset({DataLabel.INTERNAL})
+    for body, destination_id in ((body_of(TEXT + "!"), DEST), (BODY, OTHER_DEST)):
+        request = chain.build(body, PATH, destination_id)
+        # sealed under the approved action, and under the action of what is really sent
+        actual = bare(action_digest(destination_id, request_hash(request, SEAL_KEY), 40))
+        for action in (owner_saw.action_hash, actual):
+            sealed = seal(request, labels=internal, action_hash=action, key=SEAL_KEY)
+            with pytest.raises(EgressRefusedError) as exc:
+                chain.p3.check(
+                    sealed, owner_saw, now=chain.wall.now(), access_epoch=6, current_access_epoch=6
+                )
+            assert exc.value.reason == "APPROVAL_MISMATCH"
+    # the approved request itself passes the same check
+    good = seal(chain.build(BODY), labels=internal, action_hash=owner_saw.action_hash, key=SEAL_KEY)
+    chain.p3.check(good, owner_saw, now=chain.wall.now(), access_epoch=6, current_access_epoch=6)
+    assert _nothing_left(chain)
+
+
+def test_s2_a_run_above_its_plan_and_a_call_above_its_allocation_stop() -> None:
+    chain = _world()
+    assert _reason(lambda: chain.start_run("plan-1", "run-1", max_cost=101)) == "COST_ABOVE_PLAN"
+    assert _reason(lambda: chain.start_run("plan-9", "run-9")) == "NOT_IN_PLAN"
+    assert _kinds(chain) == ["ENVELOPE_OPEN"]
+    chain.start_run("plan-1", "run-1")
+    assert _reason(lambda: chain.start_run("plan-1", "run-1b")) == "PLAN_ALREADY_BOUND"
+    # a call approved for more than the allocation has left
+    big = chain.owner_approves(BODY, max_cost=101)
+    result = chain.call("run-1", big, body=BODY)
+    assert (result.stage, result.reason) == ("BUDGET", "ABOVE_ALLOCATION")
+    first = chain.call("run-1", chain.owner_approves(BODY, max_cost=70), body=BODY)
+    chain.answer(first, actual=70)
+    second_body = body_of("a second draft")
+    second = chain.call("run-1", chain.owner_approves(second_body, max_cost=31), body=second_body)
+    assert (second.stage, second.reason) == ("BUDGET", "ABOVE_ALLOCATION")
+    assert len(_wire(chain)) == 1
+
+
+# ---------------------------------------------------------------- scene 3: the month's limits
+
+
+def test_s3_an_allocation_above_the_month_cap_or_the_envelope_stops() -> None:
+    chain = _world(cap=250, envelope=250)
+    chain.start_run("plan-1", "run-1")
+    chain.start_run("plan-2", "run-2")
+    assert _reason(lambda: chain.start_run("plan-3", "run-3")) == "OVER_MONTH_CAP"
+    assert _kinds(chain).count("ALLOCATE") == 2
+    binding = chain.book.binding_for_plan("plan-3")
+    assert binding is not None
+    # the refused Run holds its plan (GAP-19): it cannot be bound to another run id
+    assert binding.state is BindingState.BOUND
+    result = chain.call("run-3", chain.owner_approves(BODY, max_cost=10), body=BODY)
+    assert (result.stage, result.reason) == ("BUDGET", "NO_ALLOCATION")
+    assert _nothing_left(chain)
+
+
+def _overrun(chain: Chain) -> SignedEntry:
+    """Run 1's call costs 130 against an allocation of 100: the month stops."""
+    result = chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY)
+    chain.answer(result, actual=130)
+    (stop,) = [e for e in chain.raw_store.entries if isinstance(e.body, MonthStop)]
+    return stop
+
+
+def test_s3_a_stopped_month_passes_nothing_until_the_owner_resumes_it() -> None:
+    chain = _running()
+    chain.start_run("plan-2", "run-2")
+    stop = _overrun(chain)
+    assert isinstance(stop.body, MonthStop)
+    assert (stop.body.month, stop.body.reason) == (DEC, "ALLOCATION_OVERRUN")
+    assert chain.state().month_stopped(DEC)
+    sent_before = len(_wire(chain))
+    # no new Run, and no call of a Run that already has its allocation
+    assert _reason(lambda: chain.start_run("plan-3", "run-3")) == "MONTH_STOPPED"
+    body = body_of("run 2's draft")
+    approved = chain.owner_approves(body, max_cost=40)
+    held = chain.call("run-2", approved, body=body)
+    assert (held.stage, held.reason) == ("BUDGET", "MONTH_STOPPED")
+    assert len(_wire(chain)) == sent_before
+    # a resume that the owner did not sign changes nothing
+    forged = HmacSha256Signer(key=b"z" * 32, key_id="owner-spend-1")
+    with pytest.raises(SpendRefusedError) as exc:
+        chain.ledger.resume_month(
+            month=DEC,
+            stop_no=stop.body.stop_no,
+            stop_hash=entry_hash(stop),
+            owner_signature=forged.sign(b"anything"),
+        )
+    assert exc.value.reason == "OWNER_SIGNATURE"
+    assert chain.call("run-2", approved, body=body).reason == "MONTH_STOPPED"
+    # the owner's MONTH_RESUME lifts it
+    chain.owner_resumes(stop)
+    assert not chain.state().month_stopped(DEC)
+    assert chain.call("run-2", approved, body=body).sent
+    # plan 3 was bound by the refused start (GAP-19); a fourth plan would need a new approval
+    assert _kinds(chain)[-1] == "MONTH_RESUME"
+
+
+def test_s3_a_month_over_its_cap_stays_stopped_and_the_next_month_is_open() -> None:
+    chain = _running(cap=120, envelope=120)
+    stop = _overrun(chain)  # 130 against a cap of 120
+    assert chain.state().month_total(DEC) == 130
+    assert _reason(lambda: chain.owner_resumes(stop)) == "STILL_OVER"
+    assert chain.state().month_stopped(DEC)
+    assert _reason(lambda: chain.start_run("plan-2", "run-2")) == "MONTH_STOPPED"
+    # the month changes: December stays stopped, January takes a new envelope and Run
+    chain.wall.t = datetime(2027, 1, 2, 9, 0, tzinfo=UTC)
+    chain.owner_opens_envelope("envl-2", month=JAN, amount=120, monthly_cap=120)
+    chain.start_run("plan-3", "run-3")
+    result = chain.call("run-3", chain.owner_approves(BODY, max_cost=40), body=BODY)
+    assert result.sent
+    state = chain.state()
+    assert state.month_stopped(DEC)
+    assert not state.month_stopped(JAN)
+    assert state.allocation("alloc-run-3").month == JAN  # type: ignore[union-attr]
+    # December's Run does not go on in January (E 39: a new Run, approval and ALLOCATE)
+    old = chain.call("run-1", chain.owner_approves(BODY, max_cost=1), body=BODY)
+    assert (old.stage, old.reason) == ("BUDGET", "MONTH_STOPPED")
+
+
+def test_s3_no_call_starts_too_close_to_the_month_boundary() -> None:
+    chain = _running()
+    approved = chain.owner_approves(BODY, max_cost=40)
+    chain.wall.t = datetime(2026, 12, 31, 23, 40, tzinfo=UTC)  # 60 s + the 30 min margin
+    result = chain.call("run-1", approved, body=BODY)
+    assert (result.stage, result.reason) == ("MONTH", "NEAR_MONTH_BOUNDARY")
+    assert _nothing_left(chain)
+    chain.wall.t = datetime(2026, 12, 31, 23, 20, tzinfo=UTC)
+    assert chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY).sent
+
+
+# ---------------------------------------------------------------- scene 4: outcome unknown
+
+
+def test_s4_a_lost_answer_is_unknown_keeps_the_hold_and_is_not_sent_again() -> None:
+    chain = _running()
+    approved = chain.owner_approves(BODY, max_cost=40)
+    result = chain.call("run-1", approved, body=BODY)
+    assert result.sent
+    chain.answer_lost(result)
+    assert result.dispatch is not None
+    assert result.dispatch.state is AttemptState.OUTCOME_UNKNOWN
+    view = chain.state().allocation("alloc-run-1")
+    assert view is not None
+    assert (view.actual_confirmed, view.pending_unknown, view.usage) == (0, 40, 100)
+    # nothing sends it again: not the gate, not the approval, not the retry rule
+    wire = _wire(chain)[0]
+    again = chain.p3.gate.send(result.receipt_id, DEST, wire)
+    assert (again.state, again.reason) == (
+        AttemptState.ABORTED_BEFORE_DISPATCH,
+        "RECEIPT_NOT_ISSUED",
+    )
+    retry = chain.call("run-1", approved, body=BODY)
+    assert (retry.stage, retry.reason) == ("APPROVAL", "USED")
+    assert not may_retry_automatically(
+        declares_no_billing_or_side_effects=False,
+        external_guarantee="none",
+        budget_reservable=True,
+        is_model_call=True,
+    )
+    assert len(_wire(chain)) == 1
+    # the hold stays while it is unknown: the same charge again changes nothing
+    entries = len(chain.raw_store.entries)
+    chain.ledger.charge(
+        alloc_id="alloc-run-1",
+        charge_id=f"charge-{result.call_id}-unknown",
+        actual_confirmed=0,
+        pending_unknown=40,
+    )
+    assert len(chain.raw_store.entries) == entries
+    assert chain.state().month_usage(DEC) == 100
+    # the real cost is learned later: it replaces the pending amount, it is not added
+    chain.reconcile(result, actual=30)
+    chain.finish_run("run-1")
+    view = chain.state().allocation("alloc-run-1")
+    assert view is not None
+    assert (view.actual_confirmed, view.pending_unknown, view.released) == (30, 0, 70)
+    assert chain.state().month_usage(DEC) == 30
+
+
+def test_s4_a_write_that_fails_after_a_byte_is_unknown_and_held() -> None:
+    chain = _running()
+    chain.p3.transport.write_scripts.append(["fail_after_send"])
+    result = chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY)
+    assert result.dispatch is not None
+    assert (result.stage, result.dispatch.state) == ("GATE", AttemptState.OUTCOME_UNKNOWN)
+    assert result.order is RequestStep.INSPECTED  # never marked SENT
+    chain.answer_lost(result)
+    chain.finish_run("run-1")  # the Run ends with the outcome still unknown
+    view = chain.state().allocation("alloc-run-1")
+    assert view is not None
+    assert (view.pending_unknown, view.released, view.usage) == (40, 60, 40)
+    assert chain.state().month_usage(DEC) == 40
+    assert len(chain.p3.transport.connections) == 1
+
+
+def test_s4_an_unknown_cost_still_counts_when_another_call_runs_over() -> None:
+    chain = _running()
+    lost = chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY)
+    chain.answer_lost(lost)
+    body = body_of("a second draft")
+    second = chain.call("run-1", chain.owner_approves(body, max_cost=40), body=body)
+    chain.answer(second, actual=70)  # 70 confirmed and 40 still unknown, against 100
+    state = chain.state()
+    view = state.allocation("alloc-run-1")
+    assert view is not None
+    assert (view.actual_confirmed, view.pending_unknown, view.usage, view.overrun) == (
+        70,
+        40,
+        110,
+        True,
+    )
+    assert state.month_usage(DEC) == 110
+    assert state.month_stopped(DEC)
+    assert _kinds(chain)[-1] == "MONTH_STOP"
+
+
+def test_s4_a_send_that_definitely_failed_holds_nothing_but_uses_the_approval() -> None:
+    chain = _running()
+    chain.p3.transport.open_faults.append("fail")
+    approved = chain.owner_approves(BODY, max_cost=40)
+    result = chain.call("run-1", approved, body=BODY)
+    assert result.dispatch is not None
+    assert (result.stage, result.dispatch.state, result.dispatch.reason) == (
+        "GATE",
+        AttemptState.FAILED_DEFINITE,
+        "OPEN_FAILED",
+    )
+    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE"]
+    # no automatic second try: the owner approves again for a new attempt
+    assert chain.call("run-1", approved, body=BODY).reason == "USED"
+    assert chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY).sent
+
+
+# ---------------------------------------------------------------- scene 5: revocation
+
+
+def test_s5_after_a_revocation_no_permit_is_issued_until_it_is_enforced() -> None:
+    chain = _running()
+    before = chain.call("run-1", chain.owner_approves(BODY, max_cost=10), body=BODY)
+    assert before.sent
+    record = chain.record_revocation(RevocationCause.PERMISSION_REVOKED, SCOPE)
+    assert chain.revocations.state(record.revocation_gen) is RevocationState.RECORDED
+    approved = chain.owner_approves(BODY, max_cost=10)
+    refused = chain.call("run-1", approved, body=BODY)
+    assert (refused.stage, refused.reason) == ("PERMIT", "REVOCATION_NOT_ENFORCED")
+    assert refused.order is RequestStep.RECORD_STORED
+    assert chain.exact_uses.get(approved.approval_id, 0) == 0  # the approval is not spent
+    assert len(_wire(chain)) == 1
+    # the PEP takes the new generation and acknowledges: ENFORCED, permits again
+    ack, confirmed = chain.revoke_at_pep(record)
+    assert (ack.started_before, ack.close_failed) == ((f"att-{before.call_id}",), ())
+    assert confirmed.enforced == (record.revocation_gen,)
+    assert chain.revocations.state(record.revocation_gen) is RevocationState.ENFORCED
+    assert chain.revocations.to_reconcile == (f"att-{before.call_id}",)
+    assert chain.call("run-1", approved, body=BODY).sent
+    # the witnessed floor was raised before the generation was
+    assert chain.generations.revocation_gen == record.revocation_gen == chain.p3.gate.revocation_gen
+
+
+def test_s5_a_revocation_closes_a_request_that_is_partly_written() -> None:
+    chain = _running()
+    chain.p3.transport.write_scripts.append([5])
+    result = chain.call(
+        "run-1", chain.owner_approves(BODY, max_cost=10), body=BODY, begin_only=True
+    )
+    assert result.stage == "STARTED"
+    assert result.dispatch is not None
+    assert not result.dispatch.step()  # five bytes are out
+    record = chain.record_revocation(RevocationCause.APPROVAL_WITHDRAWN, SCOPE)
+    ack, confirmed = chain.revoke_at_pep(record)
+    assert confirmed.counted
+    assert ack.started_before == (f"att-{result.call_id}",)
+    assert chain.p3.transport.connections[0].closed
+    assert (result.dispatch.state, result.dispatch.reason) == (
+        AttemptState.OUTCOME_UNKNOWN,
+        "REVOKED",
+    )
+    assert result.dispatch.step()  # ended: no further byte
+    assert len(bytes(chain.p3.transport.connections[0].received)) == 5
+    chain.answer_lost(result)  # five bytes left: the cost stays held
+    assert chain.state().allocation("alloc-run-1").pending_unknown == 10  # type: ignore[union-attr]
+
+
+def test_s5_a_pep_whose_close_failed_is_trusted_only_after_it_is_stopped() -> None:
+    chain = _running()
+    old_pep = chain.p3
+    old_pep.transport.write_scripts.append([5])
+    result = chain.call(
+        "run-1", chain.owner_approves(BODY, max_cost=10), body=BODY, begin_only=True
+    )
+    assert result.dispatch is not None
+    assert not result.dispatch.step()
+
+    def close_fails(_conn: FakeConnection) -> None:
+        raise OSError("close failed")
+
+    old_pep.transport.on_close = close_fails
+    first = chain.record_revocation(RevocationCause.PERMISSION_REVOKED, SCOPE)
+    ack, confirmed = chain.revoke_at_pep(first)
+    assert ack.close_failed == (f"att-{result.call_id}",)
+    assert (confirmed.counted, confirmed.reason) == (False, "ACK_CLOSE_FAILED")
+    assert chain.revocations.state(first.revocation_gen) is RevocationState.RECORDED
+    approved = chain.owner_approves(BODY, max_cost=10)
+    assert chain.call("run-1", approved, body=BODY).reason == "REVOCATION_NOT_ENFORCED"
+    # a later, clean acknowledgement of the same PEP does not make it trusted (G10 C-1)
+    second = chain.record_revocation(RevocationCause.APPROVAL_WITHDRAWN, SCOPE)
+    ack2, confirmed2 = chain.revoke_at_pep(second)
+    assert ack2.close_failed == ()
+    assert (confirmed2.counted, confirmed2.enforced) == (False, ())
+    for gen in (first.revocation_gen, second.revocation_gen):
+        assert chain.revocations.state(gen) is RevocationState.RECORDED
+    assert chain.call("run-1", approved, body=BODY).reason == "REVOCATION_NOT_ENFORCED"
+    assert chain.exact_uses.get(approved.approval_id, 0) == 0
+    # the Supervisor confirms the PEP's process is stopped: both are enforced
+    stopped = chain.revocations.confirm(
+        Evidence(
+            kind=EvidenceKind.PROCESS_STOPPED,
+            pep_instance_id=old_pep.pep_instance_id,
+            revocation_gen=second.revocation_gen,
+        )
+    )
+    assert stopped.enforced == (first.revocation_gen, second.revocation_gen)
+    # a new PEP instance carries the next calls; the stopped one sent nothing more
+    new_pep = chain.start_pep()
+    assert new_pep.pep_instance_id != old_pep.pep_instance_id
+    assert chain.call("run-1", approved, body=BODY).sent
+    assert len(old_pep.transport.connections) == 1
+    assert len(bytes(old_pep.transport.connections[0].received)) == 5
+    assert _wire(chain)[0].endswith(BODY)
+
+
+# ---------------------------------------------------------------- scene 6: crash and restore
+
+
+def _history() -> tuple[Chain, Backup]:
+    """Run 1 ends (25 used), the backup is taken, then Run 2 ends (60 used): the backup
+    does not know Run 2."""
+    chain = _running()
+    first = chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY)
+    chain.answer(first, actual=25)
+    chain.finish_run("run-1")
+    backup = chain.backup()
+    chain.start_run("plan-2", "run-2")
+    body = body_of("run 2's draft")
+    second = chain.call("run-2", chain.owner_approves(body, max_cost=70), body=body)
+    chain.answer(second, actual=60)
+    chain.finish_run("run-2")
+    assert chain.state().month_usage(DEC) == 85
+    return chain, backup
+
+
+def _no_witness(chain: Chain) -> None:
+    chain.witness.reachable = False
+
+
+def _no_mark(chain: Chain) -> None:
+    chain.durable.mark = None
+
+
+def _stale_mark(chain: Chain) -> None:
+    first = chain.witness.records[0]
+    chain.durable.mark = WitnessHeadMark(seq=1, record_hash=witness_hash(first))
+
+
+def _witness_back_to_the_backup(chain: Chain, backup: Backup) -> None:
+    chain.witness.truncate(backup.witness_seq)
+
+
+def _witness_older_than_the_backup(chain: Chain, backup: Backup) -> None:
+    chain.witness.truncate(backup.witness_seq - 1)
+
+
+@pytest.mark.parametrize(
+    ("damage", "reasons"),
+    [
+        (lambda c, b: _no_witness(c), ("WITNESS_UNREACHABLE",)),
+        (lambda c, b: _no_mark(c), ("WITNESS_HEAD_UNCONFIRMED",)),
+        (lambda c, b: _stale_mark(c), ("WITNESS_HEAD_UNCONFIRMED",)),
+        (_witness_back_to_the_backup, ("WITNESS_ROLLED_BACK",)),
+        (_witness_older_than_the_backup, ("WITNESS_ROLLED_BACK",)),
+    ],
+    ids=["no-witness", "no-mark", "old-mark", "witness-rolled-back", "witness-behind-backup"],
+)
+def test_s6_a_restore_stops_when_the_witness_is_missing_old_or_rolled_back(
+    damage: Callable[[Chain, Backup], None], reasons: tuple[str, ...]
+) -> None:
+    chain, backup = _history()
+    damage(chain, backup)
+    decision, restored = chain.restore(backup)
+    assert decision.blocked == reasons
+    assert not decision.open
+    assert decision.void_approvals == frozenset({"appr-1"})  # R7 holds also when blocked
+    assert decision.new_generations is None
+    assert dict(decision.usage_floor) == {}
+    # nothing runs, spends or sends
+    assert _reason(lambda: restored.start_run("plan-3", "run-3")) == "RESTORE_BLOCKED"
+    assert {b.state for b in restored.book.bindings()} == {BindingState.VOID}
+    result = restored.call("run-1", restored.owner_approves(BODY, max_cost=1), body=BODY)
+    assert (result.stage, result.reason) == ("RESTORE", reasons[0])
+    assert restored.raw_store.entries == list(backup.entries)
+
+
+def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() -> None:
+    chain, backup = _history()
+    old_gate, old_gens = chain.p3.gate, chain.generations
+    decision, restored = chain.restore(backup)
+    assert decision.open
+    assert decision.blocked == ()
+    # R6: the restored ledger is behind; the month counts what the witness saw
+    assert decision.ledger_rolled_back
+    assert restored.state().month_usage(DEC) == 25
+    assert dict(decision.usage_floor) == {DEC: 85}
+    assert [(c.month, c.restored, c.corrected) for c in decision.ledger_corrections] == [
+        (DEC, 25, 85)
+    ]
+    assert decision.lost_runs == ("run-2",)
+    # R5: STOPPED until the owner resumes
+    assert _reason(lambda: restored.start_run("plan-3", "run-3")) == "STOPPED"
+    restored.owner_resumes_after_restore()
+    # R7: the approval and the envelope from before the restore are void
+    assert decision.void_approvals == frozenset({"appr-1"})
+    assert not decision.accepts_approval("appr-1")
+    assert _reason(lambda: restored.start_run("plan-3", "run-3")) == "EPOCH_STALE"
+    assert {b.state for b in restored.book.bindings()} == {BindingState.VOID}
+    assert restored.state().envelope_state("envl-1") == "CLOSED"
+    # R11: every generation is past the witnessed floor; the old ones are dead
+    new = decision.new_generations
+    assert new is not None
+    assert new.revocation_gen == old_gens.revocation_gen + 1
+    assert new.owner_epoch == old_gens.owner_epoch + 1
+    assert not decision.accepts_permit(old_gens.owner_epoch, old_gens.access_epoch)
+    assert restored.p3.gate.revocation_gen == new.revocation_gen
+    stale = Receipt(
+        receipt_id="rcpt-old",
+        permit_id="permit-old",
+        attempt_id="att-old",
+        pep_instance_id=restored.p3.pep_instance_id,
+        revocation_gen=old_gens.revocation_gen,
+        expires_mono=restored.mono.now() + 60,
+        approval_expires_mono=restored.mono.now() + 60,
+    )
+    restored.p3.gate.accept_receipt(stale)
+    restored.p3.gate.grant_lease(3.0)
+    assert restored.p3.gate.send("rcpt-old", DEST, b"x").reason == "REVOKED_GEN"
+    with pytest.raises(EgressRefusedError) as exc:
+        SendGate(
+            pep_instance_id=chain.p3.pep_instance_id,  # the PEP id from before the crash
+            revocation_gen=new.revocation_gen,
+            clock=restored.mono,
+            transport=FakeTransport(),
+            margin=0.5,
+            instances=restored.durable.instances,
+        )
+    assert exc.value.reason == "PEP_INSTANCE_REUSED"
+    assert old_gate.revocation_gen < new.revocation_gen
+    # an approval of the old epoch cannot be registered again
+    with pytest.raises(SpendRefusedError) as stale_epoch:
+        restored.book.register(
+            backup.approvals[0].model_copy(update={"approval_id": "appr-1-again"})
+        )
+    assert stale_epoch.value.reason == "EPOCH_STALE"
+    # the owner approves anew: a new envelope and a new approval in the new epoch
+    restored.owner_opens_envelope("envl-2", amount=275, monthly_cap=300)
+    restored.owner_spend_approval(
+        ("plan-4", 100), ("plan-5", 100), ("plan-6", 60), ("plan-7", 15), approval_id="appr-2"
+    )
+    restored.start_run("plan-4", "run-4", approval_id="appr-2")
+    restored.start_run("plan-5", "run-5", approval_id="appr-2")
+    # The restored ledger counts 25 + 200 = 225 and would take 60 more under the cap of
+    # 300. With the lost Run 2 (60) the month is at 285: 60 more is refused, 15 fits.
+    assert restored.state().month_usage(DEC) == 225
+    assert (
+        _reason(lambda: restored.start_run("plan-6", "run-6", approval_id="appr-2"))
+        == "OVER_MONTH_CAP_AFTER_RESTORE"
+    )
+    restored.start_run("plan-7", "run-7", approval_id="appr-2")
+    body = body_of("a draft after the restore")
+    result = restored.call("run-4", restored.owner_approves(body, max_cost=40), body=body)
+    assert result.sent
+    assert _wire(restored)[0].endswith(body)
+    assert len(_wire(restored)) == 1
+
+
+def test_s6_an_exact_approval_from_before_the_crash_is_not_valid_again() -> None:
+    """GAP-20: the use count of an ExactApproval lives in A's trusted ledger, which the
+    chain does not have. What holds today without it: the Run it was for is void."""
+    chain, backup = _history()
+    used = chain.owner_approves(BODY, max_cost=40)
+    _decision, restored = chain.restore(backup)
+    restored.owner_resumes_after_restore()
+    result = restored.call("run-1", used, body=BODY)
+    assert (result.stage, result.reason) == ("BUDGET", "ABOVE_ALLOCATION")  # run 1 is released
+    assert _nothing_left(restored)
+
+
+# ---------------------------------------------------------------- scene 7: secrets
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+SECRET_BODIES = {
+    "plain": "note " + SECRET + " end",
+    "base64": _b64(SECRET),
+    "base64-after-a-prefix": "data:" + _b64("zz" + SECRET),
+    "base64-with-a-line-break": _b64("id=" + SECRET)[:20] + "\n" + _b64("id=" + SECRET)[20:],
+    "canary": "x " + CANARY + " y",
+}
+SECRET_PATHS = {
+    "plain": ("/v1/files/" + SECRET, "INSPECT:FINGERPRINT:url"),
+    "canary": ("/v1/files/" + CANARY, "INSPECT:CANARY:url"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(SECRET_BODIES))
+def test_s7_a_registered_secret_in_the_body_stops_at_the_sag(name: str) -> None:
+    chain = _running()
+    body = body_of(SECRET_BODIES[name])
+    approved = chain.owner_approves(body, max_cost=10)  # the owner did not notice it
+    result = chain.call("run-1", approved, body=body)
+    assert (result.stage, result.reason, result.order) == (
+        "SAG",
+        "CREDENTIAL_FOUND",
+        RequestStep.REFUSED,
+    )
+    assert _nothing_left(chain)
+    assert chain.exact_uses == {}
+    assert chain.request_records == []
+    (facts,) = chain.sag_audit.records
+    assert not facts.allowed
+    record = repr(facts.to_record())
+    assert SECRET not in record
+    assert CANARY not in record
+    # the Gateway's own inspector refuses the same request without the SAG
+    sealed = seal(chain.build(body), labels=frozenset(), action_hash="0" * 64, key=SEAL_KEY)
+    with pytest.raises(EgressRefusedError) as exc:
+        chain.p3.inspect(sealed)
+    assert exc.value.reason.startswith("INSPECT:")
+    assert SECRET not in exc.value.reason
+
+
+@pytest.mark.parametrize("name", sorted(SECRET_PATHS))
+def test_s7_a_registered_secret_in_the_path_stops_at_the_inspector(name: str) -> None:
+    chain = _running()
+    path, reason = SECRET_PATHS[name]
+    approved = chain.owner_approves(BODY, max_cost=10, path=path)
+    result = chain.call("run-1", approved, body=BODY, path=path)
+    assert (result.stage, result.reason) == ("INSPECT", reason)
+    assert result.order is RequestStep.PERMIT_CONSUMED  # C2 4.3: the inspector is after it
+    assert _nothing_left(chain)
+    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE"]
+    assert chain.exact_uses == {approved.approval_id: 1}  # the approval is spent (GAP-21)
+
+
+def test_s7_a_base64_secret_in_the_path_stops() -> None:
+    chain = _running()
+    path = "/v1/files/" + base64.urlsafe_b64encode(SECRET.encode()).decode().rstrip("=")
+    result = chain.call(
+        "run-1", chain.owner_approves(BODY, max_cost=10, path=path), body=BODY, path=path
+    )
+    assert result.stage == "INSPECT"
+    assert result.reason.startswith("INSPECT:")
+    assert _nothing_left(chain)
+
+
+def test_s7_the_same_text_without_the_secret_passes() -> None:
+    chain = _running()
+    body = body_of("note " + "my-registered-secret-value-0002" + " end")  # not the registered one
+    result = chain.call("run-1", chain.owner_approves(body, max_cost=10), body=body)
+    assert result.sent
+
+
+# ---------------------------------------------------------------- the missing mouths, as they are
+
+
+def test_gap_the_gate_alone_sends_any_bytes_for_a_valid_receipt() -> None:
+    """GAP-4, GAP-6: a Receipt names no request and no destination; the gate sends what
+    it is handed. Only the caller ties the checked request to the wire."""
+    chain = _running()
+    receipt = Receipt(
+        receipt_id="rcpt-free",
+        permit_id="permit-free",
+        attempt_id="att-free",
+        pep_instance_id=chain.p3.pep_instance_id,
+        revocation_gen=chain.p3.gate.revocation_gen,
+        expires_mono=chain.mono.now() + 60,
+        approval_expires_mono=chain.mono.now() + 60,
+    )
+    chain.p3.gate.accept_receipt(receipt)
+    chain.p3.gate.grant_lease(3.0)
+    assert chain.p3.gate.send("rcpt-free", OTHER_DEST, b"never approved").written
+    # the glue's entry (FakeP3.send) does refuse a request it has not checked
+    approved = chain.owner_approves(BODY, max_cost=10)
+    sealed = seal(
+        chain.build(BODY),
+        labels=frozenset(),
+        action_hash=bare(approved.signed.approval.action_hash),
+        key=SEAL_KEY,
+    )
+    with pytest.raises(EgressRefusedError) as exc:
+        chain.p3.send(sealed, "rcpt-free")
+    assert exc.value.reason == "NOT_CHECKED"
+
+
+def test_gap_the_ledger_alone_takes_a_call_of_a_stopped_month() -> None:
+    """GAP-5: the stop refuses ALLOCATE and ENVELOPE_OPEN; a CHARGE of a Run that already
+    has its allocation is still written. Refusing the send is the caller's work."""
+    chain = _running()
+    chain.start_run("plan-2", "run-2")
+    _overrun(chain)
+    assert chain.state().month_stopped(DEC)
+    chain.ledger.charge(
+        alloc_id="alloc-run-2", charge_id="c-x", actual_confirmed=50, pending_unknown=0
+    )
+    assert chain.state().allocation("alloc-run-2").actual_confirmed == 50  # type: ignore[union-attr]
+
+
+def test_gap_the_ledger_alone_forgets_what_the_restore_gate_corrected() -> None:
+    """GAP-9: the restore gate hands out a usage floor and corrections; the Spend Ledger
+    has no record or argument that takes them. Without the caller's own sum, the month
+    takes 25 + 275 although 60 more were spent before the crash."""
+    chain, backup = _history()
+    decision, restored = chain.restore(backup)
+    restored.owner_resumes_after_restore()
+    assert dict(decision.usage_floor) == {DEC: 85}
+    restored.owner_opens_envelope("envl-2", amount=275, monthly_cap=300)
+    restored.ledger.allocate(
+        alloc_id="alloc-direct",
+        run_plan_id="plan-x",
+        run_id="run-x",
+        env_id="env-a",
+        month=DEC,
+        amount_max=275,
+    )
+    assert restored.state().month_usage(DEC) == 300  # 85 + 275 = 360 in truth
+
+
+def test_gap_a_permit_of_another_scope_is_issued_before_the_pep_has_the_generation() -> None:
+    """GAP-22: while a revocation of one scope is RECORDED, the book issues for other
+    scopes with the new generation, which the PEP does not have yet. The gate refuses
+    (fail closed), after the one-time approval is used."""
+    chain = _running()
+    chain.record_revocation(RevocationCause.PERMISSION_REVOKED, SCOPE)
+    approved = chain.owner_approves(BODY, max_cost=10, destination_id=OTHER_DEST)
+    result = chain.call("run-1", approved, body=BODY, destination_id=OTHER_DEST)
+    assert (result.stage, result.reason) == ("GATE", "REVOKED_GEN")
+    assert chain.exact_uses == {approved.approval_id: 1}
+    assert _nothing_left(chain)
+
+
+def test_gap_two_hash_forms_and_two_label_enums() -> None:
+    """GAP-2, GAP-3: the same value in two forms on the two sides."""
+    chain = _running()
+    approved = chain.owner_approves(BODY, max_cost=10)
+    digest = approved.signed.approval.action_hash
+    assert digest == action_digest(DEST, approved.request_hash, 10)
+    assert digest.startswith("sha256:")
+    with pytest.raises(ValueError, match="action_hash"):
+        seal(chain.build(BODY), labels=frozenset(), action_hash=digest, key=SEAL_KEY)
+    assert Label is not DataLabel  # type: ignore[comparison-overlap]
+    assert {label.value for label in Label} == {label.value for label in DataLabel}
+
+
+def test_the_chain_uses_fakes_only() -> None:
+    chain = _running()
+    assert isinstance(chain.p3, FakeP3)
+    assert isinstance(chain.p3.transport, FakeTransport)
+    assert isinstance(chain.durable.instances, FakePepInstances)
+    assert chain.mono.now() == 1000.0  # the fake clock, never a real one
