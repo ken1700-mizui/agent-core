@@ -110,7 +110,7 @@ G10 の文書（7 章の 3、9 章の 1）は「印は証人に足す前に上�
 
 G12 の 6 章の一覧から、この単位で閉じた物：**#17**（復元の決定を当てはめる部品）。部分的に閉じた物：**#13**（ExactApproval は `owner_epoch` に結んだ。floor に `approval_epoch` は無いまま）、**#20**（復元をまたぐ再使用は閉じた。ふだんの使用の回数は今もつなぎの部品の表で、A の trusted ledger が要る）。
 
-P135 の #8 のうち残る物（呼び手の務め）：
+P135 の #8 のうち残る物（呼び手の務め）。**G14 で、送信の call に関わる物（`RestoreApplication` を通ること、call の前の `check`・`check_call`、ExactApproval の署名と照合、使用の回数）は送信の入口が行うようになった。** 今も残る物は `G14_SEND_ENTRANCE.md` の 8 章：
 
 - **`RestoreApplication` を使うこと、`check` を呼ぶこと。** 台帳は自分が復元された物かどうかを知らない。`apply_restore` を呼ばなければ、封は書かれない。
 - **`apply` の前に**、復元した承認を `BindingBook` に入れ、新しい世代の floor を証人に書くこと。
