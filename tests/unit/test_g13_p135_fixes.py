@@ -49,6 +49,7 @@ from agent_core.spend.errors import SpendConflictError, SpendIntegrityError, Spe
 from agent_core.spend.ledger import SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState, fold
+from agent_core.spend.store import AppendResult, AppendStatus
 from agent_core.spend.types import MonthStop, SignedEntry
 from agent_core.types.errors import ApprovalRejectedError
 from agent_core_egress.errors import EgressRefusedError
@@ -277,38 +278,61 @@ def test_the_checkpoint_keeps_seals_and_settled_holds() -> None:
     _open(ledger)
     a = _alloc(ledger, 1, 100)
     b = _alloc(ledger, 2, 50)
+    c = _alloc(ledger, 3, 20)
+    d = _alloc(ledger, 4, 20)
     _hold(ledger, a, "h1", 10)
     _hold(ledger, b, "h2", 5)
-    _seal(ledger, a)
+    _hold(ledger, c, "h3", 5)
+    _hold(ledger, d, "h4", 5)
+    _seal(ledger, a)  # h1 is over by a seal,
+    ledger.release(alloc_id=c, release_id="r-c", release_amount=15)  # h3 by a release,
+    _charge(ledger, d, 1, 3)  # h4 by a charge; h2 is live
     body = ledger.state().to_checkpoint_body()
     back = SpendLedgerState.from_checkpoint_body(body, verifier=_p1(), owner_verifier=_owner())
-    assert back.allocation(a) == ledger.state().allocation(a)
-    assert back.allocation(a).sealed  # type: ignore[union-attr]
-    assert not back.allocation(b).sealed  # type: ignore[union-attr]
-    assert (back.call_hold_settled("h1"), back.call_hold_settled("h2")) == (True, False)
-    assert back.call_hold_settled("h9") is None
+    for alloc in (a, b, c, d):
+        assert back.allocation(alloc) == ledger.state().allocation(alloc)
+    assert [back.allocation(x).sealed for x in (a, b, c, d)] == [True, False, False, False]  # type: ignore[union-attr]
+    assert [back.call_hold_settled(h) for h in ("h1", "h2", "h3", "h4", "h9")] == [
+        True,
+        False,
+        True,
+        True,
+        None,
+    ]
     with _refused("ABOVE_ALLOCATION"):
-        back.check(spend_types.CallHold(alloc_id=a, hold_id="h3", month=DEC, amount=1))
+        back.check(spend_types.CallHold(alloc_id=a, hold_id="h5", month=DEC, amount=1))
 
-    def broken(change: dict[str, Any]) -> None:
-        with pytest.raises(ValueError, match=r"CHECKPOINT_(FORM|PARTS)"):
+    def broken(reason: str, **change: Any) -> None:
+        with pytest.raises(ValueError, match=rf"^{reason}$"):
             SpendLedgerState.from_checkpoint_body(
                 {**body, **change}, verifier=_p1(), owner_verifier=_owner()
             )
 
     allocs, holds = body["allocs"], body["call_holds"]
-    broken({"allocs": [{k: v for k, v in allocs[0].items() if k != "sealed"}, allocs[1]]})
-    broken({"allocs": [{**allocs[0], "sealed": 1}, allocs[1]]})
-    # a seal without its record, and a sealed allocation with a live hold
-    broken({"allocs": [allocs[0], {**allocs[1], "sealed": True}]})
-    broken({"call_holds": [{**holds[0], "settled": False}, holds[1]]})
-    broken({"call_holds": holds[:1]})  # a hold of the records is missing
-    broken({"call_holds": [*holds, {**holds[1], "hold_id": "h9"}]})  # one without a record
-    broken({"call_holds": [holds[0], holds[0]]})
-    broken({"call_holds": [holds[0], {**holds[1], "alloc_id": "alloc-9"}]})
-    broken({"call_holds": [holds[0], {**holds[1], "settled": "no"}]})
+    rest = allocs[2:]
+    broken(
+        "CHECKPOINT_FORM",
+        allocs=[{k: v for k, v in allocs[0].items() if k != "sealed"}, *allocs[1:]],
+    )
+    broken("CHECKPOINT_FORM", allocs=[{**allocs[0], "sealed": 1}, *allocs[1:]])
+    # a seal without its record, and a seal's record without the seal
+    broken("CHECKPOINT_PARTS", allocs=[allocs[0], {**allocs[1], "sealed": True}, *rest])
+    broken("CHECKPOINT_PARTS", allocs=[{**allocs[0], "sealed": False}, *allocs[1:]])
+    # each hold as the records leave it: over after a seal, a release, a charge; else live
+    for n in range(4):
+        flipped = [{**h, "settled": not h["settled"]} if i == n else h for i, h in enumerate(holds)]
+        broken("CHECKPOINT_PARTS", call_holds=flipped)
+    broken("CHECKPOINT_PARTS", call_holds=holds[:3])  # a hold of the records is missing
+    broken("CHECKPOINT_PARTS", call_holds=[*holds, {**holds[1], "hold_id": "h9"}])
+    broken(
+        "CHECKPOINT_PARTS", call_holds=[holds[0], {**holds[1], "alloc_id": "alloc-9"}, *holds[2:]]
+    )
+    broken("CHECKPOINT_FORM", call_holds=[*holds, holds[1]])  # an id twice
+    broken("CHECKPOINT_FORM", call_holds=[holds[0], {**holds[1], "settled": "no"}, *holds[2:]])
+    broken("CHECKPOINT_FORM", call_holds=[holds[0], {**holds[1], "more": 1}, *holds[2:]])
+    broken("CHECKPOINT_FORM", call_holds={"h1": holds[0]})
     without = {k: v for k, v in body.items() if k != "call_holds"}
-    with pytest.raises(ValueError, match="CHECKPOINT_FORM"):
+    with pytest.raises(ValueError, match=r"^CHECKPOINT_FORM$"):
         SpendLedgerState.from_checkpoint_body(without, verifier=_p1(), owner_verifier=_owner())
 
 
@@ -352,8 +376,10 @@ def test_the_id_of_a_hold_that_was_charged_is_settled() -> None:
     assert _hold(ledger, a, "h1", 40) == first  # asked again before anything else: the same
     _charge(ledger, b, 1, 5)  # another allocation's charge settles nothing of this one
     assert _hold(ledger, a, "h1", 40) == first
+    before = ledger.state()
     _charge(ledger, a, 2, 25)  # the call's cost: the hold is over
     assert ledger.state().call_hold_settled("h1") is True
+    assert before.call_hold_settled("h1") is False  # a state already read is not changed
     with _refused("HOLD_SETTLED"):
         _hold(ledger, a, "h1", 40)
     with _refused("HOLD_SETTLED"):  # also with another amount (not a conflict first)
@@ -380,6 +406,70 @@ def test_a_hold_id_is_settled_by_a_release_and_by_a_seal() -> None:
     _seal(ledger, b)
     with _refused("HOLD_SETTLED"):  # P135 H08f: an id of before the restore
         _hold(ledger, b, "h2", 40)
+
+
+class _Racing(FakeSpendStore):
+    """A store with another writer: before each of the next appends the other writer
+    gets in (``others``), and the append is answered ``HEAD_MOVED``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.others: list[Callable[[], None]] = []
+        self._other_writes = False
+
+    def append_conditional(self, entry: SignedEntry, expected_head_seq: int) -> AppendResult:
+        if self.others and not self._other_writes:
+            self._other_writes = True
+            try:
+                self.others.pop(0)()
+            finally:
+                self._other_writes = False
+            return AppendResult(
+                status=AppendStatus.HEAD_MOVED, head_seq=self.head_seq, existing=None
+            )
+        return super().append_conditional(entry, expected_head_seq)
+
+
+def _two_writers() -> tuple[SpendLedger, SpendLedger, _Racing, str]:
+    raw = _Racing()
+    mine, _ = _ledger(raw)
+    other, _ = _ledger(raw)
+    _open(mine)
+    return mine, other, raw, _alloc(mine, 1, 100)
+
+
+def _call_and_charge(other: SpendLedger, a: str) -> None:
+    _hold(other, a, "h1", 40)
+    _charge(other, a, 1, 25)
+
+
+def test_a_hold_another_writer_took_and_settled_is_not_handed_out_as_a_duplicate() -> None:
+    """The id is not in the state this writer read; the store answers DUPLICATE."""
+    mine, other, raw, a = _two_writers()
+    raw.append_faults.append(lambda _store: _call_and_charge(other, a))  # just before the append
+    with _refused("HOLD_SETTLED"):
+        _hold(mine, a, "h1", 40)
+    assert _kinds(raw).count("CALL_HOLD") == 1
+    assert _view(mine, a)[:2] == (25, 0)
+
+    # the other writer's hold, not yet settled, is the same hold: handed back
+    def other_holds(_store: FakeSpendStore) -> None:
+        _hold(other, a, "h2", 30)
+
+    raw.append_faults.append(other_holds)
+    assert _hold(mine, a, "h2", 30).body.hold_id == "h2"  # type: ignore[union-attr]
+    assert _kinds(raw).count("CALL_HOLD") == 2
+
+
+def test_a_hold_settled_while_the_write_was_not_confirmed_is_not_handed_out() -> None:
+    """Every try is answered HEAD_MOVED; on the last one the other writer takes the
+    same hold and charges it. What is read back at the end is a settled hold."""
+    mine, other, raw, a = _two_writers()
+    raw.others = [lambda: None, lambda: None, lambda: _call_and_charge(other, a)]
+    with _refused("HOLD_SETTLED"):
+        _hold(mine, a, "h1", 40)
+    assert raw.others == []
+    assert _kinds(raw).count("CALL_HOLD") == 1
 
 
 def test_a_seal_goes_through_the_admin_channel_while_stopped() -> None:
@@ -494,9 +584,28 @@ def test_apply_restore_seals_floors_and_closes_once() -> None:
     )
     assert len(raw.entries) == before + 5
     assert (again.sealed, again.floors, again.closed) == ((), (), ())
+    empty, raw_empty = _ledger()  # also with nothing to write: the head is checked first
     for bad in ({"witness_seq": 0}, {"witness_hash": "x"}):
-        with pytest.raises(ValueError, match="validation error"):
-            _apply(ledger, **bad)
+        for target in (ledger, empty):
+            with pytest.raises(ValueError, match="validation error"):
+                _apply(target, usage_floor={}, void_envelopes=(), **bad)
+    assert len(raw.entries) == before + 5
+    assert raw_empty.entries == []
+
+
+def test_apply_restore_writes_the_month_stop_a_seal_owes() -> None:
+    ledger, raw = _ledger()
+    _open(ledger, amount=100, cap=100)
+    a = _alloc(ledger, 1, 100)
+    _charge(ledger, a, 1, 10)
+    ledger.record_usage_floor(month=DEC, floor=150, witness_seq=4, witness_hash=OTHER_WH)
+    assert not ledger.state().month_stopped(DEC)  # 10 + 50 of a cap of 100
+    done = _apply(ledger, usage_floor={DEC: 150}, void_envelopes=())
+    assert (done.sealed, done.floors, done.closed) == ((a,), (), ())
+    assert _kinds(raw)[-2:] == ["ALLOCATION_SEAL", "MONTH_STOP"]  # 100 + 50: the stop at once
+    state = ledger.state()
+    assert state.month_stopped(DEC)
+    assert state.owed_stops() == ()
 
 
 # ============================================================== 1a. RestoreApplication
@@ -760,6 +869,11 @@ def _with(**change: Any) -> SealedRequest:
     return SEALED.model_copy(update={"request": built})
 
 
+def _bare_request() -> SealedRequest:
+    bare = CanonicalRequest.model_construct(destination_id=GATE_DEST)  # type: ignore[call-arg]
+    return SEALED.model_copy(update={"request": bare})
+
+
 def _lying_seal() -> SealedRequest:
     fields = {name: getattr(SEALED.request, name) for name in CanonicalRequest.model_fields}
     lying = _Request(**{**fields, "body": EVIL})
@@ -786,6 +900,9 @@ ODD_REQUESTS: dict[str, Callable[[], SealedRequest]] = {
     "method-subclass": lambda: _with(method=_Text("POST")),
     "host-subclass": lambda: _with(host=_Text(SEALED.request.host)),
     "port-bool": lambda: _with(port=True),
+    "port-out-of-range": lambda: _with(port=70000),
+    "scheme-other": lambda: _with(scheme="http"),
+    "fields-missing": _bare_request,
     "header-value-subclass": lambda: _with(headers=(("accept", _Text("x")),)),
     "header-name-subclass": lambda: _with(headers=((_Text("accept"), "x"),)),
     "headers-list": lambda: _with(headers=[("accept", "x")]),
