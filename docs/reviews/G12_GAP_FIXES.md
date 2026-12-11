@@ -175,12 +175,18 @@ G12 で新しく分かった、呼び手の務め：
 - **押さえの id は、復元をまたいで重ならないこと。** つなぎの部品は初め、復元の後に同じ id を出して台帳に拒まれた（衝突。安全側）。PEP の id を入れて直した。id の作り方は部品に無い。
 - **何も出なかった時に押さえを戻すのは呼び手**（`CHARGE`）。戻し忘れは、使える額が減る側（安全側）。
 
+復元の後の決まり（G13 で足した。点検 P135 #1。くわしくは `G13_P135_FIXES.md` の 3.1）：
+
+- **復元の前に出した物は、復元の後は使えない。** 復元した台帳で解放されていない割り当ては封じられ（`ALLOCATION_SEAL`）、全額を使用済み（不明）として数え、新しい押さえを受けない。古い Run は新しい call を出せない（binding が生きていない）。復元の前の ExactApproval は、使用済みかどうかに関わらず通らない（owner の世代に結んである）。復元の前の Receipt は、新しい失効の世代で無効になる。**続けるには、新しい承認・新しい計画・新しい割り当てが要る。**
+- **呼び手の務め**：復元の決定を `RestoreApplication` で当てはめる（台帳は、自分が復元された物かどうかを知らない）。その前に、復元した承認を `BindingBook` に入れ、新しい世代の floor を証人に書く。何かを始める・使う・送る前に `check` を呼ぶ。call の前に `BindingBook.check_call` を呼ぶ。ExactApproval は `epoch_bound_action` の値で署名し、同じ値で照らす。P1 より長生きした PEP を `apply` に渡す。
+- **押さえの id は 1 回の call だけの物。** その割り当てに `CHARGE`・`RELEASE`・封が書かれた後は、同じ id の `hold_call` は `HOLD_SETTLED` で拒まれる（G13、P135 #3）。新しい id で取り直す。
+
 ## 7. 入れていないもの
 
 G11 の 7 章のまま（月をまたぐ押さえ、印の file、`assess_restore`、`live_smoke`、thread の場面など）。加えて：
 
 - `CALL_HOLD` と、月をまたぐ押さえ（`HOLD_NEXT_MONTH`）の合わせ方。月が違えば `HOLD_MONTH_MISMATCH` で拒むだけ。
-- 古い形の印（`floors` の無い checkpoint の body）は、field が合わないので `CHECKPOINT_FORM` で拒まれる（code から読んだ。その試験は足していない）。印の版の番号は上げていない。
+- 古い形の印（`floors` の無い checkpoint の body）は、field が合わないので `CHECKPOINT_FORM` で拒まれる（code から読んだ。その試験は足していない）。印の版の番号は上げていない。【G13：試験を足した。G13 で印に `call_holds` と `sealed` も増え、それらの無い印も同じく拒まれる】
 
 ## 8. 結果
 
@@ -247,4 +253,6 @@ wrapper の記録：`SigIgn before …1001 after …1000`（SIGHUP を既定に�
 - EgressCheck と inspector を通さずに Receipt を出せば、関門はその要求を送る（6 章 #4 の残り）。
 - 押さえを取らずに送ることは、部品では止まらない（6 章）。
 - `BindingBook` は記憶の中だけなので、`VOID` と使用済みの run id は落ちると消える。
+- **`USAGE_FLOOR` の証人は、台帳では確かめない**（G13 で書き足した。点検 P135 #5）。記録は証人の seq と hash を名指すが、台帳は証人を読まないので、その記録が本当に証人にあるかは見ない。`USAGE_FLOOR` は月の数えを上げるだけ（下げない）なので、偽の値を書いても使える額は増えない：害は無い。G13 の `ALLOCATION_SEAL` も同じ（数えを上げ、割り当てを閉じるだけ）。
+- **復元の後**（G13 で書き足した）：復元の前の割り当て・承認・Receipt・Run は使えない（6 章の「復元の後の決まり」）。これは部品（`RestoreApplication`・`SpendLedger.apply_restore`・`BindingBook.check_call`・`epoch_bound_action`）を呼び手が使った時に成り立つ。呼ばなければ成り立たない。
 - 受け取っていない元の文書：Phase 0 の最初の報告の全文は受け取っていない（AGENTS.md 8）。この単位は G11 の文書と code を元にした。
