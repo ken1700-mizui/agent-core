@@ -154,6 +154,19 @@ class AllocationSeal(_Frozen):
     witness_hash: Hash
 
 
+class AppliedRestore(_Frozen):
+    """A restore's corrections are in this ledger (G15): the last record of
+    ``SpendLedger.apply_restore``, for the restore decided at the witness head
+    ``witness_seq`` / ``witness_hash``. The ledger takes it only when no allocation is
+    left that is neither released nor sealed. It changes no sum; a ledger handle that
+    was opened after a restart gives no ``ALLOCATE``, ``CALL_HOLD`` or
+    ``HOLD_NEXT_MONTH`` before it has written (or found) this record."""
+
+    kind: Literal["RESTORE_APPLIED"] = "RESTORE_APPLIED"
+    witness_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    witness_hash: Hash
+
+
 class Signature(_Frozen):
     key_id: Ident
     value: SignatureValue
@@ -201,6 +214,7 @@ AnyBody = (
     | CallHold
     | UsageFloor
     | AllocationSeal
+    | AppliedRestore
 )
 
 Body = Annotated[
@@ -215,7 +229,8 @@ Body = Annotated[
     | MonthResume
     | CallHold
     | UsageFloor
-    | AllocationSeal,
+    | AllocationSeal
+    | AppliedRestore,
     Field(discriminator="kind"),
 ]
 
@@ -244,6 +259,8 @@ def idempotency_key(body: AnyBody) -> str:
         return f"usage_floor:{body.month}:{body.witness_seq}"
     if isinstance(body, AllocationSeal):
         return f"allocation_seal:{body.alloc_id}:{body.witness_seq}"
+    if isinstance(body, AppliedRestore):
+        return f"restore_applied:{body.witness_seq}"
     return f"release:{body.release_id}"
 
 

@@ -43,6 +43,17 @@ restore's ``USAGE_FLOOR`` and then the month stop it may owe.
 
 ``settle_unsent_hold`` (G06e) settles, with ``kept=0``, a hold the ledger shows was
 not sent (``HoldView.unsent``); any other hold is ``HOLD_MAY_HAVE_BEEN_SENT``.
+
+After a restart (G15): a stored ledger does not show whether it is the one P1 last wrote
+or an older copy put back; the witness shows that, and the restore gate decides it. A
+handle built with ``after_restart=True`` (every start of P1 that is not its first)
+therefore gives no new spending -- ``ALLOCATE``, ``CALL_HOLD``, ``HOLD_NEXT_MONTH`` are
+``SpendRefusedError("RESTORE_NOT_APPLIED")`` and nothing is written -- until
+``apply_restore`` has ended through this handle with its last record,
+``RESTORE_APPLIED``. Whoever holds the handle and calls it directly, around the send
+entrance, is refused the same way. Records of what already happened (``CHARGE``,
+``RELEASE``, the stops) and the restore's own records are not held back. The handle
+cannot find out by itself that it was built after a restart: P1's start says so.
 """
 
 from __future__ import annotations
@@ -72,6 +83,7 @@ from agent_core.spend.store import (
 from agent_core.spend.types import (
     Allocate,
     AllocationSeal,
+    AppliedRestore,
     Body,
     CallHold,
     Charge,
@@ -130,7 +142,10 @@ class SpendLedger:
         owner_verifier: Signer | None = None,
         ledger_id: str | None = None,
         checkpoint: SpendCheckpointStore | None = None,
+        after_restart: bool = False,
     ) -> None:
+        if type(after_restart) is not bool:
+            raise TypeError("after_restart")
         self._store = store
         self._signer = signer
         self._verifier = verifier if verifier is not None else signer
@@ -146,10 +161,27 @@ class SpendLedger:
         self._checkpoint = checkpoint
         self._mark: SpendLedgerState | None = None
         self._saved_head = -1
+        self._after_restart = after_restart
+        self._restore_pending = after_restart
 
     @property
     def ledger_id(self) -> str | None:
         return self._ledger_id
+
+    @property
+    def after_restart(self) -> bool:
+        """This handle was built for a start of P1 that is not its first (G15)."""
+        return self._after_restart
+
+    @property
+    def restore_pending(self) -> bool:
+        """G15: built after a restart and no restore applied through it yet: it gives no
+        ``ALLOCATE``, ``CALL_HOLD`` or ``HOLD_NEXT_MONTH``."""
+        return self._restore_pending
+
+    def _no_spending_before_the_restore(self) -> None:
+        if self._restore_pending:
+            raise SpendRefusedError("RESTORE_NOT_APPLIED")
 
     def state(self) -> SpendLedgerState:
         base = self._mark if self._mark is not None else self._load()
@@ -253,6 +285,7 @@ class SpendLedger:
         month: str,
         amount_max: int,
     ) -> SignedEntry:
+        self._no_spending_before_the_restore()
         return self._write(
             Allocate(
                 alloc_id=alloc_id,
@@ -303,6 +336,7 @@ class SpendLedger:
             if state.call_hold_settled(hold_id):
                 raise SpendRefusedError("HOLD_SETTLED")
 
+        self._no_spending_before_the_restore()
         body = CallHold(alloc_id=alloc_id, hold_id=hold_id, month=month, amount=amount)
         return self._write(body, found_guard=not_settled)
 
@@ -336,7 +370,10 @@ class SpendLedger:
         2. every month whose usage in this ledger is below its floor gets a
            ``USAGE_FLOOR`` record;
         3. every void envelope that is open is closed (one this ledger does not hold is
-           passed over: nothing can be allocated from it).
+           passed over: nothing can be allocated from it);
+        4. G15: the record ``RESTORE_APPLIED`` for this witness head is written (the
+           ledger takes it only when step 1 left no allocation open), and a handle built
+           with ``after_restart`` gives new spending from then on.
 
         Nothing here is refused by a stop. Run again after a failure in the middle, it
         writes only what is missing. Returns what this call wrote."""
@@ -371,6 +408,8 @@ class SpendLedger:
             if self.state().envelope_state(envelope_id) == "OPEN":
                 self.close_envelope(envelope_id=envelope_id)
                 closed.append(envelope_id)
+        self._write(AppliedRestore(witness_seq=seq, witness_hash=digest))
+        self._restore_pending = False
         return RestoreApplied(sealed=tuple(sealed), floors=tuple(floored), closed=tuple(closed))
 
     def record_usage_floor(
@@ -403,6 +442,7 @@ class SpendLedger:
         (``settle_unsent_hold`` or ``settle_hold``), ``SpendRefusedError("HOLD_SETTLED")``,
         whether or not its month is stopped. The caller asks for a new hold with a new
         ``call_id``, judged on the month's stop and cap as they are then."""
+        self._no_spending_before_the_restore()
         entry = self._write_then_stops(
             HoldNextMonth(
                 hold_id=hold_id, alloc_id=alloc_id, month=month, call_id=call_id, amount=amount

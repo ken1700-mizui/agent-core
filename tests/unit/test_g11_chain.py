@@ -464,9 +464,17 @@ def test_s4_a_lost_answer_is_unknown_keeps_the_hold_and_is_not_sent_again() -> N
     # (G14: the gate is behind the PEP's door, which takes the Receipt with every send;
     # the same Receipt a second time is refused at the door, before the gate's claim.
     # Before G14 the test called the gate itself and read RECEIPT_NOT_ISSUED.)
+    # G15: the Receipt as P1 handed it over, with P1's mark, a second time: its one-time
+    # number is spent (before G15 the door answered RECEIPT_EXISTS from the gate's
+    # table). The gate's own form of it, without the mark, is not a Receipt to the door.
     assert result.dispatch.receipt is not None
-    again = chain.p3.push(result.dispatch.receipt, _sealed(chain, BODY, 40))
-    assert (again.state, again.reason) == (AttemptState.ABORTED_BEFORE_DISPATCH, "RECEIPT_EXISTS")
+    again = chain.p3.push(chain.p3.receipts[-1], _sealed(chain, BODY, 40))
+    assert (again.state, again.reason) == (
+        AttemptState.ABORTED_BEFORE_DISPATCH,
+        "RECEIPT_REPLAYED",
+    )
+    bare = chain.p3.push(result.dispatch.receipt.model_dump(), _sealed(chain, BODY, 40))
+    assert (bare.state, bare.reason) == (AttemptState.ABORTED_BEFORE_DISPATCH, "BAD_RECEIPT")
     retry = chain.call("run-1", approved, body=BODY)
     assert (retry.stage, retry.reason) == ("APPROVAL", "USED")
     assert not may_retry_automatically(
@@ -761,18 +769,33 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
     assert not decision.accepts_permit(old_gens.owner_epoch, old_gens.access_epoch)
     assert restored.p3.revocation_gen == new.revocation_gen
     old_request = _sealed(restored, BODY, 40)
-    stale = Receipt(
-        receipt_id="rcpt-old",
-        permit_id="permit-old",
-        attempt_id="att-old",
-        pep_instance_id=restored.p3.pep_instance_id,
-        revocation_gen=old_gens.revocation_gen,
-        expires_mono=restored.mono.now() + 60,
-        approval_expires_mono=restored.mono.now() + 60,
-        request_hash=old_request.request_hash,
-        destination_id=DEST,
-    )
-    assert restored.p3.push(stale, old_request).reason == "REVOKED_GEN"
+    # G15: the door takes a Receipt with P1's mark only, so the stale ones are signed
+    # here with the chain's test signer (a P1 that holds the key and skipped its stages)
+
+    def stale(name: str, *, owner_epoch: int) -> dict[str, object]:
+        return restored.marked_receipt(
+            receipt_id=f"rcpt-{name}",
+            permit_id=f"permit-{name}",
+            attempt_id=f"att-{name}",
+            pep_instance_id=restored.p3.pep_instance_id,
+            revocation_gen=old_gens.revocation_gen,
+            expires_mono=restored.mono.now() + 60,
+            approval_expires_mono=restored.mono.now() + 60,
+            request_hash=old_request.request_hash,
+            destination_id=DEST,
+            hold_id=f"call-{name}",
+            approval_id=f"apv-{name}",
+            owner_epoch=owner_epoch,
+            ledger_id=LEDGER_ID,
+            nonce=f"nonce-{name}",
+        )
+
+    # the old revocation generation is the gate's refusal, as before
+    new_epoch = stale("old-gen", owner_epoch=new.owner_epoch)
+    assert restored.p3.push(new_epoch, old_request).reason == "REVOKED_GEN"
+    # and a Receipt of the owner epoch from before the restore does not reach the gate
+    old_epoch = stale("old-epoch", owner_epoch=old_gens.owner_epoch)
+    assert restored.p3.push(old_epoch, old_request).reason == "RECEIPT_STALE_EPOCH"
     with pytest.raises(EgressRefusedError) as exc:
         SendGate(
             pep_instance_id=chain.p3.pep_instance_id,  # the PEP id from before the crash

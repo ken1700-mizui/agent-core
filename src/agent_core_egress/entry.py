@@ -26,6 +26,31 @@ plain objects and check their types themselves (they stand at a process boundary
 and P3 verifies with its copy): it builds the canonical request, computes the keyed
 hash and seals. It decides nothing about sending.
 
+The Receipt carries P1's mark (G15). Before G15 the door took any Receipt of the right
+form, so a caller holding the PEP's port could send without P1's stages (hold, approval,
+SAG). Now ``send`` takes the Receipt as a mapping of the fields in ``RECEIPT_FIELDS``
+plus ``mac``, and before anything else:
+
+- the form: exactly those fields, each of its exact type (``BAD_RECEIPT``);
+- the key generation is the verifier's (``RECEIPT_KEY_GENERATION``) and the mark over
+  every field verifies (``RECEIPT_NOT_AUTHENTIC``);
+- it names this PEP instance (``RECEIPT_OTHER_PEP``), this door's ledger
+  (``RECEIPT_OTHER_LEDGER``) and an owner epoch not older than the door's
+  (``RECEIPT_STALE_EPOCH``); an older revocation generation is the gate's refusal as
+  before (``REVOKED_GEN``);
+- its one-time number was not seen before by this instance (``RECEIPT_REPLAYED``). The
+  number is spent by the first authentic presentation, whatever comes of it: a Receipt
+  the door refused once cannot be brought again.
+
+The door verifies and never signs. ``ReceiptVerifier`` is the port: ``key_generation``
+and ``verify(message, mac)``. ``HmacReceiptVerifier`` is a test-grade verifier with a
+shared key (handed in when the door is built, never written anywhere): whoever holds
+that key could also make marks, so with HMAC the Gateway is trusted not to. A
+signature scheme with a private key at P1 and a public key here fits the same port.
+Where the real key lives and which scheme it is are the owner's decision.
+``receipt_message`` is the byte form both sides agree on; P1 has its own copy of it
+(the two packages do not import each other) and a test holds the two together.
+
 What stays outside: the Supervisor's send Lease (``grant_lease``), stop and resume, and
 the revocation (``revoke``) are given to the entrance by their owners. A caller that
 holds the transport itself, or builds a gate of its own, is not stopped by this class.
@@ -33,10 +58,14 @@ holds the transport itself, or builds a gate of its own, is not stopped by this 
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import math
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol
 
 from pydantic import ValidationError
 
@@ -64,10 +93,126 @@ from agent_core_egress.request import (
 )
 from agent_core_egress.transport import Transport
 
-__all__ = ["BuiltRequest", "CheckAnswer", "Checked", "PepEntrance", "RequestSealer"]
+__all__ = [
+    "RECEIPT_FIELDS",
+    "BuiltRequest",
+    "CheckAnswer",
+    "Checked",
+    "HmacReceiptVerifier",
+    "PepEntrance",
+    "ReceiptVerifier",
+    "RequestSealer",
+    "receipt_message",
+]
 
 _Pairs = tuple[tuple[str, str], ...]
 _MINT = object()  # only ``PepEntrance.check`` makes a ``Checked``
+
+
+# ------------------------------------------------------------------ the Receipt's mark (G15)
+
+_RECEIPT_DOMAIN = b"agent-core/send-receipt/v1"
+# every field of a Receipt as P1 hands it over, in the order the mark covers them
+RECEIPT_FIELDS: tuple[tuple[str, type], ...] = (
+    ("receipt_id", str),
+    ("permit_id", str),
+    ("attempt_id", str),
+    ("pep_instance_id", str),
+    ("revocation_gen", int),
+    ("expires_mono", float),
+    ("approval_expires_mono", float),
+    ("request_hash", str),
+    ("destination_id", str),
+    ("hold_id", str),
+    ("approval_id", str),
+    ("owner_epoch", int),
+    ("ledger_id", str),
+    ("nonce", str),
+    ("key_generation", int),
+)
+_GATE_FIELDS = (
+    "receipt_id",
+    "permit_id",
+    "attempt_id",
+    "pep_instance_id",
+    "revocation_gen",
+    "expires_mono",
+    "approval_expires_mono",
+    "request_hash",
+    "destination_id",
+)
+_MAX_TEXT = 200
+_MIN_KEY = 32
+
+
+def _well_formed(kind: type, value: object) -> bool:
+    if type(value) is not kind:  # exact: a bool is not an int here
+        return False
+    if isinstance(value, str):
+        return 0 < len(value) <= _MAX_TEXT and value.isprintable()
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and value >= 0
+
+
+def receipt_message(fields: Mapping[str, object]) -> bytes:
+    """The bytes a Receipt's mark covers: a domain line, then one line per field of
+    ``RECEIPT_FIELDS`` in that order, ``name=<s|i|f>:<value>`` (a float in its exact hex
+    form). ``ValueError("BAD_RECEIPT")`` unless the fields are exactly those, each of its
+    exact type (text printable, so no line can be forged inside a value)."""
+    if set(fields) != {name for name, _ in RECEIPT_FIELDS}:
+        raise ValueError("BAD_RECEIPT")
+    lines = [_RECEIPT_DOMAIN]
+    for name, kind in RECEIPT_FIELDS:
+        value = fields[name]
+        if not _well_formed(kind, value):
+            raise ValueError("BAD_RECEIPT")
+        if isinstance(value, str):
+            text = f"s:{value}"
+        elif isinstance(value, float):
+            text = f"f:{value.hex()}"
+        else:
+            text = f"i:{value}"
+        lines.append(f"{name}={text}".encode())
+    return b"\n".join(lines) + b"\n"
+
+
+class ReceiptVerifier(Protocol):
+    """The Gateway's half of the Receipt's mark: it verifies and cannot be asked to
+    sign. ``key_generation`` is the number of the key it verifies for."""
+
+    @property
+    def key_generation(self) -> int: ...
+
+    def verify(self, message: bytes, mac: str) -> bool: ...
+
+
+class HmacReceiptVerifier:
+    """Test-grade: HMAC-SHA-256 with a key shared with P1. The key is given here and
+    kept in memory only. (A shared key can also make marks: see the module text.)"""
+
+    __slots__ = ("_generation", "_key")
+
+    def __init__(self, key: bytes, *, key_generation: int) -> None:
+        if type(key) is not bytes or len(key) < _MIN_KEY:
+            raise ValueError("RECEIPT_KEY_TOO_SHORT")
+        if type(key_generation) is not int or key_generation < 0:
+            raise ValueError("BAD_KEY_GENERATION")
+        self._key = key
+        self._generation = key_generation
+
+    def __repr__(self) -> str:
+        return f"HmacReceiptVerifier(key_generation={self._generation})"
+
+    @property
+    def key_generation(self) -> int:
+        return self._generation
+
+    def verify(self, message: bytes, mac: str) -> bool:
+        if type(message) is not bytes or type(mac) is not str:
+            return False
+        own = hmac.new(self._key, message, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(own.encode(), mac.encode())
 
 
 # ------------------------------------------------------------------ P1's half: build and seal
@@ -208,6 +353,9 @@ class PepEntrance:
         key: bytes,
         inspector: FinalEgressInspector,
         credentials: Callable[[str], Credential | None],
+        receipt_verifier: ReceiptVerifier,
+        ledger_id: str,
+        owner_epoch: int,
         denylist: frozenset[str] = frozenset(),
         max_write_calls: int = 64,
     ) -> None:
@@ -215,6 +363,17 @@ class PepEntrance:
             raise TypeError("FinalEgressInspector")
         if type(access_epoch) is not int or access_epoch < 0:
             raise ValueError("BAD_ACCESS_EPOCH")
+        if type(owner_epoch) is not int or owner_epoch < 0:
+            raise ValueError("BAD_OWNER_EPOCH")
+        if type(ledger_id) is not str or not ledger_id:
+            raise ValueError("BAD_LEDGER_ID")
+        generation = getattr(receipt_verifier, "key_generation", None)
+        if type(generation) is not int or not callable(getattr(receipt_verifier, "verify", None)):
+            raise TypeError("ReceiptVerifier")
+        self._verifier = receipt_verifier
+        self._ledger_id = ledger_id
+        self._owner_epoch = owner_epoch
+        self._nonces: set[str] = set()
         self._pep = pep_instance_id
         self._access_epoch = access_epoch
         self._wall = wall
@@ -270,6 +429,16 @@ class PepEntrance:
 
     def revoke(self, new_gen: int) -> Ack:
         return self._gate.revoke(new_gen)
+
+    @property
+    def owner_epoch(self) -> int:
+        return self._owner_epoch
+
+    def raise_owner_epoch(self, new_epoch: int) -> None:
+        """The owner epoch moved (G15): a Receipt marked under an older one is refused."""
+        if type(new_epoch) is not int or new_epoch < self._owner_epoch:
+            raise EgressRefusedError("OWNER_EPOCH_BACKWARDS")
+        self._owner_epoch = new_epoch
 
     def raise_access_epoch(self, new_epoch: int) -> None:
         """The access epoch only goes up; every live mark of an older epoch then fails
@@ -330,41 +499,75 @@ class PepEntrance:
         d.state, d.reason, d.refused_at = AttemptState.ABORTED_BEFORE_DISPATCH, reason, "EGRESS"
         return d
 
+    def _authentic(self, receipt: object) -> tuple[dict[str, object], None] | tuple[None, str]:
+        """G15: the Receipt's fields, copied, when its form is right, P1's mark over
+        them verifies and it is meant for this door; otherwise why not. Nothing of the
+        caller's object is used after this."""
+        try:
+            own: dict[str, object] = dict(receipt)  # type: ignore[call-overload]
+        except (TypeError, ValueError):
+            return None, "BAD_RECEIPT"
+        mac = own.pop("mac", None)
+        try:
+            message = receipt_message(own)
+        except (TypeError, ValueError):
+            return None, "BAD_RECEIPT"
+        if own["key_generation"] != self._verifier.key_generation:
+            return None, "RECEIPT_KEY_GENERATION"
+        if type(mac) is not str or not self._verifier.verify(message, mac):
+            return None, "RECEIPT_NOT_AUTHENTIC"
+        if own["pep_instance_id"] != self._pep:
+            return None, "RECEIPT_OTHER_PEP"
+        if own["ledger_id"] != self._ledger_id:
+            return None, "RECEIPT_OTHER_LEDGER"
+        if own["owner_epoch"] < self._owner_epoch:  # type: ignore[operator]
+            return None, "RECEIPT_STALE_EPOCH"
+        return own, None
+
     def send(
         self,
-        receipt: Receipt | Mapping[str, object],
+        receipt: Mapping[str, object],
         mark: object,
         sealed: object,
         *,
         begin_only: bool = False,
     ) -> Dispatch:
-        """Accept the Receipt and send its request: only with a live mark of this
-        entrance for that request, and only after EgressCheck passed again. The mark is
-        spent by the try. ``begin_only`` starts the attempt and leaves the writes to
-        the caller (``Dispatch.step``)."""
-        receipt_id = receipt.receipt_id if type(receipt) is Receipt else ""
-        if type(mark) is not Checked:
-            return self._refused(receipt_id, "NOT_CHECKED")
+        """Accept the Receipt and send its request: only a Receipt with P1's mark, meant
+        for this door and not seen before (G15); only with a live mark of this entrance
+        for that request; and only after EgressCheck passed again. The ``Checked`` mark
+        and the Receipt's one-time number are spent by the try. ``begin_only`` starts
+        the attempt and leaves the writes to the caller (``Dispatch.step``)."""
+        live = False
+        if type(mark) is Checked:
+            with self._table:
+                live = mark in self._live
+                self._live.discard(mark)
+        fields, problem = self._authentic(receipt)
+        if fields is None:
+            return self._refused("", problem or "BAD_RECEIPT")
+        receipt_id = str(fields["receipt_id"])
+        nonce = str(fields["nonce"])
         with self._table:
-            live = mark in self._live
-            self._live.discard(mark)
-        if not live:
+            seen = nonce in self._nonces
+            self._nonces.add(nonce)
+        if seen:
+            return self._refused(receipt_id, "RECEIPT_REPLAYED")
+        if not live or type(mark) is not Checked:
             return self._refused(receipt_id, "NOT_CHECKED")
-        if type(receipt) is not Receipt:
-            try:
-                receipt = Receipt(**receipt)  # type: ignore[arg-type]
-            except (TypeError, ValidationError):
-                return self._refused("", "BAD_RECEIPT")
+        try:
+            accepted = Receipt(**{name: fields[name] for name in _GATE_FIELDS})  # type: ignore[arg-type]
+        except (TypeError, ValidationError):
+            return self._refused(receipt_id, "BAD_RECEIPT")
         if type(sealed) is not SealedRequest:
-            return self._refused(receipt.receipt_id, "BAD_REQUEST")
-        if receipt.request_hash != mark.request_hash:
-            return self._refused(receipt.receipt_id, "RECEIPT_MISMATCH")
-        credential = self._credentials(receipt.destination_id)
+            return self._refused(receipt_id, "BAD_REQUEST")
+        if accepted.request_hash != mark.request_hash:
+            return self._refused(receipt_id, "RECEIPT_MISMATCH")
+        credential = self._credentials(accepted.destination_id)
         try:
             self._egress_check(sealed, mark)
-            self._gate.accept_receipt(receipt)
+            self._gate.accept_receipt(accepted)
         except EgressRefusedError as exc:
-            return self._refused(receipt.receipt_id, exc.reason)
+            return self._refused(receipt_id, exc.reason)
         if begin_only:
-            return self._gate.begin(receipt.receipt_id, sealed, credential)
-        return self._gate.send(receipt.receipt_id, sealed, credential)
+            return self._gate.begin(receipt_id, sealed, credential)
+        return self._gate.send(receipt_id, sealed, credential)

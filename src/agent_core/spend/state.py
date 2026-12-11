@@ -81,6 +81,11 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
   counts in ``month_usage`` and ``month_total`` from then on, so toward every later
   ``ALLOCATE``, ``ENVELOPE_OPEN``, ``CALL_HOLD`` and ``MONTH_RESUME`` of the month and
   toward its stop. A floor at or below the usage changes nothing; nothing lowers it.
+- ``RESTORE_APPLIED`` (G15): the last record of a restore's application, tied to the
+  witness head the restore was decided at. Taken only when every allocation is released
+  or sealed (``RESTORE_NOT_COMPLETE`` otherwise); it moves no sum and owes no stop. What
+  it is for is the writer's rule: a handle opened after a restart gives no new spending
+  before this record (``SpendLedger``, ``RESTORE_NOT_APPLIED``).
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
@@ -118,6 +123,7 @@ from agent_core.spend.types import (
     Allocate,
     AllocationSeal,
     AnyBody,
+    AppliedRestore,
     CallHold,
     Charge,
     EnvelopeClose,
@@ -546,8 +552,16 @@ class SpendLedgerState:
             _add(self.month_usage(body.month), body.floor)  # only the overflow rule
         elif isinstance(body, AllocationSeal):
             self._check_seal(body)
+        elif isinstance(body, AppliedRestore):
+            self._check_applied_restore()
         else:
             self._check_release(body)
+
+    def _check_applied_restore(self) -> None:
+        """G15: a restore is applied when nothing of before it can still be spent: every
+        allocation is released or sealed."""
+        if any(not (a.release_done or a.sealed) for a in self._allocs.values()):
+            raise SpendRefusedError("RESTORE_NOT_COMPLETE")
 
     def _check_seal(self, b: AllocationSeal) -> None:
         a = self._allocs.get(b.alloc_id)
@@ -780,6 +794,8 @@ class SpendLedgerState:
             a.sealed = True
             self._settle_call_holds(a.alloc_id)
             self._owe_stop(a.month, entry.seq, before_total, None)
+        elif isinstance(b, AppliedRestore):
+            pass  # G15: a mark for the writer and the reader; no sum moves
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount

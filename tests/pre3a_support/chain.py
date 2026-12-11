@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -51,11 +52,13 @@ from agent_core.runtime.send_entrance import (
     ApprovalUses,
     CallOutcome,
     EntranceRefusedError,
+    HmacReceiptSigner,
     RecordPolicy,
     RequestRecord,
     SagSettings,
     SendEntrance,
     call_action,
+    receipt_message,
 )
 from agent_core.safety.approval import OwnerApprovalChannel
 from agent_core.safety.revocation import (
@@ -98,8 +101,8 @@ from agent_core_egress.destination import (
     PolicyStatus,
     Purpose,
 )
-from agent_core_egress.entry import CheckAnswer, PepEntrance, RequestSealer
-from agent_core_egress.gate import Ack, Dispatch, Receipt
+from agent_core_egress.entry import CheckAnswer, HmacReceiptVerifier, PepEntrance, RequestSealer
+from agent_core_egress.gate import Ack, Dispatch
 from agent_core_egress.inspector import FinalEgressInspector
 from agent_core_egress.inspector import fingerprint as inspector_fingerprint
 from agent_core_egress.ledger_admin import LedgerAdminService
@@ -129,6 +132,7 @@ JSON_TYPE = "application/json"
 EGRESS_ROLE = "egress"
 MAX_APPROVAL_TTL_MS = 3_600_000
 CALL_SECONDS = 60.0
+RECEIPT_KEY_GEN = 1  # G15: the number of the Receipt key (there is no key change here)
 CONFIG_HASH = "sha256:" + "1" * 64
 POLICY_HASH = "sha256:" + "2" * 64
 # A fake registered secret and a fake canary (the same shapes the G05/G08 tests use).
@@ -369,9 +373,13 @@ class FakeP3:
         clock: FakeClock,
         wall: WallClock,
         instances: FakePepInstances,
+        receipt_key: bytes,
+        owner_epoch: int,
         canaries: tuple[str, ...] = (CANARY,),
     ) -> None:
         self.pep_instance_id = pep_instance_id
+        # G15: every Receipt P1's entrance handed to this PEP, as it was handed over
+        self.receipts: list[Mapping[str, object]] = []
         self.registry = registry
         self.transport = transport
         self.inspector = FinalEgressInspector(
@@ -394,6 +402,10 @@ class FakeP3:
             credentials=lambda destination_id: Credential(
                 destination_id=destination_id, value="fake"
             ),
+            # G15: the door verifies P1's mark on the Receipt (OWN-2: a test key)
+            receipt_verifier=HmacReceiptVerifier(receipt_key, key_generation=RECEIPT_KEY_GEN),
+            ledger_id=LEDGER_ID,
+            owner_epoch=owner_epoch,
         )
 
     @property
@@ -416,6 +428,7 @@ class FakeP3:
         begin_only: bool = False,
     ) -> Dispatch:
         self.entrance.grant_lease(3.0)  # OWN-1: the Supervisor's Lease, renewed for each send
+        self.receipts.append(receipt)
         return self.entrance.send(receipt, mark, sealed, begin_only=begin_only)
 
     def revoke(self, new_gen: int) -> Ack:
@@ -427,16 +440,19 @@ class FakeP3:
         """The Final Egress Inspector alone (the one the gate runs)."""
         self.inspector.inspect(sealed.request)
 
-    def push(self, receipt: Receipt, sealed: SealedRequest) -> Dispatch:
-        """A P1 that ran none of its own checks hands a Receipt to the PEP's door: it
-        claims the owner approved exactly this sealed request."""
+    def push(self, receipt: Mapping[str, object], sealed: SealedRequest) -> Dispatch:
+        """A caller that holds this PEP's port and ran none of P1's stages hands a
+        Receipt to the door: it has the door check the sealed request itself (claiming
+        the owner approved exactly it) and presents the Receipt with that mark. Since
+        G15 the door wants P1's mark on the Receipt."""
         answer = self.entrance.check(
             sealed,
             action_hash=sealed.action_hash,
             request_hash=sealed.request_hash,
             access_epoch=self.entrance.access_epoch,
         )
-        return self.send(receipt.model_dump(), answer.mark, sealed)
+        self.entrance.grant_lease(3.0)
+        return self.entrance.send(receipt, answer.mark, sealed)
 
 
 @dataclass
@@ -449,6 +465,9 @@ class _Durable:
     mark: WitnessHeadMark | None = None
     instances: FakePepInstances = field(default_factory=FakePepInstances)
     pep_count: int = 0
+    # G15, OWN-2: the test key of the Receipt's mark, made anew for every chain and held
+    # in memory only (P1's signer and the PEPs' verifiers get it when they are built)
+    receipt_key: bytes = field(default_factory=lambda: secrets.token_bytes(32), repr=False)
 
 
 class Chain:
@@ -485,8 +504,14 @@ class Chain:
                 is_stopped=lambda: self.stopped,
             )
             store = LedgerAdminStore(SocketPairLink(service))
+        # G15: a P1 that does not start for the first time says so to its ledger handle,
+        # which then gives no new spending before the restore is applied
         self.ledger = SpendLedger(
-            store=store, signer=p1_signer(), owner_verifier=owner_signer(), ledger_id=LEDGER_ID
+            store=store,
+            signer=p1_signer(),
+            owner_verifier=owner_signer(),
+            ledger_id=LEDGER_ID,
+            after_restart=restored,
         )
         self.book = BindingBook()
         self.approvals: dict[str, SpendApproval] = {}
@@ -510,6 +535,9 @@ class Chain:
         self.registry.register(destination(OTHER_DEST, "other.local.test"))
         self.sealer = RequestSealer(registry=self.registry, key=SEAL_KEY)
         self.revocations = RevocationBook(revocation_gen=self.generations.revocation_gen)
+        self.receipt_signer = HmacReceiptSigner(
+            self.durable.receipt_key, key_generation=RECEIPT_KEY_GEN
+        )
         self._serial = 0
         # G14: the entrance, or why it did not open (the parts' reason)
         self.entrance: SendEntrance | None = None
@@ -562,6 +590,7 @@ class Chain:
                 wall=self.wall,
                 mono=self.mono,
                 call_seconds=CALL_SECONDS,
+                receipt_signer=self.receipt_signer,
                 after_charge=self.witness_checkpoint,
             )
         except (EntranceRefusedError, RestoreRefusedError) as exc:
@@ -569,6 +598,14 @@ class Chain:
             return
         if hasattr(self, "p3"):
             self.entrance.use_pep(self.p3)
+
+    def marked_receipt(self, **fields: object) -> dict[str, object]:
+        """For tests of the PEP's door alone: a Receipt with P1's mark, signed with this
+        chain's test signer outside the entrance (what a P1 that holds the key and ran
+        none of its stages could make). ``key_generation`` is the signer's unless given."""
+        receipt = {"key_generation": self.receipt_signer.key_generation, **fields}
+        receipt["mac"] = self.receipt_signer.sign(receipt_message(receipt))
+        return receipt
 
     @property
     def exact_uses(self) -> dict[str, int]:
@@ -679,6 +716,8 @@ class Chain:
             clock=self.mono,
             wall=self.wall,
             instances=self.durable.instances,
+            receipt_key=self.durable.receipt_key,
+            owner_epoch=self.approval_epoch,
             canaries=canaries,
         )
         if self.entrance is not None:

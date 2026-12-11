@@ -37,6 +37,20 @@ What an ExactApproval approves is fixed here (``call_action``): the destination,
 keyed request hash and the largest cost, bound to the owner epoch by
 ``epoch_bound_action``.
 
+The Receipt's mark (G15). A PEP's door used to take any Receipt of the right form, so a
+caller holding the PEP port could send without this entrance. Now the permit step, and
+nothing else, signs the Receipt: every field the gate reads (ids, PEP instance,
+revocation generation, both ends, request hash, destination) and, with them, the hold's
+id, the approval's id and the owner epoch, the ledger's id, a one-time number and the
+key's generation (``RECEIPT_FIELDS``, ``receipt_message``). It is reached only after the
+hold, the approval, the SAG and the PEP's EgressCheck. The PEP's door verifies the mark
+and refuses a Receipt without it. ``ReceiptSigner`` is the port: ``key_generation`` and
+``sign(message)``. ``HmacReceiptSigner`` is test-grade (a shared key, handed in when the
+entrance is built, never written to code or records); a private-key signer fits the
+same port, and then the Gateway holds no key that can sign. Where the real key lives,
+how it is changed and which scheme it is are the owner's decision; none of that is
+built here.
+
 P1 does not import the Gateway package. The sealer and the PEP are ports
 (``Sealer``, ``PepPort``); what crosses them are plain values and opaque objects.
 One lock serialises this entrance's own ledger writes, permit step and bookkeeping;
@@ -47,7 +61,10 @@ revocations stay with the caller (docs/reviews/G14_SEND_ENTRANCE.md).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import math
+import secrets
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -85,11 +102,14 @@ from agent_core.types.errors import ApprovalRejectedError
 from agent_core.types.safety import SecretKey, SignedApproval
 
 __all__ = [
+    "RECEIPT_FIELDS",
     "ApprovalUses",
     "Attempt",
     "CallOutcome",
     "EntranceRefusedError",
+    "HmacReceiptSigner",
     "PepPort",
+    "ReceiptSigner",
     "RecordPolicy",
     "RequestRecord",
     "RequestRecordStore",
@@ -98,6 +118,7 @@ __all__ = [
     "SendEntrance",
     "call_action",
     "egress_scope",
+    "receipt_message",
 ]
 
 _Pairs = tuple[tuple[str, str], ...]
@@ -106,8 +127,10 @@ _Pairs = tuple[tuple[str, str], ...]
 class EntranceRefusedError(ValueError):
     """The entrance does not open, or a settle does not fit the call's state.
     ``reason``: ``START_MARK_REQUIRED``, ``LEDGER_NOT_EMPTY``, ``CALL_IDS_TAKEN``,
-    ``UNKNOWN_CALL``, ``CALL_NOT_OPEN``, ``CALL_NOT_UNKNOWN``, ``BAD_COST``,
-    ``NOT_INSPECTED`` (the PEP began to send without the last look)."""
+    ``LEDGER_AFTER_RESTART`` / ``LEDGER_NOT_AFTER_RESTART`` (G15: the ledger handle's own
+    start does not fit the start mark), ``LEDGER_ID_REQUIRED`` (G15), ``UNKNOWN_CALL``,
+    ``CALL_NOT_OPEN``, ``CALL_NOT_UNKNOWN``, ``BAD_COST``, ``NOT_INSPECTED`` (the PEP
+    began to send without the last look)."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -128,6 +151,102 @@ def call_action(destination_id: str, request_hash: str, max_cost: int) -> str:
 def egress_scope(destination_id: str) -> str:
     """The revocation scope of sends to one destination."""
     return f"egress:{destination_id}"
+
+
+# ------------------------------------------------------------------ the Receipt's mark (G15)
+
+_RECEIPT_DOMAIN = b"agent-core/send-receipt/v1"
+# every field of a Receipt as it is handed to the PEP, in the order the mark covers
+# them. The Gateway has its own copy of this table and of ``receipt_message`` (the two
+# packages do not import each other); a test holds the two together.
+RECEIPT_FIELDS: tuple[tuple[str, type], ...] = (
+    ("receipt_id", str),
+    ("permit_id", str),
+    ("attempt_id", str),
+    ("pep_instance_id", str),
+    ("revocation_gen", int),
+    ("expires_mono", float),
+    ("approval_expires_mono", float),
+    ("request_hash", str),
+    ("destination_id", str),
+    ("hold_id", str),
+    ("approval_id", str),
+    ("owner_epoch", int),
+    ("ledger_id", str),
+    ("nonce", str),
+    ("key_generation", int),
+)
+_MAX_TEXT = 200
+_MIN_KEY = 32
+
+
+def _well_formed(kind: type, value: object) -> bool:
+    if type(value) is not kind:  # exact: a bool is not an int here
+        return False
+    if isinstance(value, str):
+        return 0 < len(value) <= _MAX_TEXT and value.isprintable()
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and value >= 0
+
+
+def receipt_message(fields: Mapping[str, object]) -> bytes:
+    """The bytes a Receipt's mark covers: a domain line, then one line per field of
+    ``RECEIPT_FIELDS`` in that order, ``name=<s|i|f>:<value>`` (a float in its exact hex
+    form). ``ValueError("BAD_RECEIPT")`` unless the fields are exactly those, each of its
+    exact type (text printable, so no line can be forged inside a value)."""
+    if set(fields) != {name for name, _ in RECEIPT_FIELDS}:
+        raise ValueError("BAD_RECEIPT")
+    lines = [_RECEIPT_DOMAIN]
+    for name, kind in RECEIPT_FIELDS:
+        value = fields[name]
+        if not _well_formed(kind, value):
+            raise ValueError("BAD_RECEIPT")
+        if isinstance(value, str):
+            text = f"s:{value}"
+        elif isinstance(value, float):
+            text = f"f:{value.hex()}"
+        else:
+            text = f"i:{value}"
+        lines.append(f"{name}={text}".encode())
+    return b"\n".join(lines) + b"\n"
+
+
+class ReceiptSigner(Protocol):
+    """P1's half of the Receipt's mark. ``key_generation`` is the number of the key it
+    signs with; the PEP's door refuses a Receipt of another generation."""
+
+    @property
+    def key_generation(self) -> int: ...
+
+    def sign(self, message: bytes) -> str: ...
+
+
+class HmacReceiptSigner:
+    """Test-grade: HMAC-SHA-256 with a key shared with the PEP's verifier. The key is
+    given here and kept in memory only; it is not written to code, records or logs."""
+
+    __slots__ = ("_generation", "_key")
+
+    def __init__(self, key: bytes, *, key_generation: int) -> None:
+        if type(key) is not bytes or len(key) < _MIN_KEY:
+            raise ValueError("RECEIPT_KEY_TOO_SHORT")
+        if type(key_generation) is not int or key_generation < 0:
+            raise ValueError("BAD_KEY_GENERATION")
+        self._key = key
+        self._generation = key_generation
+
+    def __repr__(self) -> str:
+        return f"HmacReceiptSigner(key_generation={self._generation})"
+
+    @property
+    def key_generation(self) -> int:
+        return self._generation
+
+    def sign(self, message: bytes) -> str:
+        if type(message) is not bytes:
+            raise TypeError("message")
+        return hmac.new(self._key, message, hashlib.sha256).hexdigest()
 
 
 # ------------------------------------------------------------------ settings and ports
@@ -349,17 +468,30 @@ class SendEntrance:
         wall: WallClock,
         mono: MonoClock,
         call_seconds: float,
+        receipt_signer: ReceiptSigner,
         after_charge: Callable[[], object] | None = None,
     ) -> None:
         if type(start) is FirstStart:
+            if ledger.after_restart:
+                raise EntranceRefusedError("LEDGER_AFTER_RESTART")
             if ledger.state().head_entry is not None:
                 raise EntranceRefusedError("LEDGER_NOT_EMPTY")
         elif type(start) is RestoreApplication:
+            # G15: the handle of a restored P1 is one that holds spending back by itself
+            # until the application is recorded
+            if not ledger.after_restart:
+                raise EntranceRefusedError("LEDGER_NOT_AFTER_RESTART")
             start.bound_to(ledger=ledger, bindings=bindings)
         else:
             raise EntranceRefusedError("START_MARK_REQUIRED")
         if type(call_seconds) not in (int, float) or not call_seconds > 0:
             raise ValueError("BAD_CALL_SECONDS")
+        # G15: the Receipt's mark names the ledger, and is made by a signer handed in here
+        if ledger.ledger_id is None:
+            raise EntranceRefusedError("LEDGER_ID_REQUIRED")
+        generation = getattr(receipt_signer, "key_generation", None)
+        if type(generation) is not int or not callable(getattr(receipt_signer, "sign", None)):
+            raise TypeError("ReceiptSigner")
         self._prefix = f"call-w{start.witness_head}"
         # A blocked restore opens an entrance that never passes a call (RESTORE); for
         # every other start the first id must be new to the ledger.
@@ -384,6 +516,8 @@ class SendEntrance:
         self._wall = wall
         self._mono = mono
         self._call_seconds = float(call_seconds)
+        self._receipt_signer = receipt_signer
+        self._ledger_id = ledger.ledger_id
         self._after_charge = after_charge
         self._lock = threading.RLock()
         self._serial = 0
@@ -629,7 +763,8 @@ class SendEntrance:
         self, ready: _Ready, signed: SignedApproval, destination_id: str
     ) -> dict[str, object] | tuple[str, str]:
         """The permit step: the scope's revocation, the approval once more, its use
-        counted, the Receipt's fields. Run under the entrance's lock."""
+        counted, the Receipt's fields and P1's mark over them (G15). Run under the
+        entrance's lock."""
         try:
             gen = self._revocations.check_issue(egress_scope(destination_id))
         except RevocationRefusedError as exc:
@@ -643,17 +778,28 @@ class SendEntrance:
         call_id = ready.call.call_id
         now_mono = self._mono.now()
         left_s = (exact.expires_at_ms - int(self._wall.now().timestamp() * 1000)) / 1000
-        return {
+        receipt: dict[str, object] = {
             "receipt_id": f"rcpt-{call_id}",
             "permit_id": f"permit-{call_id}",
             "attempt_id": f"att-{call_id}",
-            "pep_instance_id": ready.pep.pep_instance_id,
+            "pep_instance_id": str(ready.pep.pep_instance_id),
             "revocation_gen": gen,
-            "expires_mono": now_mono + self._call_seconds,
-            "approval_expires_mono": now_mono + left_s,
-            "request_hash": ready.request_hash,
-            "destination_id": destination_id,
+            "expires_mono": float(now_mono + self._call_seconds),
+            "approval_expires_mono": float(now_mono + left_s),
+            "request_hash": str(ready.request_hash),
+            "destination_id": str(destination_id),
+            # G15: what the mark also binds (plain values: an id type becomes its text)
+            "hold_id": call_id,
+            "approval_id": str(exact.approval_id),
+            "owner_epoch": self._owner_epoch,
+            "ledger_id": str(self._ledger_id),
+            "nonce": secrets.token_hex(16),
+            "key_generation": self._receipt_signer.key_generation,
         }
+        # the only place a Receipt is signed: the hold stands, the approval's use is
+        # counted, the SAG and the PEP's EgressCheck passed
+        receipt["mac"] = self._receipt_signer.sign(receipt_message(receipt))
+        return receipt
 
     def _after_send(
         self, order: RequestRecordOrder, call: _Call, attempt: Attempt, receipt_id: str

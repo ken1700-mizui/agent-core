@@ -475,8 +475,18 @@ def test_a_hold_settled_while_the_write_was_not_confirmed_is_not_handed_out() ->
 def test_a_seal_goes_through_the_admin_channel_while_stopped() -> None:
     assert "ALLOCATION_SEAL" in ENTRY_KINDS
     # a seal only raises what is counted, and a restore writes it while stopped
+    # (G15: RESTORE_APPLIED, the last record of a restore's application, joined the list)
     assert (
-        frozenset({"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP", "USAGE_FLOOR", "ALLOCATION_SEAL"})
+        frozenset(
+            {
+                "ENVELOPE_CLOSE",
+                "CHARGE",
+                "MONTH_STOP",
+                "USAGE_FLOOR",
+                "ALLOCATION_SEAL",
+                "RESTORE_APPLIED",
+            }
+        )
         == STOPPED_ALLOWED
     )
     raw = FakeSpendStore()
@@ -570,6 +580,7 @@ def test_apply_restore_seals_floors_and_closes_once() -> None:
         "USAGE_FLOOR",
         "USAGE_FLOOR",
         "ENVELOPE_CLOSE",
+        "RESTORE_APPLIED",  # G15: the application's last record
     ]
     state = ledger.state()
     assert (state.month_usage(DEC), state.month_usage("2026-11")) == (200, 40)
@@ -582,14 +593,14 @@ def test_apply_restore_seals_floors_and_closes_once() -> None:
         usage_floor={DEC: 200, "2027-01": 0, "2026-11": 40},
         void_envelopes=frozenset({"envl-1", "envl-gone"}),
     )
-    assert len(raw.entries) == before + 5
+    assert len(raw.entries) == before + 6
     assert (again.sealed, again.floors, again.closed) == ((), (), ())
     empty, raw_empty = _ledger()  # also with nothing to write: the head is checked first
     for bad in ({"witness_seq": 0}, {"witness_hash": "x"}):
         for target in (ledger, empty):
             with pytest.raises(ValueError, match="validation error"):
                 _apply(target, usage_floor={}, void_envelopes=(), **bad)
-    assert len(raw.entries) == before + 5
+    assert len(raw.entries) == before + 6
     assert raw_empty.entries == []
 
 
@@ -602,7 +613,8 @@ def test_apply_restore_writes_the_month_stop_a_seal_owes() -> None:
     assert not ledger.state().month_stopped(DEC)  # 10 + 50 of a cap of 100
     done = _apply(ledger, usage_floor={DEC: 150}, void_envelopes=())
     assert (done.sealed, done.floors, done.closed) == ((a,), (), ())
-    assert _kinds(raw)[-2:] == ["ALLOCATION_SEAL", "MONTH_STOP"]  # 100 + 50: the stop at once
+    # 100 + 50: the stop at once (G15: then the application's last record)
+    assert _kinds(raw)[-3:] == ["ALLOCATION_SEAL", "MONTH_STOP", "RESTORE_APPLIED"]
     state = ledger.state()
     assert state.month_stopped(DEC)
     assert state.owed_stops() == ()

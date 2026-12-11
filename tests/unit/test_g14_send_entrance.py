@@ -12,6 +12,8 @@ import ast
 import contextlib
 import dataclasses
 import inspect
+import itertools
+import secrets
 import textwrap
 import threading
 from collections.abc import Callable
@@ -43,7 +45,13 @@ from agent_core.spend.errors import SpendRefusedError
 from agent_core.spend.types import CallHold, Charge
 from agent_core_egress import entry
 from agent_core_egress.destination import DataLabel
-from agent_core_egress.entry import BuiltRequest, Checked, PepEntrance, RequestSealer
+from agent_core_egress.entry import (
+    BuiltRequest,
+    Checked,
+    HmacReceiptVerifier,
+    PepEntrance,
+    RequestSealer,
+)
 from agent_core_egress.errors import EgressRefusedError
 from agent_core_egress.gate import AttemptState, Dispatch, Receipt, ReceiptState, SendGate
 from agent_core_egress.inspector import FinalEgressInspector
@@ -53,6 +61,7 @@ from pre3a_support.chain import (
     DEC,
     DEST,
     JSON_TYPE,
+    LEDGER_ID,
     OTHER_DEST,
     PATH,
     POLICY_HASH,
@@ -161,6 +170,27 @@ def _receipt(chain: Chain, receipt_id: str, sealed: SealedRequest) -> Receipt:
         request_hash=sealed.request_hash,
         destination_id=sealed.request.destination_id,
     )
+
+
+_NONCES = itertools.count(1)
+
+
+def _marked(
+    chain: Chain, receipt_id: str, sealed: SealedRequest, **change: object
+) -> dict[str, object]:
+    """G15: the door takes a Receipt with P1's mark only. The tests of the door's other
+    rules sign one with the chain's test signer, outside the entrance (a new one-time
+    number each time, so that the rule under test is the one that answers)."""
+    fields: dict[str, object] = {
+        **_receipt(chain, receipt_id, sealed).model_dump(),
+        "hold_id": f"call-{receipt_id}",
+        "approval_id": f"apv-{receipt_id}",
+        "owner_epoch": chain.approval_epoch,
+        "ledger_id": LEDGER_ID,
+        "nonce": f"nonce-{next(_NONCES)}",
+    }
+    fields.update(change)
+    return chain.marked_receipt(**fields)
 
 
 def _mark(chain: Chain, sealed: SealedRequest) -> object:
@@ -564,8 +594,10 @@ def test_the_gate_is_not_reachable_from_the_pep_or_the_glue() -> None:
         "check",
         "dispatch",
         "grant_lease",
+        "owner_epoch",  # G15
         "pep_instance_id",
         "raise_access_epoch",
+        "raise_owner_epoch",  # G15
         "receipt_state",
         "resume",
         "revocation_gen",
@@ -581,7 +613,7 @@ def test_the_door_sends_only_with_its_own_unused_mark() -> None:
     door = _door(chain)
     # no mark, or something that is not one
     for index, mark in enumerate([None, object(), "CHECKED", True]):
-        refused = door.send(_receipt(chain, f"rcpt-n{index}", sealed), mark, sealed)
+        refused = door.send(_marked(chain, f"rcpt-n{index}", sealed), mark, sealed)
         assert (refused.state, refused.reason, refused.refused_at) == (
             AttemptState.ABORTED_BEFORE_DISPATCH,
             "NOT_CHECKED",
@@ -601,12 +633,12 @@ def test_the_door_sends_only_with_its_own_unused_mark() -> None:
     # another PEP's mark
     other = Chain()
     foreign = _mark(other, _sealed(other))
-    assert door.send(_receipt(chain, "rcpt-f", sealed), foreign, sealed).reason == "NOT_CHECKED"
+    assert door.send(_marked(chain, "rcpt-f", sealed), foreign, sealed).reason == "NOT_CHECKED"
     assert _nothing_left(chain)
     # its own mark: once
     mark = _mark(chain, sealed)
-    assert door.send(_receipt(chain, "rcpt-1", sealed), mark, sealed).written
-    again = door.send(_receipt(chain, "rcpt-2", sealed), mark, sealed)
+    assert door.send(_marked(chain, "rcpt-1", sealed), mark, sealed).written
+    again = door.send(_marked(chain, "rcpt-2", sealed), mark, sealed)
     assert again.reason == "NOT_CHECKED"
     assert len(chain.p3.transport.connections) == 1
 
@@ -616,10 +648,10 @@ def test_the_door_ties_the_mark_the_receipt_and_the_request_together() -> None:
     door = _door(chain)
     one, two = _sealed(chain), _sealed(chain, body_of("another body"))
     # the Receipt is for another request than the mark
-    refused = door.send(_receipt(chain, "rcpt-1", two), _mark(chain, one), one)
+    refused = door.send(_marked(chain, "rcpt-1", two), _mark(chain, one), one)
     assert (refused.reason, refused.refused_at) == ("RECEIPT_MISMATCH", "EGRESS")
     # the request handed over is not the one that was checked
-    refused = door.send(_receipt(chain, "rcpt-2", one), _mark(chain, one), two)
+    refused = door.send(_marked(chain, "rcpt-2", one), _mark(chain, one), two)
     assert (refused.reason, refused.refused_at) == ("APPROVAL_MISMATCH", "EGRESS")
     # neither Receipt reached the gate
     for receipt_id in ("rcpt-1", "rcpt-2"):
@@ -627,15 +659,16 @@ def test_the_door_ties_the_mark_the_receipt_and_the_request_together() -> None:
             door.receipt_state(receipt_id)
     # things that are not a Receipt or a sealed request
     assert door.send({"receipt_id": "x"}, _mark(chain, one), one).reason == "BAD_RECEIPT"
-    assert door.send(_receipt(chain, "rcpt-3", one), _mark(chain, one), b"raw").reason == (
+    assert door.send(_marked(chain, "rcpt-3", one), _mark(chain, one), b"raw").reason == (
         "BAD_REQUEST"
     )
     assert door.check(b"raw", action_hash="a", request_hash="b", access_epoch=6).refused == (
         "BAD_REQUEST"
     )
     assert _nothing_left(chain)
-    # a Receipt given as plain fields (as it crosses the process boundary) is taken
-    fields = _receipt(chain, "rcpt-4", one).model_dump()
+    # a Receipt is plain fields with P1's mark (as it crosses the process boundary)
+    fields = _marked(chain, "rcpt-4", one)
+    assert all(type(value) in (str, int, float) for value in fields.values())
     assert door.send(fields, _mark(chain, one), one).written
 
 
@@ -647,12 +680,12 @@ def test_the_door_checks_again_when_it_sends() -> None:
     door = _door(chain)
     mark = _mark(chain, sealed)
     chain.wall.t = chain.wall.t + timedelta(days=100)
-    late = door.send(_receipt(chain, "rcpt-1", sealed), mark, sealed)
+    late = door.send(_marked(chain, "rcpt-1", sealed), mark, sealed)
     assert (late.reason, late.refused_at) == ("DATA_POLICY_EXPIRED", "EGRESS")
     chain.wall.t = chain.wall.t - timedelta(days=100)
     mark = _mark(chain, sealed)
     door.raise_access_epoch(7)
-    stale = door.send(_receipt(chain, "rcpt-2", sealed), mark, sealed)
+    stale = door.send(_marked(chain, "rcpt-2", sealed), mark, sealed)
     assert (stale.reason, stale.refused_at) == ("STALE_ACCESS_EPOCH", "EGRESS")
     with pytest.raises(EgressRefusedError):
         door.raise_access_epoch(6)  # never down
@@ -663,7 +696,7 @@ def test_the_door_runs_the_last_look_inside_the_gate_and_spends_the_receipt() ->
     chain = _running(canaries=(CANARY, P3_ONLY))
     door = _door(chain)
     sealed = _sealed(chain, body_of("with " + P3_ONLY))
-    seen = door.send(_receipt(chain, "rcpt-1", sealed), _mark(chain, sealed), sealed)
+    seen = door.send(_marked(chain, "rcpt-1", sealed), _mark(chain, sealed), sealed)
     assert (seen.state, seen.reason, seen.refused_at, seen.inspected) == (
         AttemptState.ABORTED_BEFORE_DISPATCH,
         "INSPECT:CANARY:body",
@@ -672,11 +705,11 @@ def test_the_door_runs_the_last_look_inside_the_gate_and_spends_the_receipt() ->
     )
     assert door.receipt_state("rcpt-1") is ReceiptState.NOT_DISPATCHED
     # the same Receipt again: the door has it already
-    again = door.send(_receipt(chain, "rcpt-1", sealed), _mark(chain, sealed), sealed)
+    again = door.send(_marked(chain, "rcpt-1", sealed), _mark(chain, sealed), sealed)
     assert again.reason == "RECEIPT_EXISTS"
     assert _nothing_left(chain)
     clean = _sealed(chain)
-    passed = door.send(_receipt(chain, "rcpt-2", clean), _mark(chain, clean), clean)
+    passed = door.send(_marked(chain, "rcpt-2", clean), _mark(chain, clean), clean)
     assert (passed.written, passed.inspected, passed.refused_at) == (True, True, None)
 
 
@@ -840,6 +873,7 @@ def _open(chain: Chain, start: object, **change: object) -> SendEntrance:
     """Open another entrance on ``chain``'s parts with ``start``."""
     parts: dict[str, object] = {
         "ledger": chain.ledger,
+        "receipt_signer": chain.receipt_signer,
         "bindings": chain.book,
         "call_gate": chain.call_gate,
         "revocations": chain.revocations,
@@ -905,9 +939,20 @@ def test_a_restored_ledger_opens_no_entrance_without_its_restores_application() 
     # 3. with the application of a restore that was never applied, or applied elsewhere
     decision, restored = chain.restore(backup)
     assert decision.open
-    assert _opening(skipped, RestoreApplication(decision)) == "RESTORE_NOT_APPLIED"
     assert restored.restore_app is not None
-    assert _opening(skipped, restored.restore_app) == "RESTORE_OTHER_LEDGER"
+    # (G15: a ledger handle that was not built as "after a restart" opens no entrance on
+    # a restore's mark at all; before G15 the two answers below came for ``skipped``)
+    assert _opening(skipped, RestoreApplication(decision)) == "LEDGER_NOT_AFTER_RESTART"
+    assert _opening(skipped, restored.restore_app) == "LEDGER_NOT_AFTER_RESTART"
+    told = Chain(
+        durable=chain.durable,
+        entries=backup.entries,
+        wall=chain.wall,
+        restored=True,
+        with_pep=False,
+    )
+    assert _opening(told, RestoreApplication(decision)) == "RESTORE_NOT_APPLIED"
+    assert _opening(told, restored.restore_app) == "RESTORE_OTHER_LEDGER"
     assert _opening(restored, restored.restore_app, bindings=skipped.book) == (
         "RESTORE_OTHER_LEDGER"
     )
@@ -1343,12 +1388,15 @@ def test_the_door_takes_the_final_inspector_only_and_no_mark_of_another_kind() -
             key=SEAL_KEY,
             inspector=object(),  # type: ignore[arg-type]
             credentials=lambda destination_id: None,
+            receipt_verifier=HmacReceiptVerifier(secrets.token_bytes(32), key_generation=1),
+            ledger_id=LEDGER_ID,
+            owner_epoch=5,
         )
     # a mark of another kind is answered, not raised (also one that cannot be looked up)
     door = _door(chain)
     sealed = _sealed(chain)
     for index, mark in enumerate(([], {}, object(), None, "mark")):
-        refused = door.send(_receipt(chain, f"rcpt-k{index}", sealed), mark, sealed)
+        refused = door.send(_marked(chain, f"rcpt-k{index}", sealed), mark, sealed)
         assert (refused.reason, refused.refused_at) == ("NOT_CHECKED", "EGRESS")
         assert refused.nothing_sent
     assert _nothing_left(chain)
