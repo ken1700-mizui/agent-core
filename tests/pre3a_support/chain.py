@@ -1,33 +1,26 @@
 """G11: a fake P1 and a fake P3 joined from the pre-3a parts (G02-G10), for the chain tests.
 
-docs/reviews/G11_CHAIN.md, docs/reviews/G12_GAP_FIXES.md. G12 closed five of the missing
-mouths (GAP-4/6 at the gate, GAP-5, GAP-7, GAP-9, GAP-19): the checks this file did in
-their place are gone and the parts decide. Nothing here is a new rule: every decision
-is taken by a part under ``src``. This file only carries values from one part to the
-next, in the order of C2 4.3 and E 34.3. Where the parts have no mouth of their own for
-that, the helper is marked ``GAP-n``; the numbers are the document's list of missing
-mouths. Fakes only: no socket to anything outside the process, no file, no real clock.
+docs/reviews/G11_CHAIN.md, docs/reviews/G12_GAP_FIXES.md, docs/reviews/G14_SEND_ENTRANCE.md.
+Since G14 a call is one call of the parts' own entrance (``SendEntrance.call`` on P1's
+side, ``PepEntrance`` on the Gateway's): the order of the stages, the hold and its
+return, the approval's use, the hold ids and the start mark are decided there, not
+here. This file builds the fakes, hands the entrance its parts and carries values.
+Where it still decides something itself the helper is marked ``GAP-n`` (the documents'
+list of missing mouths) or ``OWN`` (G14's list of what the glue still decides).
+Fakes only: no socket to anything outside the process, no file, no real clock.
 
-One approved call passes, in order::
+One approved call passes, in the entrance's order::
 
-    CallGate (month)            -> stage MONTH
-    canonicalize                -> stage BUILD
-    SAG admit (head and body)   -> stage SAG
-    ExactApproval check         -> stage APPROVAL
-    EgressCheck                 -> stage EGRESS
-    (the request record is kept)
-    SpendLedger.hold_call       -> stage HOLD     (the ledger's own reason, G12)
-    RevocationBook.check_issue  -> stage PERMIT
-    Final Egress Inspector      -> stage INSPECT
-    SendGate                    -> stage GATE, or sent
+    RESTORE, PEP, BINDING, MONTH, BUILD, SAG, APPROVAL, HOLD   (P1, before the hold)
+    EGRESS, RECORD, PERMIT                                     (the hold stands)
+    the PEP's send: EgressCheck again, the last look, the gate -> GATE, INSPECT, or sent
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -42,6 +35,7 @@ from agent_core.ports.witness import (
     witness_hash,
 )
 from agent_core.runtime.restore_gate import (
+    FirstStart,
     Generations,
     PolicyHead,
     RestoreApplication,
@@ -51,8 +45,19 @@ from agent_core.runtime.restore_gate import (
     WitnessHeadMark,
     decide_restore,
     epoch_bound_action,
+    first_start,
 )
-from agent_core.safety.approval import OwnerApprovalChannel, check_approval
+from agent_core.runtime.send_entrance import (
+    ApprovalUses,
+    CallOutcome,
+    EntranceRefusedError,
+    RecordPolicy,
+    RequestRecord,
+    SagSettings,
+    SendEntrance,
+    call_action,
+)
+from agent_core.safety.approval import OwnerApprovalChannel
 from agent_core.safety.revocation import (
     ConfirmResult,
     Evidence,
@@ -60,22 +65,15 @@ from agent_core.safety.revocation import (
     RevocationBook,
     RevocationCause,
     RevocationRecord,
-    RevocationRefusedError,
 )
 from agent_core.safety.sag_checks import (
     CredentialScanner,
-    Form,
     Label,
     Profile,
-    RequestRecordOrder,
     RequestStep,
     SagAuditFacts,
     SagLimits,
-    SagRefusedError,
-    StoreRequest,
     Target,
-    admit,
-    request_head,
 )
 from agent_core.safety.sag_checks import fingerprint as sag_fingerprint
 from agent_core.spend.admin_client import LedgerAdminStore
@@ -89,10 +87,8 @@ from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState
 from agent_core.spend.store import SpendLedgerStore
 from agent_core.spend.types import Allocate, MonthStop, SignedEntry
-from agent_core.types.errors import ApprovalRejectedError
 from agent_core.types.ids import ApprovalId, SiteId, TenantId, UserId
 from agent_core.types.safety import ApproverRole, ExactApproval, SecretKey, SignedApproval
-from agent_core_egress.check import Approval, egress_check
 from agent_core_egress.destination import (
     DataLabel,
     DataPolicy,
@@ -102,8 +98,8 @@ from agent_core_egress.destination import (
     PolicyStatus,
     Purpose,
 )
-from agent_core_egress.errors import EgressRefusedError
-from agent_core_egress.gate import Ack, AttemptState, Dispatch, Receipt, SendGate
+from agent_core_egress.entry import CheckAnswer, PepEntrance, RequestSealer
+from agent_core_egress.gate import Ack, Dispatch, Receipt
 from agent_core_egress.inspector import FinalEgressInspector
 from agent_core_egress.inspector import fingerprint as inspector_fingerprint
 from agent_core_egress.ledger_admin import LedgerAdminService
@@ -113,7 +109,6 @@ from agent_core_egress.request import (
     SealedRequest,
     canonicalize,
     request_hash,
-    seal,
 )
 from pre3a_support.admin_fakes import FakeAudit, FakeBackend, SocketPairLink
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
@@ -152,8 +147,6 @@ SEAL_KEY = b"k" * 32
 _SCAN_KEY = b"s" * 32
 _AUDIT_KEY = b"a" * 32
 _INSPECT_KEY = b"i" * 32
-# Attempt ends at which nothing left the host: the call's hold is given back.
-_NOTHING_SENT = frozenset({AttemptState.ABORTED_BEFORE_DISPATCH, AttemptState.FAILED_DEFINITE})
 _LIMITS = SagLimits(
     max_bytes={t: 4096 for t in Target},
     max_retention_days={t: 30 for t in Target},
@@ -206,16 +199,9 @@ def destination(destination_id: str = DEST, host: str = "fake.local.test") -> De
 
 
 def action_digest(destination_id: str, request_hash_hex: str, max_cost: int) -> str:
-    """GAP-1: what one ExactApproval approves for an egress call. The parts name an
-    ``action_hash`` on both sides (ExactApproval, SealedRequest) but none says what it
-    covers. Here: the destination, the keyed request hash (so the path and the body) and
-    the largest cost of the call."""
-    text = json.dumps(
-        {"destination_id": destination_id, "max_cost": max_cost, "request_hash": request_hash_hex},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+    """What one ExactApproval approves for an egress call (was GAP-1: the glue's own
+    rule). Since G14 the entrance's part says it: ``call_action``."""
+    return call_action(destination_id, request_hash_hex, max_cost)
 
 
 def bare(digest: str) -> str:
@@ -225,7 +211,8 @@ def bare(digest: str) -> str:
 
 
 def egress_labels(labels: frozenset[DataLabel]) -> frozenset[Label]:
-    """GAP-3: the SAG and the Gateway each have their own label enum (same values)."""
+    """GAP-3: the SAG and the Gateway each have their own label enum (same values). The
+    tests name the Gateway's; the entrance takes the SAG's and its sealer maps back."""
     return frozenset(Label(label.value) for label in labels)
 
 
@@ -287,6 +274,16 @@ class _SagAudit:
         self.records.append(facts)
 
 
+class _RequestRecords:
+    """The store of request records (a list)."""
+
+    def __init__(self) -> None:
+        self.records: list[RequestRecord] = []
+
+    def store(self, record: RequestRecord) -> None:
+        self.records.append(record)
+
+
 @dataclass(frozen=True)
 class ApprovedCall:
     """What the owner saw and signed: one body to one destination at one largest cost."""
@@ -314,10 +311,29 @@ class CallResult:
     max_cost: int = 0
     receipt_id: str = ""
     dispatch: Dispatch | None = None
+    outcome: CallOutcome | None = None
 
     @property
     def sent(self) -> bool:
         return self.stage == "SENT"
+
+    @classmethod
+    def of(cls, outcome: CallOutcome) -> CallResult:
+        """The entrance's outcome, field by field. The attempt is the fake PEP's own
+        ``Dispatch`` (the tests step it and read its state)."""
+        attempt = outcome.attempt
+        assert attempt is None or isinstance(attempt, Dispatch)
+        return cls(
+            stage=outcome.stage,
+            reason=outcome.reason,
+            order=outcome.order,
+            call_id=outcome.call_id,
+            alloc_id=outcome.alloc_id,
+            max_cost=outcome.max_cost,
+            receipt_id=outcome.receipt_id,
+            dispatch=attempt,
+            outcome=outcome,
+        )
 
 
 @dataclass(frozen=True)
@@ -337,72 +353,90 @@ class Backup:
 
 
 class FakeP3:
-    """The Gateway side of one PEP instance. GAP-4 (what is left of it): the parts have
-    EgressCheck, the inspector and the gate, but no one entry that runs them in order.
-    Since G12 the gate builds the bytes itself from the sealed request and sends only the
-    request and the destination its Receipt names, so this class keeps no table."""
+    """One PEP instance: the Gateway's entrance (G14, ``PepEntrance``: EgressCheck, the
+    last look and the gate behind two calls) with a fake transport. This class is the
+    port P1's entrance calls. OWN-1: it also plays the Supervisor and renews the send
+    Lease before every send (E 3.4); and it hands out a fake credential."""
 
     def __init__(
         self,
         *,
         pep_instance_id: str,
         revocation_gen: int,
+        access_epoch: int,
         registry: DestinationRegistry,
         transport: FakeTransport,
         clock: FakeClock,
+        wall: WallClock,
         instances: FakePepInstances,
+        canaries: tuple[str, ...] = (CANARY,),
     ) -> None:
         self.pep_instance_id = pep_instance_id
         self.registry = registry
         self.transport = transport
         self.inspector = FinalEgressInspector(
-            canaries=(CANARY,),
+            canaries=canaries,
             fingerprint_key=_INSPECT_KEY,
             fingerprints=frozenset({inspector_fingerprint(SECRET, _INSPECT_KEY)}),
         )
-        self.gate = SendGate(
+        self.entrance = PepEntrance(
             pep_instance_id=pep_instance_id,
             revocation_gen=revocation_gen,
+            access_epoch=access_epoch,
             clock=clock,
+            wall=wall.now,
             transport=transport,
             margin=0.5,
             instances=instances,
             registry=registry,
             key=SEAL_KEY,
+            inspector=self.inspector,
+            credentials=lambda destination_id: Credential(
+                destination_id=destination_id, value="fake"
+            ),
         )
+
+    @property
+    def revocation_gen(self) -> int:
+        return self.entrance.revocation_gen
 
     def check(
-        self,
-        sealed: SealedRequest,
-        approval: Approval,
-        *,
-        now: datetime,
-        access_epoch: int,
-        current_access_epoch: int,
-    ) -> Destination:
-        return egress_check(
-            self.registry,
-            sealed,
-            key=SEAL_KEY,
-            now=now,
-            content_refs=frozenset(),
-            denylist=frozenset(),
-            access_epoch=access_epoch,
-            current_access_epoch=current_access_epoch,
-            approval=approval,
+        self, sealed: object, *, action_hash: str, request_hash: str, access_epoch: int
+    ) -> CheckAnswer:
+        return self.entrance.check(
+            sealed, action_hash=action_hash, request_hash=request_hash, access_epoch=access_epoch
         )
 
+    def send(
+        self,
+        receipt: Mapping[str, object],
+        mark: object,
+        sealed: object,
+        *,
+        begin_only: bool = False,
+    ) -> Dispatch:
+        self.entrance.grant_lease(3.0)  # OWN-1: the Supervisor's Lease, renewed for each send
+        return self.entrance.send(receipt, mark, sealed, begin_only=begin_only)
+
+    def revoke(self, new_gen: int) -> Ack:
+        return self.entrance.revoke(new_gen)
+
+    # -------- for tests that leave P1's entrance out (the Gateway's own defence)
+
     def inspect(self, sealed: SealedRequest) -> None:
+        """The Final Egress Inspector alone (the one the gate runs)."""
         self.inspector.inspect(sealed.request)
 
-    def send(self, sealed: SealedRequest, receipt_id: str, *, begin_only: bool = False) -> Dispatch:
-        """``begin_only`` starts the attempt and leaves the writes to the caller
-        (``Dispatch.step``), so a test can act while a request is partly written."""
-        credential = Credential(destination_id=sealed.request.destination_id, value="fake")
-        self.gate.grant_lease(3.0)  # the Supervisor's Lease (E 3.4), renewed for each send
-        if begin_only:
-            return self.gate.begin(receipt_id, sealed, credential)
-        return self.gate.send(receipt_id, sealed, credential)
+    def push(self, receipt: Receipt, sealed: SealedRequest) -> Dispatch:
+        """A P1 that ran none of its own checks hands a Receipt to the PEP's door: it
+        claims the owner approved exactly this sealed request."""
+        answer = self.entrance.check(
+            sealed,
+            action_hash=sealed.action_hash,
+            request_hash=sealed.request_hash,
+            access_epoch=self.entrance.access_epoch,
+        )
+        return self.send(receipt.model_dump(), answer.mark, sealed)
 
 
 @dataclass
@@ -429,6 +463,7 @@ class Chain:
         generations: Generations | None = None,
         wall: WallClock | None = None,
         with_pep: bool = True,
+        restored: bool = False,
     ) -> None:
         self.durable = durable or _Durable()
         self.wall = wall or WallClock()
@@ -462,26 +497,86 @@ class Chain:
             owner_epoch=5, access_epoch=6, revocation_gen=9, worker_gen=2
         )
         self.owner_channel = OwnerApprovalChannel(_OWNER_APPROVAL_KEY)
-        self.exact_uses: dict[str, int] = {}
-        self.exact_revoked: set[str] = set()
+        self.uses = ApprovalUses()
         self.scanner = CredentialScanner(
             scan_key=_SCAN_KEY,
             fingerprints=frozenset({sag_fingerprint(SECRET, _SCAN_KEY)}),
             canaries=(CANARY,),
         )
         self.sag_audit = _SagAudit()
-        self.request_records: list[str] = []
+        self.records = _RequestRecords()
         self.registry = DestinationRegistry()
         self.registry.register(destination())
         self.registry.register(destination(OTHER_DEST, "other.local.test"))
+        self.sealer = RequestSealer(registry=self.registry, key=SEAL_KEY)
         self.revocations = RevocationBook(revocation_gen=self.generations.revocation_gen)
         self._serial = 0
-        self._call_pending: dict[str, int] = {}
+        # G14: the entrance, or why it did not open (the parts' reason)
+        self.entrance: SendEntrance | None = None
+        self.entrance_refused = "NOT_OPENED"
         self.p3: FakeP3
+        if not restored:
+            # a first start: the mark is the part's (it refuses when the witness or P1's
+            # own mark of it shows an earlier start)
+            try:
+                self.open_entrance(first_start(witness=self.witness, seen_head=self.durable.mark))
+            except RestoreRefusedError as exc:
+                self.entrance_refused = exc.reason
         if with_pep:
             self.start_pep()
 
     # ------------------------------------------------------------ small helpers
+
+    def open_entrance(self, start: FirstStart | RestoreApplication) -> None:
+        """Open P1's entrance on a start mark with this P1's parts. The entrance may
+        refuse (the reason is kept and every call then ends ``ENTRANCE``). OWN-2: the
+        settings handed over here (the record policy, the call's longest time, the
+        owner key, the tenant) are the glue's fake values."""
+        try:
+            self.entrance = SendEntrance(
+                start=start,
+                ledger=self.ledger,
+                bindings=self.book,
+                call_gate=self.call_gate,
+                revocations=self.revocations,
+                uses=self.uses,
+                approval_key=_OWNER_APPROVAL_KEY,
+                tenant_id=TENANT,
+                max_approval_ttl_ms=MAX_APPROVAL_TTL_MS,
+                owner_epoch=self.approval_epoch,
+                access_epoch=self.generations.access_epoch,
+                sealer=self.sealer,
+                sag=SagSettings(
+                    scanner=self.scanner,
+                    limits=_LIMITS,
+                    audit_key=_AUDIT_KEY,
+                    audit=self.sag_audit,
+                    record=RecordPolicy(
+                        encryption_key_id="run-key-1",
+                        lineage_ref="lineage-1",
+                        retention_days=7,
+                        profile=Profile.STANDARD,
+                    ),
+                ),
+                records=self.records,
+                wall=self.wall,
+                mono=self.mono,
+                call_seconds=CALL_SECONDS,
+                after_charge=self.witness_checkpoint,
+            )
+        except (EntranceRefusedError, RestoreRefusedError) as exc:
+            self.entrance, self.entrance_refused = None, exc.reason
+            return
+        if hasattr(self, "p3"):
+            self.entrance.use_pep(self.p3)
+
+    @property
+    def exact_uses(self) -> dict[str, int]:
+        return self.uses.snapshot()
+
+    @property
+    def request_records(self) -> list[str]:
+        return [record.request_hash for record in self.records.records]
 
     @property
     def witness(self) -> FakeWitness:
@@ -503,10 +598,10 @@ class Chain:
         *,
         owner_epoch: int | None = None,
     ) -> str:
-        """G13: what an ExactApproval is signed for and checked against: the glue's
-        action (GAP-1) tied to the owner epoch, so that no approval outlives a restore."""
+        """What an ExactApproval is signed for: the entrance's action (``call_action``)
+        tied to the owner epoch (G13), so that no approval outlives a restore."""
         epoch = self.generations.owner_epoch if owner_epoch is None else owner_epoch
-        return epoch_bound_action(action_digest(destination_id, request_hash_hex, max_cost), epoch)
+        return epoch_bound_action(call_action(destination_id, request_hash_hex, max_cost), epoch)
 
     @property
     def approval_epoch(self) -> int:
@@ -569,19 +664,25 @@ class Chain:
         )
         self._witness_floor(self.generations)
 
-    def start_pep(self) -> FakeP3:
-        """A new PEP instance, registered with the revocation book (its id used once)."""
+    def start_pep(self, *, canaries: tuple[str, ...] = (CANARY,)) -> FakeP3:
+        """A new PEP instance, registered with the revocation book (its id used once).
+        ``canaries`` lets a test give the Gateway's inspector a canary P1 does not know."""
         self.durable.pep_count += 1
         pep_id = f"pep-{self.durable.pep_count}"
         gen = self.revocations.register_pep(EGRESS_ROLE, pep_id)
         self.p3 = FakeP3(
             pep_instance_id=pep_id,
             revocation_gen=gen,
+            access_epoch=self.generations.access_epoch,
             registry=self.registry,
             transport=FakeTransport(),
             clock=self.mono,
+            wall=self.wall,
             instances=self.durable.instances,
+            canaries=canaries,
         )
+        if self.entrance is not None:
+            self.entrance.use_pep(self.p3)
         return self.p3
 
     # ------------------------------------------------------------ the owner
@@ -687,12 +788,16 @@ class Chain:
         approval_epoch: int | None = None,
     ) -> RunPlanBinding:
         """Approval -> binding -> witness -> ALLOCATE (E 30.2, 34.3). Returns the binding."""
-        if self.restore_app is not None:
-            try:
-                self.restore_app.check()
-            except RestoreRefusedError as exc:  # the part decides; the glue names it
-                reason = "STOPPED" if exc.reason == "STOPPED" else "RESTORE_BLOCKED"
-                raise SpendRefusedError(reason) from exc
+        # G14: the entrance's start mark is asked (before: the glue asked the restore
+        # application itself, and a P1 without one was never asked). The part decides;
+        # the glue names the refusal as a spend refusal.
+        if self.entrance is None:
+            raise SpendRefusedError(self.entrance_refused)
+        try:
+            self.entrance.check_start()
+        except RestoreRefusedError as exc:
+            reason = "STOPPED" if exc.reason == "STOPPED" else "RESTORE_BLOCKED"
+            raise SpendRefusedError(reason) from exc
         approval = self.approvals.get(approval_id)
         plan = None if approval is None else approval.plan(plan_id)
         request = RunRequest(
@@ -770,198 +875,47 @@ class Chain:
         labels: frozenset[DataLabel] = frozenset({DataLabel.INTERNAL}),
         begin_only: bool = False,
     ) -> CallResult:
-        order = RequestRecordOrder()
+        """One call of the entrance (G14). OWN-3: the allocation's name follows the
+        Run's (``alloc-<run>``); the entrance checks that it is that Run's."""
         cost = approved.max_cost if max_cost is None else max_cost
         alloc_id = f"alloc-{run_id}"
-
-        def end(stage: str, reason: str) -> CallResult:
-            return CallResult(stage, reason, order.state, alloc_id=alloc_id, max_cost=cost)
-
-        if self.restore_app is not None:
-            try:
-                self.restore_app.check()
-            except RestoreRefusedError as exc:
-                return end("RESTORE", exc.reason)
-        # G13: a call needs the live binding of its Run (void after a restore).
-        try:
-            self.book.check_call(run_id, current_epoch=self.approval_epoch)
-        except SpendRefusedError as exc:
-            return end("BINDING", exc.reason)
-        # E 39.2: the month and the time left before its boundary.
-        try:
-            window = self.call_gate.check(timedelta(seconds=CALL_SECONDS))
-        except SpendRefusedError as exc:
-            return end("MONTH", exc.reason)
-        # C2 4.3, step by step.
-        try:
-            request = self.build(body, path, destination_id)
-        except EgressRefusedError as exc:
-            return end("BUILD", exc.reason)
-        order.advance(RequestStep.BUILT)
-        try:
-            admit(
-                StoreRequest(
-                    target=Target.REQUEST_RECORD,
-                    form=Form.BODY,
-                    data=request.body,
-                    # G12 (was GAP-7): the SAG is shown the head as well as the body
-                    head=request_head(
-                        method=request.method,
-                        path=request.path,
-                        query=request.query,
-                        headers=request.headers,
-                    ),
-                    labels=egress_labels(labels),
-                    encryption_key_id="run-key-1",
-                    lineage_ref="lineage-1",
-                    retention_days=7,
-                    profile=Profile.STANDARD,
-                ),
-                scanner=self.scanner,
-                limits=_LIMITS,
-                audit_key=_AUDIT_KEY,
-                audit=self.sag_audit,
+        if self.entrance is None:
+            return CallResult(
+                "ENTRANCE", self.entrance_refused, None, alloc_id=alloc_id, max_cost=cost
             )
-        except SagRefusedError as exc:
-            order.sag_refused()
-            return end("SAG", exc.reasons[0])
-        order.advance(RequestStep.SAG_ADMITTED)
-        hash_hex = request_hash(request, SEAL_KEY)
-        action = self.approved_action(destination_id, hash_hex, cost)
-        now = self.wall.now()
-        try:
-            exact = check_approval(
+        return CallResult.of(
+            self.entrance.call(
+                run_id,
                 approved.signed,
-                key=_OWNER_APPROVAL_KEY,
-                action_hash=action,
-                tenant_id=TENANT,
-                now_ms=int(now.timestamp() * 1000),
-                max_ttl_ms=MAX_APPROVAL_TTL_MS,
-                uses=self.exact_uses.get(approved.approval_id, 0),
-                revoked=approved.approval_id in self.exact_revoked,
+                alloc_id=alloc_id,
+                destination_id=destination_id,
+                method="POST",
+                path=path,
+                body=body,
+                content_type=JSON_TYPE,
+                labels=egress_labels(labels),
+                max_cost=cost,
+                begin_only=begin_only,
             )
-        except ApprovalRejectedError as exc:
-            return end("APPROVAL", exc.reasons[0])
-        sealed = seal(request, labels=labels, action_hash=bare(action), key=SEAL_KEY)
-        try:
-            self.p3.check(
-                sealed,
-                Approval(action_hash=bare(exact.action_hash), request_hash=approved.request_hash),
-                now=now,
-                access_epoch=self.generations.access_epoch,
-                current_access_epoch=self.generations.access_epoch,
-            )
-        except EgressRefusedError as exc:
-            return end("EGRESS", exc.reason)
-        order.advance(RequestStep.EGRESS_CHECKED)
-        self.request_records.append(hash_hex)
-        order.advance(RequestStep.RECORD_STORED)
-        return self._permit_and_send(
-            order, sealed, exact, end, alloc_id, cost, begin_only, window.month
-        )
-
-    def _permit_and_send(
-        self,
-        order: RequestRecordOrder,
-        sealed: SealedRequest,
-        exact: ExactApproval,
-        end: Callable[[str, str], CallResult],
-        alloc_id: str,
-        cost: int,
-        begin_only: bool,
-        month: str,
-    ) -> CallResult:
-        # The id names the PEP instance (used once, also over a restore): a hold id of
-        # before a restore never comes again (the ledger refuses a reused one).
-        call_id = self._next(f"call-{self.p3.pep_instance_id}")
-        # G12 (was GAP-5): the ledger holds the call's largest cost, and refuses a
-        # stopped month, another month, a released or unknown allocation and a cost above
-        # what is left. Taken before the approval is used; given back if nothing is sent.
-        try:
-            self.ledger.hold_call(alloc_id=alloc_id, hold_id=call_id, month=month, amount=cost)
-        except SpendRefusedError as exc:
-            return end("HOLD", exc.reason)
-        self._call_pending[call_id] = cost
-        held = CallResult("", "", None, call_id=call_id, alloc_id=alloc_id, max_cost=cost)
-        scope = f"egress:{sealed.request.destination_id}"  # GAP-8: the scope's name
-        try:
-            gen = self.revocations.check_issue(scope)
-        except RevocationRefusedError as exc:
-            self._charge(held, confirmed=0, pending=0, phase="not-sent")
-            return end("PERMIT", exc.reason)
-        # The approval is used now, whatever happens after (max_uses 1).
-        self.exact_uses[exact.approval_id] = self.exact_uses.get(exact.approval_id, 0) + 1
-        now_mono = self.mono.now()
-        left_s = (exact.expires_at_ms - int(self.wall.now().timestamp() * 1000)) / 1000
-        receipt = Receipt(
-            receipt_id=f"rcpt-{call_id}",
-            permit_id=f"permit-{call_id}",
-            attempt_id=f"att-{call_id}",
-            pep_instance_id=self.p3.pep_instance_id,
-            revocation_gen=gen,
-            expires_mono=now_mono + CALL_SECONDS,
-            approval_expires_mono=now_mono + left_s,  # GAP-6 (rest): wall time to the gate's clock
-            request_hash=sealed.request_hash,
-            destination_id=sealed.request.destination_id,
-        )
-        self.p3.gate.accept_receipt(receipt)
-        order.advance(RequestStep.PERMIT_CONSUMED)
-        try:
-            self.p3.inspect(sealed)
-        except EgressRefusedError as exc:
-            self._charge(held, confirmed=0, pending=0, phase="not-sent")
-            return end("INSPECT", exc.reason)
-        order.advance(RequestStep.INSPECTED)
-        assert order.may_send()
-        dispatch = self.p3.send(sealed, receipt.receipt_id, begin_only=begin_only)
-        if dispatch.written:
-            order.advance(RequestStep.SENT)
-        stage = "SENT" if dispatch.written else ("STARTED" if dispatch.unfinished else "GATE")
-        if stage == "GATE" and dispatch.state in _NOTHING_SENT:
-            # nothing left the host: the hold is given back (the approval stays used)
-            self._charge(held, confirmed=0, pending=0, phase="not-sent")
-        return CallResult(
-            stage=stage,
-            reason=dispatch.reason or "",
-            order=order.state,
-            call_id=call_id,
-            alloc_id=alloc_id,
-            max_cost=cost,
-            receipt_id=receipt.receipt_id,
-            dispatch=dispatch,
         )
 
     # ------------------------------------------------------------ after the send
 
-    def _charge(self, result: CallResult, *, confirmed: int, pending: int, phase: str) -> None:
-        """The CHARGE of the Spend Ledger is the allocation's totals, not a difference:
-        the caller keeps the sums (GAP-15)."""
-        view = self.state().allocation(result.alloc_id)
-        assert view is not None
-        before = self._call_pending.pop(result.call_id, 0)
-        self.ledger.charge(
-            alloc_id=result.alloc_id,
-            charge_id=f"charge-{result.call_id}-{phase}",
-            actual_confirmed=view.actual_confirmed + confirmed,
-            pending_unknown=view.pending_unknown - before + pending,
-        )
-        if pending:
-            self._call_pending[result.call_id] = pending
-        self.witness_checkpoint()
+    def _settled(self, result: CallResult) -> tuple[SendEntrance, CallOutcome]:
+        assert self.entrance is not None
+        assert result.outcome is not None
+        return self.entrance, result.outcome
 
     def answer(self, result: CallResult, *, actual: int) -> None:
         """The answer came: the attempt is COMPLETED and its real cost is charged."""
-        assert result.dispatch is not None
-        result.dispatch.complete()
-        self._charge(result, confirmed=actual, pending=0, phase="done")
+        entrance, outcome = self._settled(result)
+        entrance.answer(outcome, actual=actual)
 
     def answer_lost(self, result: CallResult) -> None:
         """No answer can be read, or the write ended unknown: OUTCOME_UNKNOWN, and the
         call's largest cost stays held (the hold taken before the permit)."""
-        assert result.dispatch is not None
-        if result.dispatch.written:
-            result.dispatch.receive_failed()
-        self._charge(result, confirmed=0, pending=result.max_cost, phase="unknown")
+        entrance, outcome = self._settled(result)
+        entrance.answer_lost(outcome)
 
     def owner_resumes_after_restore(self) -> None:
         """R5: only the owner lifts the stop a restore leaves (the part refuses a
@@ -971,7 +925,8 @@ class Chain:
 
     def reconcile(self, result: CallResult, *, actual: int) -> None:
         """Later the real cost is learned: the pending amount becomes the confirmed one."""
-        self._charge(result, confirmed=actual, pending=0, phase="reconciled")
+        entrance, outcome = self._settled(result)
+        entrance.reconcile(outcome, actual=actual)
 
     # ------------------------------------------------------------ revocation
 
@@ -988,7 +943,7 @@ class Chain:
         return record
 
     def revoke_at_pep(self, record: RevocationRecord) -> tuple[Ack, ConfirmResult]:
-        ack = self.p3.gate.revoke(record.revocation_gen)
+        ack = self.p3.revoke(record.revocation_gen)
         return ack, self.revocations.confirm(evidence_of(self.p3.pep_instance_id, ack))
 
     # ------------------------------------------------------------ backup and restore
@@ -1019,6 +974,7 @@ class Chain:
             generations=backup.generations,
             wall=self.wall,
             with_pep=False,  # R0: no PEP until the gate has decided
+            restored=True,  # its start mark is the restore's application, below
         )
         restored.policy = backup.policy
         restored.envelope_ids = set(backup.envelope_ids)
@@ -1047,15 +1003,17 @@ class Chain:
             restored.approvals[approval.approval_id] = approval
         if not decision.open:
             application.apply(ledger=restored.ledger, bindings=restored.book)  # R7
+            restored.open_entrance(application)
             return decision, restored
         assert decision.new_generations is not None
         restored._witness_floor(decision.new_generations)  # the floor first, then the raise
         restored.generations = decision.new_generations
         restored.book.advance_epoch(restored.approval_epoch)
-        survivors = [self.p3.gate] if hasattr(self, "p3") else []
+        survivors = [self.p3] if hasattr(self, "p3") else []
         application.apply(ledger=restored.ledger, bindings=restored.book, peps=survivors)
         restored.revocations = RevocationBook(
             revocation_gen=decision.new_generations.revocation_gen
         )
+        restored.open_entrance(application)
         restored.start_pep()
         return decision, restored

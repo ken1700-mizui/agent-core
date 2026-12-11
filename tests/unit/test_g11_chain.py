@@ -147,7 +147,7 @@ def test_s1_an_approved_call_passes_every_gate_and_its_charge_matches_the_ledger
     (wire,) = _wire(chain)
     assert wire.endswith(b"\r\n\r\n" + BODY)
     assert chain.p3.transport.connections[0].destination_id == DEST
-    assert chain.p3.gate.receipt_state(result.receipt_id) is ReceiptState.USED
+    assert chain.p3.entrance.receipt_state(result.receipt_id) is ReceiptState.USED
     assert chain.exact_uses == {approved.approval_id: 1}
     assert len(chain.sag_audit.records) == 1
     assert chain.sag_audit.records[0].allowed
@@ -292,14 +292,21 @@ def test_s2_the_gateway_refuses_on_its_own_when_p1_did_not() -> None:
         actual = bare(action_digest(destination_id, request_hash(request, SEAL_KEY), 40))
         for action in (owner_saw.action_hash, actual):
             sealed = seal(request, labels=internal, action_hash=action, key=SEAL_KEY)
-            with pytest.raises(EgressRefusedError) as exc:
-                chain.p3.check(
-                    sealed, owner_saw, now=chain.wall.now(), access_epoch=6, current_access_epoch=6
-                )
-            assert exc.value.reason == "APPROVAL_MISMATCH"
+            # G14: the PEP's door answers with the reason and gives no mark to send with
+            answer = chain.p3.check(
+                sealed,
+                action_hash=owner_saw.action_hash,
+                request_hash=owner_saw.request_hash,
+                access_epoch=6,
+            )
+            assert (answer.mark, answer.refused) == (None, "APPROVAL_MISMATCH")
     # the approved request itself passes the same check
     good = seal(chain.build(BODY), labels=internal, action_hash=owner_saw.action_hash, key=SEAL_KEY)
-    chain.p3.check(good, owner_saw, now=chain.wall.now(), access_epoch=6, current_access_epoch=6)
+    passed = chain.p3.check(
+        good, action_hash=owner_saw.action_hash, request_hash=owner_saw.request_hash, access_epoch=6
+    )
+    assert passed.mark is not None
+    assert passed.refused is None
     assert _nothing_left(chain)
 
 
@@ -454,11 +461,12 @@ def test_s4_a_lost_answer_is_unknown_keeps_the_hold_and_is_not_sent_again() -> N
     assert view is not None
     assert (view.actual_confirmed, view.pending_unknown, view.usage) == (0, 40, 100)
     # nothing sends it again: not the gate, not the approval, not the retry rule
-    again = chain.p3.gate.send(result.receipt_id, _sealed(chain, BODY, 40))
-    assert (again.state, again.reason) == (
-        AttemptState.ABORTED_BEFORE_DISPATCH,
-        "RECEIPT_NOT_ISSUED",
-    )
+    # (G14: the gate is behind the PEP's door, which takes the Receipt with every send;
+    # the same Receipt a second time is refused at the door, before the gate's claim.
+    # Before G14 the test called the gate itself and read RECEIPT_NOT_ISSUED.)
+    assert result.dispatch.receipt is not None
+    again = chain.p3.push(result.dispatch.receipt, _sealed(chain, BODY, 40))
+    assert (again.state, again.reason) == (AttemptState.ABORTED_BEFORE_DISPATCH, "RECEIPT_EXISTS")
     retry = chain.call("run-1", approved, body=BODY)
     assert (retry.stage, retry.reason) == ("APPROVAL", "USED")
     assert not may_retry_automatically(
@@ -568,7 +576,7 @@ def test_s5_after_a_revocation_no_permit_is_issued_until_it_is_enforced() -> Non
     assert chain.revocations.to_reconcile == (f"att-{before.call_id}",)
     assert chain.call("run-1", approved, body=BODY).sent
     # the witnessed floor was raised before the generation was
-    assert chain.generations.revocation_gen == record.revocation_gen == chain.p3.gate.revocation_gen
+    assert chain.generations.revocation_gen == record.revocation_gen == chain.p3.revocation_gen
 
 
 def test_s5_a_revocation_closes_a_request_that_is_partly_written() -> None:
@@ -716,7 +724,7 @@ def test_s6_a_restore_stops_when_the_witness_is_missing_old_or_rolled_back(
 
 def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() -> None:
     chain, backup = _history()
-    old_gate, old_gens = chain.p3.gate, chain.generations
+    old_pep, old_gens = chain.p3, chain.generations
     decision, restored = chain.restore(backup)
     assert decision.open
     assert decision.blocked == ()
@@ -751,7 +759,7 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
     assert new.revocation_gen == old_gens.revocation_gen + 1
     assert new.owner_epoch == old_gens.owner_epoch + 1
     assert not decision.accepts_permit(old_gens.owner_epoch, old_gens.access_epoch)
-    assert restored.p3.gate.revocation_gen == new.revocation_gen
+    assert restored.p3.revocation_gen == new.revocation_gen
     old_request = _sealed(restored, BODY, 40)
     stale = Receipt(
         receipt_id="rcpt-old",
@@ -764,9 +772,7 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
         request_hash=old_request.request_hash,
         destination_id=DEST,
     )
-    restored.p3.gate.accept_receipt(stale)
-    restored.p3.gate.grant_lease(3.0)
-    assert restored.p3.gate.send("rcpt-old", old_request).reason == "REVOKED_GEN"
+    assert restored.p3.push(stale, old_request).reason == "REVOKED_GEN"
     with pytest.raises(EgressRefusedError) as exc:
         SendGate(
             pep_instance_id=chain.p3.pep_instance_id,  # the PEP id from before the crash
@@ -781,7 +787,7 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
     assert exc.value.reason == "PEP_INSTANCE_REUSED"
     # G13 changed this expectation: the PEP that outlived P1 is told the new generation
     # by the restore (before: it stayed below, and its old receipts stayed good there)
-    assert old_gate.revocation_gen == new.revocation_gen
+    assert old_pep.revocation_gen == new.revocation_gen
     # an approval of the old epoch cannot be registered again
     with pytest.raises(SpendRefusedError) as stale_epoch:
         restored.book.register(
@@ -937,22 +943,39 @@ def test_s7_the_same_text_without_the_secret_passes() -> None:
 # ---------------------------------------------------------------- the missing mouths, as they are
 
 
-def _free_receipt(chain: Chain, receipt_id: str, sealed: SealedRequest) -> None:
+def _lone_gate(chain: Chain) -> tuple[SendGate, FakeTransport]:
+    """A send gate standing alone, as before G14 (now the chain's gate is inside the
+    PEP's door and cannot be called): the chain's registry and key, its own PEP id."""
+    transport = FakeTransport()
+    gate = SendGate(
+        pep_instance_id="pep-alone",
+        revocation_gen=chain.p3.revocation_gen,
+        clock=chain.mono,
+        transport=transport,
+        margin=0.5,
+        instances=chain.durable.instances,
+        registry=chain.registry,
+        key=SEAL_KEY,
+    )
+    return gate, transport
+
+
+def _free_receipt(chain: Chain, gate: SendGate, receipt_id: str, sealed: SealedRequest) -> None:
     """A valid Receipt for ``sealed``, handed to the gate without the chain's steps."""
-    chain.p3.gate.accept_receipt(
+    gate.accept_receipt(
         Receipt(
             receipt_id=receipt_id,
             permit_id=f"permit-{receipt_id}",
             attempt_id=f"att-{receipt_id}",
-            pep_instance_id=chain.p3.pep_instance_id,
-            revocation_gen=chain.p3.gate.revocation_gen,
+            pep_instance_id="pep-alone",
+            revocation_gen=gate.revocation_gen,
             expires_mono=chain.mono.now() + 60,
             approval_expires_mono=chain.mono.now() + 60,
             request_hash=sealed.request_hash,
             destination_id=sealed.request.destination_id,
         )
     )
-    chain.p3.gate.grant_lease(3.0)
+    gate.grant_lease(3.0)
 
 
 def test_closed_the_gate_alone_sends_only_the_request_and_destination_of_its_receipt() -> None:
@@ -961,31 +984,32 @@ def test_closed_the_gate_alone_sends_only_the_request_and_destination_of_its_rec
     destination for any valid Receipt. Now the gate, called directly, builds the bytes
     itself and sends only what its Receipt names, once."""
     chain = _running()
-    gate = chain.p3.gate
+    gate, transport = _lone_gate(chain)
     approved = _sealed(chain, BODY, 10)
     # other bytes: refused, and the Receipt is spent
-    _free_receipt(chain, "rcpt-1", approved)
+    _free_receipt(chain, gate, "rcpt-1", approved)
     other = gate.send("rcpt-1", _sealed(chain, body_of("never approved"), 10))
     assert (other.state, other.reason) == (AttemptState.ABORTED_BEFORE_DISPATCH, "REQUEST_MISMATCH")
     assert gate.receipt_state("rcpt-1") is ReceiptState.NOT_DISPATCHED
     assert gate.send("rcpt-1", approved).reason == "RECEIPT_NOT_ISSUED"
     # another destination, with the approved body
-    _free_receipt(chain, "rcpt-2", approved)
+    _free_receipt(chain, gate, "rcpt-2", approved)
     elsewhere = gate.send("rcpt-2", _sealed(chain, BODY, 10, dest=OTHER_DEST))
     assert elsewhere.reason == "DESTINATION_MISMATCH"
     # raw bytes are not taken at all
-    _free_receipt(chain, "rcpt-3", approved)
+    _free_receipt(chain, gate, "rcpt-3", approved)
     with pytest.raises(EgressRefusedError) as exc:
         gate.send("rcpt-3", b"never approved")  # type: ignore[arg-type]
     assert exc.value.reason == "BAD_REQUEST"
-    assert _nothing_left(chain)
+    assert transport.events == []
     # the Receipt's own request goes out, to its destination, and only once
     assert gate.send("rcpt-3", approved).written
-    (wire,) = _wire(chain)
-    assert wire.endswith(b"\r\n\r\n" + BODY)
-    assert chain.p3.transport.connections[0].destination_id == DEST
+    (connection,) = transport.connections
+    assert bytes(connection.received).endswith(b"\r\n\r\n" + BODY)
+    assert connection.destination_id == DEST
     assert gate.send("rcpt-3", approved).reason == "RECEIPT_NOT_ISSUED"
-    assert len(_wire(chain)) == 1
+    assert len(transport.connections) == 1
+    assert _nothing_left(chain)  # and nothing went through the chain's own PEP
 
 
 def test_closed_the_ledger_alone_refuses_the_hold_of_a_stopped_month() -> None:

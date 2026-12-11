@@ -466,7 +466,8 @@ def epoch_bound_action(action_hash: str, owner_epoch: int) -> str:
 class RestoreRefusedError(ValueError):
     """A restore does not let this go on. ``reason``: the decision's first stop reason
     when it is blocked, else ``STOPPED``, ``RESTORE_BLOCKED``, ``RESTORE_NOT_APPLIED``
-    or ``DECISION_INCOMPLETE``."""
+    or ``DECISION_INCOMPLETE``; from the start marks (G14) also ``NOT_FIRST_START``,
+    ``WITNESS_UNREACHABLE``, ``RESTORE_OTHER_LEDGER`` and ``START_MARK_USED``."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -508,6 +509,43 @@ class AppliedRestore:
     acks: tuple[object, ...]
 
 
+class FirstStart:
+    """The mark of a first start (G14): the witness held nothing and P1 had no mark of
+    its head. Made by ``first_start`` only. The send entrance opens on this mark (with
+    an empty ledger) or on an applied ``RestoreApplication``, and on nothing else."""
+
+    witness_head = 0
+
+    def __init__(self, mint: object) -> None:
+        if mint is not _FIRST:
+            raise TypeError("a FirstStart mark is made by first_start only")
+        self._claimed = False
+
+    def claim_entrance(self) -> None:
+        """One mark opens one entrance (the call ids are numbered under it)."""
+        if self._claimed:
+            raise RestoreRefusedError("START_MARK_USED")
+        self._claimed = True
+
+
+_FIRST = object()
+
+
+def first_start(*, witness: WitnessPort, seen_head: WitnessHeadMark | None) -> FirstStart:
+    """A first start is one the witness knows nothing of. A P1 that finds any witness
+    record, or its own mark of the witness head, has run before: it passes
+    ``decide_restore`` instead."""
+    if seen_head is not None:
+        raise RestoreRefusedError("NOT_FIRST_START")
+    try:
+        records = witness.read(1)
+    except WitnessUnreachableError as exc:
+        raise RestoreRefusedError("WITNESS_UNREACHABLE") from exc
+    if records:
+        raise RestoreRefusedError("NOT_FIRST_START")
+    return FirstStart(_FIRST)
+
+
 class RestoreApplication:
     """One restore decision, carried out (G13; before, the caller did each step).
 
@@ -522,7 +560,14 @@ class RestoreApplication:
     ``check`` is asked before anything is started, spent or sent: it raises while the
     restore is blocked, and while it is ``STOPPED`` (R5). ``owner_resume`` lifts the
     stop: never for a blocked restore, and only after ``apply`` went through. That the
-    resume is the owner's is for the caller to establish."""
+    resume is the owner's is for the caller to establish.
+
+    The application is the start mark of a restored P1 (G14): ``apply`` remembers the
+    ledger and the binding book it was given, ``admits`` answers the send entrance
+    whether those are the ones it holds (and then ``check``), and ``claim_entrance``
+    lets one entrance open on it. ``witness_head`` (the witness head the decision was
+    made at) numbers that entrance's call ids, so they differ from every earlier
+    start's."""
 
     def __init__(self, decision: RestoreDecision) -> None:
         if type(decision) is not RestoreDecision:
@@ -530,6 +575,8 @@ class RestoreApplication:
         self._decision = decision
         self._applied = False
         self._resumed = False
+        self._bound: tuple[object, object] | None = None
+        self._claimed = False
 
     @property
     def decision(self) -> RestoreDecision:
@@ -547,6 +594,28 @@ class RestoreApplication:
     def stopped(self) -> bool:
         return not self._resumed
 
+    @property
+    def witness_head(self) -> int:
+        return self._decision.witness_head
+
+    def bound_to(self, *, ledger: object, bindings: object) -> None:
+        """Raise unless ``apply`` ran on exactly this ledger and this binding book."""
+        if self._bound is None:
+            raise RestoreRefusedError("RESTORE_NOT_APPLIED")
+        if self._bound[0] is not ledger or self._bound[1] is not bindings:
+            raise RestoreRefusedError("RESTORE_OTHER_LEDGER")
+
+    def admits(self, *, ledger: object, bindings: object) -> None:
+        """The send entrance's question before every call: the same ledger and book,
+        and ``check``."""
+        self.bound_to(ledger=ledger, bindings=bindings)
+        self.check()
+
+    def claim_entrance(self) -> None:
+        if self._claimed:
+            raise RestoreRefusedError("START_MARK_USED")
+        self._claimed = True
+
     def apply(
         self,
         *,
@@ -559,6 +628,7 @@ class RestoreApplication:
         for approval_id in voided:  # R7, also when blocked
             bindings.void_approval(approval_id)
         if not decision.open:
+            self._bound = (ledger, bindings)
             return AppliedRestore(void_approvals=voided, ledger=None, acks=())
         new, head_hash = decision.new_generations, decision.witness_head_hash
         if new is None or head_hash is None:
@@ -571,6 +641,7 @@ class RestoreApplication:
         )
         acks = tuple(pep.revoke(new.revocation_gen) for pep in peps)
         self._applied = True
+        self._bound = (ledger, bindings)
         return AppliedRestore(void_approvals=voided, ledger=result, acks=acks)
 
     def check(self) -> None:

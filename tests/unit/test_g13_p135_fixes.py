@@ -1299,11 +1299,11 @@ def test_p135_after_a_restore_a_new_approval_and_a_new_allocation_go_on() -> Non
     two = body_of("two")
     started = chain.call("run-1", chain.owner_approves(two, max_cost=60), body=two, begin_only=True)
     assert started.stage == "STARTED"  # a Receipt in use at the PEP when P1 is lost
-    old_gate = chain.p3.gate
+    old_pep = chain.p3
     decision, restored = chain.restore(backup)
     assert decision.new_generations is not None
     # the PEP that outlived P1 has the new generation: its unfinished attempt is closed
-    assert old_gate.revocation_gen == decision.new_generations.revocation_gen
+    assert old_pep.revocation_gen == decision.new_generations.revocation_gen
     assert started.dispatch is not None
     assert started.dispatch.state is not AttemptState.DISPATCH_STARTED
     assert not started.dispatch.written

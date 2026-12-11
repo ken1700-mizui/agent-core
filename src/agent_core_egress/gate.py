@@ -48,6 +48,14 @@ of ``str``); a subclass (which can answer the hash and the build differently) or
 other type is ``BAD_REQUEST`` and the Receipt stays as it was. The hash is computed
 from that copy and the bytes are built from the same copy: nothing the caller holds
 is read after it.
+
+The last look (G14): a gate built with ``inspect`` (the Final Egress Inspector's check)
+runs it inside ``begin``, after the hash matched and before the bytes are built, on the
+gate's own copy: the object that was hashed, inspected and sent is one. A refusal ends
+the attempt before dispatch (``refused_at`` is ``INSPECT``) and spends the Receipt; no
+caller can send through such a gate without the inspection. ``Dispatch.inspected`` says
+that the inspection passed, ``Dispatch.nothing_sent`` that the attempt ended with
+nothing having left the host.
 """
 
 from __future__ import annotations
@@ -119,6 +127,7 @@ class AttemptState(StrEnum):
     ABORTED_BEFORE_DISPATCH = "ABORTED_BEFORE_DISPATCH"
 
 
+_NOTHING_SENT = frozenset({AttemptState.ABORTED_BEFORE_DISPATCH, AttemptState.FAILED_DEFINITE})
 _TERMINAL = frozenset(
     {
         AttemptState.COMPLETED,
@@ -241,6 +250,16 @@ class Dispatch:
         self.close_failed = False
         self.error: BaseException | None = None
         self.close_error: BaseException | None = None
+        # G14: who ended the attempt before dispatch (``GATE`` or ``INSPECT``; ``EGRESS``
+        # is set by the PEP's entrance), and whether the gate's inspection passed
+        self.refused_at: str | None = None
+        self.inspected = False
+
+    @property
+    def nothing_sent(self) -> bool:
+        """The attempt ended and nothing left the host (G14): the call's hold may be
+        given back. Unknown, started and completed attempts are not this."""
+        return self.state in _NOTHING_SENT
 
     @property
     def written(self) -> bool:
@@ -330,6 +349,7 @@ class SendGate:
         max_write_calls: int = 64,
         on_read_wait: Callable[[], object] | None = None,
         on_write_wait: Callable[[], object] | None = None,
+        inspect: Callable[[CanonicalRequest], object] | None = None,
     ) -> None:
         if margin < 0:
             raise ValueError("NEGATIVE_MARGIN")
@@ -345,6 +365,7 @@ class SendGate:
         self._registry = registry
         self._key = key  # the request-hash key (C2 6.2: P3 holds a copy to verify)
         self._max_write_calls = max_write_calls
+        self._inspect = inspect  # G14: the last look, on the gate's own copy
         self._lock = _RWLock(on_read_wait, on_write_wait)
         self._table = threading.Lock()  # the receipt table's CAS
         self._receipts: dict[str, Receipt] = {}
@@ -456,22 +477,28 @@ class SendGate:
         request: CanonicalRequest,
         seal_hash: str,
         credential: Credential | None,
-    ) -> bytes | str:
-        """G12: the bytes of the Receipt's request, built here, or why it is not sent.
-        The hash is computed again from the request these bytes are built from, before
-        the credential goes in (C1 9.2 (1)). ``request`` and ``credential`` are the
-        gate's own copies (G13): the one object is hashed and built from."""
+    ) -> bytes | tuple[str, str]:
+        """G12: the bytes of the Receipt's request, built here, or who refuses it and
+        why (``(GATE | INSPECT, reason)``). The hash is computed again from the request
+        these bytes are built from, before the credential goes in (C1 9.2 (1)).
+        ``request`` and ``credential`` are the gate's own copies (G13): the one object
+        is hashed, inspected (G14) and built from."""
         if request.destination_id != receipt.destination_id:
-            return "DESTINATION_MISMATCH"
+            return "GATE", "DESTINATION_MISMATCH"
         computed = request_hash(request, self._key)
         named = hmac.compare_digest(computed, receipt.request_hash)
         if not (named and hmac.compare_digest(computed, seal_hash)):
-            return "REQUEST_MISMATCH"
+            return "GATE", "REQUEST_MISMATCH"
+        if self._inspect is not None:
+            try:
+                self._inspect(request)
+            except EgressRefusedError as exc:
+                return "INSPECT", exc.reason
         try:
             dest = self._registry.get(receipt.destination_id)
             return build_http11(dest, request, credential)
         except EgressRefusedError as exc:
-            return exc.reason
+            return "GATE", exc.reason
 
     def begin(
         self, receipt_id: str, sealed: SealedRequest, credential: Credential | None = None
@@ -487,8 +514,10 @@ class SendGate:
             if isinstance(claimed, str):
                 d = Dispatch(self, None, receipt_id, b"")
                 d.state, d.reason = AttemptState.ABORTED_BEFORE_DISPATCH, claimed
+                d.refused_at = "GATE"
                 return d
             problem: str | None = None
+            refused_at = "GATE"
             wire = b""
             if claimed.pep_instance_id != self._pep:
                 problem = "PEP_MISMATCH"
@@ -496,8 +525,8 @@ class SendGate:
                 problem = self._problem(claimed, generation=True)
             if problem is None:
                 built = self._bytes_for(claimed, request, seal_hash, own_credential)
-                if isinstance(built, str):
-                    problem = built
+                if isinstance(built, tuple):
+                    refused_at, problem = built
                 else:
                     wire = built
             if problem is not None:
@@ -505,8 +534,10 @@ class SendGate:
                     self._states[receipt_id] = ReceiptState.NOT_DISPATCHED
                 d = Dispatch(self, claimed, receipt_id, b"")
                 d.state, d.reason = AttemptState.ABORTED_BEFORE_DISPATCH, problem
+                d.refused_at = refused_at
                 return d
             d = Dispatch(self, claimed, receipt_id, wire)
+            d.inspected = self._inspect is not None
             with self._table:
                 self._states[receipt_id] = ReceiptState.USED
             self._started.append(d)
