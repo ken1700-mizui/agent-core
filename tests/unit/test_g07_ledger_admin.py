@@ -1113,8 +1113,10 @@ def test_the_stopped_list_is_the_safe_side_records() -> None:
     # G12 changed this expectation: USAGE_FLOOR is a fourth safe-side record. It only
     # raises a month's count, and a restore, which writes it, runs while stopped. The
     # two records that start something new (ALLOCATE, and G12's CALL_HOLD) stay out.
+    # G13 changed it again: ALLOCATION_SEAL is a fifth, a restore's record too (it only
+    # raises what an allocation counts and shuts it for new holds).
     assert (
-        frozenset({"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP", "USAGE_FLOOR"})
+        frozenset({"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP", "USAGE_FLOOR", "ALLOCATION_SEAL"})
         == ledger_admin.STOPPED_ALLOWED
     )
     assert EnvelopeClose(envelope_id="e").kind in ledger_admin.STOPPED_ALLOWED

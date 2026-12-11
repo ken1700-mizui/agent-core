@@ -2,9 +2,11 @@
 
 ``decide_restore`` compares what was restored from a backup with the freshness witness
 and decides whether the restored state may go on, and with which corrections. It only
-reads: recording the restore in the witness and applying the corrections are wiring
-(at integration). Even when the decision is open, the stop state stays ``STOPPED``
-until the owner resumes (R5).
+reads. ``RestoreApplication`` (G13) carries one decision out: it voids the approvals,
+hands the ledger its corrections, tells the surviving PEPs the new revocation
+generation, and keeps the stop state ``STOPPED`` until the owner resumes (R5), also
+when the decision is open. Recording the new generation floor in the witness (before
+``apply``) stays wiring.
 
 Stop (``blocked``; no execution, no spending, no external send, E 21.3 and 21.4) when:
 
@@ -45,11 +47,26 @@ Otherwise it is open, with:
   the floor: that stops, above).
 
 When blocked, none of the corrections is handed out.
+
+After a restore (G13, review P135): nothing granted before it is good after it.
+
+- A Run of before the restore makes no new call: its approval is void (R7), so its
+  binding is (``BindingBook.check_call``), and its allocation is sealed in the ledger
+  (``SpendLedger.apply_restore``: the whole amount counts as used, no new hold). To go
+  on, the owner gives a new approval, and the Run a new plan and a new allocation.
+- An ExactApproval is signed for ``epoch_bound_action(action, owner_epoch)``. A restore
+  raises ``owner_epoch`` (R11), so an approval of before it names another action than
+  any request checked after it: used or not (the restored P1 cannot know), it approves
+  nothing.
+- A Receipt of before the restore carries an older revocation generation; a PEP that
+  outlived P1 is told the new one (``apply`` with ``peps``) and marks it ``REVOKED``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import hashlib
+import re
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Protocol
@@ -423,3 +440,149 @@ def decide_restore(
         void_envelopes=restored.envelope_ids,
         witness_head_hash=witness_hash(records[head - 1]) if head else None,
     )
+
+
+# ------------------------------------------------------------------ applying it (G13)
+
+_ACTION_DOMAIN = b"agent-core/pre-3a/epoch-bound-action/v1\n"
+_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def epoch_bound_action(action_hash: str, owner_epoch: int) -> str:
+    """G13: the ``action_hash`` an ExactApproval is signed for and checked against:
+    ``action_hash`` (what the owner approved, ``sha256:<hex>``) tied to the owner epoch
+    it is approved in. The same action in another epoch is another value, so after a
+    restore (which raises ``owner_epoch``) no approval of before it matches
+    (``WRONG_ACTION`` at the approval check), whether it was used or not.
+    ``ValueError``: ``BAD_ACTION``, ``BAD_EPOCH``."""
+    if type(action_hash) is not str or _HASH_RE.fullmatch(action_hash) is None:
+        raise ValueError("BAD_ACTION")
+    if type(owner_epoch) is not int or not 0 <= owner_epoch <= MAX_INT64:
+        raise ValueError("BAD_EPOCH")
+    text = _ACTION_DOMAIN + f"{owner_epoch}\n{action_hash}".encode()
+    return "sha256:" + hashlib.sha256(text).hexdigest()
+
+
+class RestoreRefusedError(ValueError):
+    """A restore does not let this go on. ``reason``: the decision's first stop reason
+    when it is blocked, else ``STOPPED``, ``RESTORE_BLOCKED``, ``RESTORE_NOT_APPLIED``
+    or ``DECISION_INCOMPLETE``."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class RestoreLedger(Protocol):
+    """The Spend Ledger as a restore uses it (``SpendLedger.apply_restore``)."""
+
+    def apply_restore(
+        self,
+        *,
+        witness_seq: int,
+        witness_hash: str,
+        usage_floor: Mapping[str, int],
+        void_envelopes: Collection[str],
+    ) -> object: ...
+
+
+class RestoreBindings(Protocol):
+    """The binding book as a restore uses it (``BindingBook.void_approval``)."""
+
+    def void_approval(self, approval_id: str) -> object: ...
+
+
+class RestorePep(Protocol):
+    """A PEP that outlived P1 (``SendGate.revoke``)."""
+
+    def revoke(self, new_gen: int) -> object: ...
+
+
+@dataclass(frozen=True)
+class AppliedRestore:
+    """What ``RestoreApplication.apply`` did: the approvals it voided, the ledger's
+    answer (``None`` when blocked) and each surviving PEP's answer to the new generation."""
+
+    void_approvals: tuple[str, ...]
+    ledger: object
+    acks: tuple[object, ...]
+
+
+class RestoreApplication:
+    """One restore decision, carried out (G13; before, the caller did each step).
+
+    ``apply`` does what the decision says: R7, every restored approval is voided (also
+    when blocked); when open, the ledger takes its corrections (the unreleased
+    allocations sealed, the months raised to their floors, the void envelopes closed,
+    all tied to the witness head the decision was made at) and each surviving PEP
+    takes the new revocation generation. The caller has registered the restored
+    approvals with ``bindings`` and written the new generation floor to the witness
+    before. An exception leaves the restore not applied; ``apply`` may be run again.
+
+    ``check`` is asked before anything is started, spent or sent: it raises while the
+    restore is blocked, and while it is ``STOPPED`` (R5). ``owner_resume`` lifts the
+    stop: never for a blocked restore, and only after ``apply`` went through. That the
+    resume is the owner's is for the caller to establish."""
+
+    def __init__(self, decision: RestoreDecision) -> None:
+        if type(decision) is not RestoreDecision:
+            raise TypeError("RestoreDecision")
+        self._decision = decision
+        self._applied = False
+        self._resumed = False
+
+    @property
+    def decision(self) -> RestoreDecision:
+        return self._decision
+
+    @property
+    def blocked(self) -> tuple[str, ...]:
+        return self._decision.blocked
+
+    @property
+    def applied(self) -> bool:
+        return self._applied
+
+    @property
+    def stopped(self) -> bool:
+        return not self._resumed
+
+    def apply(
+        self,
+        *,
+        ledger: RestoreLedger,
+        bindings: RestoreBindings,
+        peps: Iterable[RestorePep] = (),
+    ) -> AppliedRestore:
+        decision = self._decision
+        voided = tuple(sorted(decision.void_approvals))
+        for approval_id in voided:  # R7, also when blocked
+            bindings.void_approval(approval_id)
+        if not decision.open:
+            return AppliedRestore(void_approvals=voided, ledger=None, acks=())
+        new, head_hash = decision.new_generations, decision.witness_head_hash
+        if new is None or head_hash is None:
+            raise RestoreRefusedError("DECISION_INCOMPLETE")
+        result = ledger.apply_restore(
+            witness_seq=decision.witness_head,
+            witness_hash=head_hash,
+            usage_floor=decision.usage_floor,
+            void_envelopes=decision.void_envelopes,
+        )
+        acks = tuple(pep.revoke(new.revocation_gen) for pep in peps)
+        self._applied = True
+        return AppliedRestore(void_approvals=voided, ledger=result, acks=acks)
+
+    def check(self) -> None:
+        """Raise unless the restore is open, applied and resumed by the owner."""
+        if self._decision.blocked:
+            raise RestoreRefusedError(self._decision.blocked[0])
+        if not self._resumed:
+            raise RestoreRefusedError("STOPPED")
+
+    def owner_resume(self) -> None:
+        if self._decision.blocked:
+            raise RestoreRefusedError("RESTORE_BLOCKED")
+        if not self._applied:
+            raise RestoreRefusedError("RESTORE_NOT_APPLIED")
+        self._resumed = True

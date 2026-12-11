@@ -63,6 +63,19 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
   (``OVER_MONTH_CAP``). Applied, it adds its amount to the allocation's
   ``pending_unknown``; the next ``CHARGE`` sets the totals as before. A ``CHARGE``
   stays a record of what has happened and is never refused by a stop or a cap.
+  G13: the amount is at least 1 (``HOLD_AMOUNT_ZERO``); a sealed allocation takes no
+  hold (``ABOVE_ALLOCATION``: nothing of it is left); the allocation's envelope is open
+  (``ENVELOPE_NOT_OPEN``). The id of a hold is settled by the next ``CHARGE``,
+  ``RELEASE`` or ``ALLOCATION_SEAL`` of its allocation (``call_hold_settled``): the
+  writer refuses to hand a settled hold out again (``HOLD_SETTLED``).
+- ``ALLOCATION_SEAL`` (G13): a restore's mark on an allocation the restored ledger has
+  not released (``UNKNOWN_ALLOCATION``, ``ALLOCATION_RELEASED`` otherwise). What its Run
+  spent after the backup is not known: ``pending_unknown`` is raised to
+  ``amount_max - actual_confirmed`` if it is below (never lowered), so the whole
+  allocation counts in ``month_total``, and the month stop this may owe is latched as
+  for a ``CHARGE``. From then on the allocation takes no ``CALL_HOLD`` and no
+  ``HOLD_NEXT_MONTH``, also after a later ``CHARGE`` lowers what is counted: a seal is
+  never lifted. ``CHARGE`` and ``RELEASE`` stay as they are. Not refused by a stop.
 - ``USAGE_FLOOR`` (G12): a restore's count of a month, tied to a witness record. When
   the month's usage is below the floor, the difference is kept as the month's extra and
   counts in ``month_usage`` and ``month_total`` from then on, so toward every later
@@ -103,6 +116,7 @@ from agent_core.spend.signer import Signer
 from agent_core.spend.types import (
     MAX_AMOUNT,
     Allocate,
+    AllocationSeal,
     AnyBody,
     CallHold,
     Charge,
@@ -142,6 +156,17 @@ class _Alloc:
     pending: int = 0
     released: int = 0
     release_done: bool = False
+    sealed: bool = False  # G13: no new hold, ever
+
+
+@dataclass
+class _CallHold:
+    """G13: the id of a ``CALL_HOLD`` and whether its allocation was charged, released
+    or sealed since (the hold is over; its id is not handed out again)."""
+
+    hold_id: str
+    alloc_id: str
+    settled: bool = False
 
 
 @dataclass
@@ -204,6 +229,7 @@ class AllocationView:
     release_done: bool
     usage: int
     overrun: bool
+    sealed: bool = False
 
 
 @dataclass(frozen=True)
@@ -242,6 +268,7 @@ class SpendLedgerState:
         self._runs: set[str] = set()
         self._holds: dict[str, _Hold] = {}
         self._floors: dict[str, int] = {}  # G12: a month's usage a restore added
+        self._call_holds: dict[str, _CallHold] = {}  # G13
         self._head: SignedEntry | None = None
 
     def _copy(self) -> SpendLedgerState:
@@ -259,6 +286,7 @@ class SpendLedgerState:
         new._runs = set(self._runs)
         new._holds = {k: replace(v) for k, v in self._holds.items()}
         new._floors = dict(self._floors)
+        new._call_holds = {k: replace(v) for k, v in self._call_holds.items()}
         new._head = self._head
         return new
 
@@ -275,6 +303,7 @@ class SpendLedgerState:
             "allocs": [_record(a) for a in self._allocs.values()],
             "envelopes": [_record(e) for e in self._envelopes.values()],
             "holds": [_record(h) for h in self._holds.values()],
+            "call_holds": [_record(c) for c in self._call_holds.values()],
             "floors": [[month, extra] for month, extra in self._floors.items()],
             "months": [
                 {
@@ -335,6 +364,11 @@ class SpendLedgerState:
         for item in _list(raw["holds"]):
             h = _Hold(**_typed(item, _HOLD_TYPES))
             state._holds[h.hold_id] = h
+        for item in _list(raw["call_holds"]):
+            c = _CallHold(**_typed(item, _CALL_HOLD_TYPES))
+            if c.hold_id in state._call_holds:
+                raise ValueError("CHECKPOINT_FORM")
+            state._call_holds[c.hold_id] = c
         for item in _list(raw["floors"]):
             month, extra = _floor_item(item)
             if month in state._floors:
@@ -355,6 +389,12 @@ class SpendLedgerState:
         if len(state._plans) != len(state._allocs) or len(state._runs) != len(state._allocs):
             raise ValueError("CHECKPOINT_PARTS")
         if not set(state._floors) <= {b.month for b in bodies if isinstance(b, UsageFloor)}:
+            raise ValueError("CHECKPOINT_PARTS")
+        # G13: the seals and the call holds follow from the records alone
+        seals = {b.alloc_id for b in bodies if isinstance(b, AllocationSeal)}
+        if {a.alloc_id for a in state._allocs.values() if a.sealed} != seals:
+            raise ValueError("CHECKPOINT_PARTS")
+        if state._call_holds != _call_holds_of(bodies):
             raise ValueError("CHECKPOINT_PARTS")
         return state
 
@@ -389,6 +429,12 @@ class SpendLedgerState:
 
     def holds(self) -> tuple[HoldView, ...]:
         return tuple(_hold_view(self._holds[k]) for k in sorted(self._holds))
+
+    def call_hold_settled(self, hold_id: str) -> bool | None:
+        """G13: ``None`` when no ``CALL_HOLD`` has this id; ``True`` when its allocation
+        was charged, released or sealed after it (the hold is over)."""
+        c = self._call_holds.get(hold_id)
+        return None if c is None else c.settled
 
     def month_usage(self, month: str) -> int:
         allocated = _add(*(_usage(a) for a in self._allocs.values() if a.month == month))
@@ -461,6 +507,7 @@ class SpendLedgerState:
             release_done=a.release_done,
             usage=_usage(a),
             overrun=_overrun(a),
+            sealed=a.sealed,
         )
 
     def _open_envelope_for(self, env_id: str, month: str) -> _Envelope | None:
@@ -497,8 +544,17 @@ class SpendLedgerState:
             self._check_call_hold(body)
         elif isinstance(body, UsageFloor):
             _add(self.month_usage(body.month), body.floor)  # only the overflow rule
+        elif isinstance(body, AllocationSeal):
+            self._check_seal(body)
         else:
             self._check_release(body)
+
+    def _check_seal(self, b: AllocationSeal) -> None:
+        a = self._allocs.get(b.alloc_id)
+        if a is None:
+            raise SpendRefusedError("UNKNOWN_ALLOCATION")
+        if a.release_done:
+            raise SpendRefusedError("ALLOCATION_RELEASED")
 
     def _check_call_hold(self, b: CallHold) -> None:
         a = self._allocs.get(b.alloc_id)
@@ -510,8 +566,12 @@ class SpendLedgerState:
             raise SpendRefusedError("HOLD_MONTH_MISMATCH")
         if self.month_stopped(a.month):
             raise SpendRefusedError("MONTH_STOPPED")
-        if _add(a.actual, a.pending, b.amount) > a.amount_max:
-            raise SpendRefusedError("ABOVE_ALLOCATION")
+        if b.amount < 1:
+            raise SpendRefusedError("HOLD_AMOUNT_ZERO")  # G13: a hold of nothing holds nothing
+        if a.sealed or _add(a.actual, a.pending, b.amount) > a.amount_max:
+            raise SpendRefusedError("ABOVE_ALLOCATION")  # G13: a sealed one has no rest
+        if not self._envelopes[a.envelope_id].open:
+            raise SpendRefusedError("ENVELOPE_NOT_OPEN")  # G13
         cap = self.month_cap(a.month)
         if cap is None or _add(self.month_total(a.month), b.amount) > cap:
             raise SpendRefusedError("OVER_MONTH_CAP")
@@ -625,8 +685,8 @@ class SpendLedgerState:
             if (h.alloc_id, h.month, h.call_id) == (b.alloc_id, b.month, b.call_id):
                 raise SpendRefusedError("HOLD_EXISTS")
         held = _add(*(_hold_usage(h) for h in self._holds.values() if h.alloc_id == b.alloc_id))
-        if _add(held, a.actual, a.pending, b.amount) > a.amount_max:
-            raise SpendRefusedError("HOLDS_ABOVE_ALLOCATION")
+        if a.sealed or _add(held, a.actual, a.pending, b.amount) > a.amount_max:
+            raise SpendRefusedError("HOLDS_ABOVE_ALLOCATION")  # G13: a sealed one has no rest
         _add(self.month_usage(b.month), b.amount)
 
     def _check_settle(self, b: HoldSettle) -> None:
@@ -670,6 +730,7 @@ class SpendLedgerState:
             before_used, before_total = a.actual + a.pending, self.month_total(a.month)
             a.actual = b.actual_confirmed
             a.pending = b.pending_unknown
+            self._settle_call_holds(a.alloc_id)
             after_used = a.actual + a.pending
             grew_over = after_used > a.amount_max and after_used > before_used
             reason = "ALLOCATION_OVERRUN" if grew_over else None
@@ -705,20 +766,34 @@ class SpendLedgerState:
                 # a settled hold stays as it is: its call is never answered (G06f)
         elif isinstance(b, CallHold):
             self._allocs[b.alloc_id].pending += b.amount  # inside amount_max (checked)
+            self._call_holds[b.hold_id] = _CallHold(hold_id=b.hold_id, alloc_id=b.alloc_id)
         elif isinstance(b, UsageFloor):
             before_total = self.month_total(b.month)
             short = b.floor - self.month_usage(b.month)
             if short > 0:  # raised to the floor, never lowered, never counted twice
                 self._floors[b.month] = self._floors.get(b.month, 0) + short
             self._owe_stop(b.month, entry.seq, before_total, None)
+        elif isinstance(b, AllocationSeal):
+            a = self._allocs[b.alloc_id]
+            before_total = self.month_total(a.month)
+            a.pending = max(a.pending, a.amount_max - a.actual)  # raised, never lowered
+            a.sealed = True
+            self._settle_call_holds(a.alloc_id)
+            self._owe_stop(a.month, entry.seq, before_total, None)
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount
             a.release_done = True
+            self._settle_call_holds(a.alloc_id)
         self._by_key[entry.idempotency_key] = entry
         self.head_seq = entry.seq
         self.head_hash = entry_hash(entry)
         self._head = entry
+
+    def _settle_call_holds(self, alloc_id: str) -> None:
+        for c in self._call_holds.values():
+            if c.alloc_id == alloc_id:
+                c.settled = True
 
     def _owe_stop(self, month: str, seq: int, before_total: int, reason: str | None) -> None:
         """Latch a stop for ``month`` if the record at ``seq`` put it over a limit."""
@@ -751,13 +826,14 @@ def _hold_view(h: _Hold) -> HoldView:
 
 _BODY_FIELDS = frozenset(
     {"ledger_id", "p1_key_id", "head_seq", "head_hash", "entries", "allocs", "envelopes",
-     "holds", "floors", "months"}
+     "holds", "call_holds", "floors", "months"}
 )  # fmt: skip
 _ALLOC_TYPES: dict[str, type] = {
     "alloc_id": str, "run_plan_id": str, "run_id": str, "env_id": str, "envelope_id": str,
     "month": str, "amount_max": int, "actual": int, "pending": int, "released": int,
-    "release_done": bool,
+    "release_done": bool, "sealed": bool,
 }  # fmt: skip
+_CALL_HOLD_TYPES: dict[str, type] = {"hold_id": str, "alloc_id": str, "settled": bool}
 _ENVELOPE_TYPES: dict[str, type] = {
     "envelope_id": str, "env_id": str, "month": str, "amount": int, "monthly_cap": int,
     "open": bool,
@@ -770,8 +846,21 @@ _MONTH_FIELDS = frozenset({"month", "stops", "resumes", "stop_hash", "owed"})
 _SIGNED_ENTRY = TypeAdapter(SignedEntry)
 
 
-def _record(item: _Alloc | _Envelope | _Hold) -> dict[str, Any]:
+def _record(item: _Alloc | _Envelope | _Hold | _CallHold) -> dict[str, Any]:
     return dict(vars(item))
+
+
+def _call_holds_of(bodies: Iterable[AnyBody]) -> dict[str, _CallHold]:
+    """The call holds as the records, read in their order, leave them (G13)."""
+    out: dict[str, _CallHold] = {}
+    for b in bodies:
+        if isinstance(b, CallHold):
+            out[b.hold_id] = _CallHold(hold_id=b.hold_id, alloc_id=b.alloc_id)
+        elif isinstance(b, (Charge, Release, AllocationSeal)):
+            for c in out.values():
+                if c.alloc_id == b.alloc_id:
+                    c.settled = True
+    return out
 
 
 def _fields(raw: object, names: frozenset[str]) -> dict[str, Any]:

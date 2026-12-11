@@ -44,10 +44,13 @@ from agent_core.ports.witness import (
 from agent_core.runtime.restore_gate import (
     Generations,
     PolicyHead,
+    RestoreApplication,
     RestoreDecision,
     RestoredState,
+    RestoreRefusedError,
     WitnessHeadMark,
     decide_restore,
+    epoch_bound_action,
 )
 from agent_core.safety.approval import OwnerApprovalChannel, check_approval
 from agent_core.safety.revocation import (
@@ -432,8 +435,8 @@ class Chain:
         self.mono = FakeClock()
         self.config = BudgetMonthConfig(timezone="UTC", margin=timedelta(minutes=30))
         self.call_gate = CallGate(config=self.config, clock=self.wall)
-        self.stopped = False
-        self.blocked: tuple[str, ...] = ()
+        # G13: a restore is carried out and kept by the part, not by fields of the glue
+        self.restore_app: RestoreApplication | None = None
         self.raw_store = FakeSpendStore()
         self.raw_store.entries.extend(entries)
         self.admin_audit = FakeAudit()
@@ -485,6 +488,27 @@ class Chain:
         return self.durable.witness
 
     @property
+    def stopped(self) -> bool:
+        return self.restore_app is not None and self.restore_app.stopped
+
+    @property
+    def blocked(self) -> tuple[str, ...]:
+        return () if self.restore_app is None else self.restore_app.blocked
+
+    def approved_action(
+        self,
+        destination_id: str,
+        request_hash_hex: str,
+        max_cost: int,
+        *,
+        owner_epoch: int | None = None,
+    ) -> str:
+        """G13: what an ExactApproval is signed for and checked against: the glue's
+        action (GAP-1) tied to the owner epoch, so that no approval outlives a restore."""
+        epoch = self.generations.owner_epoch if owner_epoch is None else owner_epoch
+        return epoch_bound_action(action_digest(destination_id, request_hash_hex, max_cost), epoch)
+
+    @property
     def approval_epoch(self) -> int:
         """GAP-13: the witnessed generation floor has no ``approval_epoch``. The glue
         lets it follow ``owner_epoch`` so that a restore raises it."""
@@ -501,10 +525,12 @@ class Chain:
         return f"{prefix}-{self._bump()}"
 
     def _witness(self, body: WitnessBody) -> None:
-        """Write to the witness, then raise P1's own mark of its head (G10)."""
+        """Raise P1's own mark of the witness head, then write to the witness (G10
+        chapter 7 point 3; G13: the glue did it the other way round). If P1 is lost
+        between the two, the mark is ahead of the witness and the restore stops."""
         record = self.witness.seal(body)
-        self.witness.append(record)
         self.durable.mark = WitnessHeadMark(seq=record.seq, record_hash=witness_hash(record))
+        self.witness.append(record)
 
     def witness_checkpoint(self) -> None:
         state = self.state()
@@ -617,7 +643,7 @@ class Chain:
             approval_version=1,
             approval_id=ApprovalId.compose(_ID_SITE, _ID_TS, self._bump()),
             tenant_id=TENANT,
-            action_hash=action_digest(destination_id, hash_hex, max_cost),
+            action_hash=self.approved_action(destination_id, hash_hex, max_cost),
             approver_id=OWNER_ID,
             approver_role=ApproverRole.OWNER,
             granted_at_ms=now_ms,
@@ -661,10 +687,12 @@ class Chain:
         approval_epoch: int | None = None,
     ) -> RunPlanBinding:
         """Approval -> binding -> witness -> ALLOCATE (E 30.2, 34.3). Returns the binding."""
-        if self.blocked:
-            raise SpendRefusedError("RESTORE_BLOCKED")
-        if self.stopped:
-            raise SpendRefusedError("STOPPED")
+        if self.restore_app is not None:
+            try:
+                self.restore_app.check()
+            except RestoreRefusedError as exc:  # the part decides; the glue names it
+                reason = "STOPPED" if exc.reason == "STOPPED" else "RESTORE_BLOCKED"
+                raise SpendRefusedError(reason) from exc
         approval = self.approvals.get(approval_id)
         plan = None if approval is None else approval.plan(plan_id)
         request = RunRequest(
@@ -749,10 +777,16 @@ class Chain:
         def end(stage: str, reason: str) -> CallResult:
             return CallResult(stage, reason, order.state, alloc_id=alloc_id, max_cost=cost)
 
-        if self.blocked:
-            return end("RESTORE", self.blocked[0])
-        if self.stopped:
-            return end("RESTORE", "STOPPED")
+        if self.restore_app is not None:
+            try:
+                self.restore_app.check()
+            except RestoreRefusedError as exc:
+                return end("RESTORE", exc.reason)
+        # G13: a call needs the live binding of its Run (void after a restore).
+        try:
+            self.book.check_call(run_id, current_epoch=self.approval_epoch)
+        except SpendRefusedError as exc:
+            return end("BINDING", exc.reason)
         # E 39.2: the month and the time left before its boundary.
         try:
             window = self.call_gate.check(timedelta(seconds=CALL_SECONDS))
@@ -793,7 +827,7 @@ class Chain:
             return end("SAG", exc.reasons[0])
         order.advance(RequestStep.SAG_ADMITTED)
         hash_hex = request_hash(request, SEAL_KEY)
-        action = action_digest(destination_id, hash_hex, cost)
+        action = self.approved_action(destination_id, hash_hex, cost)
         now = self.wall.now()
         try:
             exact = check_approval(
@@ -930,9 +964,10 @@ class Chain:
         self._charge(result, confirmed=0, pending=result.max_cost, phase="unknown")
 
     def owner_resumes_after_restore(self) -> None:
-        """R5: only the owner lifts the stop a restore leaves."""
-        assert not self.blocked
-        self.stopped = False
+        """R5: only the owner lifts the stop a restore leaves (the part refuses a
+        blocked restore and one that was not applied)."""
+        assert self.restore_app is not None
+        self.restore_app.owner_resume()
 
     def reconcile(self, result: CallResult, *, actual: int) -> None:
         """Later the real cost is learned: the pending amount becomes the confirmed one."""
@@ -973,9 +1008,11 @@ class Chain:
 
     def restore(self, backup: Backup) -> tuple[RestoreDecision, Chain]:
         """P1 is lost and comes back from ``backup``. Returns the gate's decision and
-        the restored P1 with the decision applied (GAP-13, GAP-17: applying it is the
-        caller's work; the parts only decide). The ledger's correction is written into
-        the ledger itself (G12, was GAP-9)."""
+        the restored P1 with the decision applied by ``RestoreApplication`` (G13; was
+        GAP-13, GAP-17: the caller's work). The ledger's corrections are written into the
+        ledger itself: the unreleased allocations sealed, the months raised (G12, was
+        GAP-9), the void envelopes closed. The PEP that outlived P1 is told the new
+        revocation generation."""
         restored = Chain(
             durable=self.durable,
             entries=backup.entries,
@@ -1003,30 +1040,20 @@ class Chain:
             verifier=self.witness.signer,
             seen_head=self.durable.mark,
         )
-        restored.stopped = True  # R5: STOPPED until the owner resumes, open or not
+        application = RestoreApplication(decision)  # R5: STOPPED until the owner resumes
+        restored.restore_app = application
         for approval in backup.approvals:
             restored.book.register(approval)
             restored.approvals[approval.approval_id] = approval
-        for approval_id in decision.void_approvals:  # R7, also when blocked
-            restored.book.void_approval(approval_id)
         if not decision.open:
-            restored.blocked = decision.blocked
+            application.apply(ledger=restored.ledger, bindings=restored.book)  # R7
             return decision, restored
         assert decision.new_generations is not None
         restored._witness_floor(decision.new_generations)  # the floor first, then the raise
         restored.generations = decision.new_generations
         restored.book.advance_epoch(restored.approval_epoch)
-        assert decision.witness_head_hash is not None or not decision.ledger_corrections
-        for c in decision.ledger_corrections:  # R6: raised in the ledger, tied to the witness
-            restored.ledger.record_usage_floor(
-                month=c.month,
-                floor=c.corrected,
-                witness_seq=decision.witness_head,
-                witness_hash=decision.witness_head_hash or "",
-            )
-        for envelope_id in sorted(decision.void_envelopes):  # R7
-            if state.envelope_state(envelope_id) == "OPEN":
-                restored.ledger.close_envelope(envelope_id=envelope_id)
+        survivors = [self.p3.gate] if hasattr(self, "p3") else []
+        application.apply(ledger=restored.ledger, bindings=restored.book, peps=survivors)
         restored.revocations = RevocationBook(
             revocation_gen=decision.new_generations.revocation_gen
         )

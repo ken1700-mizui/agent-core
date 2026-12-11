@@ -57,6 +57,14 @@ for the size and the encoding rules and is part of the audited hash. A body for
 ``REQUEST_RECORD`` without a head is refused (``REQUEST_HEAD_REQUIRED``), so a secret in
 a path is found here, before the request's approval is used.
 
+G13 (review P135 #7): a ``REQUEST_RECORD`` without a head is refused in every form, a
+RECORD too. A secret cut in two and put into two query pairs (or two header values) is
+clean in each line of the head, so ``request_head`` adds, when there are two or more
+pairs, a line of the query names joined, a line of the query values joined and a line
+of the header values joined, each in the request's order with nothing between; the
+scanner reads them like the other lines. Other cuts (a name and its value, parts out of
+order, the path and a query value) are not joined: a limit.
+
 G06g (Q15 3-2): a secret of fewer than two kinds of characters once squeezed (a common
 word, words joined by separators, digits alone) is not registered (``SECRET_TOO_WEAK``).
 """
@@ -621,8 +629,9 @@ def check_store(
     reasons.extend(_text_problems(req.data))
     if req.head:
         reasons.extend(_text_problems(req.head))
-    elif req.target is Target.REQUEST_RECORD and body:
-        reasons.append("REQUEST_HEAD_REQUIRED")  # G12: never a request without its head
+    elif req.target is Target.REQUEST_RECORD:
+        # G12: never a request without its head; G13: in every form, a RECORD too
+        reasons.append("REQUEST_HEAD_REQUIRED")
     # 3. the target's rules (C2 4.2).
     if req.target in _RECORDS_ONLY:
         if body:
@@ -658,7 +667,11 @@ def request_head(
     first line, then a line ``name=value`` for each query pair and a line
     ``name: value`` for each header, in the request's order (the values as they are in
     the request, before any encoding for the wire). A part that is not a string or
-    holds a line break is refused (``BAD_REQUEST``)."""
+    holds a line break is refused (``BAD_REQUEST``).
+
+    G13: with two or more query pairs, a line of their names joined and a line of their
+    values joined follow; with two or more headers, a line of their values joined
+    (nothing between the parts): a secret cut over two pairs is one run there."""
     pairs = [*query, *headers] if type(query) is tuple and type(headers) is tuple else None
     if pairs is None or any(type(p) is not tuple or len(p) != 2 for p in pairs):
         raise SagRefusedError("BAD_REQUEST")
@@ -668,6 +681,11 @@ def request_head(
     lines = [f"{method} {path}"]
     lines += [f"{name}={value}" for name, value in query]
     lines += [f"{name}: {value}" for name, value in headers]
+    if len(query) > 1:
+        lines.append("".join(name for name, _ in query))
+        lines.append("".join(value for _, value in query))
+    if len(headers) > 1:
+        lines.append("".join(value for _, value in headers))
     try:
         return "".join(line + "\n" for line in lines).encode("utf-8")
     except UnicodeEncodeError as exc:

@@ -103,9 +103,10 @@ def _req(**kw: Any) -> StoreRequest:
         "profile": Profile.STANDARD,
     }
     base.update(kw)
-    if (base["target"], base["form"]) == (Target.REQUEST_RECORD, Form.BODY) and "head" not in base:
+    if base["target"] is Target.REQUEST_RECORD and "head" not in base:
         # G12: a request's body is shown with its head (REQUEST_HEAD_REQUIRED without);
-        # these tests are about the other rules, so a clean head goes with it.
+        # G13: in every form. These tests are about the other rules, so a clean head
+        # goes with it.
         base["head"] = b"POST /v1/messages\n"
     return StoreRequest(**base)
 
@@ -348,8 +349,11 @@ def test_confidential_and_personal_bodies_need_encryption_and_lineage(
 @pytest.mark.parametrize("target", list(Target))
 def test_the_size_limit_is_inclusive(target: Target) -> None:
     form = Form.RECORD
-    assert _reasons(target=target, form=form, data=b"x" * MAX_BYTES) == ()
-    assert _reasons(target=target, form=form, data=b"x" * (MAX_BYTES + 1)) == ("TOO_LARGE",)
+    # G13 changed this for REQUEST_RECORD: its record carries a head now (``_req`` adds a
+    # clean one), and the head counts for the size as the data does
+    room = MAX_BYTES - (len(b"POST /v1/messages\n") if target is Target.REQUEST_RECORD else 0)
+    assert _reasons(target=target, form=form, data=b"x" * room) == ()
+    assert _reasons(target=target, form=form, data=b"x" * (room + 1)) == ("TOO_LARGE",)
 
 
 def test_a_too_large_write_is_refused_before_it_is_scanned() -> None:

@@ -258,6 +258,8 @@ def _record(target: Target, data: bytes, profile: Profile = Profile.LIVE_SMOKE) 
         lineage_ref="lineage-1",
         retention_days=1,
         profile=profile,
+        # G13: a request record carries its head in every form; a clean one goes with it
+        head=b"POST /v1/messages\n" if target is Target.REQUEST_RECORD else b"",
     )
 
 

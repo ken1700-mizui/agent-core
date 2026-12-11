@@ -47,7 +47,8 @@ not sent (``HoldView.unsent``); any other hold is ``HOLD_MAY_HAVE_BEEN_SENT``.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 
 from agent_core.spend.chain import entry_message, seal
 from agent_core.spend.checkpoint import SpendCheckpointStore, make_checkpoint, read_checkpoint
@@ -70,6 +71,7 @@ from agent_core.spend.store import (
 )
 from agent_core.spend.types import (
     Allocate,
+    AllocationSeal,
     Body,
     CallHold,
     Charge,
@@ -88,8 +90,20 @@ from agent_core.spend.types import (
 
 MAX_ATTEMPTS = 3
 
+
+@dataclass(frozen=True)
+class RestoreApplied:
+    """What one ``SpendLedger.apply_restore`` wrote (G13): the allocations it sealed, the
+    months it raised to their floor and the envelopes it closed."""
+
+    sealed: tuple[str, ...]
+    floors: tuple[str, ...]
+    closed: tuple[str, ...]
+
+
 _STOP_PENDING = {
     "USAGE_FLOOR": "FLOORED_STOP_PENDING",
+    "ALLOCATION_SEAL": "SEALED_STOP_PENDING",
     "CHARGE": "CHARGED_STOP_PENDING",
     "HOLD_NEXT_MONTH": "HELD_STOP_PENDING",
     "HOLD_SETTLE": "SETTLED_STOP_PENDING",
@@ -275,8 +289,89 @@ class SpendLedger:
         ``MONTH_STOPPED``, ``ABOVE_ALLOCATION`` or ``OVER_MONTH_CAP``; nothing is written.
         The hold is the allocation's ``pending_unknown`` from then on: the ``CHARGE``
         after the call sets the totals (an answered call's real cost, a call that was
-        not sent without its hold, a call whose outcome is unknown with it kept)."""
-        return self._write(CallHold(alloc_id=alloc_id, hold_id=hold_id, month=month, amount=amount))
+        not sent without its hold, a call whose outcome is unknown with it kept).
+
+        G13: also refused are a hold of 0 (``HOLD_AMOUNT_ZERO``), a hold on a sealed
+        allocation (``ABOVE_ALLOCATION``; after a restore) and one whose envelope is
+        closed (``ENVELOPE_NOT_OPEN``). A ``hold_id`` is good for one call: asked again
+        before anything else was recorded for its allocation, the same record comes
+        back; once the allocation was charged, released or sealed after it, the hold is
+        over and the id is refused (``HOLD_SETTLED``), so a second call cannot ride on
+        the first call's hold. The caller takes a new hold under a new id."""
+
+        def not_settled(state: SpendLedgerState) -> None:
+            if state.call_hold_settled(hold_id):
+                raise SpendRefusedError("HOLD_SETTLED")
+
+        body = CallHold(alloc_id=alloc_id, hold_id=hold_id, month=month, amount=amount)
+        return self._write(body, found_guard=not_settled)
+
+    def seal_allocation(self, *, alloc_id: str, witness_seq: int, witness_hash: str) -> SignedEntry:
+        """G13: record that a restore, decided at the witness head ``witness_seq`` /
+        ``witness_hash``, found ``alloc_id`` not released. Its whole amount counts as
+        used from then on and it takes no new hold (``ALLOCATION_SEAL``).
+        ``SpendRefusedError``: ``UNKNOWN_ALLOCATION``, ``ALLOCATION_RELEASED``. The same
+        seal again is found by its key (allocation and witness seq) and changes
+        nothing; another hash under that key is a ``SpendConflictError``. The month stop
+        it may owe is written after it."""
+        return self._write_then_stops(
+            AllocationSeal(alloc_id=alloc_id, witness_seq=witness_seq, witness_hash=witness_hash)
+        )
+
+    def apply_restore(
+        self,
+        *,
+        witness_seq: int,
+        witness_hash: str,
+        usage_floor: Mapping[str, int],
+        void_envelopes: Collection[str],
+    ) -> RestoreApplied:
+        """G13: put a restore's corrections into this (restored) ledger, decided at the
+        witness head ``witness_seq`` / ``witness_hash`` (the restore gate's
+        ``witness_head`` / ``witness_head_hash``, ``usage_floor`` and ``void_envelopes``):
+
+        1. every allocation without a release is sealed (``seal_allocation``): what was
+           spent of it after the backup is not known, so all of it counts and none of it
+           is handed out again;
+        2. every month whose usage in this ledger is below its floor gets a
+           ``USAGE_FLOOR`` record;
+        3. every void envelope that is open is closed (one this ledger does not hold is
+           passed over: nothing can be allocated from it).
+
+        Nothing here is refused by a stop. Run again after a failure in the middle, it
+        writes only what is missing. Returns what this call wrote."""
+        # the witness head in the records' own form, whatever there is to write
+        head = UsageFloor(
+            month="2000-01", floor=0, witness_seq=witness_seq, witness_hash=witness_hash
+        )
+        seq, digest = head.witness_seq, head.witness_hash
+        floors = [
+            UsageFloor(month=month, floor=usage_floor[month], witness_seq=seq, witness_hash=digest)
+            for month in sorted(usage_floor)
+        ]
+        sealed: list[str] = []
+        for view in self.state().allocations():
+            if view.release_done:
+                continue
+            seal_body = AllocationSeal(alloc_id=view.alloc_id, witness_seq=seq, witness_hash=digest)
+            new = self.state().entry_by_key(idempotency_key(seal_body)) is None
+            self._write_then_stops(seal_body)
+            if new:
+                sealed.append(view.alloc_id)
+        floored: list[str] = []
+        for floor in floors:
+            state = self.state()
+            if state.entry_by_key(idempotency_key(floor)) is not None:
+                self._write_then_stops(floor)  # the same record, or a conflict
+            elif state.month_usage(floor.month) < floor.floor:
+                self._write_then_stops(floor)
+                floored.append(floor.month)
+        closed: list[str] = []
+        for envelope_id in sorted(void_envelopes):
+            if self.state().envelope_state(envelope_id) == "OPEN":
+                self.close_envelope(envelope_id=envelope_id)
+                closed.append(envelope_id)
+        return RestoreApplied(sealed=tuple(sealed), floors=tuple(floored), closed=tuple(closed))
 
     def record_usage_floor(
         self, *, month: str, floor: int, witness_seq: int, witness_hash: str
@@ -403,7 +498,7 @@ class SpendLedger:
 
     def _write_then_stops(
         self,
-        body: Charge | HoldNextMonth | HoldSettle | UsageFloor,
+        body: Charge | HoldNextMonth | HoldSettle | UsageFloor | AllocationSeal,
         guard: Callable[[SpendLedgerState], None] | None = None,
     ) -> SignedEntry:
         entry = self._write(body, guard)
@@ -421,12 +516,17 @@ class SpendLedger:
         self,
         body: Body | MonthStop | MonthResume,
         guard: Callable[[SpendLedgerState], None] | None = None,
+        found_guard: Callable[[SpendLedgerState], None] | None = None,
     ) -> SignedEntry:
+        """``guard`` is asked before a new record is appended; ``found_guard`` (G13) before
+        a record already stored under the key is handed back, on the state it is in."""
         key = idempotency_key(body)
         for _ in range(MAX_ATTEMPTS):
             state = self.state()
             found = state.entry_by_key(key)
             if found is not None:
+                if found_guard is not None:
+                    found_guard(state)
                 return _same(found, body)
             if guard is not None:
                 guard(state)  # on the state this append is made on (G06e)
@@ -450,8 +550,10 @@ class SpendLedger:
                 if result.existing is None:
                     raise SpendStoreError("BAD_RESPONSE")
                 self._verify_answer(result.existing, key)
+                if found_guard is not None:
+                    found_guard(self.state())
                 return _same(result.existing, body)
-        return self._confirmed(key, body)
+        return self._confirmed(key, body, found_guard)
 
     def _verify_answer(self, existing: SignedEntry, key: str) -> None:
         """A DUPLICATE record is used only if it is the key's record, signed by P1."""
@@ -460,10 +562,18 @@ class SpendLedger:
         if not self._verifier.verify(entry_message(existing), existing.signature):
             raise SpendStoreError("DUPLICATE_NOT_VERIFIED")
 
-    def _confirmed(self, key: str, body: Body | MonthStop | MonthResume) -> SignedEntry:
-        found = self.state().entry_by_key(key)
+    def _confirmed(
+        self,
+        key: str,
+        body: Body | MonthStop | MonthResume,
+        found_guard: Callable[[SpendLedgerState], None] | None = None,
+    ) -> SignedEntry:
+        state = self.state()
+        found = state.entry_by_key(key)
         if found is None:
             raise SpendStoreError("NOT_CONFIRMED")
+        if found_guard is not None:
+            found_guard(state)
         return _same(found, body)
 
 
@@ -473,4 +583,4 @@ def _same(found: SignedEntry, body: Body | MonthStop | MonthResume) -> SignedEnt
     return found
 
 
-__all__ = ["MAX_ATTEMPTS", "SpendLedger", "SpendLedgerState"]
+__all__ = ["MAX_ATTEMPTS", "RestoreApplied", "SpendLedger", "SpendLedgerState"]

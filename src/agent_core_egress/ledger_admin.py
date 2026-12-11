@@ -72,13 +72,17 @@ ENTRY_KINDS = frozenset(
         "MONTH_RESUME",
         "CALL_HOLD",
         "USAGE_FLOOR",
+        "ALLOCATION_SEAL",
     }
 )
 # E 41: while stopped, reads and the safe-side records only. CHARGE records spend
 # that already happened and MONTH_STOP stops more; ALLOCATE is never allowed, nor is a
 # CALL_HOLD (a new call). USAGE_FLOOR only raises a month's count, and a restore, which
-# writes it, runs while stopped (G12).
-STOPPED_ALLOWED = frozenset({"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP", "USAGE_FLOOR"})
+# writes it, runs while stopped (G12). ALLOCATION_SEAL (G13) is a restore's record too:
+# it only raises what an allocation counts and shuts it for new holds.
+STOPPED_ALLOWED = frozenset(
+    {"ENVELOPE_CLOSE", "CHARGE", "MONTH_STOP", "USAGE_FLOOR", "ALLOCATION_SEAL"}
+)
 APPEND_STATUSES = frozenset({"APPENDED", "DUPLICATE", "HEAD_MOVED"})
 APPEND_FIELDS = frozenset({"proto", "op", "entry", "expected_head_seq", "idempotency_key"})
 READ_FIELDS = frozenset({"proto", "op", "from_seq"})

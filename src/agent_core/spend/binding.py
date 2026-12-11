@@ -199,6 +199,21 @@ class BindingBook:
         _check_epoch(approval, current_epoch)
         return binding
 
+    def check_call(self, run_id: str, *, current_epoch: int) -> RunPlanBinding:
+        """G13: before each call of the Run ``run_id``. The Run holds a live binding
+        (``NOT_BOUND``; ``BINDING_VOID`` after its approval was voided, as a restore does,
+        or its epoch passed; ``BINDING_CONSUMED`` after the Run ended) under an approval
+        of the current epoch (``EPOCH_BELOW_FLOOR``, ``EPOCH_STALE``). Changes nothing. A
+        Run that fails here makes no call: it goes on only under a new approval with a
+        new plan and a new allocation."""
+        self._check_floor(current_epoch)
+        binding = self.binding_for_run(run_id)
+        if binding is None:
+            raise SpendRefusedError("NOT_BOUND")
+        _refuse_dead(binding)
+        _check_epoch(self._approvals[binding.approval_id], current_epoch)
+        return binding
+
     def consume(self, run_id: str) -> RunPlanBinding:
         binding = self.binding_for_run(run_id)
         if binding is None:

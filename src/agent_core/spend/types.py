@@ -139,6 +139,21 @@ class UsageFloor(_Frozen):
     witness_hash: Hash
 
 
+class AllocationSeal(_Frozen):
+    """A restore found ``alloc_id`` not released in the restored ledger (G13): what
+    its Run spent after the backup is not known, so the whole of its amount counts as
+    used (its ``pending_unknown`` is raised to ``amount_max - actual_confirmed`` if it is
+    below) and the allocation takes no new hold from this record on. ``witness_seq`` /
+    ``witness_hash`` is the witness head the restore was decided at. A later ``CHARGE``
+    (what was really spent, once known) and the final ``RELEASE`` stay possible; the
+    seal itself is never lifted."""
+
+    kind: Literal["ALLOCATION_SEAL"] = "ALLOCATION_SEAL"
+    alloc_id: Ident
+    witness_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    witness_hash: Hash
+
+
 class Signature(_Frozen):
     key_id: Ident
     value: SignatureValue
@@ -185,6 +200,7 @@ AnyBody = (
     | MonthResume
     | CallHold
     | UsageFloor
+    | AllocationSeal
 )
 
 Body = Annotated[
@@ -198,7 +214,8 @@ Body = Annotated[
     | MonthStop
     | MonthResume
     | CallHold
-    | UsageFloor,
+    | UsageFloor
+    | AllocationSeal,
     Field(discriminator="kind"),
 ]
 
@@ -225,6 +242,8 @@ def idempotency_key(body: AnyBody) -> str:
         return f"call_hold:{body.hold_id}"
     if isinstance(body, UsageFloor):
         return f"usage_floor:{body.month}:{body.witness_seq}"
+    if isinstance(body, AllocationSeal):
+        return f"allocation_seal:{body.alloc_id}:{body.witness_seq}"
     return f"release:{body.release_id}"
 
 

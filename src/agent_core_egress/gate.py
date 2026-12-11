@@ -40,6 +40,14 @@ destination's rules (``build_http11``; the credential goes in at its registered 
 only) and opens the Receipt's destination. A request that fails any of this is not
 sent and its Receipt is spent (``NOT_DISPATCHED``). There is no entrance that takes
 bytes or a destination from the caller.
+
+What is hashed is what is sent (G13, review P135 #2): before the claim the gate copies
+the request and the credential into objects of its own, value by value, and takes a
+value only when it is of the exact type (``str``, ``bytes``, ``int``, a tuple of pairs
+of ``str``); a subclass (which can answer the hash and the build differently) or any
+other type is ``BAD_REQUEST`` and the Receipt stays as it was. The hash is computed
+from that copy and the bytes are built from the same copy: nothing the caller holds
+is read after it.
 """
 
 from __future__ import annotations
@@ -52,7 +60,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from agent_core_egress.destination import DestinationRegistry
 from agent_core_egress.errors import EgressRefusedError
@@ -443,17 +451,21 @@ class SendGate:
             return receipt
 
     def _bytes_for(
-        self, receipt: Receipt, sealed: SealedRequest, credential: Credential | None
+        self,
+        receipt: Receipt,
+        request: CanonicalRequest,
+        seal_hash: str,
+        credential: Credential | None,
     ) -> bytes | str:
         """G12: the bytes of the Receipt's request, built here, or why it is not sent.
         The hash is computed again from the request these bytes are built from, before
-        the credential goes in (C1 9.2 (1))."""
-        request = sealed.request
+        the credential goes in (C1 9.2 (1)). ``request`` and ``credential`` are the
+        gate's own copies (G13): the one object is hashed and built from."""
         if request.destination_id != receipt.destination_id:
             return "DESTINATION_MISMATCH"
         computed = request_hash(request, self._key)
         named = hmac.compare_digest(computed, receipt.request_hash)
-        if not (named and hmac.compare_digest(computed, sealed.request_hash)):
+        if not (named and hmac.compare_digest(computed, seal_hash)):
             return "REQUEST_MISMATCH"
         try:
             dest = self._registry.get(receipt.destination_id)
@@ -466,11 +478,10 @@ class SendGate:
     ) -> Dispatch:
         """E 3.2 (send side): claim, check, build the Receipt's request (G12), record
         DISPATCH_STARTED, start the first call. The gate takes a sealed request only
-        (``BAD_REQUEST`` otherwise, before the claim)."""
-        if type(sealed) is not SealedRequest or type(sealed.request) is not CanonicalRequest:
-            raise EgressRefusedError("BAD_REQUEST")
-        if credential is not None and type(credential) is not Credential:
-            raise EgressRefusedError("BAD_REQUEST")
+        (``BAD_REQUEST`` otherwise, before the claim), and works on its own copy of it,
+        made of values of the exact types (G13)."""
+        request, seal_hash = _own_request(sealed)
+        own_credential = None if credential is None else _own_credential(credential)
         with self._lock.read():
             claimed = self._claim(receipt_id)
             if isinstance(claimed, str):
@@ -484,7 +495,7 @@ class SendGate:
             if problem is None:
                 problem = self._problem(claimed, generation=True)
             if problem is None:
-                built = self._bytes_for(claimed, sealed, credential)
+                built = self._bytes_for(claimed, request, seal_hash, own_credential)
                 if isinstance(built, str):
                     problem = built
                 else:
@@ -520,3 +531,62 @@ class SendGate:
         while not d.step():
             pass
         return d
+
+
+# ------------------------------------------------------------------ exact types (G13)
+
+
+def _text(value: object) -> str:
+    if type(value) is not str:
+        raise EgressRefusedError("BAD_REQUEST")
+    return value
+
+
+def _pairs(value: object) -> tuple[tuple[str, str], ...]:
+    if type(value) is not tuple:
+        raise EgressRefusedError("BAD_REQUEST")
+    out = []
+    for pair in value:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise EgressRefusedError("BAD_REQUEST")
+        out.append((_text(pair[0]), _text(pair[1])))
+    return tuple(out)
+
+
+def _own_request(sealed: object) -> tuple[CanonicalRequest, str]:
+    """The gate's own copy of the sealed request, and the seal's hash. Every value is
+    of the exact type or the request is refused: a subclass of ``str`` or ``bytes`` may
+    give one answer to the hash and another to the build."""
+    if type(sealed) is not SealedRequest or type(sealed.request) is not CanonicalRequest:
+        raise EgressRefusedError("BAD_REQUEST")
+    request = sealed.request
+    try:
+        body, port = request.body, request.port
+        optional = (request.content_type, request.content_encoding)
+        if type(body) is not bytes or type(port) is not int:
+            raise EgressRefusedError("BAD_REQUEST")
+        own = CanonicalRequest(
+            protocol=_text(request.protocol),  # type: ignore[arg-type]
+            destination_id=_text(request.destination_id),
+            scheme=_text(request.scheme),  # type: ignore[arg-type]
+            host=_text(request.host),
+            port=port,
+            method=_text(request.method),
+            path=_text(request.path),
+            query=_pairs(request.query),
+            headers=_pairs(request.headers),
+            content_type=None if optional[0] is None else _text(optional[0]),
+            content_encoding=None if optional[1] is None else _text(optional[1]),
+            body=body,
+        )
+        return own, _text(sealed.request_hash)
+    except (AttributeError, ValidationError):
+        raise EgressRefusedError("BAD_REQUEST") from None
+
+
+def _own_credential(credential: object) -> Credential:
+    if type(credential) is not Credential:
+        raise EgressRefusedError("BAD_REQUEST")
+    return Credential(
+        destination_id=_text(credential.destination_id), value=_text(credential.value)
+    )

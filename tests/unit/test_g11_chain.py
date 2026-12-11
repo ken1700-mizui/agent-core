@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 import pytest
 
 from agent_core.ports.witness import CostCheckpointBody, SpendReleaseBody, witness_hash
-from agent_core.runtime.restore_gate import WitnessHeadMark
+from agent_core.runtime.restore_gate import WitnessHeadMark, epoch_bound_action
 from agent_core.safety.revocation import (
     Evidence,
     EvidenceKind,
@@ -340,7 +340,11 @@ def test_s3_an_allocation_above_the_month_cap_or_the_envelope_stops() -> None:
     # of a Run whose ALLOCATE was refused ends void
     assert binding.state is BindingState.VOID
     result = chain.call("run-3", chain.owner_approves(BODY, max_cost=10), body=BODY)
-    assert (result.stage, result.reason) == ("HOLD", "UNKNOWN_ALLOCATION")
+    # G13 changed this expectation: a call asks for its Run's live binding first (before:
+    # the ledger's own ("HOLD", "UNKNOWN_ALLOCATION"), which still holds behind it)
+    assert (result.stage, result.reason) == ("BINDING", "BINDING_VOID")
+    with pytest.raises(SpendRefusedError, match=r"^UNKNOWN_ALLOCATION$"):
+        chain.ledger.hold_call(alloc_id="alloc-run-3", hold_id="h-x", month=DEC, amount=10)
     assert _nothing_left(chain)
     # the void binding is of no use, under the old approval, for any run id
     assert _reason(lambda: chain.start_run("plan-3", "run-3")) == "BINDING_VOID"
@@ -775,7 +779,9 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
             key=SEAL_KEY,
         )
     assert exc.value.reason == "PEP_INSTANCE_REUSED"
-    assert old_gate.revocation_gen < new.revocation_gen
+    # G13 changed this expectation: the PEP that outlived P1 is told the new generation
+    # by the restore (before: it stayed below, and its old receipts stayed good there)
+    assert old_gate.revocation_gen == new.revocation_gen
     # an approval of the old epoch cannot be registered again
     with pytest.raises(SpendRefusedError) as stale_epoch:
         restored.book.register(
@@ -821,7 +827,12 @@ def test_s6_an_exact_approval_from_before_the_crash_is_not_valid_again() -> None
     _decision, restored = chain.restore(backup)
     restored.owner_resumes_after_restore()
     result = restored.call("run-1", used, body=BODY)
-    assert (result.stage, result.reason) == ("HOLD", "ALLOCATION_RELEASED")  # the ledger's own
+    # G13 changed this expectation: the restored P1 holds no live binding of the Run, and
+    # a call asks for it first (before: the ledger's own ("HOLD", "ALLOCATION_RELEASED"),
+    # which still holds behind it). The approval itself is dead too: see G13's tests.
+    assert (result.stage, result.reason) == ("BINDING", "NOT_BOUND")
+    with pytest.raises(SpendRefusedError, match=r"^ALLOCATION_RELEASED$"):
+        restored.ledger.hold_call(alloc_id="alloc-run-1", hold_id="h-x", month=DEC, amount=10)
     assert _nothing_left(restored)
 
 
@@ -1049,7 +1060,11 @@ def test_gap_two_hash_forms_and_two_label_enums() -> None:
     chain = _running()
     approved = chain.owner_approves(BODY, max_cost=10)
     digest = approved.signed.approval.action_hash
-    assert digest == action_digest(DEST, approved.request_hash, 10)
+    # G13 changed this expectation: the approved action is tied to the owner epoch
+    assert digest == chain.approved_action(DEST, approved.request_hash, 10)
+    assert digest == epoch_bound_action(
+        action_digest(DEST, approved.request_hash, 10), chain.generations.owner_epoch
+    )
     assert digest.startswith("sha256:")
     with pytest.raises(ValueError, match="action_hash"):
         seal(chain.build(BODY), labels=frozenset(), action_hash=digest, key=SEAL_KEY)
