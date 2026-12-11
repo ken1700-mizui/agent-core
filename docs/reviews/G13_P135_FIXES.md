@@ -121,7 +121,63 @@ P135 の #8 のうち残る物（呼び手の務め）：
 
 ## 8. 結果
 
-（8.1〜8.6 は、走らせた後に書き入れる。）
+### 8.1 commit（`dev/pre-3a`、`384f756` から）
+
+| commit | 中身 |
+|---|---|
+| `6030e3e` | 直しと試験 |
+| `b76f358` | 試験を足した（印の部品、2 人の書き手、復元の止め、変わった形の要求） |
+| `e39a0ba` | 文書だけ（この文書の 1〜7・9 章、G12 の文書への書き足し） |
+| （この commit） | この 8 章だけ（文書だけ） |
+
+`6030e3e`〜`e39a0ba` の push は、8.5 の回帰が終わる前に出した（session の終わりの hook が、push していない commit を出すよう求めたため）。回帰の結果は、その後に出た。
+
+### 8.2 赤（直す前の木 `384f756`）
+
+`384f756` の写しに、最後の形の `test_g13_p135_fixes.py`（62 本）だけを置いて走らせた：**58 failed、4 passed（UID 1000・UID 0 とも、落ちる組は同じ）**、SigIgn `…1000`。
+
+通った 4 本は、前からあった検査を確かめる試験（4 章）：
+
+- `test_a_mark_holds_a_floor_only_for_a_month_with_a_floor_record_and_only_once`（X10・X11）
+- `test_the_gate_takes_values_of_the_exact_types_only[request-subclass]`（X01）
+- `test_the_gate_takes_a_credential_of_the_exact_types_only[credential-subclass]`（X03）
+- `test_a_request_record_carries_its_head_in_every_form[BODY]`（`BODY` の形の head は G12 から必須）
+
+### 8.3 緑（`tests/unit` の pre-3a の試験、`-k "g0 or g1"`）
+
+`e39a0ba` の木で、UID 1000・UID 0 とも **1969 passed**、SigIgn `…1000`。うち `test_g13_p135_fixes.py` 62 本。
+
+### 8.4 変異（変えた所だけ、両 UID）
+
+96 個：封の記録・押さえの決まり・済んだ id（台帳と状態）、印の部品、`apply_restore`、復元の当てはめの部品、`epoch_bound_action`、`check_call`、関門の型と写し、SAG、管理用の通信、つなぎの部品。P135 の X01・X03・X10・X11・X22 を含む。走らせる試験は `test_g13_p135_fixes.py`・`test_g11_chain.py`・`test_g12_gaps.py`（管理用の通信は `test_g07_ledger_admin.py` も）。木は `b76f358`。
+
+- 1 回目：95 検出、**1 生き残り**（W11：`apply_restore` が証人の形を最初に確かめない）、当たらなかった変異 0。
+- W11 は、変異の書き方の誤りだった。確かめの次の行だけを変えていたので、同じ確かめが残っていた（意味が同じ変異）。確かめそのものを外す形に書き直した。src と試験は変えていない。
+- 書き直した W11：**検出（UID 0・UID 1000 とも）**、`test_apply_restore_seals_floors_and_closes_once` が落ちる。
+- 合わせて **96／96 検出（両 UID）**、SigIgn はどれも `…1000`。1 回目の記録も証拠に残した。
+
+### 8.5 回帰（git clone の中、両 UID、SIGINT・SIGHUP の wrapper 経由）
+
+木は `e39a0ba`（clone の HEAD を記録）。`tests` 全体を 1 回ずつ。
+
+| UID | 結果 | rc | SigIgn |
+|---|---|---|---|
+| 1000（clone の持ち主 ubuntu） | **8223 passed**、141 deselected、失敗 0（591 秒） | 0 | `0000000001001000` |
+| 0（clone の持ち主 root） | **8223 passed**、141 deselected、失敗 0（554 秒） | 0 | `0000000001001000` |
+
+wrapper の記録：`SigIgn before …1007 after …1000`。G12 の終わりは 8161。差の 62 は `test_g13_p135_fixes.py`。走りの後の `/tmp` は 1777。この commit は文書だけなので、回帰は走らせ直していない。
+
+### 8.6 静的な検査・守るもの
+
+`e39a0ba` の木で：
+
+- `ruff check`：All checks passed。`ruff format --check`：462 files already formatted。
+- `mypy`：no issues found in 469 source files。
+- `lint-imports`（`PYTHONPATH=src`）：14 kept、0 broken。
+- `secret_scan`：`--mode index`（commit の前）・`--mode commit`（後）・`--mode worktree` とも rc 0。
+- 守るクラス・名前（11 か所）：`384f756` と同じ（違い 0）。
+- `384f756` から変えた file は 17（src 8、試験 7、文書 2）。src の 8 つはどれも pre-3a で足した module（`68d2f72` には無い）。`tests/support`・`tests/prototypes`・`docs/decisions`・`docs/STATUS.md` は変えていない。
+- 作業の木 `wt-a`（`71805fe`）・`wt-b`（`47d16fc`）・`wt-p`（`92605ac`）は触っていない。
 
 ## 9. 限界
 
