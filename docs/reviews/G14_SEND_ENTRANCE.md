@@ -181,7 +181,52 @@ import の契約は 14 個とも守られている。`agent_core.runtime` は `a
 
 ## 11. 結果
 
-（回帰の後に書く）
+### 11.1 commit（`dev/pre-3a`、`881c077` から）
+
+| commit | 中身 |
+|---|---|
+| `323f7d9` | 入口・戸口・始まりの印、つなぎの部品、試験 |
+| `8aed219` | 文書だけ（この文書の 1〜10・12 章、G12・G13 の文書への 1 行ずつ） |
+| （この commit） | この 11 章だけ（文書だけ） |
+
+push は、11.5 の回帰が終わってから出した（指示のとおり）。
+
+### 11.2 赤（直す前の木 `881c077`）
+
+`881c077` の写しに、最後の形の試験（`test_g14_send_entrance.py`・`test_g11_chain.py`・`test_g13_p135_fixes.py`）と、つなぎの部品を置いて走らせた：**3 つの file とも読み込みの誤り**（`ImportError: cannot import name 'FirstStart' from 'agent_core.runtime.restore_gate'`）、UID 1000・UID 0 とも同じ、SigIgn `…1000`。新しい部品が無いので、試験は 1 本も始まらない。1 本ずつの歯は、11.4 の変異で確かめた。
+
+### 11.3 緑（`tests/unit` の pre-3a の試験、`-k "g0 or g1"`）
+
+`8aed219` の木で、UID 1000・UID 0 とも **2023 passed**（G13 の 1969 + 54）、SigIgn `…1000`。
+
+### 11.4 変異（変えた所だけ、両 UID）
+
+91 個：入口（開く時の決まり、各段、押さえを戻す・残す、`CHARGE` の累計、その後の決まり、`call_action`、`ApprovalUses.claim`）51、PEP の戸口 17、関門の最後の検査と印 9、始まりの印 14。
+
+- 1 回目：85 検出、**6 生き残り**、当たらなかった変異 0（両 UID とも同じ）。
+  - E11・E12（割り当ての Run と plan の、片方だけを比べる）、E22（印の無い PEP の答えを通す）、E42（押さえを 2 度戻す）、N13（inspector の型を見ない）、N15（印の型を見ない）。
+- 試験を 4 本足した（src は変えていない）。2 回目：90 検出、1 生き残り（E42）。台帳は同じ `CHARGE` の繰り返しを黙って受けるので、記録の数では見えなかった。試験を「台帳に `CHARGE` を頼むのは 1 回」と確かめる形に直した。
+- 最後の形の試験で通しの 3 回目：**91／91 検出（UID 0・UID 1000 とも）**、SigIgn はどれも `…1000`。1 回目・2 回目の記録も証拠に残した。
+- lock を外す変異は入れていない（12 章）。
+
+### 11.5 回帰（git clone の中、両 UID、SIGINT・SIGHUP の wrapper 経由）
+
+`8aed219` の clone（走らせる UID の持ち物）で、`tests` の全部を 1 回ずつ：
+
+| UID | 結果 | SigIgn |
+|---|---|---|
+| 1000 | **8277 passed、141 deselected、failed 0**、rc 0 | `0000000001001000` |
+| 0 | **8277 passed、141 deselected、failed 0**、rc 0 | `0000000001001000` |
+
+8277 = G13 の 8223 + 54。E-5 の 41 本は走っていない（条件に合う host ではない。今までどおり）。`/tmp` は 1777 のまま。
+
+### 11.6 静的な検査・守るもの（`8aed219`）
+
+- `ruff check`・`ruff format --check`（465 files）・`mypy`（472 files）・`lint-imports`（14 kept、0 broken）：どれも通る。
+- `secret_scan`：commit の前（index）・後（commit）・worktree、どれも rc 0。
+- 守るクラス・関数（`Budget`・`_Ledger`・`OwnershipRegistry`・`_Claims`・`_Gate`・`_running`・`_exclusive`・`_invocation`）：11 か所、`881c077` と同じ。
+- 変えた src は 4 つ：`gate.py`・`restore_gate.py`（どちらも pre-3a で足した module。A の `71805fe` には無い）と、新しい `entry.py`・`send_entrance.py`。`tests/support`・`tests/prototypes`・`docs/decisions`・`docs/STATUS.md`・`pyproject.toml`・import の契約は変えていない。
+- A（`71805fe`）・B（`47d16fc`）・`dev/post-sg1`（`92605ac`）の木は触っていない。
 
 ## 12. 限界
 
