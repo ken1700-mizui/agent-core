@@ -208,3 +208,6 @@ G18 で 2・3・6・7 に答えがあった（15 章）。
 - 緑：`tests/unit -k "g0 or g1"`、両 UID で 2261 passed（G17 の 2223 + 38）。SigIgn 0000000001001000。
 - 変異（変えた所だけ、両 UID）：1 回目 50 個、両 UID とも 41 を殺した。残った 9 個（印を書き直す B03、最初の理由 S03、入口の止め所 N02・N03・N04・N06・N07、拒まれた `CHARGE` で止める N08、glue の帳 G02）は、他の止め所が先に止めて隠れていた。それぞれの段を単独で失敗させる試験を足し、2 回目（9 個）で両 UID とも 9 を殺した。
 - 静的検査：ruff・ruff format・mypy（478 file）・lint-imports（14 kept）・守る部品の AST（cb6eb4d と同じ）すべて通る。
+- 全体の回帰（904a143 の `tests` 全部、1 回、その UID が持つ git clone の中、SIGINT・SIGHUP の wrapper 経由）：uid1000・uid0 とも 8515 passed、141 deselected、失敗 0、rc 0（G17 の 8477 + 38）。SigIgn 0000000001001000。`/tmp` は 1777 のまま。
+- 秘密の検査（`tools/secret_scan.py`）：src・試験の commit（904a143）と文書の commit の前後で index・commit、すべて rc 0。
+- 証拠：`agent-core-evidence` の `claude/g18-evidence`（main cbf6b60 から）、`reviews/g18/`。
