@@ -91,6 +91,8 @@ from agent_core.ports.witness import (
     witness_hash,
     witness_message,
 )
+from agent_core.spend.chain import entry_hash
+from agent_core.spend.types import SignedEntry
 from agent_core.types.values import MAX_INT64, Epoch, PolicyVersion
 
 _Hash = Annotated[str, StringConstraints(strict=True, pattern=r"^sha256:[0-9a-f]{64}$")]
@@ -545,6 +547,33 @@ class RestoreBindings(Protocol):
     def void_approval(self, approval_id: str) -> object: ...
 
 
+class RestoreWitness(Protocol):
+    """G20: where an open restore writes its raised generation floor before anything
+    of it takes effect (the send entrance's ``WitnessWriter.floor``)."""
+
+    def floor(self, generations: Generations) -> object: ...
+
+
+class LedgerRecords:
+    """G20 (was GAP-11): ``RestoredLedger`` over a ledger's stored records, in order
+    from seq 1 (``ValueError`` otherwise)."""
+
+    def __init__(self, entries: Iterable[SignedEntry]) -> None:
+        self._entries = tuple(entries)
+        for number, entry in enumerate(self._entries, 1):
+            if type(entry) is not SignedEntry or entry.seq != number:
+                raise ValueError("LEDGER_RECORDS_ORDER")
+
+    @property
+    def head_seq(self) -> int:
+        return len(self._entries)
+
+    def hash_at(self, seq: int) -> str:
+        if type(seq) is not int or not 1 <= seq <= len(self._entries):
+            raise IndexError(seq)
+        return entry_hash(self._entries[seq - 1])
+
+
 class RestorePep(Protocol):
     """A PEP that outlived P1 (``SendGate.revoke``)."""
 
@@ -602,12 +631,14 @@ class RestoreApplication:
     """One restore decision, carried out (G13; before, the caller did each step).
 
     ``apply`` does what the decision says: R7, every restored approval is voided (also
-    when blocked); when open, the ledger takes its corrections (the unreleased
+    when blocked); when open, the new generation floor goes to the witness first (G20:
+    ``witness`` is required then, ``WITNESS_REQUIRED`` and nothing done without it),
+    then the ledger takes its corrections (the unreleased
     allocations sealed, the months raised to their floors, the void envelopes closed,
     all tied to the witness head the decision was made at) and each surviving PEP
     takes the new revocation generation. The caller has registered the restored
-    approvals with ``bindings`` and written the new generation floor to the witness
-    before. An exception leaves the restore not applied; ``apply`` may be run again.
+    approvals with ``bindings`` before. An exception leaves the restore not applied;
+    ``apply`` may be run again.
 
     ``check`` is asked before anything is started, spent or sent: it raises while the
     restore is blocked, and while it is ``STOPPED`` (R5). ``owner_resume`` lifts the
@@ -636,6 +667,7 @@ class RestoreApplication:
             raise RestoreRefusedError("DECISION_NOT_FROM_GATE")
         self._decision = decision
         self._ledger_done: tuple[object, object] | None = None
+        self._floor_done: object | None = None
         self._applied = False
         self._resumed = False
         self._bound: tuple[object, object] | None = None
@@ -685,10 +717,13 @@ class RestoreApplication:
         ledger: RestoreLedger,
         bindings: RestoreBindings,
         peps: Iterable[RestorePep] = (),
+        witness: RestoreWitness | None = None,
     ) -> AppliedRestore:
         decision = self._decision
         if not _from_the_gate(decision):  # changed since it was taken
             raise RestoreRefusedError("DECISION_NOT_FROM_GATE")
+        if decision.open and witness is None:
+            raise RestoreRefusedError("WITNESS_REQUIRED")  # G20; nothing is done
         voided = tuple(sorted(decision.void_approvals))
         for approval_id in voided:  # R7, also when blocked
             bindings.void_approval(approval_id)
@@ -698,6 +733,11 @@ class RestoreApplication:
         new, head_hash = decision.new_generations, decision.witness_head_hash
         if new is None or head_hash is None:
             raise RestoreRefusedError("DECISION_INCOMPLETE")
+        if witness is None:  # (refused above; said again for the reader)
+            raise RestoreRefusedError("WITNESS_REQUIRED")
+        if self._floor_done is not witness:
+            witness.floor(new)  # G20: the floor first, then the raise takes effect
+            self._floor_done = witness
         done = self._ledger_done
         if done is not None and done[0] is ledger:
             result = done[1]  # this ledger took the restore in an earlier run of apply

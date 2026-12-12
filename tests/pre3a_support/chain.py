@@ -25,20 +25,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from agent_core.adapters.p1_folder import HeadMark, P1Folder, WitnessFolder
+from agent_core.adapters.p1_folder import P1Folder, WitnessFolder
 from agent_core.ports.witness import (
-    CostCheckpointBody,
-    GenerationFloorBody,
-    MonthTotal,
     PolicyVersionBody,
-    SpendAllocationBody,
-    SpendReleaseBody,
     WitnessBody,
-    witness_hash,
 )
 from agent_core.runtime.restore_gate import (
     FirstStart,
     Generations,
+    LedgerRecords,
     PolicyHead,
     RestoreApplication,
     RestoreDecision,
@@ -50,22 +45,24 @@ from agent_core.runtime.restore_gate import (
     first_start,
 )
 from agent_core.runtime.send_entrance import (
+    MAX_LEASE_SECONDS,
     ApprovalUses,
     CallOutcome,
     EntranceRefusedError,
     HmacReceiptSigner,
+    MemoryHeadMarks,
     RecordPolicy,
     RequestRecord,
     SagSettings,
     SendEntrance,
+    WitnessWriter,
     call_action,
+    month_totals,
     receipt_message,
 )
 from agent_core.safety.approval import OwnerApprovalChannel
 from agent_core.safety.revocation import (
     ConfirmResult,
-    Evidence,
-    EvidenceKind,
     RevocationBook,
     RevocationCause,
     RevocationRecord,
@@ -82,15 +79,15 @@ from agent_core.safety.sag_checks import (
 from agent_core.safety.sag_checks import fingerprint as sag_fingerprint
 from agent_core.spend.admin_client import LedgerAdminStore
 from agent_core.spend.approval import RunPlan, RunRequest, SpendApproval
-from agent_core.spend.binding import BindingBook, RunPlanBinding, allocation_for
+from agent_core.spend.binding import BindingBook, RunPlanBinding
 from agent_core.spend.chain import entry_hash, month_resume_message
 from agent_core.spend.errors import SpendRefusedError
 from agent_core.spend.ledger import LedgerStart, SpendLedger
-from agent_core.spend.month import BudgetMonthConfig, CallGate, budget_month
+from agent_core.spend.month import BudgetMonthConfig, CallGate
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState
 from agent_core.spend.store import SpendLedgerStore
-from agent_core.spend.types import Allocate, MonthStop, SignedEntry
+from agent_core.spend.types import MonthStop, SignedEntry
 from agent_core.types.ids import ApprovalId, SiteId, TenantId, UserId
 from agent_core.types.safety import ApproverRole, ExactApproval, SecretKey, SignedApproval
 from agent_core_egress.destination import (
@@ -221,46 +218,13 @@ def egress_labels(labels: frozenset[DataLabel]) -> frozenset[Label]:
     return frozenset(Label(label.value) for label in labels)
 
 
-def evidence_of(pep_instance_id: str, ack: Ack) -> Evidence:
-    """GAP-8: the gate's Ack does not name its PEP and is not the book's Evidence."""
-    return Evidence(
-        kind=EvidenceKind.ACK,
-        pep_instance_id=pep_instance_id,
-        revocation_gen=ack.revocation_gen,
-        started_before=ack.started_before,
-        close_failed=ack.close_failed,
+def witness_writer_for(ledger: SpendLedger) -> WitnessWriter:
+    """G20: a witness writer of its own (a fresh fake witness and an in-memory mark) for
+    tests that open another entrance on a chain's parts."""
+    witness = FakeWitness()
+    return WitnessWriter(
+        witness=witness, signer=witness.signer, marks=MemoryHeadMarks(), ledger=ledger
     )
-
-
-def month_totals(state: SpendLedgerState) -> tuple[MonthTotal, ...]:
-    """GAP-10: the witness's ``MonthTotal`` from the ledger state. ``confirmed`` is the
-    sum of the confirmed charges of the month's allocations; ``held`` is the rest of the
-    month's usage (unreleased allocation, pending cost, holds). The state gives no list
-    of its months, so they are read off its allocations and holds."""
-    months = {a.month for a in state.allocations()} | {h.month for h in state.holds()}
-    totals = []
-    for month in sorted(months):
-        confirmed = sum(a.actual_confirmed for a in state.allocations() if a.month == month)
-        totals.append(
-            MonthTotal(month=month, confirmed=confirmed, held=state.month_usage(month) - confirmed)
-        )
-    return tuple(totals)
-
-
-class EntriesLedger:
-    """GAP-11: the restore gate's ``RestoredLedger`` over the restored ledger's records."""
-
-    def __init__(self, entries: tuple[SignedEntry, ...]) -> None:
-        self._entries = entries
-
-    @property
-    def head_seq(self) -> int:
-        return len(self._entries)
-
-    def hash_at(self, seq: int) -> str:
-        if not 1 <= seq <= len(self._entries):
-            raise IndexError(seq)
-        return entry_hash(self._entries[seq - 1])
 
 
 class WallClock:
@@ -360,8 +324,8 @@ class Backup:
 class FakeP3:
     """One PEP instance: the Gateway's entrance (G14, ``PepEntrance``: EgressCheck, the
     last look and the gate behind two calls) with a fake transport. This class is the
-    port P1's entrance calls. OWN-1: it also plays the Supervisor and renews the send
-    Lease before every send (E 3.4); and it hands out a fake credential."""
+    port P1's entrance calls; it hands out a fake credential. G20: the send Lease is
+    granted by P1's entrance right before each send (was OWN-1: this class renewed it)."""
 
     def __init__(
         self,
@@ -428,9 +392,11 @@ class FakeP3:
         *,
         begin_only: bool = False,
     ) -> Dispatch:
-        self.entrance.grant_lease(3.0)  # OWN-1: the Supervisor's Lease, renewed for each send
         self.receipts.append(receipt)
         return self.entrance.send(receipt, mark, sealed, begin_only=begin_only)
+
+    def grant_lease(self, ttl: float) -> None:
+        self.entrance.grant_lease(ttl)
 
     def revoke(self, new_gen: int) -> Ack:
         return self.entrance.revoke(new_gen)
@@ -456,6 +422,26 @@ class FakeP3:
         return self.entrance.send(receipt, answer.mark, sealed)
 
 
+class _DurableMarks:
+    """P1's in-memory mark of the witness head (the part's ``MemoryHeadMarks``) as it
+    outlives a crash of P1 in these tests. ``plant`` is a test tool: it puts back a lost
+    (``None``) or an older mark, as a P1 that comes back without its newest mark would."""
+
+    def __init__(self) -> None:
+        self._marks = MemoryHeadMarks()
+
+    def mark(self) -> WitnessHeadMark | None:
+        return self._marks.mark()
+
+    def raise_mark(self, mark: WitnessHeadMark) -> None:
+        self._marks.raise_mark(mark)
+
+    def plant(self, mark: WitnessHeadMark | None) -> None:
+        self._marks = MemoryHeadMarks()
+        if mark is not None:
+            self._marks.raise_mark(mark)
+
+
 @dataclass
 class _Durable:
     """What outlives a crash of P1 without being in the backup: the witness, P1's own
@@ -463,12 +449,20 @@ class _Durable:
     and the stored ledger."""
 
     witness: FakeWitness = field(default_factory=FakeWitness)
-    mark: WitnessHeadMark | None = None
+    marks: _DurableMarks = field(default_factory=_DurableMarks)
     instances: FakePepInstances = field(default_factory=FakePepInstances)
     pep_count: int = 0
     # G15, OWN-2: the test key of the Receipt's mark, made anew for every chain and held
     # in memory only (P1's signer and the PEPs' verifiers get it when they are built)
     receipt_key: bytes = field(default_factory=lambda: secrets.token_bytes(32), repr=False)
+
+    @property
+    def mark(self) -> WitnessHeadMark | None:
+        return self.marks.mark()
+
+    @mark.setter
+    def mark(self, value: WitnessHeadMark | None) -> None:
+        self.marks.plant(value)
 
 
 class Chain:
@@ -486,6 +480,7 @@ class Chain:
         restored: bool = False,
         folder: P1Folder | None = None,
         witness_folder: WitnessFolder | None = None,
+        lease_seconds: float = MAX_LEASE_SECONDS,
     ) -> None:
         self.durable = durable or _Durable()
         # G17: P1's folder (the ledger, the binding book, the checkpoint), or memory only;
@@ -526,6 +521,15 @@ class Chain:
             start=LedgerStart.restart() if restored else LedgerStart.first(),
             checkpoint=None if folder is None else folder.checkpoint,
         )
+        # G20: P1's one writer to the witness; its mark of the witness head is kept in
+        # its own folder (G18) or in memory
+        self.witness_writer = WitnessWriter(
+            witness=self.witness,
+            signer=self.witness.signer,
+            marks=self.durable.marks if witness_folder is None else witness_folder,
+            ledger=self.ledger,
+        )
+        self.lease_seconds = lease_seconds
         self.book: BindingBook = BindingBook() if folder is None else folder.binding_book
         self.approvals: dict[str, SpendApproval] = {}
         self.envelope_ids: set[str] = set()
@@ -572,7 +576,8 @@ class Chain:
         """Open P1's entrance on a start mark with this P1's parts. The entrance may
         refuse (the reason is kept and every call then ends ``ENTRANCE``). OWN-2: the
         settings handed over here (the record policy, the call's longest time, the
-        owner key, the tenant) are the glue's fake values."""
+        owner key, the tenant, the Lease) are the glue's fake values. A Lease outside
+        the entrance's cap is ``ValueError`` (``BAD_LEASE_SECONDS``)."""
         try:
             self.entrance = SendEntrance(
                 start=start,
@@ -604,11 +609,14 @@ class Chain:
                 mono=self.mono,
                 call_seconds=CALL_SECONDS,
                 receipt_signer=self.receipt_signer,
-                after_charge=self.witness_checkpoint,
+                witness=self.witness_writer,
+                worker_gen=self.generations.worker_gen,
+                lease_seconds=self.lease_seconds,
             )
         except (EntranceRefusedError, RestoreRefusedError) as exc:
             self.entrance, self.entrance_refused = None, exc.reason
             return
+        self.generations = self.entrance.generations
         if hasattr(self, "p3"):
             self.entrance.use_pep(self.p3)
 
@@ -670,55 +678,18 @@ class Chain:
         return f"{prefix}-{self._bump()}"
 
     def _witness(self, body: WitnessBody) -> None:
-        """Raise P1's own mark of the witness head, then write to the witness (G10
-        chapter 7 point 3; G13: the glue did it the other way round). If P1 is lost
-        between the two, the mark is ahead of the witness and the restore stops."""
-        record = self.witness.seal(body)
-        mark = WitnessHeadMark(seq=record.seq, record_hash=witness_hash(record))
-        if self.witness_folder is not None:  # G18: kept in its own folder
-            try:
-                self.witness_folder.raise_mark(HeadMark(seq=mark.seq, record_hash=mark.record_hash))
-            except BaseException:
-                # G18: a write of P1's that failed stops its spending until a restart
-                self.ledger.stop_spending("MARK_NOT_WRITTEN")
-                raise
-        else:
-            self.durable.mark = mark
-        self.witness.append(record)
+        """G20: the part writes (it raises P1's mark first and stops on a failure)."""
+        self.witness_writer.write(body)
 
     def seen_head(self) -> WitnessHeadMark | None:
         """P1's own mark of the witness head: in its own folder (G18), else in memory."""
-        if self.witness_folder is None:
-            return self.durable.mark
-        mark = self.witness_folder.mark()
-        if mark is None:
-            return None
-        return WitnessHeadMark(seq=mark.seq, record_hash=mark.record_hash)
+        return self.witness_writer.seen_head()
 
     def witness_checkpoint(self) -> None:
-        state = self.state()
-        head = state.head_entry
-        if head is None:
-            return
-        self._witness(
-            CostCheckpointBody(
-                kind="COST_CHECKPOINT",
-                ledger_seq=head.seq,
-                ledger_hash=entry_hash(head),
-                months=month_totals(state),
-            )
-        )
+        self.witness_writer.checkpoint()
 
     def _witness_floor(self, generations: Generations) -> None:
-        self._witness(
-            GenerationFloorBody(
-                kind="GENERATION_FLOOR",
-                owner_epoch=generations.owner_epoch,
-                access_epoch=generations.access_epoch,
-                revocation_gen=generations.revocation_gen,
-                worker_gen=generations.worker_gen,
-            )
-        )
+        self.witness_writer.floor(generations)
 
     def boot(self) -> None:
         """A first start: the policy version and the generation floor go to the witness."""
@@ -848,7 +819,7 @@ class Chain:
 
     # ------------------------------------------------------------ a Run
 
-    def start_run(
+    def run_request(
         self,
         plan_id: str,
         run_id: str,
@@ -856,21 +827,11 @@ class Chain:
         approval_id: str = "appr-1",
         max_cost: int | None = None,
         approval_epoch: int | None = None,
-    ) -> RunPlanBinding:
-        """Approval -> binding -> witness -> ALLOCATE (E 30.2, 34.3). Returns the binding."""
-        # G14: the entrance's start mark is asked (before: the glue asked the restore
-        # application itself, and a P1 without one was never asked). The part decides;
-        # the glue names the refusal as a spend refusal.
-        if self.entrance is None:
-            raise SpendRefusedError(self.entrance_refused)
-        try:
-            self.entrance.check_start()
-        except RestoreRefusedError as exc:
-            reason = "STOPPED" if exc.reason == "STOPPED" else "RESTORE_BLOCKED"
-            raise SpendRefusedError(reason) from exc
+    ) -> RunRequest:
+        """What P1 asks to start (the Journal's ids are the glue's, OWN-3)."""
         approval = self.approvals.get(approval_id)
         plan = None if approval is None else approval.plan(plan_id)
-        request = RunRequest(
+        return RunRequest(
             run_id=run_id,
             run_plan_id=plan_id,
             approval_id=approval_id,
@@ -883,62 +844,36 @@ class Chain:
             site_id=SITE,
             max_cost=max_cost if max_cost is not None else (plan.max_cost if plan else 1),
         )
-        try:
-            binding = self.book.start(
-                request,
-                now=self.wall.now(),
-                current_epoch=self.approval_epoch,
-                run_recovering=False,
-            ).binding
-        except SpendRefusedError:
-            raise
-        except BaseException:
-            self.ledger.stop_spending("BOOK_NOT_WRITTEN")  # G18
-            raise
-        month = budget_month(self.wall.now(), self.config)
-        body = allocation_for(self.book, binding, alloc_id=f"alloc-{run_id}", month=month)
-        self._allocate(run_id, body)
-        # The witness learns of the allocation as soon as it is in the ledger (E 29.1).
-        self._witness(
-            SpendAllocationBody(
-                kind="SPEND_ALLOCATION",
-                allocation_id=body.alloc_id,
-                run_id=run_id,
-                month=month,
-                amount_max=body.amount_max,
+
+    def start_run(
+        self,
+        plan_id: str,
+        run_id: str,
+        *,
+        approval_id: str = "appr-1",
+        max_cost: int | None = None,
+        approval_epoch: int | None = None,
+    ) -> RunPlanBinding:
+        """G20: the entrance binds, allocates and tells the witness (was the glue's)."""
+        if self.entrance is None:
+            raise SpendRefusedError(self.entrance_refused)
+        binding = self.entrance.start_run(
+            self.run_request(
+                plan_id,
+                run_id,
+                approval_id=approval_id,
+                max_cost=max_cost,
+                approval_epoch=approval_epoch,
             )
         )
         self.run_ids.add(run_id)
-        self.witness_checkpoint()
         return binding
 
-    def _allocate(self, run_id: str, body: Allocate) -> None:
-        """The ledger decides (a restore's correction is in it since G12: USAGE_FLOOR).
-        When it refuses, the Run's binding is ended as void (G12, was GAP-19), so the
-        plan can be bound again under a new approval."""
-        try:
-            # GAP-14: allocation_for gives an Allocate body; the ledger takes its fields.
-            self.ledger.allocate(**body.model_dump(exclude={"kind"}))
-        except SpendRefusedError:
-            self.book.allocation_refused(run_id)
-            raise
-
     def finish_run(self, run_id: str) -> None:
-        """RELEASE what the Run did not use, consume its binding, tell the witness."""
-        alloc_id = f"alloc-{run_id}"
-        view = self.state().allocation(alloc_id)
-        assert view is not None
-        used = view.actual_confirmed + view.pending_unknown
-        self.ledger.release(
-            alloc_id=alloc_id,
-            release_id=f"release-{run_id}",
-            release_amount=max(0, view.amount_max - used),
-        )
-        self.book.consume(run_id)
-        self._witness(
-            SpendReleaseBody(kind="SPEND_RELEASE", allocation_id=alloc_id, amount_used=used)
-        )
-        self.witness_checkpoint()
+        """G20: the entrance settles the Run's calls, releases, consumes the binding and
+        tells the witness (was the glue's)."""
+        assert self.entrance is not None
+        self.entrance.finish_run(run_id)
 
     # ------------------------------------------------------------ one call
 
@@ -954,19 +889,14 @@ class Chain:
         labels: frozenset[DataLabel] = frozenset({DataLabel.INTERNAL}),
         begin_only: bool = False,
     ) -> CallResult:
-        """One call of the entrance (G14). OWN-3: the allocation's name follows the
-        Run's (``alloc-<run>``); the entrance checks that it is that Run's."""
+        """One call of the entrance (G14; G20: the entrance names the Run's allocation)."""
         cost = approved.max_cost if max_cost is None else max_cost
-        alloc_id = f"alloc-{run_id}"
         if self.entrance is None:
-            return CallResult(
-                "ENTRANCE", self.entrance_refused, None, alloc_id=alloc_id, max_cost=cost
-            )
+            return CallResult("ENTRANCE", self.entrance_refused, None, max_cost=cost)
         return CallResult.of(
             self.entrance.call(
                 run_id,
                 approved.signed,
-                alloc_id=alloc_id,
                 destination_id=destination_id,
                 method="POST",
                 path=path,
@@ -1010,20 +940,19 @@ class Chain:
     # ------------------------------------------------------------ revocation
 
     def record_revocation(self, cause: RevocationCause, *scopes: str) -> RevocationRecord:
-        """GAP-16: the book raises the generation inside ``record``; the floor has to be
-        witnessed before the raise, so the glue names the next value itself first."""
-        raised = self.generations.model_copy(
-            update={"revocation_gen": self.revocations.revocation_gen + 1}
-        )
-        self._witness_floor(raised)
-        record = self.revocations.record(cause, scopes)
-        assert record.revocation_gen == raised.revocation_gen
-        self.generations = raised
+        """G20: the entrance writes the floor, the ledger's record, then the book (was
+        the glue's, GAP-16)."""
+        assert self.entrance is not None
+        record = self.entrance.record_revocation(cause, scopes)
+        self.generations = self.entrance.generations
         return record
 
     def revoke_at_pep(self, record: RevocationRecord) -> tuple[Ack, ConfirmResult]:
-        ack = self.p3.revoke(record.revocation_gen)
-        return ack, self.revocations.confirm(evidence_of(self.p3.pep_instance_id, ack))
+        """G20: the entrance tells its PEP and confirms the acknowledgement (GAP-8)."""
+        assert self.entrance is not None
+        ack, confirmed = self.entrance.revoke_at_pep(record)
+        assert isinstance(ack, Ack)
+        return ack, confirmed
 
     # ------------------------------------------------------------ backup and restore
 
@@ -1064,7 +993,7 @@ class Chain:
                 witness_seq_at_backup=backup.witness_seq,
                 witness_hash_at_backup=backup.witness_hash,
                 policy_store=backup.policy,
-                ledger=EntriesLedger(backup.entries),
+                ledger=LedgerRecords(backup.entries),
                 months=month_totals(state),
                 journal_run_ids=backup.run_ids,
                 approval_ids=frozenset(a.approval_id for a in backup.approvals),
@@ -1089,11 +1018,16 @@ class Chain:
             restored.open_entrance(application)
             return restored
         assert decision.new_generations is not None
-        restored._witness_floor(decision.new_generations)  # the floor first, then the raise
         restored.generations = decision.new_generations
         restored.book.advance_epoch(restored.approval_epoch)
         survivors = [self.p3] if hasattr(self, "p3") else []
-        application.apply(ledger=restored.ledger, bindings=restored.book, peps=survivors)
+        # G20: the part writes the floor first, then the raise takes effect
+        application.apply(
+            ledger=restored.ledger,
+            bindings=restored.book,
+            peps=survivors,
+            witness=restored.witness_writer,
+        )
         restored.revocations = RevocationBook(
             revocation_gen=decision.new_generations.revocation_gen
         )
@@ -1145,7 +1079,7 @@ class Chain:
                 witness_seq_at_backup=0 if seen is None else seen.seq,
                 witness_hash_at_backup=None if seen is None else seen.record_hash,
                 policy_store=self.policy,
-                ledger=EntriesLedger(folder.ledger_store.read(1)),
+                ledger=LedgerRecords(folder.ledger_store.read(1)),
                 months=month_totals(state),
                 journal_run_ids=frozenset(self.run_ids),
                 approval_ids=frozenset(approvals),

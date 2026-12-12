@@ -488,6 +488,7 @@ def test_a_seal_goes_through_the_admin_channel_while_stopped() -> None:
     assert "ALLOCATION_SEAL" in ENTRY_KINDS
     # a seal only raises what is counted, and a restore writes it while stopped
     # (G15: RESTORE_APPLIED, the last record of a restore's application, joined the list)
+    # G20 changed it again: REVOCATION_RECORDED (a revocation only takes away) joined.
     assert (
         frozenset(
             {
@@ -497,6 +498,7 @@ def test_a_seal_goes_through_the_admin_channel_while_stopped() -> None:
                 "USAGE_FLOOR",
                 "ALLOCATION_SEAL",
                 "RESTORE_APPLIED",
+                "REVOCATION_RECORDED",
             }
         )
         == STOPPED_ALLOWED
@@ -682,6 +684,16 @@ def _decision(blocked: tuple[str, ...] = ()) -> Any:
     return restore_gate._sealed(decision)
 
 
+class _Witness:
+    """G20: an open restore writes its generation floor to the witness first."""
+
+    def __init__(self) -> None:
+        self.floors: list[object] = []
+
+    def floor(self, generations: object) -> None:
+        self.floors.append(generations)
+
+
 def _restore_refused(reason: str) -> Any:
     return pytest.raises(restore_gate.RestoreRefusedError, match=rf"^{reason}$")
 
@@ -694,7 +706,9 @@ def test_a_restore_is_stopped_until_it_is_applied_and_the_owner_resumes() -> Non
         app.check()
     with _restore_refused("RESTORE_NOT_APPLIED"):  # R5 only after the corrections are in
         app.owner_resume()
-    done = app.apply(ledger=ledger, bindings=bindings, peps=(pep,))
+    witness = _Witness()  # G20: required for an open restore
+    done = app.apply(ledger=ledger, bindings=bindings, peps=(pep,), witness=witness)
+    assert len(witness.floors) == 1
     assert bindings.voided == ["appr-1", "appr-2"]
     assert ledger.calls == [
         {
@@ -740,11 +754,11 @@ def test_a_restore_whose_application_fails_stays_stopped() -> None:
 
     app = restore_gate.RestoreApplication(_decision())
     with _refused("UNKNOWN_ALLOCATION"):
-        app.apply(ledger=Failing(), bindings=_Bindings())
+        app.apply(ledger=Failing(), bindings=_Bindings(), witness=_Witness())
     assert not app.applied
     with _restore_refused("RESTORE_NOT_APPLIED"):
         app.owner_resume()
-    app.apply(ledger=_Ledger(), bindings=_Bindings())  # tried again, it goes through
+    app.apply(ledger=_Ledger(), bindings=_Bindings(), witness=_Witness())  # tried again
     app.owner_resume()
     with pytest.raises(TypeError):
         restore_gate.RestoreApplication("open")  # type: ignore[arg-type]

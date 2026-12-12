@@ -66,11 +66,39 @@ built here.
 P1 does not import the Gateway package. The sealer and the PEP are ports
 (``Sealer``, ``PepPort``); what crosses them are plain values and opaque objects.
 One lock serialises this entrance's own ledger writes, permit step and bookkeeping;
-the PEP is called outside it. Starting and finishing a Run, the witness and the
-revocations stay with the caller (docs/reviews/G14_SEND_ENTRANCE.md).
+the PEP is called outside it.
+
+What the caller did by hand until G20 (docs/reviews/G20_CALLER_DUTIES.md):
+
+- A Run (``start_run``, ``finish_run``, ``run``, ``close``). ``start_run`` binds the Run
+  (``BindingBook.start``), allocates its plan in the ledger under the name
+  ``alloc-<run>`` (``allocation_for``, ``SpendLedger.allocate_from``; a refusal ends the
+  binding as void) and tells the witness (``SPEND_ALLOCATION``, then a checkpoint). A
+  call is taken only for a Run this entrance started and has not finished
+  (``RUN_NOT_STARTED``). ``finish_run`` settles the Run's calls first: a call that
+  certainly sent nothing is given back, every other call still held (sent and not
+  answered, or between its hold and its send) is charged as unknown at its largest
+  cost; then the rest is released, the binding consumed and the witness told
+  (``SPEND_RELEASE``, a checkpoint). A call held when its Run finishes is not sent
+  (``PERMIT``, ``RUN_FINISHED``). ``run`` finishes its Run however the block ends;
+  ``close`` finishes every open Run and opens nothing more (``ENTRANCE_CLOSED``).
+- The witness (``WitnessWriter``): after every ``CHARGE``, after an applied restore's
+  seals (when the entrance opens on it), at a Run's start and finish and before a
+  revocation. P1 raises its own mark of the witness head first, then appends; a witness
+  that does not hold P1's mark, a mark that cannot be raised, an append that is refused
+  or fails, stop spending (G18).
+- A revocation (``record_revocation``): the raised generation floor goes to the
+  witness, then ``REVOCATION_RECORDED`` to the ledger, then the revocation book raises
+  its generation, then the witness gets a checkpoint; any failure among them stops
+  spending. ``revoke_at_pep`` tells the
+  attached PEP and confirms its acknowledgement in the book. An entrance does not open
+  on a revocation book behind the ledger (``REVOCATION_BEHIND``).
+- The send Lease: the entrance grants it to the PEP right before each send, for
+  ``lease_seconds`` (at most ``MAX_LEASE_SECONDS``, E 3.4); the gate refuses a send
+  after it ran out (``LEASE_EXPIRED``).
 
 A write that fails (G18): the hold (``CALL_HOLD``), the approval's use (``claim``), a
-``CHARGE``, or P1's mark of the witness head after it (``after_charge``). The entrance
+``CHARGE``, or P1's mark of the witness head after it (the witness writer). The entrance
 stops its ledger handle (``SpendLedger.stop_spending``; the handle stops itself when
 one of its own writes failed) and raises the failure. A stopped entrance passes no call
 (``STOPPED``, before anything else is asked: nothing is sent) and its handle gives no
@@ -86,19 +114,44 @@ import json
 import math
 import secrets
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from agent_core.ports.witness import (
+    GENESIS_HASH,
+    CostCheckpointBody,
+    GenerationFloorBody,
+    MonthTotal,
+    SpendAllocationBody,
+    SpendReleaseBody,
+    WitnessBody,
+    WitnessPort,
+    WitnessRecord,
+    WitnessSignature,
+    witness_hash,
+    witness_message,
+)
 from agent_core.runtime.restore_gate import (
     FirstStart,
+    Generations,
     RestoreApplication,
     RestoreRefusedError,
+    WitnessHeadMark,
     epoch_bound_action,
 )
 from agent_core.safety.approval import check_approval
-from agent_core.safety.revocation import RevocationBook, RevocationRefusedError
+from agent_core.safety.revocation import (
+    ConfirmResult,
+    Evidence,
+    EvidenceKind,
+    RevocationBook,
+    RevocationCause,
+    RevocationRecord,
+    RevocationRefusedError,
+)
 from agent_core.safety.sag_checks import (
     CredentialScanner,
     Form,
@@ -114,21 +167,27 @@ from agent_core.safety.sag_checks import (
     admit,
     request_head,
 )
-from agent_core.spend.binding import BindingBook
+from agent_core.spend.approval import RunRequest
+from agent_core.spend.binding import BindingBook, RunPlanBinding, allocation_for
+from agent_core.spend.chain import entry_hash
 from agent_core.spend.errors import SpendConflictError, SpendRefusedError, SpendStoreError
 from agent_core.spend.ledger import SpendLedger
-from agent_core.spend.month import CallGate
-from agent_core.spend.types import FirstStartRecord, SignedEntry
+from agent_core.spend.month import CallGate, budget_month
+from agent_core.spend.state import SpendLedgerState
+from agent_core.spend.types import FirstStartRecord, RevocationRecorded, SignedEntry
 from agent_core.types.errors import ApprovalRejectedError
 from agent_core.types.safety import SecretKey, SignedApproval
 
 __all__ = [
+    "MAX_LEASE_SECONDS",
     "RECEIPT_FIELDS",
     "ApprovalUses",
     "Attempt",
     "CallOutcome",
     "EntranceRefusedError",
+    "HeadMarks",
     "HmacReceiptSigner",
+    "MemoryHeadMarks",
     "PepPort",
     "ReceiptSigner",
     "RecordPolicy",
@@ -137,8 +196,12 @@ __all__ = [
     "SagSettings",
     "Sealer",
     "SendEntrance",
+    "WitnessSigner",
+    "WitnessWriteError",
+    "WitnessWriter",
     "call_action",
     "egress_scope",
+    "month_totals",
     "receipt_message",
 ]
 
@@ -153,7 +216,9 @@ class EntranceRefusedError(ValueError):
     ``CALL_NOT_OPEN``, ``CALL_NOT_UNKNOWN``, ``BAD_COST``, ``NOT_INSPECTED`` (the PEP
     began to send without the last look), ``CALL_NOT_SENT`` (G16: an answer for a call
     whose request was not written out), ``FIRST_START_RECORDED`` (G16: the ledger was
-    taken by a first start already)."""
+    taken by a first start already), ``WITNESS_OF_ANOTHER_LEDGER``,
+    ``REVOCATION_BEHIND``, ``RUN_NOT_OPEN``, ``NO_PEP``, ``REVOCATION_GEN_MOVED``
+    (G20)."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -375,6 +440,19 @@ class Attempt(Protocol):
     def receive_failed(self) -> None: ...
 
 
+class RevokeAnswer(Protocol):
+    """A PEP's acknowledgement of a new revocation generation (the gate's ``Ack``)."""
+
+    @property
+    def revocation_gen(self) -> int: ...
+
+    @property
+    def started_before(self) -> tuple[str, ...]: ...
+
+    @property
+    def close_failed(self) -> tuple[str, ...]: ...
+
+
 class PepPort(Protocol):
     @property
     def pep_instance_id(self) -> str: ...
@@ -386,6 +464,183 @@ class PepPort(Protocol):
     def send(
         self, receipt: Mapping[str, object], mark: object, sealed: object, *, begin_only: bool
     ) -> Attempt: ...
+
+    def grant_lease(self, ttl: float) -> None:
+        """G20: the send Lease, granted by the entrance right before each send."""
+
+    def revoke(self, new_gen: int) -> RevokeAnswer:
+        """G20: tell the PEP a new revocation generation (``revoke_at_pep``)."""
+
+
+# ---------------------------------------------------------------- the witness (G20)
+
+MAX_LEASE_SECONDS = 3.0  # E 3.4: the longest send Lease (the Gateway's gate has the same cap)
+
+
+class MarkFields(Protocol):
+    @property
+    def seq(self) -> int: ...
+
+    @property
+    def record_hash(self) -> str: ...
+
+
+class HeadMarks(Protocol):
+    """Where P1 keeps its own mark of the witness head: ``WitnessFolder`` (G18), or
+    ``MemoryHeadMarks`` for a P1 that keeps it in memory."""
+
+    def mark(self) -> MarkFields | None: ...
+
+    def raise_mark(self, mark: WitnessHeadMark) -> None: ...
+
+
+class MemoryHeadMarks:
+    """P1's mark of the witness head in memory (test-grade: it is lost with the
+    process). Like ``WitnessFolder`` it is only ever raised (``MARK_LOWERED``,
+    ``MARK_FORKED``)."""
+
+    def __init__(self) -> None:
+        self._mark: WitnessHeadMark | None = None
+
+    def mark(self) -> WitnessHeadMark | None:
+        return self._mark
+
+    def raise_mark(self, mark: WitnessHeadMark) -> None:
+        new = WitnessHeadMark(seq=mark.seq, record_hash=mark.record_hash)
+        old = self._mark
+        if old is not None:
+            if new.seq < old.seq:
+                raise ValueError("MARK_LOWERED")
+            if new.seq == old.seq and new.record_hash != old.record_hash:
+                raise ValueError("MARK_FORKED")
+        self._mark = new
+
+
+class WitnessSigner(Protocol):
+    """P1's key for witness records: ``sign(message)`` over ``witness_message``."""
+
+    def sign(self, message: bytes) -> WitnessSignature: ...
+
+
+class WitnessWriteError(RuntimeError):
+    """A witness record was not written (``WITNESS_NOT_AT_MARK``, ``WITNESS_SEQ_TAKEN``);
+    spending is stopped already."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def month_totals(state: SpendLedgerState) -> tuple[MonthTotal, ...]:
+    """The witness's ``MonthTotal`` of every month the ledger counts something in (was
+    GAP-10): ``confirmed`` is the confirmed cost of the month's allocations, ``held``
+    the rest of the month's usage (unreleased allocation, pending cost, holds, a
+    restore's floor)."""
+    totals = []
+    for month in state.months():
+        confirmed = sum(a.actual_confirmed for a in state.allocations() if a.month == month)
+        totals.append(
+            MonthTotal(month=month, confirmed=confirmed, held=state.month_usage(month) - confirmed)
+        )
+    return tuple(totals)
+
+
+class WitnessWriter:
+    """P1's one writer to the witness (G20; was the caller's). ``write`` reads the
+    witness from P1's own mark of its head on: the witness must still hold the record
+    of the mark (``WITNESS_NOT_AT_MARK`` otherwise; records after it are a restore's,
+    whose decision was made at the witness head). The new record follows the witness
+    head and is signed with P1's key; P1's mark is raised to it first, then it is
+    appended (G10 chapter 7 point 3: a P1 lost between the two leaves a mark ahead of
+    the witness, and the restore stops). Every failure (a read, the mark, an append
+    that fails, is refused, or whose outcome is not known) stops ``ledger``'s spending
+    (G18) and is raised; the stop's reason says where it failed. ``checkpoint`` writes
+    the ledger's head and month totals (``COST_CHECKPOINT``), ``floor`` a generation
+    floor (``GENERATION_FLOOR``)."""
+
+    def __init__(
+        self,
+        *,
+        witness: WitnessPort,
+        signer: WitnessSigner,
+        marks: HeadMarks,
+        ledger: SpendLedger,
+    ) -> None:
+        if not callable(getattr(signer, "sign", None)):
+            raise TypeError("WitnessSigner")
+        if type(ledger) is not SpendLedger:
+            raise TypeError("SpendLedger")
+        self._witness = witness
+        self._signer = signer
+        self._marks = marks
+        self._ledger = ledger
+        self._lock = threading.RLock()
+
+    @property
+    def ledger(self) -> SpendLedger:
+        return self._ledger
+
+    def seen_head(self) -> WitnessHeadMark | None:
+        """P1's own mark of the witness head, or None."""
+        mark = self._marks.mark()
+        return None if mark is None else WitnessHeadMark(seq=mark.seq, record_hash=mark.record_hash)
+
+    def write(self, body: WitnessBody) -> WitnessRecord:
+        with self._lock:
+            where = "WITNESS_NOT_READ"
+            try:
+                mark = self.seen_head()
+                tail = self._witness.read(1 if mark is None else mark.seq)
+                if mark is not None and (
+                    not tail or tail[0].seq != mark.seq or witness_hash(tail[0]) != mark.record_hash
+                ):
+                    where = "WITNESS_NOT_AT_MARK"
+                    raise WitnessWriteError(where)
+                head = tail[-1] if tail else None
+                seq = 1 if head is None else head.seq + 1
+                prev = GENESIS_HASH if head is None else witness_hash(head)
+                signature = self._signer.sign(witness_message(seq=seq, prev_hash=prev, body=body))
+                record = WitnessRecord(seq=seq, prev_hash=prev, body=body, signature=signature)
+                where = "MARK_NOT_WRITTEN"
+                self._marks.raise_mark(WitnessHeadMark(seq=seq, record_hash=witness_hash(record)))
+                where = "WITNESS_NOT_WRITTEN"
+                if not self._witness.append(record):
+                    where = "WITNESS_SEQ_TAKEN"
+                    raise WitnessWriteError(where)
+            except BaseException:
+                self._ledger.stop_spending(where)
+                raise
+            return record
+
+    def checkpoint(self) -> WitnessRecord | None:
+        """The ledger's head and month totals, or None for a ledger without records."""
+        try:
+            state = self._ledger.state()
+        except BaseException:
+            self._ledger.stop_spending("WITNESS_NOT_WRITTEN")
+            raise
+        head = state.head_entry
+        if head is None:
+            return None
+        return self.write(
+            CostCheckpointBody(
+                kind="COST_CHECKPOINT",
+                ledger_seq=head.seq,
+                ledger_hash=entry_hash(head),
+                months=month_totals(state),
+            )
+        )
+
+    def floor(self, generations: Generations) -> WitnessRecord:
+        return self.write(
+            GenerationFloorBody(
+                kind="GENERATION_FLOOR",
+                owner_epoch=generations.owner_epoch,
+                access_epoch=generations.access_epoch,
+                revocation_gen=generations.revocation_gen,
+                worker_gen=generations.worker_gen,
+            )
+        )
 
 
 class ApprovalUses:
@@ -501,8 +756,23 @@ class SendEntrance:
         mono: MonoClock,
         call_seconds: float,
         receipt_signer: ReceiptSigner,
-        after_charge: Callable[[], object] | None = None,
+        witness: WitnessWriter,
+        worker_gen: int,
+        lease_seconds: float = MAX_LEASE_SECONDS,
     ) -> None:
+        # G20: the Lease is the entrance's; a value handed in is taken within the cap only
+        if (
+            type(lease_seconds) not in (int, float)
+            or not math.isfinite(lease_seconds)
+            or not 0 < lease_seconds <= MAX_LEASE_SECONDS
+        ):
+            raise ValueError("BAD_LEASE_SECONDS")
+        if type(witness) is not WitnessWriter:
+            raise TypeError("WitnessWriter")
+        if witness.ledger is not ledger:  # its failures must stop this entrance's handle
+            raise EntranceRefusedError("WITNESS_OF_ANOTHER_LEDGER")
+        if type(worker_gen) is not int or worker_gen < 0:
+            raise ValueError("BAD_WORKER_GEN")
         if type(start) is FirstStart:
             if ledger.after_restart:
                 raise EntranceRefusedError("LEDGER_AFTER_RESTART")
@@ -531,6 +801,9 @@ class SendEntrance:
         blocked = type(start) is RestoreApplication and bool(start.blocked)
         if not blocked and ledger.state().call_hold_settled(f"{self._prefix}-1") is not None:
             raise EntranceRefusedError("CALL_IDS_TAKEN")
+        # G20: the book has every revocation the ledger recorded
+        if ledger.state().revocation_gen > revocations.revocation_gen:
+            raise EntranceRefusedError("REVOCATION_BEHIND")
         start.claim_entrance()
         if type(start) is FirstStart:
             # G16: the ledger records that a first start took it; it does so once
@@ -557,11 +830,20 @@ class SendEntrance:
         self._call_seconds = float(call_seconds)
         self._receipt_signer = receipt_signer
         self._ledger_id = ledger.ledger_id
-        self._after_charge = after_charge
+        self._witness = witness
+        self._worker_gen = worker_gen
+        self._lease_seconds = float(lease_seconds)
+        # G20: after every CHARGE the witness learns the ledger's head (was the caller's)
+        self._after_charge: Callable[[], object] = witness.checkpoint
         self._lock = threading.RLock()
         self._serial = 0
         self._calls: dict[str, _Call] = {}
         self._pep: PepPort | None = None
+        self._runs: dict[str, str] = {}  # G20: run id -> its allocation, while open
+        self._closed = False
+        if type(start) is RestoreApplication and start.applied and not blocked:
+            # G20: the witness learns the restore's seals and floors (the ledger's head)
+            witness.checkpoint()
 
     # ------------------------------------------------------------ the PEP
 
@@ -574,6 +856,23 @@ class SendEntrance:
     @property
     def owner_epoch(self) -> int:
         return self._owner_epoch
+
+    @property
+    def generations(self) -> Generations:
+        """G20: this P1's generations as the entrance holds them (the revocation
+        generation is the book's)."""
+        return Generations(
+            owner_epoch=self._owner_epoch,
+            access_epoch=self._access_epoch,
+            revocation_gen=self._revocations.revocation_gen,
+            worker_gen=self._worker_gen,
+        )
+
+    @property
+    def open_runs(self) -> tuple[str, ...]:
+        """G20: the Runs this entrance started and has not finished."""
+        with self._lock:
+            return tuple(sorted(self._runs))
 
     @property
     def stopped(self) -> str | None:
@@ -598,6 +897,173 @@ class SendEntrance:
             call_action(destination_id, request_hash, max_cost), self._owner_epoch
         )
 
+    # ------------------------------------------------------------ a Run (G20)
+
+    def start_run(self, request: RunRequest) -> RunPlanBinding:
+        """Bind the Run, allocate its plan (``alloc-<run>``), tell the witness. Refusals
+        are ``SpendRefusedError``: ``ENTRANCE_CLOSED``, ``SPENDING_STOPPED``, ``STOPPED`` /
+        ``RESTORE_BLOCKED`` (the start mark), the book's, or the ledger's (then the
+        binding is ended as void)."""
+        with self._lock:
+            if self._closed:
+                raise SpendRefusedError("ENTRANCE_CLOSED")
+            if self.stopped is not None:
+                raise SpendRefusedError("SPENDING_STOPPED")
+            try:
+                self.check_start()
+            except RestoreRefusedError as exc:
+                reason = "STOPPED" if exc.reason == "STOPPED" else "RESTORE_BLOCKED"
+                raise SpendRefusedError(reason) from exc
+            now = self._wall.now()
+            run_id = request.run_id
+            try:
+                binding = self._bindings.start(
+                    request, now=now, current_epoch=self._owner_epoch, run_recovering=False
+                ).binding
+            except SpendRefusedError:
+                raise
+            except BaseException:
+                self._stop("BOOK_NOT_WRITTEN")  # G18
+                raise
+            alloc_id = f"alloc-{run_id}"
+            month = budget_month(now, self._call_gate.config)
+            try:
+                body = allocation_for(self._bindings, binding, alloc_id=alloc_id, month=month)
+                self._ledger.allocate_from(body)
+            except SpendRefusedError:
+                self._refused_allocation(run_id)
+                raise
+            self._runs[run_id] = alloc_id
+            self._witness.write(
+                SpendAllocationBody(
+                    kind="SPEND_ALLOCATION",
+                    allocation_id=alloc_id,
+                    run_id=run_id,
+                    month=month,
+                    amount_max=body.amount_max,
+                )
+            )
+            self._witness.checkpoint()
+            return binding
+
+    def _refused_allocation(self, run_id: str) -> None:
+        """The ledger refused the Run's allocation: its binding ends as void (G12)."""
+        try:
+            self._bindings.allocation_refused(run_id)
+        except BaseException:
+            self._stop("BOOK_NOT_WRITTEN")  # G18
+            raise
+
+    def finish_run(self, run_id: str) -> None:
+        """Settle the Run's calls (given back when nothing can have been sent, else
+        unknown at their largest cost), release the rest, consume the binding, tell the
+        witness. ``RUN_NOT_OPEN`` for a Run this entrance did not start or finished."""
+        with self._lock:
+            alloc_id = self._runs.get(run_id)
+            if alloc_id is None:
+                raise EntranceRefusedError("RUN_NOT_OPEN")
+            for call in [c for c in self._calls.values() if c.alloc_id == alloc_id]:
+                if call.state != _HELD:
+                    continue
+                if call.attempt is not None and call.attempt.nothing_sent:
+                    self._give_back(call)
+                else:
+                    self._record_unknown(call)
+            view = self._ledger.state().allocation(alloc_id)
+            if view is None:
+                raise EntranceRefusedError("UNKNOWN_CALL")
+            used = view.actual_confirmed + view.pending_unknown
+            self._ledger.release(
+                alloc_id=alloc_id,
+                release_id=f"release-{run_id}",
+                release_amount=max(0, view.amount_max - used),
+            )
+            del self._runs[run_id]
+            try:
+                self._bindings.consume(run_id)
+            except SpendRefusedError:
+                raise
+            except BaseException:
+                self._stop("BOOK_NOT_WRITTEN")  # G18
+                raise
+            self._witness.write(
+                SpendReleaseBody(kind="SPEND_RELEASE", allocation_id=alloc_id, amount_used=used)
+            )
+            self._witness.checkpoint()
+
+    @contextmanager
+    def run(self, request: RunRequest) -> Iterator[RunPlanBinding]:
+        """A Run that is finished however the block ends."""
+        binding = self.start_run(request)
+        try:
+            yield binding
+        finally:
+            with self._lock:
+                still_open = request.run_id in self._runs
+            if still_open:
+                self.finish_run(request.run_id)
+
+    def close(self) -> None:
+        """Finish every open Run (each is tried; a failure is raised after all were
+        tried) and start nothing more (``ENTRANCE_CLOSED``)."""
+        with self._lock:
+            self._closed = True
+            failures: list[Exception] = []
+            for run_id in sorted(self._runs):
+                try:
+                    self.finish_run(run_id)
+                except Exception as exc:  # noqa: BLE001 - every Run is tried; raised below
+                    failures.append(exc)
+            if len(failures) == 1:
+                raise failures[0]
+            if failures:
+                raise ExceptionGroup("RUNS_NOT_FINISHED", failures)
+
+    # ------------------------------------------------------------ a revocation (G20)
+
+    def record_revocation(self, cause: RevocationCause, scopes: Iterable[str]) -> RevocationRecord:
+        """The raised floor to the witness, ``REVOCATION_RECORDED`` to the ledger, the
+        book, then a checkpoint of the ledger's head (was the caller's, GAP-16). A
+        refusal of the book's own checks writes nothing; a failure after them stops
+        spending."""
+        with self._lock:
+            book = self._revocations
+            cause, names, gen = book.prepare(cause, scopes)
+            body = RevocationRecorded(
+                revocation_gen=gen, cause=cause.value, scopes=tuple(sorted(names))
+            )
+            try:
+                self._witness.floor(self.generations.model_copy(update={"revocation_gen": gen}))
+                self._ledger.record_revocation(
+                    revocation_gen=gen, cause=body.cause, scopes=body.scopes
+                )
+                record = book.record(cause, names)
+                if record.revocation_gen != gen:
+                    raise EntranceRefusedError("REVOCATION_GEN_MOVED")
+                self._witness.checkpoint()  # the witness learns the ledger's new head
+            except BaseException:
+                self._stop("REVOCATION_NOT_RECORDED")
+                raise
+            return record
+
+    def revoke_at_pep(self, record: RevocationRecord) -> tuple[RevokeAnswer, ConfirmResult]:
+        """Tell the attached PEP the record's generation and confirm its acknowledgement
+        in the book (was GAP-8: the caller made the book's evidence)."""
+        with self._lock:
+            pep = self._pep
+        if pep is None:
+            raise EntranceRefusedError("NO_PEP")
+        ack = pep.revoke(record.revocation_gen)
+        evidence = Evidence(
+            kind=EvidenceKind.ACK,
+            pep_instance_id=str(pep.pep_instance_id),
+            revocation_gen=ack.revocation_gen,
+            started_before=tuple(ack.started_before),
+            close_failed=tuple(ack.close_failed),
+        )
+        with self._lock:
+            return ack, self._revocations.confirm(evidence)
+
     # ------------------------------------------------------------ one call
 
     def call(
@@ -605,7 +1071,7 @@ class SendEntrance:
         run_id: str,
         signed: SignedApproval,
         *,
-        alloc_id: str,
+        alloc_id: str | None = None,
         destination_id: str,
         method: str,
         path: str,
@@ -618,6 +1084,8 @@ class SendEntrance:
         begin_only: bool = False,
     ) -> CallOutcome:
         order = RequestRecordOrder()
+        if alloc_id is None:
+            alloc_id = f"alloc-{run_id}"  # G20: the entrance names a Run's allocation
 
         def end(stage: str, reason: str, call: _Call | None = None) -> CallOutcome:
             return CallOutcome(
@@ -676,6 +1144,7 @@ class SendEntrance:
                 self._give_back(call)
                 return end(permit[0], permit[1], call)
             order.advance(RequestStep.PERMIT_CONSUMED)
+            ready.pep.grant_lease(self._lease_seconds)  # G20: the entrance's Lease
             handed = True
             attempt = ready.pep.send(permit, answer.mark, ready.sealed, begin_only=begin_only)
         except BaseException:
@@ -704,6 +1173,8 @@ class SendEntrance:
         labels: frozenset[Label],
         max_cost: int,
     ) -> CallOutcome | _Ready:
+        if self._closed:  # G20
+            return end("CLOSED", "ENTRANCE_CLOSED")
         stopped = self.stopped
         if stopped is not None:  # G18: before anything is asked or built
             return end("STOPPED", stopped)
@@ -724,6 +1195,8 @@ class SendEntrance:
         view = self._ledger.state().allocation(alloc_id)
         if view is not None and (view.run_id != run_id or view.run_plan_id != binding.run_plan_id):
             return end("BINDING", "ALLOCATION_OF_ANOTHER_RUN")
+        if self._runs.get(run_id) != alloc_id:  # G20: a Run this entrance started
+            return end("BINDING", "RUN_NOT_STARTED")
         try:
             window = self._call_gate.check(timedelta(seconds=self._call_seconds))
         except SpendRefusedError as exc:
@@ -827,6 +1300,8 @@ class SendEntrance:
         """The permit step: the scope's revocation, the approval once more, its use
         counted, the Receipt's fields and P1's mark over them (G15). Run under the
         entrance's lock."""
+        if ready.call.state != _HELD:  # G20: its Run finished while it was held
+            return "PERMIT", "RUN_FINISHED"
         try:
             gen = self._revocations.check_issue(egress_scope(destination_id))
         except RevocationRefusedError as exc:
@@ -921,12 +1396,11 @@ class SendEntrance:
                 self._stop("CHARGE_NOT_WRITTEN")  # G18
                 raise
             call.pending = pending
-            if self._after_charge is not None:
-                try:
-                    self._after_charge()
-                except BaseException:
-                    self._stop("MARK_NOT_WRITTEN")  # G18: P1's mark of the witness head
-                    raise
+            try:
+                self._after_charge()  # G20: the witness writer's checkpoint
+            except BaseException:
+                self._stop("MARK_NOT_WRITTEN")  # G18: P1's mark of the witness head
+                raise
 
     def _give_back(self, call: _Call) -> None:
         with self._lock:
@@ -937,6 +1411,8 @@ class SendEntrance:
 
     def _record_unknown(self, call: _Call) -> None:
         with self._lock:
+            if call.state != _HELD:  # G20: settled already (its Run finished)
+                return
             self._charge(call, confirmed=0, pending=call.max_cost, phase="unknown")
             call.state = _UNKNOWN
 

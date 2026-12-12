@@ -75,6 +75,7 @@ from pre3a_support.chain import (
     action_digest,
     bare,
     body_of,
+    witness_writer_for,
 )
 from pre3a_support.egress_fakes import FakePepInstances, FakeTransport
 from pre3a_support.spend_fakes import FakeSpendStore
@@ -893,6 +894,10 @@ def _open(chain: Chain, start: object, **change: object) -> SendEntrance:
         "call_seconds": 60.0,
     }
     parts.update(change)
+    # G20: the entrance writes to the witness itself (a writer of its own here)
+    if isinstance(parts["ledger"], SpendLedger):
+        parts.setdefault("witness", witness_writer_for(parts["ledger"]))
+    parts.setdefault("worker_gen", 0)
     return SendEntrance(start=start, **parts)  # type: ignore[arg-type]
 
 
@@ -1019,7 +1024,7 @@ def test_hold_ids_do_not_come_again_over_a_restore() -> None:
     # restore once at a witness head, so the second application is never applied.
     again = RestoreApplication(decision)
     with pytest.raises(SpendRefusedError, match=r"^RESTORE_ALREADY_APPLIED$"):
-        again.apply(ledger=restored.ledger, bindings=restored.book)
+        again.apply(ledger=restored.ledger, bindings=restored.book, witness=restored.witness_writer)
     assert not again.applied
     assert _opening(restored, again) == "RESTORE_NOT_APPLIED"
     # the first application, asked for a second entrance: its ids are taken

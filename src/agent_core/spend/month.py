@@ -136,6 +136,11 @@ class CallGate:
         self._config = config
         self._clock = clock
 
+    @property
+    def config(self) -> BudgetMonthConfig:
+        """G20: the month settings (the send entrance names a Run's month with them)."""
+        return self._config
+
     def check(self, max_duration: timedelta) -> CallWindow:
         if max_duration <= timedelta(0):
             raise ValueError("NON_POSITIVE_DURATION")

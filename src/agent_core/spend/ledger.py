@@ -87,6 +87,11 @@ exists that was "not told". The handles of one start of P1 are given the same ob
   it. A restore decided at a witness head is applied once: a second application at that
   head is ``SpendRefusedError("RESTORE_ALREADY_APPLIED")`` and writes nothing (a start
   whose own application failed in the middle runs it again and completes it).
+
+G20: ``allocate_from`` takes the ``Allocate`` body ``binding.allocation_for`` gives (was
+GAP-14: the caller unpacked it). ``record_revocation`` writes ``REVOCATION_RECORDED``
+(the send entrance does, between the witness's floor and the revocation book); it is
+taken while spending is stopped, and only above every generation recorded before.
 """
 
 from __future__ import annotations
@@ -131,6 +136,7 @@ from agent_core.spend.types import (
     MonthResume,
     MonthStop,
     Release,
+    RevocationRecorded,
     Signature,
     SignedEntry,
     UsageFloor,
@@ -457,6 +463,25 @@ class SpendLedger:
                 env_id=env_id,
                 month=month,
                 amount_max=amount_max,
+            )
+        )
+
+    def allocate_from(self, body: Allocate) -> SignedEntry:
+        """G20: ``allocate`` with the body ``allocation_for`` gives (was GAP-14)."""
+        if type(body) is not Allocate:
+            raise TypeError("Allocate")
+        self._no_spending_before_the_restore()
+        return self._write(body)
+
+    def record_revocation(
+        self, *, revocation_gen: int, cause: str, scopes: Collection[str]
+    ) -> SignedEntry:
+        """G20: record a revocation at ``revocation_gen`` (``REVOCATION_RECORDED``)."""
+        if isinstance(scopes, str):
+            raise TypeError("scopes")  # one string is not a set of scope names
+        return self._write(
+            RevocationRecorded(
+                revocation_gen=revocation_gen, cause=cause, scopes=tuple(sorted(set(scopes)))
             )
         )
 

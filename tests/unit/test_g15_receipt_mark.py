@@ -64,6 +64,7 @@ from pre3a_support.chain import (
     body_of,
     owner_signer,
     p1_signer,
+    witness_writer_for,
 )
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
 from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
@@ -469,6 +470,10 @@ def _open(chain: Chain, start: object, **change: object) -> SendEntrance:
         "receipt_signer": chain.receipt_signer,
     }
     parts.update(change)
+    # G20: the entrance writes to the witness itself (a writer of its own here)
+    if isinstance(parts["ledger"], SpendLedger):
+        parts.setdefault("witness", witness_writer_for(parts["ledger"]))
+    parts.setdefault("worker_gen", 0)
     return SendEntrance(start=start, **parts)  # type: ignore[arg-type]
 
 

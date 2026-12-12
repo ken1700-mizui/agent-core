@@ -184,6 +184,17 @@ class FolderCopy:
     files: Mapping[str, bytes]
 
 
+class MarkFields(Protocol):
+    """G20: what a mark of the witness head is read for (``HeadMark``, and the restore
+    gate's ``WitnessHeadMark`` the send entrance's witness writer hands over)."""
+
+    @property
+    def seq(self) -> int: ...
+
+    @property
+    def record_hash(self) -> str: ...
+
+
 class WitnessMarkStore(Protocol):
     """Where P1's own mark of the witness head is kept, apart from P1's folder (G18).
     ``WitnessFolder`` is one; the production place (another machine, outside the host)
@@ -586,10 +597,14 @@ class WitnessFolder(_PrivateFolder):
             raise P1FolderError("OTHER_LEDGER")
         return HeadMark(seq=seq, record_hash=record_hash)
 
-    def raise_mark(self, mark: HeadMark) -> None:
+    def raise_mark(self, mark: MarkFields) -> None:
         """Keep ``mark`` as P1's mark of the witness head. It is only ever raised:
         ``MARK_LOWERED`` for a smaller seq, ``MARK_FORKED`` for the same seq with
-        another hash (nothing is written then; the same mark again writes nothing)."""
+        another hash (nothing is written then; the same mark again writes nothing).
+        G20: any mark of that form is taken (its two values are copied first)."""
+        mark = HeadMark(seq=mark.seq, record_hash=mark.record_hash)
+        if type(mark.seq) is not int or type(mark.record_hash) is not str:
+            raise P1FolderError("BAD_MARK")
         old = self.mark()
         if old is not None:
             if mark.seq < old.seq:

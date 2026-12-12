@@ -95,6 +95,9 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
   before this record (``SpendLedger``, ``RESTORE_NOT_APPLIED``).
 - ``FIRST_START`` (G16): a first start took this ledger. Taken only as the ledger's
   first record (``LEDGER_NOT_EMPTY`` otherwise), so once; it moves no sum.
+- ``REVOCATION_RECORDED`` (G20): a revocation of P1's, at a generation above every
+  earlier one in the ledger (``REVOCATION_NOT_RAISED`` otherwise); it moves no sum.
+  ``revocation_gen`` is the largest recorded (0 for none).
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
@@ -144,6 +147,7 @@ from agent_core.spend.types import (
     MonthResume,
     MonthStop,
     Release,
+    RevocationRecorded,
     SignedEntry,
     UsageFloor,
     idempotency_key,
@@ -467,6 +471,24 @@ class SpendLedgerState:
         c = self._call_holds.get(hold_id)
         return None if c is None else c.settled
 
+    @property
+    def revocation_gen(self) -> int:
+        """G20: the largest generation of a ``REVOCATION_RECORDED`` record, or 0."""
+        return max(
+            (
+                e.body.revocation_gen
+                for e in self._by_key.values()
+                if isinstance(e.body, RevocationRecorded)
+            ),
+            default=0,
+        )
+
+    def months(self) -> tuple[str, ...]:
+        """G20 (was GAP-10): every month the ledger counts something in: an allocation, a
+        hold of the next month, or a restore's floor (also a month with nothing else)."""
+        named = {a.month for a in self._allocs.values()} | {h.month for h in self._holds.values()}
+        return tuple(sorted(named | set(self._floors) | set(self._floor_marks)))
+
     def month_usage(self, month: str) -> int:
         allocated = _add(*(_usage(a) for a in self._allocs.values() if a.month == month))
         counted = _add(allocated, self._holds_usage(month), self._floors.get(month, 0))
@@ -583,6 +605,9 @@ class SpendLedgerState:
         elif isinstance(body, FirstStartRecord):
             if self.head_seq != 0:
                 raise SpendRefusedError("LEDGER_NOT_EMPTY")  # G16: only the first record
+        elif isinstance(body, RevocationRecorded):
+            if body.revocation_gen <= self.revocation_gen:
+                raise SpendRefusedError("REVOCATION_NOT_RAISED")  # G20
         else:
             self._check_release(body)
 
@@ -831,8 +856,8 @@ class SpendLedgerState:
             a.seal_floor = a.actual + a.pending  # G16 (never below an earlier seal's)
             self._settle_call_holds(a.alloc_id)
             self._owe_stop(a.month, entry.seq, before_total, None)
-        elif isinstance(b, (AppliedRestore, FirstStartRecord)):
-            pass  # G15, G16: marks for the writer and the reader; no sum moves
+        elif isinstance(b, (AppliedRestore, FirstStartRecord, RevocationRecorded)):
+            pass  # G15, G16, G20: marks for the writer and the reader; no sum moves
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount

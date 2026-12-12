@@ -183,6 +183,32 @@ class FirstStartRecord(_Frozen):
     start_id: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")]
 
 
+class RevocationRecorded(_Frozen):
+    """A revocation of P1's (G09) is recorded (G20): the send entrance writes it after the
+    raised generation floor is in the witness and before the revocation book raises its
+    generation (``SendEntrance.record_revocation``). ``revocation_gen`` is the raised
+    generation; the ledger takes it only above every earlier one. ``cause`` and
+    ``scopes`` are the book's values as text. It changes no sum; it is taken while
+    spending is stopped (a revocation only takes away)."""
+
+    kind: Literal["REVOCATION_RECORDED"] = "REVOCATION_RECORDED"
+    revocation_gen: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    cause: Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Z][A-Z_]{0,63}$")]
+    scopes: Annotated[
+        tuple[
+            Annotated[str, StringConstraints(strict=True, pattern=r"^[\x21-\x7e]{1,128}$")],
+            ...,
+        ],
+        Field(min_length=1, max_length=64),
+    ]
+
+    @model_validator(mode="after")
+    def _scopes_once_and_sorted(self) -> Self:
+        if list(self.scopes) != sorted(set(self.scopes)):
+            raise ValueError("scopes are sorted and named once")
+        return self
+
+
 class Signature(_Frozen):
     key_id: Ident
     value: SignatureValue
@@ -232,6 +258,7 @@ AnyBody = (
     | AllocationSeal
     | AppliedRestore
     | FirstStartRecord
+    | RevocationRecorded
 )
 
 Body = Annotated[
@@ -248,7 +275,8 @@ Body = Annotated[
     | UsageFloor
     | AllocationSeal
     | AppliedRestore
-    | FirstStartRecord,
+    | FirstStartRecord
+    | RevocationRecorded,
     Field(discriminator="kind"),
 ]
 
@@ -281,6 +309,8 @@ def idempotency_key(body: AnyBody) -> str:
         return f"restore_applied:{body.witness_seq}"
     if isinstance(body, FirstStartRecord):
         return "first_start"
+    if isinstance(body, RevocationRecorded):
+        return f"revocation:{body.revocation_gen}"
     return f"release:{body.release_id}"
 
 

@@ -148,7 +148,12 @@ class RevocationBook:
         self._confirmed[pep] = 0
         return self._gen
 
-    def record(self, cause: RevocationCause, scopes: Iterable[str]) -> RevocationRecord:
+    def prepare(
+        self, cause: RevocationCause, scopes: Iterable[str]
+    ) -> tuple[RevocationCause, frozenset[str], int]:
+        """G20: what ``record`` would take (the cause, the scope names) and the generation
+        it would raise to, checked as ``record`` checks them; nothing changes. The send
+        entrance writes the floor and the ledger's record of that generation first."""
         cause = RevocationCause(cause)
         if isinstance(scopes, str):  # one string is not a set of scope names
             raise RevocationRefusedError("BAD_SCOPE")
@@ -159,6 +164,10 @@ class RevocationBook:
             raise RevocationRefusedError("BAD_SCOPE")
         if self._gen >= MAX_INT64:
             raise RevocationRefusedError("GENERATION_EXHAUSTED")
+        return cause, names, self._gen + 1
+
+    def record(self, cause: RevocationCause, scopes: Iterable[str]) -> RevocationRecord:
+        cause, names, _ = self.prepare(cause, scopes)
         self._gen += 1
         rec = RevocationRecord(
             revocation_gen=self._gen,

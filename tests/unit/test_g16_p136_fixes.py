@@ -57,6 +57,7 @@ from pre3a_support.chain import (
     body_of,
     owner_signer,
     p1_signer,
+    witness_writer_for,
 )
 from pre3a_support.egress_fakes import FakeClock
 from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
@@ -580,6 +581,10 @@ def _opening(chain: Chain, start: object, **change: object) -> str:
         "call_seconds": 60.0,
     }
     parts.update(change)
+    # G20: the entrance writes to the witness itself (a writer of its own here)
+    if isinstance(parts["ledger"], SpendLedger):
+        parts.setdefault("witness", witness_writer_for(parts["ledger"]))
+    parts.setdefault("worker_gen", 0)
     try:
         SendEntrance(start=start, **parts)  # type: ignore[arg-type]
     except (EntranceRefusedError, RestoreRefusedError) as exc:
@@ -609,7 +614,7 @@ def test_p136_the_same_decision_is_applied_once() -> None:
     before = list(restored.raw_store.entries)
     again = RestoreApplication(decision)
     with pytest.raises(SpendRefusedError, match=r"^RESTORE_ALREADY_APPLIED$"):
-        again.apply(ledger=restored.ledger, bindings=restored.book)
+        again.apply(ledger=restored.ledger, bindings=restored.book, witness=restored.witness_writer)
     assert not again.applied
     assert restored.raw_store.entries == before
     assert _opening(restored, again) == "RESTORE_NOT_APPLIED"
@@ -619,7 +624,7 @@ def test_p136_the_same_decision_is_applied_once() -> None:
     other, _ = _ledger(restored.raw_store, start=LedgerStart.restart())
     third = RestoreApplication(decision)
     with pytest.raises(SpendRefusedError, match=r"^RESTORE_ALREADY_APPLIED$"):
-        third.apply(ledger=other, bindings=restored.book)
+        third.apply(ledger=other, bindings=restored.book, witness=restored.witness_writer)
     assert other.restore_pending
     assert restored.raw_store.entries == before
     # the first application goes on as it was
@@ -640,6 +645,16 @@ class _CountingLedger:
 class _Book:
     def void_approval(self, approval_id: str) -> None:
         return None
+
+
+class _Witness:
+    """G20: an open restore writes its generation floor to the witness first."""
+
+    def __init__(self) -> None:
+        self.floors = 0
+
+    def floor(self, generations: object) -> None:
+        self.floors += 1
 
 
 class _Pep:
@@ -666,19 +681,20 @@ def test_an_application_run_again_after_a_fault_behind_the_ledger_asks_it_once()
     a later step failed and it is run again (it would be refused and never end)."""
     decision = _gate_decision()
     app = RestoreApplication(decision)
-    ledger, pep = _CountingLedger(), _Pep(fail=1)
+    ledger, pep, witness = _CountingLedger(), _Pep(fail=1), _Witness()
     with pytest.raises(RuntimeError, match="the PEP did not answer"):
-        app.apply(ledger=ledger, bindings=_Book(), peps=(pep,))
+        app.apply(ledger=ledger, bindings=_Book(), peps=(pep,), witness=witness)
     assert not _applied(app)
     assert _reason(app.owner_resume) == "RESTORE_NOT_APPLIED"
-    done = app.apply(ledger=ledger, bindings=_Book(), peps=(pep,))
+    done = app.apply(ledger=ledger, bindings=_Book(), peps=(pep,), witness=witness)
     assert ledger.calls == 1
+    assert witness.floors == 1  # G20: nor the witness
     assert done.ledger == "result-1"
     assert _applied(app)
     assert len(pep.revoked) == 1
     # another ledger object is asked (and, were it the same store, would refuse)
     other = _CountingLedger()
-    app.apply(ledger=other, bindings=_Book())
+    app.apply(ledger=other, bindings=_Book(), witness=witness)
     assert other.calls == 1
 
 
@@ -1344,7 +1360,7 @@ def test_two_restores_through_the_chain_one_after_the_other() -> None:
     # the first restore's decision is not applied a second time on the way
     again = RestoreApplication(first)
     with pytest.raises(SpendRefusedError, match=r"^RESTORE_ALREADY_APPLIED$"):
-        again.apply(ledger=two.ledger, bindings=two.book)
+        again.apply(ledger=two.ledger, bindings=two.book, witness=two.witness_writer)
 
 
 @pytest.mark.parametrize("charged_after", [False, True])
@@ -1370,7 +1386,11 @@ def test_a_second_restore_after_one_that_lost_a_confirmed_charge_is_blocked(
     second_backup = one.backup()
     second, two = one.restore(second_backup)
     assert not second.open
-    reason = "WITNESS_INVALID" if charged_after else "LEDGER_FORKED"
+    # G20 changed this expectation: the entrance writes a checkpoint as soon as it opens
+    # on the applied restore (its seals), so the witness holds the restored ledger's
+    # smaller confirmed amount also without a later charge: WITNESS_INVALID both ways
+    # (before: LEDGER_FORKED without the later charge). Blocked either way.
+    reason = "WITNESS_INVALID"
     assert second.blocked == (reason,)
     assert two.ledger.restore_pending  # nothing was applied: no new spending
     assert (
