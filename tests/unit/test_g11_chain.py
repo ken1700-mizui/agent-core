@@ -21,9 +21,11 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
+from agent_core.adapters.p1_folder import P1Folder
 from agent_core.ports.witness import CostCheckpointBody, SpendReleaseBody, witness_hash
 from agent_core.runtime.restore_gate import WitnessHeadMark, epoch_bound_action
 from agent_core.safety.revocation import (
@@ -1133,3 +1135,79 @@ def test_the_chain_uses_fakes_only() -> None:
     assert isinstance(chain.p3.transport, FakeTransport)
     assert isinstance(chain.durable.instances, FakePepInstances)
     assert chain.mono.now() == 1000.0  # the fake clock, never a real one
+
+
+# ---------------------------------------------------------------- scene 8: P1 made anew (G17)
+
+
+def test_s8_p1_is_made_anew_and_reads_its_folder_back(tmp_path: Path) -> None:
+    """G17 (G11-plan B): P1 keeps its ledger, binding book and marks in its own folder.
+    Its process ends after a call; a new process reads the folder back, opens the ledger
+    in a restart (the folder is not empty), and passes the restore gate and
+    ``RESTORE_APPLIED`` like every restart (G16). Nothing it had is lost, nothing used
+    goes down, and nothing granted before comes back."""
+    path = tmp_path / "p1"
+    path.mkdir()
+    path.chmod(0o700)
+    chain = Chain(folder=P1Folder(path, ledger_id=LEDGER_ID))
+    assert chain.folder is not None
+    assert chain.folder.start.kind == "FIRST"
+    chain.boot()
+    chain.owner_spend_approval(("plan-1", 100), ("plan-2", 100), ("plan-3", 100))
+    chain.owner_opens_envelope("envl-1", amount=300, monthly_cap=300)
+    chain.start_run("plan-1", "run-1")
+    approved = chain.owner_approves(BODY, max_cost=40)
+    result = chain.call("run-1", approved, body=BODY)
+    assert result.sent
+    chain.answer(result, actual=25)
+    before = chain.folder.ledger_store.read(1)
+    used = chain.state().month_usage(DEC)
+    assert chain.seen_head() == WitnessHeadMark(
+        seq=chain.witness.head_seq, record_hash=chain.witness.head_hash
+    )
+
+    decision, restarted = chain.restart_from_folder()
+
+    folder = restarted.folder
+    assert folder is not None
+    assert folder is not chain.folder
+    assert folder.start.kind == "RESTART"
+    assert decision.open
+    assert not decision.ledger_rolled_back
+    after = folder.ledger_store.read(1)
+    assert after[: len(before)] == before  # every record read back as it was
+    assert [e.body.kind for e in after[len(before) :]] == [
+        "ALLOCATION_SEAL",
+        "ENVELOPE_CLOSE",
+        "RESTORE_APPLIED",
+    ]
+    assert restarted.state().month_usage(DEC) >= used
+    # the binding book was read back; the restore voided the approval of before
+    binding = restarted.book.binding_for_run("run-1")
+    assert binding is not None
+    assert binding.state is BindingState.VOID
+    # stopped until the owner resumes; the call approved before is not taken again
+    blocked = restarted.call("run-1", approved, body=BODY)
+    assert (blocked.stage, blocked.reason) == ("RESTORE", "STOPPED")
+    restarted.owner_resumes_after_restore()
+    again = restarted.call("run-1", approved, body=BODY)
+    assert (again.stage, again.reason) == ("BINDING", "BINDING_VOID")
+    # a new approval, a new envelope and a new run go on
+    restarted.owner_opens_envelope("envl-2", amount=200, monthly_cap=300)
+    restarted.owner_spend_approval(("plan-9", 50), approval_id="appr-9")
+    restarted.start_run("plan-9", "run-9", approval_id="appr-9")
+    body = body_of("after the restart")
+    fresh = restarted.call("run-9", restarted.owner_approves(body, max_cost=10), body=body)
+    assert fresh.sent
+    restarted.answer(fresh, actual=10)
+
+    # and once more: a third process reads the second one's folder back
+    second = folder.ledger_store.read(1)
+    used = restarted.state().month_usage(DEC)
+    decision, third = restarted.restart_from_folder()
+    assert decision.open
+    assert third.folder is not None
+    assert third.folder.ledger_store.read(1)[: len(second)] == second
+    assert third.state().month_usage(DEC) >= used
+    assert third.folder.ledger_store.read(1)[-1].body.kind == "RESTORE_APPLIED"
+    third.folder.close()

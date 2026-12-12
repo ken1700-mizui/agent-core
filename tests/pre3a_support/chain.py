@@ -25,6 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from agent_core.adapters.p1_folder import HeadMark, P1Folder
 from agent_core.ports.witness import (
     CostCheckpointBody,
     GenerationFloorBody,
@@ -483,8 +484,13 @@ class Chain:
         wall: WallClock | None = None,
         with_pep: bool = True,
         restored: bool = False,
+        folder: P1Folder | None = None,
     ) -> None:
         self.durable = durable or _Durable()
+        # G17: P1's folder (the ledger, the binding book, P1's marks), or memory only
+        self.folder = folder
+        if folder is not None:
+            restored = restored or not folder.was_empty
         self.wall = wall or WallClock()
         self.mono = FakeClock()
         self.config = BudgetMonthConfig(timezone="UTC", margin=timedelta(minutes=30))
@@ -494,7 +500,7 @@ class Chain:
         self.raw_store = FakeSpendStore()
         self.raw_store.entries.extend(entries)
         self.admin_audit = FakeAudit()
-        store: SpendLedgerStore = self.raw_store
+        store: SpendLedgerStore = self.raw_store if folder is None else folder.ledger_store
         if via_admin:
             service = LedgerAdminService(
                 backend=FakeBackend(self.raw_store),
@@ -513,8 +519,9 @@ class Chain:
             owner_verifier=owner_signer(),
             ledger_id=LEDGER_ID,
             start=LedgerStart.restart() if restored else LedgerStart.first(),
+            checkpoint=None if folder is None else folder.checkpoint,
         )
-        self.book = BindingBook()
+        self.book: BindingBook = BindingBook() if folder is None else folder.binding_book
         self.approvals: dict[str, SpendApproval] = {}
         self.envelope_ids: set[str] = set()
         self.run_ids: set[str] = set()
@@ -548,7 +555,7 @@ class Chain:
             # a first start: the mark is the part's (it refuses when the witness or P1's
             # own mark of it shows an earlier start)
             try:
-                self.open_entrance(first_start(witness=self.witness, seen_head=self.durable.mark))
+                self.open_entrance(first_start(witness=self.witness, seen_head=self.seen_head()))
             except RestoreRefusedError as exc:
                 self.entrance_refused = exc.reason
         if with_pep:
@@ -662,8 +669,21 @@ class Chain:
         chapter 7 point 3; G13: the glue did it the other way round). If P1 is lost
         between the two, the mark is ahead of the witness and the restore stops."""
         record = self.witness.seal(body)
-        self.durable.mark = WitnessHeadMark(seq=record.seq, record_hash=witness_hash(record))
+        mark = WitnessHeadMark(seq=record.seq, record_hash=witness_hash(record))
+        if self.folder is not None:  # G17: kept in P1's folder
+            self.folder.raise_witness_mark(HeadMark(seq=mark.seq, record_hash=mark.record_hash))
+        else:
+            self.durable.mark = mark
         self.witness.append(record)
+
+    def seen_head(self) -> WitnessHeadMark | None:
+        """P1's own mark of the witness head: in its folder (G17), else in memory."""
+        if self.folder is None:
+            return self.durable.mark
+        mark = self.folder.witness_mark()
+        if mark is None:
+            return None
+        return WitnessHeadMark(seq=mark.seq, record_hash=mark.record_hash)
 
     def witness_checkpoint(self) -> None:
         state = self.state()
@@ -1034,17 +1054,21 @@ class Chain:
             ),
             witness=self.witness,
             verifier=self.witness.signer,
-            seen_head=self.durable.mark,
+            seen_head=self.seen_head(),
         )
-        application = RestoreApplication(decision)  # R5: STOPPED until the owner resumes
-        restored.restore_app = application
         for approval in backup.approvals:
             restored.book.register(approval)
             restored.approvals[approval.approval_id] = approval
+        return decision, self._carry_out(decision, restored)
+
+    def _carry_out(self, decision: RestoreDecision, restored: Chain) -> Chain:
+        """Carry out the gate's decision on ``restored`` (G13): the part applies it."""
+        application = RestoreApplication(decision)  # R5: STOPPED until the owner resumes
+        restored.restore_app = application
         if not decision.open:
             application.apply(ledger=restored.ledger, bindings=restored.book)  # R7
             restored.open_entrance(application)
-            return decision, restored
+            return restored
         assert decision.new_generations is not None
         restored._witness_floor(decision.new_generations)  # the floor first, then the raise
         restored.generations = decision.new_generations
@@ -1056,4 +1080,50 @@ class Chain:
         )
         restored.open_entrance(application)
         restored.start_pep()
-        return decision, restored
+        return restored
+
+    def restart_from_folder(self) -> tuple[RestoreDecision, Chain]:
+        """G17: P1's process ends (it lets its folder go) and a new process reads P1's
+        folder back. The new P1 opens the ledger in a restart (the folder is not empty)
+        and passes the restore gate and ``RESTORE_APPLIED`` like any restart (G16): the
+        backup here is what the folder holds, P1's mark of the witness head included.
+        OWN-3: what the folder does not hold (the Journal's run and envelope ids, the
+        policy head, the generations) the glue takes over from the old P1."""
+        assert self.folder is not None
+        path = self.folder.path
+        self.folder.close()
+        folder = P1Folder(path, ledger_id=LEDGER_ID)
+        restored = Chain(
+            durable=self.durable,
+            folder=folder,
+            generations=self.generations,
+            wall=self.wall,
+            with_pep=False,  # R0: no PEP until the gate has decided
+        )
+        restored.policy = self.policy
+        restored.envelope_ids = set(self.envelope_ids)
+        restored.run_ids = set(self.run_ids)
+        approvals = {b.approval_id for b in restored.book.bindings()}
+        for approval_id in approvals:
+            approval = restored.book.approval(approval_id)
+            assert approval is not None
+            restored.approvals[approval_id] = approval
+        seen = restored.seen_head()
+        state = restored.state()
+        decision = decide_restore(
+            RestoredState(
+                witness_seq_at_backup=0 if seen is None else seen.seq,
+                witness_hash_at_backup=None if seen is None else seen.record_hash,
+                policy_store=self.policy,
+                ledger=EntriesLedger(folder.ledger_store.read(1)),
+                months=month_totals(state),
+                journal_run_ids=frozenset(self.run_ids),
+                approval_ids=frozenset(approvals),
+                envelope_ids=frozenset(self.envelope_ids),
+                generations=self.generations,
+            ),
+            witness=self.witness,
+            verifier=self.witness.signer,
+            seen_head=seen,
+        )
+        return decision, self._carry_out(decision, restored)

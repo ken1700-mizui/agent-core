@@ -1,0 +1,882 @@
+"""P1's own folder: what outlives a crash of P1 (pre-3a G17; G11-plan B).
+
+``P1Folder`` keeps, in one folder that only P1 may use, the four things P1 must find
+again after its process is made anew:
+
+- the Spend Ledger (every G02 record and later ones): ``ledger.jsonl``, one record per
+  line (the ``SignedEntry`` as canonical JSON; its ``prev_hash`` is the hash of the
+  record before it), with the head mark ``ledger.head``; ``ledger_store`` is a
+  ``agent_core.spend.store.SpendLedgerStore``;
+- the binding book (G03): ``bindings.jsonl``, one change per line (``register``,
+  ``start`` of a new Run, ``consume``, ``allocation_refused``, ``void_approval``,
+  ``advance_epoch`` with their arguments; each line names the hash of the line before
+  it), with the head mark ``bindings.head``; ``binding_book`` is a ``BindingBook`` that
+  writes each change before it takes effect and replays the lines when opened;
+- P1's own mark of the witness head (G10): ``witness_head.json``, only ever raised;
+- P1's mark of the ledger it has verified (G06e, the checkpoint with P1's MAC):
+  ``checkpoint.json``; ``checkpoint`` is a ``SpendCheckpointStore``.
+
+The folder (``open``):
+
+- the path is absolute, has no ``..`` part and no symlink on the way (``BAD_PATH``,
+  ``SYMLINK_IN_PATH``); the folder is opened without following a symlink, and must be a
+  folder of the current effective UID with mode 0700 (``DIR_NOT_PRIVATE``);
+- the folder that really holds it (``..`` of the opened folder, whatever the path says)
+  must belong to P1 or root, sticky or not, and let no group or other user write in it
+  unless it is sticky (``PARENT_NOT_PRIVATE``; the check of G06g-add1);
+- one ``P1Folder`` at a time holds the folder (an exclusive lock on ``.lock``:
+  ``FOLDER_IN_USE``); ``close`` lets it go, as the end of the process does;
+- it holds only the names above, their temporary files and ``.lock``
+  (``UNKNOWN_ENTRY``); ``folder.json`` names the ledger (``OTHER_LEDGER``) and is
+  written last when an empty folder is first opened, after both head marks (seq 0).
+
+Every file is opened without following a symlink and without waiting, and must be a
+regular file of the current effective UID with no bit of ``0o077`` and one link
+(``NOT_A_FILE``, ``NOT_PRIVATE``, ``LINKED``), at most ``max_bytes`` long
+(``TOO_LARGE``).
+
+The two chains (``ledger.jsonl``, ``bindings.jsonl``): a record is appended, the file
+fsynced (and the folder too when the file was made), then the head mark is replaced
+(below). Opening reads each chain from the first line: every line must be canonical
+JSON of its form, numbered from 1 without gaps, joined to the line before it (the
+ledger also refuses a key used twice): else ``CHAIN_BROKEN``. Only a last line that
+was cut off (no line end) is dropped (the file is cut back to the last line end). The
+head mark must then name the last line, or the line before it (a crash after the
+record and before the mark: the mark is raised); anything else is ``HEAD_MISMATCH``.
+So a line taken out, put in another order or changed, a file put back from an older
+copy or from another ledger, and a file whose head mark is gone, are refused.
+
+The marks (``ledger.head``, ``bindings.head``, ``witness_head.json``,
+``checkpoint.json``): written under a temporary name (``O_EXCL``, 0600), fsynced,
+renamed over the old one, and the folder fsynced. The checkpoint keeps P1's MAC as
+before; the others carry no MAC: only P1 may write the folder.
+
+``start``: ``LedgerStart.first()`` only when the folder was empty when it was opened (no
+record in either chain, no checkpoint, no witness mark); otherwise
+``LedgerStart.restart()``: a ledger read back from the folder is always opened in a
+restart, and goes through the restore gate and ``RESTORE_APPLIED`` (G16).
+
+A folder kept elsewhere (EXT) is not built: ``copy_to`` hands a ``FolderCopy`` of every
+file to an ``ExternalCopyPort``; where such a copy is kept waits for the owner's
+decision.
+
+Anything else is a ``P1FolderError``. The ledger store answers with the store's errors
+(``StoreWriteError`` when nothing was written, ``StoreOutcomeUnknownError`` when a
+record may have been written, ``StoreReadError``); after either write error the folder
+reads the chain again from the file before the next answer.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import fcntl
+import hashlib
+import json
+import os
+import stat
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Protocol
+
+from pydantic import ValidationError
+
+from agent_core.spend.approval import RunRequest, SpendApproval
+from agent_core.spend.binding import BindingBook, RunPlanBinding, StartDecision, StartKind
+from agent_core.spend.chain import GENESIS_HASH, entry_hash
+from agent_core.spend.errors import SpendRefusedError
+from agent_core.spend.ledger import LedgerStart
+from agent_core.spend.store import (
+    AppendResult,
+    AppendStatus,
+    StoreOutcomeUnknownError,
+    StoreReadError,
+    StoreWriteError,
+)
+from agent_core.spend.types import SignedEntry
+
+MAX_FILE_BYTES = 256 * 1024 * 1024  # PROVISIONAL (G17)
+MAX_MARK_BYTES = 64 * 1024  # PROVISIONAL (G17)
+
+LEDGER = "ledger.jsonl"
+LEDGER_HEAD = "ledger.head"
+BINDINGS = "bindings.jsonl"
+BINDINGS_HEAD = "bindings.head"
+WITNESS_HEAD = "witness_head.json"
+CHECKPOINT = "checkpoint.json"
+FOLDER = "folder.json"
+LOCK = ".lock"
+_FILES = (LEDGER, LEDGER_HEAD, BINDINGS, BINDINGS_HEAD, WITNESS_HEAD, CHECKPOINT, FOLDER)
+_TEMPORARY = frozenset(f".{name}.tmp" for name in _FILES)
+_BINDINGS_DOMAIN = b"agent-core/v1/p1-folder/bindings\x00"
+_PRIVATE = 0o077
+_OTHERS_WRITE = 0o022
+
+
+class P1FolderError(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class FileOps:
+    """The calls that change the folder, one method each. Tests pass a subclass that
+    stops at a chosen call (a crash) or fails it."""
+
+    def open(self, name: str, flags: int, dir_fd: int) -> int:
+        return os.open(name, flags, 0o600, dir_fd=dir_fd)
+
+    def write(self, fd: int, data: bytes) -> int:
+        return os.write(fd, data)
+
+    def fsync(self, fd: int) -> None:
+        os.fsync(fd)
+
+    def fsync_dir(self, dir_fd: int) -> None:
+        os.fsync(dir_fd)
+
+    def replace(self, source: str, target: str, dir_fd: int) -> None:
+        os.replace(source, target, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+    def truncate(self, fd: int, length: int) -> None:
+        os.ftruncate(fd, length)
+
+    def unlink(self, name: str, dir_fd: int) -> None:
+        os.unlink(name, dir_fd=dir_fd)
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+
+@dataclass(frozen=True)
+class HeadMark:
+    """P1's own mark of the witness head: the seq and the hash of the newest witness
+    record P1 knows (``agent_core.runtime.restore_gate.WitnessHeadMark`` by content)."""
+
+    seq: int
+    record_hash: str
+
+
+@dataclass(frozen=True)
+class FolderCopy:
+    """Every file of the folder (``.lock`` and temporary files left out), as bytes."""
+
+    ledger_id: str
+    files: Mapping[str, bytes]
+
+
+class ExternalCopyPort(Protocol):
+    """Where a copy of P1's folder would be kept outside the host (EXT). Not built:
+    where it is kept waits for the owner's decision."""
+
+    def keep(self, folder_copy: FolderCopy) -> None: ...
+
+
+def canonical(document: object) -> bytes:
+    text = json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+    return text.encode("ascii")
+
+
+def _no_twice(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise ValueError("a key twice")
+    return document
+
+
+def _no_constant(name: str) -> object:
+    raise ValueError(name)
+
+
+def _parse(data: bytes) -> dict[str, Any]:
+    """Canonical JSON of an object, or ``ValueError``."""
+    document = json.loads(data, object_pairs_hook=_no_twice, parse_constant=_no_constant)
+    if not isinstance(document, dict) or canonical(document) != data:
+        raise ValueError("not canonical")
+    return document
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _bindings_hash(line: bytes) -> str:
+    return "sha256:" + hashlib.sha256(_BINDINGS_DOMAIN + line).hexdigest()
+
+
+def _split(data: bytes) -> tuple[list[bytes], int]:
+    """The complete lines and the length they take; a last line without its end is
+    left out (it was cut off)."""
+    end = data.rfind(b"\n") + 1
+    lines = data[:end].split(b"\n")[:-1]
+    return lines, end
+
+
+class P1Folder:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        ledger_id: str,
+        ops: FileOps | None = None,
+        max_bytes: int = MAX_FILE_BYTES,
+    ) -> None:
+        self.path = Path(path)
+        self.ledger_id = ledger_id
+        self._ops = ops or FileOps()
+        self._max = max_bytes
+        self._dir = -1
+        self._lock = -1
+        self._dir = _open_folder(self.path)
+        try:
+            self._lock = self._take_lock()
+            self._prepare()
+            self.ledger_store = LedgerFileStore(self)
+            self.binding_book = DurableBindingBook(self)
+            self.checkpoint = CheckpointFile(self)
+            # every file is checked when the folder is opened, the marks read
+            found = (
+                self.ledger_store.head_seq,
+                self.binding_book.head_seq,
+                self.checkpoint.load() is not None,
+                self.witness_mark() is not None,
+            )
+            empty = not any(found)
+        except BaseException:
+            self.close()
+            raise
+        self.was_empty = empty
+        self.start = LedgerStart.first() if empty else LedgerStart.restart()
+
+    # ---------------------------------------------------------------- the folder
+
+    def close(self) -> None:
+        for fd in (self._lock, self._dir):
+            if fd >= 0:
+                os.close(fd)
+        self._lock = self._dir = -1
+
+    def __enter__(self) -> P1Folder:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _fd(self) -> int:
+        if self._dir < 0:
+            raise P1FolderError("CLOSED")
+        return self._dir
+
+    def _take_lock(self) -> int:
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            fd = os.open(LOCK, flags, 0o600, dir_fd=self._dir)
+        except OSError as exc:
+            raise P1FolderError("LOCK_UNAVAILABLE") from exc
+        try:
+            _check_file(fd, self._max)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise P1FolderError("FOLDER_IN_USE") from exc
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _prepare(self) -> None:
+        """Check the names in the folder; write the head marks and ``folder.json`` into
+        one that was not made before."""
+        names = set(os.listdir(self._dir)) - {LOCK} - _TEMPORARY
+        if names - set(_FILES):
+            raise P1FolderError("UNKNOWN_ENTRY")
+        folder = self._read(FOLDER, MAX_MARK_BYTES)
+        if folder is None:
+            if names - {LEDGER_HEAD, BINDINGS_HEAD}:
+                raise P1FolderError("NOT_MADE")  # records without the folder's own file
+            for kind, name in (("ledger", LEDGER_HEAD), ("bindings", BINDINGS_HEAD)):
+                self._replace(name, self._mark(kind, 0, GENESIS_HASH))
+            self._replace(
+                FOLDER, canonical({"v": 1, "kind": "p1-folder", "ledger_id": self.ledger_id})
+            )
+            return
+        try:
+            document = _parse(folder)
+        except ValueError:
+            raise P1FolderError("FOLDER_BROKEN") from None
+        if set(document) != {"v", "kind", "ledger_id"} or document["v"] != 1:
+            raise P1FolderError("FOLDER_BROKEN")
+        if document["kind"] != "p1-folder":
+            raise P1FolderError("FOLDER_BROKEN")
+        if document["ledger_id"] != self.ledger_id:
+            raise P1FolderError("OTHER_LEDGER")
+
+    # ---------------------------------------------------------------- files
+
+    def _read(self, name: str, limit: int) -> bytes | None:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            fd = os.open(name, flags, dir_fd=self._fd())
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise P1FolderError("OPEN_FAILED") from exc
+        try:
+            _check_file(fd, limit)
+            chunks: list[bytes] = []
+            while chunk := os.read(fd, 1024 * 1024):  # no one else writes: the lock
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except OSError as exc:
+            raise P1FolderError("READ_FAILED") from exc
+        finally:
+            os.close(fd)
+
+    def _replace(self, name: str, data: bytes) -> None:
+        """Write ``data`` under a temporary name, fsync it, rename it over ``name`` and
+        fsync the folder."""
+        directory = self._fd()
+        temporary = f".{name}.tmp"
+        ops = self._ops
+        try:
+            with contextlib.suppress(FileNotFoundError):  # left by a save that failed
+                ops.unlink(temporary, directory)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = ops.open(temporary, flags, directory)
+            try:
+                _write_all(ops, fd, data)
+                ops.fsync(fd)
+            finally:
+                ops.close(fd)
+            ops.replace(temporary, name, directory)
+            ops.fsync_dir(directory)
+        except OSError as exc:
+            raise P1FolderError("WRITE_FAILED") from exc
+
+    def _mark(self, kind: str, seq: int, record_hash: str) -> bytes:
+        return canonical(
+            {"v": 1, "kind": kind, "ledger_id": self.ledger_id, "seq": seq, "hash": record_hash}
+        )
+
+    def _read_mark(self, kind: str, name: str) -> tuple[int, str]:
+        data = self._read(name, MAX_MARK_BYTES)
+        if data is None:
+            raise P1FolderError("HEAD_MISSING")
+        try:
+            document = _parse(data)
+        except ValueError:
+            raise P1FolderError("HEAD_BROKEN") from None
+        if set(document) != {"v", "kind", "ledger_id", "seq", "hash"} or document["v"] != 1:
+            raise P1FolderError("HEAD_BROKEN")
+        if document["kind"] != kind or not _is_int(document["seq"]) or document["seq"] < 0:
+            raise P1FolderError("HEAD_BROKEN")
+        if not isinstance(document["hash"], str):
+            raise P1FolderError("HEAD_BROKEN")
+        if document["ledger_id"] != self.ledger_id:
+            raise P1FolderError("OTHER_LEDGER")
+        return document["seq"], document["hash"]
+
+    def _load_chain(
+        self, kind: str, name: str, head: str, check: Callable[[int, bytes, str], str]
+    ) -> list[bytes]:
+        """The complete lines of a chain, checked from the first one by ``check``
+        (``(seq, line, previous hash) -> hash``), against its head mark."""
+        data = self._read(name, self._max) or b""
+        lines, end = _split(data)
+        hashes = [GENESIS_HASH]
+        for seq, line in enumerate(lines, start=1):
+            hashes.append(check(seq, line, hashes[-1]))
+        mark_seq, mark_hash = self._read_mark(kind, head)
+        if mark_seq > len(lines) or hashes[mark_seq] != mark_hash:
+            raise P1FolderError("HEAD_MISMATCH")
+        if len(lines) > mark_seq + 1:
+            raise P1FolderError("HEAD_MISMATCH")
+        if end < len(data):  # a last line cut off: drop it
+            self._cut(name, end)
+        if len(lines) == mark_seq + 1:  # the record was written, its mark not yet
+            self._replace(head, self._mark(kind, len(lines), hashes[-1]))
+        return lines
+
+    def _cut(self, name: str, length: int) -> None:
+        ops = self._ops
+        try:
+            fd = ops.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, self._fd())
+            try:
+                ops.truncate(fd, length)
+                ops.fsync(fd)
+            finally:
+                ops.close(fd)
+        except OSError as exc:
+            raise P1FolderError("WRITE_FAILED") from exc
+
+    def _append(
+        self, kind: str, name: str, head: str, line: bytes, seq: int, record_hash: str, size: int
+    ) -> None:
+        """Append ``line`` (the record ``seq``) to a chain whose file is ``size`` bytes
+        long, then raise its head mark. ``StoreWriteError`` when nothing was written,
+        ``StoreOutcomeUnknownError`` when the line may have been."""
+        directory = self._fd()
+        ops = self._ops
+        made = size == 0
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = ops.open(name, flags, directory)
+        except OSError as exc:
+            raise StoreWriteError("OPEN_FAILED") from exc
+        started = False
+        try:
+            try:
+                info = _check_file(fd, self._max)
+            except P1FolderError as exc:
+                raise StoreWriteError(exc.reason) from None
+            if info.st_size != size:
+                raise StoreWriteError("CHANGED")  # not the file that was read
+            started = True
+            _write_all(ops, fd, line + b"\n")
+            ops.fsync(fd)
+            if made:
+                ops.fsync_dir(directory)
+        except OSError as exc:
+            if started:
+                raise StoreOutcomeUnknownError("WRITE_FAILED") from exc
+            raise StoreWriteError("WRITE_FAILED") from exc
+        finally:
+            ops.close(fd)
+        try:
+            self._replace(head, self._mark(kind, seq, record_hash))
+        except P1FolderError as exc:
+            raise StoreOutcomeUnknownError("HEAD_NOT_RAISED") from exc
+
+    # ---------------------------------------------------------------- the witness mark
+
+    def witness_mark(self) -> HeadMark | None:
+        data = self._read(WITNESS_HEAD, MAX_MARK_BYTES)
+        if data is None:
+            return None
+        try:
+            document = _parse(data)
+        except ValueError:
+            raise P1FolderError("WITNESS_MARK_BROKEN") from None
+        fields = {"v", "kind", "ledger_id", "seq", "record_hash"}
+        if set(document) != fields or document["v"] != 1 or document["kind"] != "witness-head":
+            raise P1FolderError("WITNESS_MARK_BROKEN")
+        seq, record_hash = document["seq"], document["record_hash"]
+        if not _is_int(seq) or seq < 1 or not isinstance(record_hash, str):
+            raise P1FolderError("WITNESS_MARK_BROKEN")
+        if document["ledger_id"] != self.ledger_id:
+            raise P1FolderError("OTHER_LEDGER")
+        return HeadMark(seq=seq, record_hash=record_hash)
+
+    def raise_witness_mark(self, mark: HeadMark) -> None:
+        """Keep ``mark`` as P1's mark of the witness head. It is only ever raised:
+        ``MARK_LOWERED`` for a smaller seq, ``MARK_FORKED`` for the same seq with
+        another hash (nothing is written then; the same mark again writes nothing)."""
+        old = self.witness_mark()
+        if old is not None:
+            if mark.seq < old.seq:
+                raise P1FolderError("MARK_LOWERED")
+            if mark.seq == old.seq:
+                if mark.record_hash != old.record_hash:
+                    raise P1FolderError("MARK_FORKED")
+                return
+        document = {
+            "v": 1,
+            "kind": "witness-head",
+            "ledger_id": self.ledger_id,
+            "seq": mark.seq,
+            "record_hash": mark.record_hash,
+        }
+        self._replace(WITNESS_HEAD, canonical(document))
+
+    # ---------------------------------------------------------------- EXT
+
+    def copy(self) -> FolderCopy:
+        files = {}
+        for name in _FILES:
+            data = self._read(name, self._max)
+            if data is not None:
+                files[name] = data
+        return FolderCopy(ledger_id=self.ledger_id, files=MappingProxyType(files))
+
+    def copy_to(self, external: ExternalCopyPort) -> FolderCopy:
+        """Hand a copy of every file to ``external`` (EXT: not built here)."""
+        folder_copy = self.copy()
+        external.keep(folder_copy)
+        return folder_copy
+
+
+def _open_folder(path: Path) -> int:
+    if not path.is_absolute() or ".." in path.parts:
+        raise P1FolderError("BAD_PATH")
+    if os.path.realpath(path) != os.path.normpath(path):
+        raise P1FolderError("SYMLINK_IN_PATH")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        directory = os.open(path, flags)
+    except OSError as exc:
+        raise P1FolderError("DIR_UNAVAILABLE") from exc
+    try:
+        info = os.fstat(directory)
+        parent = os.stat("..", dir_fd=directory)
+        uid = os.geteuid()
+        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise P1FolderError("DIR_NOT_PRIVATE")
+        if parent.st_uid not in (uid, 0):
+            raise P1FolderError("PARENT_NOT_PRIVATE")
+        if not parent.st_mode & stat.S_ISVTX and parent.st_mode & _OTHERS_WRITE:
+            raise P1FolderError("PARENT_NOT_PRIVATE")
+    except OSError as exc:
+        os.close(directory)
+        raise P1FolderError("DIR_UNAVAILABLE") from exc
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory
+
+
+def _check_file(fd: int, limit: int) -> os.stat_result:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise P1FolderError("NOT_A_FILE")
+    if info.st_uid != os.geteuid() or info.st_mode & _PRIVATE:
+        raise P1FolderError("NOT_PRIVATE")
+    if info.st_nlink != 1:
+        raise P1FolderError("LINKED")
+    if info.st_size > limit:
+        raise P1FolderError("TOO_LARGE")
+    return info
+
+
+def _write_all(ops: FileOps, fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[ops.write(fd, view.tobytes()) :]
+
+
+# -------------------------------------------------------------------- the ledger
+
+
+class LedgerFileStore:
+    """The Spend Ledger's store in P1's folder (``SpendLedgerStore`` by shape)."""
+
+    def __init__(self, folder: P1Folder) -> None:
+        self._folder = folder
+        self._load()
+
+    @property
+    def head_seq(self) -> int:
+        return len(self._entries)
+
+    def _load(self) -> None:
+        self._entries: list[SignedEntry] = []
+        self._keys: dict[str, SignedEntry] = {}
+        self._size = 0
+        self._stale = True
+        lines = self._folder._load_chain("ledger", LEDGER, LEDGER_HEAD, self._check)
+        self._size = sum(len(line) + 1 for line in lines)
+        self._stale = False
+
+    def _check(self, seq: int, line: bytes, previous: str) -> str:
+        try:
+            entry = SignedEntry.model_validate_json(line)
+            if canonical(entry.model_dump(mode="json")) != line:
+                raise ValueError("not canonical")
+        except (ValueError, ValidationError):
+            raise P1FolderError("CHAIN_BROKEN") from None
+        if entry.seq != seq or entry.prev_hash != previous:
+            raise P1FolderError("CHAIN_BROKEN")
+        if entry.idempotency_key in self._keys:
+            raise P1FolderError("CHAIN_BROKEN")
+        self._entries.append(entry)
+        self._keys[entry.idempotency_key] = entry
+        return entry_hash(entry)
+
+    def _fresh(self) -> None:
+        self._folder._fd()  # CLOSED once the folder was let go
+        if self._stale:
+            self._load()
+
+    def append_conditional(self, entry: SignedEntry, expected_head_seq: int) -> AppendResult:
+        try:
+            self._fresh()
+        except P1FolderError as exc:
+            raise StoreWriteError(exc.reason) from exc
+        head = len(self._entries)
+        existing = self._keys.get(entry.idempotency_key)
+        if existing is not None:
+            return AppendResult(status=AppendStatus.DUPLICATE, head_seq=head, existing=existing)
+        if expected_head_seq != head:
+            return AppendResult(status=AppendStatus.HEAD_MOVED, head_seq=head, existing=None)
+        previous = entry_hash(self._entries[-1]) if self._entries else GENESIS_HASH
+        if entry.seq != head + 1 or entry.prev_hash != previous:
+            raise StoreWriteError("NOT_NEXT")
+        line = canonical(entry.model_dump(mode="json"))
+        record_hash = entry_hash(entry)
+        try:
+            self._folder._append(
+                "ledger", LEDGER, LEDGER_HEAD, line, entry.seq, record_hash, self._size
+            )
+        except (StoreWriteError, StoreOutcomeUnknownError):
+            self._stale = True  # read the file again before the next answer
+            raise
+        self._entries.append(entry)
+        self._keys[entry.idempotency_key] = entry
+        self._size += len(line) + 1
+        return AppendResult(status=AppendStatus.APPENDED, head_seq=head + 1, existing=None)
+
+    def read(self, from_seq: int) -> tuple[SignedEntry, ...]:
+        try:
+            self._fresh()
+        except P1FolderError as exc:
+            raise StoreReadError(exc.reason) from exc
+        return tuple(self._entries[from_seq - 1 :])
+
+
+# -------------------------------------------------------------------- the checkpoint
+
+
+class CheckpointFile:
+    """P1's checkpoint in its folder (``SpendCheckpointStore`` by shape)."""
+
+    def __init__(self, folder: P1Folder) -> None:
+        self._folder = folder
+
+    def load(self) -> bytes | None:
+        return self._folder._read(CHECKPOINT, MAX_FILE_BYTES)
+
+    def save(self, data: bytes) -> None:
+        if len(data) > MAX_FILE_BYTES:
+            raise P1FolderError("TOO_LARGE")
+        self._folder._replace(CHECKPOINT, data)
+
+
+# -------------------------------------------------------------------- the binding book
+
+
+def _approval(value: object) -> SpendApproval:
+    return SpendApproval.model_validate_json(canonical(value))
+
+
+def _request(value: object) -> RunRequest:
+    return RunRequest.model_validate_json(canonical(value))
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("not a string")
+    return value
+
+
+def _number(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("not an int")
+    return value
+
+
+def _time(value: object) -> datetime:
+    now = datetime.fromisoformat(_text(value))
+    if now.isoformat() != value:  # a time without its offset the book refuses itself
+        raise ValueError("not a time in its own form")
+    return now
+
+
+def _flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("not a bool")
+    return value
+
+
+_ARGUMENTS = {
+    "register": {"approval"},
+    "start": {"request", "now", "current_epoch", "run_recovering"},
+    "consume": {"run_id"},
+    "allocation_refused": {"run_id"},
+    "void_approval": {"approval_id"},
+    "advance_epoch": {"new_epoch"},
+}
+
+
+def _replay(book: BindingBook, op: str, args: Mapping[str, object]) -> object:
+    if set(args) != _ARGUMENTS[op]:
+        raise ValueError("other arguments")
+    if op == "register":
+        return book.register(_approval(args["approval"]))
+    if op == "start":
+        return book.start(
+            _request(args["request"]),
+            now=_time(args["now"]),
+            current_epoch=_number(args["current_epoch"]),
+            run_recovering=_flag(args["run_recovering"]),
+        )
+    if op == "consume":
+        return book.consume(_text(args["run_id"]))
+    if op == "allocation_refused":
+        return book.allocation_refused(_text(args["run_id"]))
+    if op == "void_approval":
+        return book.void_approval(_text(args["approval_id"]))
+    return book.advance_epoch(_number(args["new_epoch"]))
+
+
+class DurableBindingBook(BindingBook):
+    """The binding book in P1's folder: each change is checked on a copy, written to
+    ``bindings.jsonl`` (and fsynced), and only then takes effect. Opening replays the
+    lines. A write that failed (``P1FolderError``: ``WRITE_FAILED`` when nothing was
+    written, ``WRITE_OUTCOME_UNKNOWN`` when the line may have been) changes nothing in
+    memory; the book reads its file again before the next answer."""
+
+    def __init__(self, folder: P1Folder) -> None:
+        super().__init__()
+        self._folder = folder
+        self._load()
+
+    @property
+    def head_seq(self) -> int:
+        return self._seq
+
+    def _load(self) -> None:
+        self._book = BindingBook()
+        self._seq = 0
+        self._size = 0
+        self._last = GENESIS_HASH
+        self._stale = True
+        lines = self._folder._load_chain("bindings", BINDINGS, BINDINGS_HEAD, self._check)
+        self._size = sum(len(line) + 1 for line in lines)
+        self._stale = False
+
+    def _check(self, seq: int, line: bytes, previous: str) -> str:
+        try:
+            document = _parse(line)
+            if set(document) != {"v", "seq", "prev", "op", "args"} or document["v"] != 1:
+                raise ValueError("other fields")
+            if document["seq"] != seq or not _is_int(document["seq"]):
+                raise ValueError("seq")
+            if document["prev"] != previous or document["op"] not in _ARGUMENTS:
+                raise ValueError("chain")
+            if not isinstance(document["args"], dict):
+                raise ValueError("args")
+            _replay(self._book, document["op"], document["args"])
+        except (ValueError, ValidationError, SpendRefusedError):
+            raise P1FolderError("CHAIN_BROKEN") from None
+        self._seq = seq
+        self._last = _bindings_hash(line)
+        return self._last
+
+    def _fresh(self) -> None:
+        self._folder._fd()  # CLOSED once the folder was let go
+        if self._stale:
+            self._load()
+
+    def _change(self, op: str, args: dict[str, object], apply: Callable[[BindingBook], Any]) -> Any:
+        self._fresh()
+        trial = copy.deepcopy(self._book)
+        result = apply(trial)  # a refusal writes nothing
+        if isinstance(result, StartDecision) and result.kind is StartKind.RESUME:
+            return result  # a resume changes nothing
+        seq = self._seq + 1
+        document = {"v": 1, "seq": seq, "prev": self._last, "op": op, "args": args}
+        line = canonical(document)
+        record_hash = _bindings_hash(line)
+        try:
+            self._folder._append(
+                "bindings", BINDINGS, BINDINGS_HEAD, line, seq, record_hash, self._size
+            )
+        except StoreWriteError as exc:
+            self._stale = True
+            raise P1FolderError("WRITE_FAILED") from exc
+        except StoreOutcomeUnknownError as exc:
+            self._stale = True
+            raise P1FolderError("WRITE_OUTCOME_UNKNOWN") from exc
+        self._book, self._seq, self._last = trial, seq, record_hash
+        self._size += len(line) + 1
+        return result
+
+    # reads
+
+    def approval(self, approval_id: str) -> SpendApproval | None:
+        self._fresh()
+        return self._book.approval(approval_id)
+
+    def binding_for_plan(self, run_plan_id: str) -> RunPlanBinding | None:
+        self._fresh()
+        return self._book.binding_for_plan(run_plan_id)
+
+    def binding_for_run(self, run_id: str) -> RunPlanBinding | None:
+        self._fresh()
+        return self._book.binding_for_run(run_id)
+
+    def bindings(self) -> tuple[RunPlanBinding, ...]:
+        self._fresh()
+        return self._book.bindings()
+
+    def retry(self, run_id: str, *, now: datetime, current_epoch: int) -> RunPlanBinding:
+        self._fresh()
+        return self._book.retry(run_id, now=now, current_epoch=current_epoch)
+
+    def check_call(self, run_id: str, *, current_epoch: int) -> RunPlanBinding:
+        self._fresh()
+        return self._book.check_call(run_id, current_epoch=current_epoch)
+
+    # changes
+
+    def register(self, approval: SpendApproval) -> tuple[RunPlanBinding, ...]:
+        args: dict[str, object] = {"approval": approval.model_dump(mode="json")}
+        result: tuple[RunPlanBinding, ...] = self._change(
+            "register", args, lambda book: book.register(approval)
+        )
+        return result
+
+    def start(
+        self, request: RunRequest, *, now: datetime, current_epoch: int, run_recovering: bool
+    ) -> StartDecision:
+        args: dict[str, object] = {
+            "request": request.model_dump(mode="json"),
+            "now": now.isoformat(),
+            "current_epoch": current_epoch,
+            "run_recovering": run_recovering,
+        }
+        result: StartDecision = self._change(
+            "start",
+            args,
+            lambda book: book.start(
+                request,
+                now=now,
+                current_epoch=current_epoch,
+                run_recovering=run_recovering,
+            ),
+        )
+        return result
+
+    def consume(self, run_id: str) -> RunPlanBinding:
+        result: RunPlanBinding = self._change(
+            "consume", {"run_id": run_id}, lambda book: book.consume(run_id)
+        )
+        return result
+
+    def allocation_refused(self, run_id: str) -> RunPlanBinding:
+        result: RunPlanBinding = self._change(
+            "allocation_refused",
+            {"run_id": run_id},
+            lambda book: book.allocation_refused(run_id),
+        )
+        return result
+
+    def void_approval(self, approval_id: str) -> tuple[RunPlanBinding, ...]:
+        result: tuple[RunPlanBinding, ...] = self._change(
+            "void_approval",
+            {"approval_id": approval_id},
+            lambda book: book.void_approval(approval_id),
+        )
+        return result
+
+    def advance_epoch(self, new_epoch: int) -> tuple[RunPlanBinding, ...]:
+        result: tuple[RunPlanBinding, ...] = self._change(
+            "advance_epoch",
+            {"new_epoch": new_epoch},
+            lambda book: book.advance_epoch(new_epoch),
+        )
+        return result
