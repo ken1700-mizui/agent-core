@@ -705,7 +705,7 @@ def test_r12_the_state_takes_a_resume_only_of_an_applied_restore_and_its_hash() 
 
 
 def test_r12_two_restores_stay_recovering_until_each_is_resumed() -> None:
-    ledger, raw, _result, _before = _restored()
+    _first, raw, _result, _before = _restored()
     later = _ledger(raw, LedgerStart.restart())
     later.apply_restore(witness_seq=12, witness_hash=WH, usage_floor={}, void_envelopes=[])
     assert later.state().recovering == 12
