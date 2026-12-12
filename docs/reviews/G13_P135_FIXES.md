@@ -42,7 +42,7 @@ P135 の場面：封筒 100・月の上限 100、割り当て 100。10 を使っ
   2. 台帳の数えが floor より少ない月に `USAGE_FLOOR` を書く。
   3. 無効な封筒のうち開いている物を閉じる。
   途中で落ちても、もう 1 度呼べば足りない物だけを書く。停止（月の止め・P1 の STOPPED）では拒まれない。
-- `ALLOCATION_SEAL` の働き：`pending_unknown` を `amount_max − actual_confirmed` まで上げる（下げない）。全額が `month_total` に入り、それで月の上限を越えれば月の止めを書く。封じた割り当ては、その後 `CALL_HOLD` も `HOLD_NEXT_MONTH` も受けない（`ABOVE_ALLOCATION`・`HOLDS_ABOVE_ALLOCATION`）。**封は外れない。** 後から本当の額が分かって `CHARGE` で数えを直しても、残りは戻らない。`CHARGE`（起きた事の記録）と最後の `RELEASE` は前のとおり。
+- `ALLOCATION_SEAL` の働き：`pending_unknown` を `amount_max − actual_confirmed` まで上げる（下げない）。全額が `month_total` に入り、それで月の上限を越えれば月の止めを書く。封じた割り当ては、その後 `CALL_HOLD` も `HOLD_NEXT_MONTH` も受けない（`ABOVE_ALLOCATION`・`HOLDS_ABOVE_ALLOCATION`）。**封は外れない。** 後から本当の額が分かって `CHARGE` で数えを直しても、残りは戻らない。`CHARGE`（起きた事の記録）は前のとおり受ける。（G16 で変えた所：封じた割り当ての数えは封の時の額を下回らず、`RELEASE` は拒む。この文は前は「最後の `RELEASE` は前のとおり」だった。`docs/reviews/G16_P136_FIXES.md` の 3 章。）
 - `RestoreApplication`（`runtime/restore_gate.py`）：決定 1 つを受け取り、`apply` で、承認を無効にし（R7。止まった時も）、開いていれば台帳に `apply_restore` を、生き残った PEP に新しい失効の世代を渡す。`check` は、止まった復元と STOPPED の間は例外を出す。`owner_resume` は、止まった復元と、当てはめの済んでいない復元を拒む（R5）。前はどれも、つなぎの部品の field と手順だった。
 
 **b. `CALL_HOLD` は封筒も見る。** 割り当ての封筒が閉じていれば `ENVELOPE_NOT_OPEN`。
@@ -185,6 +185,6 @@ wrapper の記録：`SigIgn before …1007 after …1000`。G12 の終わりは 
 - 独立の点検ではない。変異は自分で選んだ物で、変えた所だけ。
 - **SAG が見つけない分け方**：名前とその値に分けた秘密、順を入れ替えた片、path と query に分けた片、head と本文に分けた片。つないだ行は「query の名前どうし」「query の値どうし」「header の値どうし」の 3 つだけ。
 - **関門**：Receipt の中の値の型は見ていない（Receipt は P1 が作る）。ラベルは関門では使わない。
-- **封じた割り当ての Run の、復元の前に送った call** の答えが後から来た時、その額は `CHARGE` で記録できる（数えは実際の額に直る）。封は残る。
+- **封じた割り当ての Run の、復元の前に送った call** の答えが後から来た時、その額は `CHARGE` で記録できる。封は残る。数えは、**封の時の額（確定＋不明）を下回らない**。実際の額が封の時の額より多い時だけ、数えは実際の額に上がる（G16 で直した。前の文「数えは実際の額に直る」は、下がる向きにも成り立つ形だったので、P136 の低 1 のとおり、台帳の取っ手を持つ者が `CHARGE` と `RELEASE` で月の使用を下げられた。封じた割り当ての `RELEASE` は G16 から拒む。`docs/reviews/G16_P136_FIXES.md` の 3 章）。
 - `USAGE_FLOOR`・`ALLOCATION_SEAL` の証人の seq と hash は、台帳では確かめない（証人を読まない）。どちらも数えを上げる・閉じるだけの記録なので、偽の値でも使える額は増えない。
 - 受け取っていない元の文書：Phase 0 の最初の報告の全文は受け取っていない（AGENTS.md 8）。この単位は P135 の報告と code を元にした。
