@@ -179,4 +179,11 @@ P136：手で作った「開く」の決定が、当てはめ・入口・再開�
 
 ## 14. 結果
 
-（回帰の後に書く。）
+どれも UID 1000 と UID 0 の両方。証拠は `claude/g16-evidence`（`reviews/g16/`）。
+
+- **赤**（変えない b6c0e95 の写しで）：最後の試験 file は集めの時に落ちる（`LedgerStart` が無い）。b6c0e95 の API で書いた小さな試験 11 本（証拠だけ）は、10 本が落ち、1 本が通る（通るのは W11 の対照：b6c0e95 も先頭を先に確かめている）。落ちた値：`10 == 100`、`40 == 130`、割り当て 90 が入る、2 つ目の入口が開く、2 回目の当てはめが黙って通る、起動の種類なしで作れる、手で作った決定が通る、`HOLD_NEXT_MONTH` 0 が書ける、`UnicodeEncodeError`、`EgressRefusedError`。
+- **緑**：`tests/unit -k "g0 or g1"` 2134 passed（G15 の 2092 と新しい 42）。
+- **変異**（変えた所だけ、70 個。試験は g16・g15・g14・g13・g11）：1 回目は 69 個を殺し、1 個（checkpoint から floor の印を読む所）が生き残った。試験を 1 本強めて（src は変えず）、70 個をもう一度走らせ、70/70 を殺した。
+- **全体の回帰**（43f7e4a、走る UID の持つ git clone の中、SIGINT・SIGHUP を既定に戻す wrapper 経由、1 回）：8388 passed、141 deselected、失敗 0、rc 0。SigIgn `0000000001001000`。`/tmp` は 1777 のまま。
+- **静的**：ruff、ruff format（467 file）、mypy（474 file）、lint-imports（14 kept、0 broken）、secret_scan（index・commit・worktree）、どれも rc 0。守る定義 11 か所は b6c0e95 と同じ。変えた src は pre-3a で足した 7 module だけ。
+- 作業の途中で worker が 1 度入れ替わった（作業の木と `/tmp/g16` は残った）。入れ替わりの後の緑の走りの SigIgn は `0000000001381000`（SIGTSTP・SIGTTIN・SIGTTOU も無視）。SIGINT・SIGHUP はどちらでも無視されていない。
