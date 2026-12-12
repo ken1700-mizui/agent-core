@@ -276,7 +276,14 @@
 
 ### 11.6 回帰・静的な検査・守るもの【実験】
 
-（回帰の後に書く）
+- **回帰**：`bdd0e26` の git clone の中で、既定の集まり（`-m "not privileged and not sandbox and not simulation and not e5 and not e6"`。長い模擬は除く。U30 と同じ）を、UID ごとに別の clone で 1 回だけ走らせた。走りごとに自分専用の深い basetemp。SIGINT・SIGHUP を既定に戻す wrapper から（`SIGIGN 0000000001001000`）。
+  - UID 1000：7214 passed、174 deselected、rc 0（863 秒）。
+  - UID 0：7214 passed、174 deselected、rc 0（856 秒）。
+  - 7214 は、U30 の後の 7191 に U31 の試験 23 を足した数。失敗 0。
+- **静的検査**（`bdd0e26`）：ruff check、ruff format --check、mypy（456 file）、lint-imports（16 kept、0 broken）、secret_scan の index・commit。すべて rc 0。
+- **守るもの**（`92605ac` からの差分）：守るクラスは 11 SAME（`ast_protected.py 92605ac`）。`tests/support`・`tests/prototypes`（c6_foundation を含む）・`src/agent_core/types`・`src/agent_core/runtime`・`src/agent_core_supervisor`・`tools`・`docs/decisions`・`docs/STATUS.md`・`docs/design`（事前登録を含む）の差分は 0 行。
+- 変えた file：`src/agent_core/stats/engine.py`、`tests/unit/test_u30_p134_fixes.py`（1 行の期待）、新しい `tests/unit/test_u31_ni_band.py`、この文書。
+- `docs/STATUS.md` は、`dev/post-sg1` の今までの単位と同じく変えていない。取り込みの時の追跡の行【提案】：「U31：段階 1 の非劣性で、比べに使う端が広い区間と狭い区間の両方で落ちれば `NI_NOT_MET`（帯の印は、明らかに落ちる端が無い時だけ）」。
 
 ### 11.7 結果
 
