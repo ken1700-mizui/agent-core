@@ -101,7 +101,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from agent_core.spend.chain import entry_message, seal
+from agent_core.spend.chain import entry_hash, entry_message, seal
 from agent_core.spend.checkpoint import SpendCheckpointStore, make_checkpoint, read_checkpoint
 from agent_core.spend.errors import (
     SpendConflictError,
@@ -135,7 +135,9 @@ from agent_core.spend.types import (
     HoldSettle,
     MonthResume,
     MonthStop,
+    OutcomeUnknown,
     Release,
+    RestoreResume,
     RevocationRecorded,
     Signature,
     SignedEntry,
@@ -154,6 +156,7 @@ class RestoreApplied:
     sealed: tuple[str, ...]
     floors: tuple[str, ...]
     closed: tuple[str, ...]
+    unknown: tuple[str, ...] = ()  # G21: the holds and charges recorded OUTCOME_UNKNOWN
 
 
 _MADE = object()
@@ -588,6 +591,20 @@ class SpendLedger:
             UsageFloor(month=month, floor=usage_floor[month], witness_seq=seq, witness_hash=digest)
             for month in sorted(usage_floor)
         ]
+        unknown: list[str] = []
+        for subject, ref_id, alloc_id, amount in self.state().open_sends():
+            mark = OutcomeUnknown(
+                subject=subject,
+                ref_id=ref_id,
+                alloc_id=alloc_id,
+                amount=amount,
+                witness_seq=seq,
+                witness_hash=digest,
+            )
+            new = self.state().entry_by_key(idempotency_key(mark)) is None
+            self._write(mark)
+            if new:
+                unknown.append(ref_id)
         sealed: list[str] = []
         for view in self.state().allocations():
             if view.release_done:
@@ -612,7 +629,40 @@ class SpendLedger:
                 closed.append(envelope_id)
         self._write(applied)
         start._restore_pending = False
-        return RestoreApplied(sealed=tuple(sealed), floors=tuple(floored), closed=tuple(closed))
+        return RestoreApplied(
+            sealed=tuple(sealed),
+            floors=tuple(floored),
+            closed=tuple(closed),
+            unknown=tuple(sorted(unknown)),
+        )
+
+    def resume_after_restore(self, *, witness_seq: int, owner_signature: Signature) -> SignedEntry:
+        """G21 (E 21.3 R12): record the owner's ``RESTORE_RESUME`` of the restore applied
+        at the witness head ``witness_seq``. The owner signs
+        ``chain.restore_resume_message`` with this ledger's ``ledger_id``, the witness
+        seq and the hash of that restore's ``RESTORE_APPLIED`` record; the ledger checks
+        it as it checks a ``MONTH_RESUME``. ``SpendRefusedError``: ``NOT_RECOVERING`` (no
+        restore applied at that head), ``OWNER_UNVERIFIABLE``, ``OWNER_KEY_IS_P1``,
+        ``OWNER_SIGNATURE``. It starts nothing: the Runs of before the restore stay
+        sealed, and a new Run needs a new approval."""
+        if self._ledger_id is None:
+            raise SpendRefusedError("OWNER_UNVERIFIABLE")
+        applied = self.state().entry_by_key(f"restore_applied:{witness_seq}")
+        if applied is None:
+            raise SpendRefusedError("NOT_RECOVERING")
+        return self._write(
+            RestoreResume(
+                ledger_id=self._ledger_id,
+                witness_seq=witness_seq,
+                applied_hash=entry_hash(applied),
+                owner_signature=owner_signature,
+            )
+        )
+
+    def restore_resumed(self, witness_seq: int) -> bool:
+        """G21: whether the owner's ``RESTORE_RESUME`` of the restore applied at the
+        witness head ``witness_seq`` is in this ledger."""
+        return self.state().entry_by_key(f"restore_resume:{witness_seq}") is not None
 
     def record_usage_floor(
         self, *, month: str, floor: int, witness_seq: int, witness_hash: str
@@ -654,6 +704,8 @@ class SpendLedger:
         view = state.hold(hold_id)
         if view is None or view.settled:
             raise SpendRefusedError("HOLD_SETTLED")
+        if state.outcome_unknown(hold_id):
+            raise SpendRefusedError("OUTCOME_UNKNOWN")  # G21 (R9): never sent again
         if state.month_stopped(month):
             raise SpendHoldNotSendableError("HOLD_MONTH_STOPPED", entry=entry, month=month)
         return entry

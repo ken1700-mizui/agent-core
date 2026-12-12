@@ -115,7 +115,7 @@ body (``to_checkpoint_body`` / ``from_checkpoint_body``) is the whole folded sta
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Literal
@@ -126,7 +126,9 @@ from agent_core.spend.chain import (
     GENESIS_HASH,
     entry_hash,
     entry_message,
+    merkle_root,
     month_resume_message,
+    restore_resume_message,
 )
 from agent_core.spend.errors import SpendIntegrityError, SpendRefusedError
 from agent_core.spend.signer import Signer
@@ -146,8 +148,11 @@ from agent_core.spend.types import (
     Ident,
     MonthResume,
     MonthStop,
+    OutcomeUnknown,
     Release,
+    RestoreResume,
     RevocationRecorded,
+    Signature,
     SignedEntry,
     UsageFloor,
     idempotency_key,
@@ -483,6 +488,87 @@ class SpendLedgerState:
             default=0,
         )
 
+    @property
+    def recovering(self) -> int | None:
+        """G21 (E 21.3 R12): the witness seq of a restore applied here (``RESTORE_APPLIED``)
+        that the owner has not resumed (``RESTORE_RESUME``), the largest if more than
+        one; ``None`` when there is none. While it is not ``None`` the ledger takes no
+        ``ALLOCATE``, ``CALL_HOLD`` or ``HOLD_NEXT_MONTH``."""
+        open_ = [
+            e.body.witness_seq
+            for e in self._by_key.values()
+            if isinstance(e.body, AppliedRestore)
+            and f"restore_resume:{e.body.witness_seq}" not in self._by_key
+        ]
+        return max(open_, default=None)
+
+    def outcome_unknown(self, ref_id: str) -> bool:
+        """G21 (E 21.3 R9): whether a restore recorded the hold or charge ``ref_id`` as
+        ``OUTCOME_UNKNOWN``."""
+        return any(
+            isinstance(e.body, OutcomeUnknown) and e.body.ref_id == ref_id
+            for e in self._by_key.values()
+        )
+
+    def last_charge(self, alloc_id: str) -> Charge | None:
+        """G21: the ``CHARGE`` of ``alloc_id`` with the largest seq, or ``None``."""
+        charges = [
+            e
+            for e in self._by_key.values()
+            if isinstance(e.body, Charge) and e.body.alloc_id == alloc_id
+        ]
+        if not charges:
+            return None
+        body = max(charges, key=lambda e: e.seq).body
+        assert isinstance(body, Charge)  # noqa: S101 - picked above
+        return body
+
+    def call_hold_amount(self, hold_id: str) -> int | None:
+        """G21: the amount of the ``CALL_HOLD`` ``hold_id``, or ``None``."""
+        entry = self._by_key.get(f"call_hold:{hold_id}")
+        return entry.body.amount if entry is not None and isinstance(entry.body, CallHold) else None
+
+    def open_sends(
+        self,
+    ) -> tuple[
+        tuple[Literal["CALL_HOLD", "NEXT_MONTH_HOLD", "CHARGE_PENDING"], str, str, int], ...
+    ]:
+        """G21 (E 21.3 R9): every send whose outcome this ledger does not know, as
+        (subject, hold or charge id, allocation, largest amount), sorted: a ``CALL_HOLD``
+        not yet over (no ``CHARGE``, ``RELEASE`` or seal of its allocation since), a
+        next-month hold not settled, and the last ``CHARGE`` of an allocation when it
+        left a pending cost. Every send is held first, so a send that was started is
+        always one of these; a hold whose call was never sent cannot be told apart from
+        the ledger alone and is one of them too (the safe side)."""
+        out: list[
+            tuple[Literal["CALL_HOLD", "NEXT_MONTH_HOLD", "CHARGE_PENDING"], str, str, int]
+        ] = []
+        for c in self._call_holds.values():
+            if not c.settled:
+                amount = self.call_hold_amount(c.hold_id)
+                assert amount is not None  # noqa: S101 - every call hold has its record
+                out.append(("CALL_HOLD", c.hold_id, c.alloc_id, amount))
+        for h in self._holds.values():
+            if not h.settled:
+                out.append(("NEXT_MONTH_HOLD", h.hold_id, h.alloc_id, h.amount))
+        for alloc_id in self._allocs:
+            charge = self.last_charge(alloc_id)
+            if charge is not None and charge.pending_unknown > 0:
+                out.append(("CHARGE_PENDING", charge.charge_id, alloc_id, charge.pending_unknown))
+        return tuple(sorted(out))
+
+    def ledger_root(self) -> str:
+        """G21 (E 21.3 R1): the Merkle root of the records 1..``head_seq``
+        (``chain.merkle_root`` over their hashes)."""
+        entries = sorted(self._by_key.values(), key=lambda e: e.seq)
+        return merkle_root([entry_hash(e) for e in entries])
+
+    def envelope_states(self) -> tuple[tuple[str, Literal["OPEN", "CLOSED"]], ...]:
+        """G21 (E 21.4): every envelope and its state, sorted by id."""
+        return tuple(
+            (k, "OPEN" if self._envelopes[k].open else "CLOSED") for k in sorted(self._envelopes)
+        )
+
     def months(self) -> tuple[str, ...]:
         """G20 (was GAP-10): every month the ledger counts something in: an allocation, a
         hold of the next month, or a restore's floor (also a month with nothing else)."""
@@ -578,6 +664,8 @@ class SpendLedgerState:
 
     def check(self, body: AnyBody) -> None:
         """Raise ``SpendRefusedError`` unless ``body`` may be appended now."""
+        if isinstance(body, (Allocate, CallHold, HoldNextMonth)) and self.recovering is not None:
+            raise SpendRefusedError("RECOVERING")  # G21 (R12): until the owner resumes
         if isinstance(body, EnvelopeOpen):
             self._check_open(body)
         elif isinstance(body, EnvelopeClose):
@@ -608,8 +696,66 @@ class SpendLedgerState:
         elif isinstance(body, RevocationRecorded):
             if body.revocation_gen <= self.revocation_gen:
                 raise SpendRefusedError("REVOCATION_NOT_RAISED")  # G20
+        elif isinstance(body, OutcomeUnknown):
+            self._check_unknown(body)
+        elif isinstance(body, RestoreResume):
+            self._check_restore_resume(body)
         else:
             self._check_release(body)
+
+    def _check_unknown(self, b: OutcomeUnknown) -> None:
+        """G21 (R9): only a send that is still open, as the record names it."""
+        if b.subject == "CALL_HOLD":
+            c = self._call_holds.get(b.ref_id)
+            ok = (
+                c is not None
+                and not c.settled
+                and c.alloc_id == b.alloc_id
+                and self.call_hold_amount(b.ref_id) == b.amount
+            )
+        elif b.subject == "NEXT_MONTH_HOLD":
+            h = self._holds.get(b.ref_id)
+            ok = (
+                h is not None and not h.settled and (h.alloc_id, h.amount) == (b.alloc_id, b.amount)
+            )
+        else:
+            charge = self.last_charge(b.alloc_id)
+            ok = charge is not None and (charge.charge_id, charge.pending_unknown) == (
+                b.ref_id,
+                b.amount,
+            )
+        if not ok:
+            raise SpendRefusedError("OUTCOME_UNKNOWN_MISMATCH")
+
+    def _check_restore_resume(self, b: RestoreResume) -> None:
+        """G21 (R12): the owner's resume of a restore applied here, signed as a
+        ``MONTH_RESUME`` is (the owner's key, not P1's; this ledger's id)."""
+        applied = self._by_key.get(f"restore_applied:{b.witness_seq}")
+        if applied is None:
+            raise SpendRefusedError("NOT_RECOVERING")
+        if b.applied_hash != entry_hash(applied):
+            raise SpendRefusedError("APPLIED_MISMATCH")
+        self._check_owner(
+            b.ledger_id,
+            b.owner_signature,
+            lambda ledger_id: restore_resume_message(
+                ledger_id=ledger_id, witness_seq=b.witness_seq, applied_hash=b.applied_hash
+            ),
+        )
+
+    def _check_owner(
+        self, ledger_id_named: str, signature: Signature, message: Callable[[str], bytes]
+    ) -> None:
+        """The owner's signature over ``message(ledger_id)`` for this ledger (G06b, G06d)."""
+        if self._owner is None:
+            raise SpendRefusedError("OWNER_UNVERIFIABLE")
+        ledger_id = self._ledger_id
+        if ledger_id is None or ledger_id_named != ledger_id:
+            raise SpendRefusedError("LEDGER_MISMATCH")
+        if self._p1_key_id in (self._owner.key_id, signature.key_id):
+            raise SpendRefusedError("OWNER_KEY_IS_P1")
+        if not self._owner.verify(message(ledger_id), signature):
+            raise SpendRefusedError("OWNER_SIGNATURE")
 
     def _check_applied_restore(self) -> None:
         """G15: a restore is applied when nothing of before it can still be spent: every
@@ -659,18 +805,13 @@ class SpendLedgerState:
             raise SpendRefusedError("STOP_MISMATCH")
         if b.stop_hash != mark.stop_hash:
             raise SpendRefusedError("STOP_MISMATCH")
-        if self._owner is None:
-            raise SpendRefusedError("OWNER_UNVERIFIABLE")
-        ledger_id = self._ledger_id
-        if ledger_id is None or b.ledger_id != ledger_id:
-            raise SpendRefusedError("LEDGER_MISMATCH")
-        if self._p1_key_id in (self._owner.key_id, b.owner_signature.key_id):
-            raise SpendRefusedError("OWNER_KEY_IS_P1")
-        message = month_resume_message(
-            ledger_id=ledger_id, month=b.month, stop_no=b.stop_no, stop_hash=b.stop_hash
+        self._check_owner(
+            b.ledger_id,
+            b.owner_signature,
+            lambda ledger_id: month_resume_message(
+                ledger_id=ledger_id, month=b.month, stop_no=b.stop_no, stop_hash=b.stop_hash
+            ),
         )
-        if not self._owner.verify(message, b.owner_signature):
-            raise SpendRefusedError("OWNER_SIGNATURE")
         cap = self.month_cap(b.month)
         if cap is None or self.month_total(b.month) > cap:
             raise SpendRefusedError("STILL_OVER")
@@ -767,6 +908,8 @@ class SpendLedgerState:
             raise SpendRefusedError("UNKNOWN_HOLD")
         if h.settled:
             raise SpendRefusedError("HOLD_SETTLED")
+        if b.kept < h.amount and self.outcome_unknown(b.hold_id):
+            raise SpendRefusedError("OUTCOME_UNKNOWN")  # G21 (R9): not lowered
         _add(self.month_usage(h.month) - _hold_usage(h), b.kept)
 
     # ---------------------------------------------------------------- apply
@@ -856,8 +999,10 @@ class SpendLedgerState:
             a.seal_floor = a.actual + a.pending  # G16 (never below an earlier seal's)
             self._settle_call_holds(a.alloc_id)
             self._owe_stop(a.month, entry.seq, before_total, None)
-        elif isinstance(b, (AppliedRestore, FirstStartRecord, RevocationRecorded)):
-            pass  # G15, G16, G20: marks for the writer and the reader; no sum moves
+        elif isinstance(
+            b, (AppliedRestore, FirstStartRecord, RevocationRecorded, OutcomeUnknown, RestoreResume)
+        ):
+            pass  # G15, G16, G20, G21: marks for the writer and the reader; no sum moves
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount

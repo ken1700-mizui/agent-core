@@ -209,6 +209,26 @@ class RevocationRecorded(_Frozen):
         return self
 
 
+class OutcomeUnknown(_Frozen):
+    """G21 (E 21.3 R9): a restore found a send whose outcome is not known, in the
+    restored ledger: a ``CALL_HOLD`` whose allocation has no later ``CHARGE`` or
+    ``RELEASE`` (``subject`` ``CALL_HOLD``, ``ref_id`` the hold), a ``HOLD_NEXT_MONTH``
+    without ``HOLD_SETTLE`` (``NEXT_MONTH_HOLD``, the hold), or the last ``CHARGE`` of an
+    allocation whose pending cost was never answered (``CHARGE_PENDING``, the charge).
+    ``amount`` is the hold's amount or the charge's pending cost: the largest it may
+    cost, which stays counted. It moves no sum. The send is not sent again: an unknown
+    next-month hold is not answered again and is not settled below its amount.
+    ``witness_seq`` / ``witness_hash`` is the witness head the restore was decided at."""
+
+    kind: Literal["OUTCOME_UNKNOWN"] = "OUTCOME_UNKNOWN"
+    subject: Literal["CALL_HOLD", "NEXT_MONTH_HOLD", "CHARGE_PENDING"]
+    ref_id: Ident
+    alloc_id: Ident
+    amount: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    witness_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    witness_hash: Hash
+
+
 class Signature(_Frozen):
     key_id: Ident
     value: SignatureValue
@@ -243,6 +263,21 @@ class MonthResume(_Frozen):
     owner_signature: Signature
 
 
+class RestoreResume(_Frozen):
+    """G21 (E 21.3 R12): the owner ends the RECOVERING state of the restore applied at
+    the witness head ``witness_seq`` (its ``RESTORE_APPLIED`` record has the hash
+    ``applied_hash``) in the ledger ``ledger_id``. ``owner_signature`` is the owner's
+    signature over ``chain.restore_resume_message``, checked as a ``MONTH_RESUME``'s.
+    Until it is written the ledger takes no ``ALLOCATE``, ``CALL_HOLD`` or
+    ``HOLD_NEXT_MONTH``. It moves no sum and starts nothing again."""
+
+    kind: Literal["RESTORE_RESUME"] = "RESTORE_RESUME"
+    ledger_id: Ident
+    witness_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
+    applied_hash: Hash
+    owner_signature: Signature
+
+
 AnyBody = (
     EnvelopeOpen
     | EnvelopeClose
@@ -259,6 +294,8 @@ AnyBody = (
     | AppliedRestore
     | FirstStartRecord
     | RevocationRecorded
+    | OutcomeUnknown
+    | RestoreResume
 )
 
 Body = Annotated[
@@ -276,7 +313,9 @@ Body = Annotated[
     | AllocationSeal
     | AppliedRestore
     | FirstStartRecord
-    | RevocationRecorded,
+    | RevocationRecorded
+    | OutcomeUnknown
+    | RestoreResume,
     Field(discriminator="kind"),
 ]
 
@@ -311,6 +350,10 @@ def idempotency_key(body: AnyBody) -> str:
         return "first_start"
     if isinstance(body, RevocationRecorded):
         return f"revocation:{body.revocation_gen}"
+    if isinstance(body, OutcomeUnknown):
+        return f"outcome_unknown:{body.subject}:{body.ref_id}:{body.witness_seq}"
+    if isinstance(body, RestoreResume):
+        return f"restore_resume:{body.witness_seq}"
     return f"release:{body.release_id}"
 
 

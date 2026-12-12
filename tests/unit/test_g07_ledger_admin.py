@@ -1121,6 +1121,8 @@ def test_the_stopped_list_is_the_safe_side_records() -> None:
     # G15 changed it again: RESTORE_APPLIED is a sixth, the last record of a restore's
     # application (it moves no sum).
     # G20 changed it again: REVOCATION_RECORDED (a revocation only takes away) joined.
+    # G21 changed it again: OUTCOME_UNKNOWN, a restore's record that moves no sum, joined
+    # (the owner's RESTORE_RESUME stays out, as MONTH_RESUME).
     assert (
         frozenset(
             {
@@ -1131,6 +1133,7 @@ def test_the_stopped_list_is_the_safe_side_records() -> None:
                 "ALLOCATION_SEAL",
                 "RESTORE_APPLIED",
                 "REVOCATION_RECORDED",
+                "OUTCOME_UNKNOWN",
             }
         )
         == ledger_admin.STOPPED_ALLOWED

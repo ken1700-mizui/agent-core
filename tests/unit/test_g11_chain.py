@@ -27,7 +27,11 @@ import pytest
 
 from agent_core.adapters.p1_folder import P1Folder, WitnessFolder
 from agent_core.ports.witness import CostCheckpointBody, SpendReleaseBody, witness_hash
-from agent_core.runtime.restore_gate import WitnessHeadMark, epoch_bound_action
+from agent_core.runtime.restore_gate import (
+    RestoreRefusedError,
+    WitnessHeadMark,
+    epoch_bound_action,
+)
 from agent_core.safety.revocation import (
     Evidence,
     EvidenceKind,
@@ -40,7 +44,7 @@ from agent_core.spend.chain import entry_hash
 from agent_core.spend.errors import SpendRefusedError
 from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
-from agent_core.spend.types import MonthStop, SignedEntry, UsageFloor
+from agent_core.spend.types import Allocate, MonthStop, SignedEntry, UsageFloor
 from agent_core.types.safety import SecretKey
 from agent_core_egress.check import Approval
 from agent_core_egress.destination import DataLabel
@@ -855,6 +859,63 @@ def test_s6_after_a_restore_old_approvals_and_spent_budget_do_not_come_back() ->
     assert result.sent
     assert _wire(restored)[0].endswith(body)
     assert len(_wire(restored)) == 1
+
+
+def test_s6_after_a_restore_p1_recovers_until_the_owner_signs_and_a_new_approval_sends() -> None:
+    """G21 (R9, R12): a call in flight at the backup is OUTCOME_UNKNOWN after the
+    restore, counted in full and not sent again; P1 starts RECOVERING and passes no new
+    Run until the owner's signed resume is in the ledger; then a new approval sends."""
+    chain = _running()
+    body = body_of("a call in flight at the backup")
+    flying = chain.call("run-1", chain.owner_approves(body, max_cost=40), body=body)
+    assert flying.sent
+    backup = chain.backup()  # the call's hold is in the backup, its answer is not
+    chain.answer(flying, actual=30)
+    chain.finish_run("run-1")
+    decision, restored = chain.restore(backup)
+    assert decision.open
+    run_1 = next(a for a in restored.state().allocations() if a.run_id == "run-1")
+    unknown = [e.body for e in restored.raw_store.entries if e.body.kind == "OUTCOME_UNKNOWN"]
+    assert [(u.subject, u.alloc_id, u.amount) for u in unknown] == [
+        ("CALL_HOLD", run_1.alloc_id, 40)
+    ]
+    assert run_1.sealed
+    assert run_1.usage == 100  # counted in full
+    # R12: RECOVERING. The entrance says STOPPED, the ledger alone says RECOVERING.
+    assert restored.state().recovering == decision.witness_head
+    assert _reason(lambda: restored.start_run("plan-2", "run-2")) == "STOPPED"
+    with pytest.raises(SpendRefusedError, match=r"^RECOVERING$"):
+        restored.state().check(
+            Allocate(
+                alloc_id="alloc-x",
+                run_plan_id="plan-x",
+                run_id="run-x",
+                env_id=run_1.env_id,
+                month=DEC,
+                amount_max=1,
+            )
+        )
+    assert restored.restore_app is not None
+    with pytest.raises(RestoreRefusedError, match=r"^OWNER_RESUME_NOT_RECORDED$"):
+        restored.restore_app.owner_resume()
+    # the Run that ran before the crash is not run again, nor its call sent again
+    assert restored.entrance is not None
+    assert restored.entrance.open_runs == ()
+    assert _wire(restored) == []
+    restored.owner_resumes_after_restore()  # the owner signs RESTORE_RESUME
+    assert restored.raw_store.entries[-1].body.kind == "RESTORE_RESUME"
+    assert restored.state().recovering is None
+    assert _wire(restored) == []  # the resume sends nothing on its own
+    # the old approval stays void; a new envelope and approval in the new epoch send
+    assert _reason(lambda: restored.start_run("plan-2", "run-2")) == "EPOCH_STALE"
+    restored.owner_opens_envelope("envl-2", amount=200, monthly_cap=300)
+    restored.owner_spend_approval(("plan-4", 100), approval_id="appr-2")
+    restored.start_run("plan-4", "run-4", approval_id="appr-2")
+    new_body = body_of("a draft after the owner's resume")
+    result = restored.call("run-4", restored.owner_approves(new_body, max_cost=40), body=new_body)
+    assert result.sent
+    assert len(_wire(restored)) == 1
+    assert _wire(restored)[0].endswith(new_body)
 
 
 def test_s6_an_exact_approval_from_before_the_crash_is_not_valid_again() -> None:

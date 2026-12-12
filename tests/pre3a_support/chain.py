@@ -80,7 +80,7 @@ from agent_core.safety.sag_checks import fingerprint as sag_fingerprint
 from agent_core.spend.admin_client import LedgerAdminStore
 from agent_core.spend.approval import RunPlan, RunRequest, SpendApproval
 from agent_core.spend.binding import BindingBook, RunPlanBinding
-from agent_core.spend.chain import entry_hash, month_resume_message
+from agent_core.spend.chain import entry_hash, month_resume_message, restore_resume_message
 from agent_core.spend.errors import SpendRefusedError
 from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.month import BudgetMonthConfig, CallGate
@@ -216,6 +216,23 @@ def egress_labels(labels: frozenset[DataLabel]) -> frozenset[Label]:
     """GAP-3: the SAG and the Gateway each have their own label enum (same values). The
     tests name the Gateway's; the entrance takes the SAG's and its sealer maps back."""
     return frozenset(Label(label.value) for label in labels)
+
+
+def owner_resumes_restore(
+    ledger: SpendLedger, witness_seq: int, *, signer: HmacSha256Signer | None = None
+) -> SignedEntry:
+    """G21 (R12): the owner (``signer``, the chain's owner by default) signs the
+    ``RESTORE_RESUME`` of the restore applied at ``witness_seq`` in ``ledger`` and the
+    ledger records it."""
+    applied = ledger.state().entry_by_key(f"restore_applied:{witness_seq}")
+    assert applied is not None
+    assert ledger.ledger_id is not None
+    signature = (signer or owner_signer()).sign(
+        restore_resume_message(
+            ledger_id=ledger.ledger_id, witness_seq=witness_seq, applied_hash=entry_hash(applied)
+        )
+    )
+    return ledger.resume_after_restore(witness_seq=witness_seq, owner_signature=signature)
 
 
 def witness_writer_for(ledger: SpendLedger) -> WitnessWriter:
@@ -928,9 +945,14 @@ class Chain:
 
     def owner_resumes_after_restore(self) -> None:
         """R5: only the owner lifts the stop a restore leaves (the part refuses a
-        blocked restore and one that was not applied)."""
-        assert self.restore_app is not None
-        self.restore_app.owner_resume()
+        blocked restore and one that was not applied). G21 (R12): the owner signs the
+        ``RESTORE_RESUME`` of the restore, the ledger records it, then the part lifts
+        its stop."""
+        app = self.restore_app
+        assert app is not None
+        if self.state().entry_by_key(f"restore_applied:{app.witness_head}") is not None:
+            owner_resumes_restore(self.ledger, app.witness_head)  # none when blocked
+        app.owner_resume()
 
     def reconcile(self, result: CallResult, *, actual: int) -> None:
         """Later the real cost is learned: the pending amount becomes the confirmed one."""

@@ -55,6 +55,7 @@ from pre3a_support.chain import (
     Backup,
     Chain,
     body_of,
+    owner_resumes_restore,
     owner_signer,
     p1_signer,
     witness_writer_for,
@@ -240,6 +241,7 @@ def test_p136_with_a_floor_equal_to_the_usage_no_new_room_appears() -> None:
     store, a = _restored_store(cap=100)
     ledger, _ = _ledger(store, start=LedgerStart.restart())
     _apply(ledger, usage_floor={DEC: 100})
+    owner_resumes_restore(ledger, 9)  # G21 changed: RECOVERING until the owner resumes
     _charge(ledger, a, 2, 10, 0)
     assert _reason(lambda: ledger.release(alloc_id=a, release_id="r-1", release_amount=90)) == (
         "ALLOCATION_SEALED"
@@ -641,6 +643,9 @@ class _CountingLedger:
         self.calls += 1
         return f"result-{self.calls}"
 
+    def restore_resumed(self, witness_seq: int) -> bool:
+        return False  # G21: the protocol's question (R12); no owner resume here
+
 
 class _Book:
     def void_approval(self, approval_id: str) -> None:
@@ -852,6 +857,7 @@ def test_the_handles_of_one_restart_open_together() -> None:
     assert _reason(lambda: _alloc(two, 2)) == "RESTORE_NOT_APPLIED"
     _apply(one)
     assert (one.restore_pending, two.restore_pending) == (False, False)
+    owner_resumes_restore(two, 9)  # G21 changed: RECOVERING until the owner resumes (R12)
     _alloc(two, 2)
     # a handle of another restart on the same store is still shut
     three, _ = _ledger(store, start=LedgerStart.restart())

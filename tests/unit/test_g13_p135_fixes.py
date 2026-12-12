@@ -71,6 +71,7 @@ from pre3a_support.chain import (
     Backup,
     Chain,
     body_of,
+    owner_resumes_restore,
 )
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
 from pre3a_support.gate_requests import DEST as GATE_DEST
@@ -489,9 +490,11 @@ def test_a_seal_goes_through_the_admin_channel_while_stopped() -> None:
     # a seal only raises what is counted, and a restore writes it while stopped
     # (G15: RESTORE_APPLIED, the last record of a restore's application, joined the list)
     # G20 changed it again: REVOCATION_RECORDED (a revocation only takes away) joined.
+    # G21 changed it again: OUTCOME_UNKNOWN (a restore's record, no sum moves) joined.
     assert (
         frozenset(
             {
+                "OUTCOME_UNKNOWN",
                 "ENVELOPE_CLOSE",
                 "CHARGE",
                 "MONTH_STOP",
@@ -546,6 +549,7 @@ def test_p135_the_ledger_alone_after_a_restore_gives_no_rest_back(cap: int) -> N
     real_use = 70
     done = _apply(ledger)
     assert (done.sealed, done.floors, done.closed) == ((a,), (), ("envl-1",))
+    owner_resumes_restore(ledger, 9, signer=_owner())  # G21 changed: RECOVERING until resumed
     assert _view(ledger, a) == (10, 90, True)
     for amount in (90, 1):
         with _refused("ABOVE_ALLOCATION"):
@@ -642,10 +646,14 @@ def test_apply_restore_writes_the_month_stop_a_seal_owes() -> None:
 class _Ledger:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.resumed: set[int] = set()  # G21: the witness seqs the owner resumed
 
     def apply_restore(self, **kw: Any) -> str:
         self.calls.append(kw)
         return "ledger-result"
+
+    def restore_resumed(self, witness_seq: int) -> bool:
+        return witness_seq in self.resumed
 
 
 class _Bindings:
@@ -727,6 +735,10 @@ def test_a_restore_is_stopped_until_it_is_applied_and_the_owner_resumes() -> Non
     assert (app.stopped, app.applied) == (True, True)
     with _restore_refused("STOPPED"):  # applied, and still stopped: only the owner lifts it
         app.check()
+    # G21 changed this expectation: the owner's resume must be in the ledger first (R12)
+    with _restore_refused("OWNER_RESUME_NOT_RECORDED"):
+        app.owner_resume()
+    ledger.resumed.add(9)
     app.owner_resume()
     assert not app.stopped
     app.check()
@@ -758,7 +770,9 @@ def test_a_restore_whose_application_fails_stays_stopped() -> None:
     assert not app.applied
     with _restore_refused("RESTORE_NOT_APPLIED"):
         app.owner_resume()
-    app.apply(ledger=_Ledger(), bindings=_Bindings(), witness=_Witness())  # tried again
+    again = _Ledger()
+    app.apply(ledger=again, bindings=_Bindings(), witness=_Witness())  # tried again
+    again.resumed.add(9)  # G21: the owner's resume is in the ledger (R12)
     app.owner_resume()
     with pytest.raises(TypeError):
         restore_gate.RestoreApplication("open")  # type: ignore[arg-type]

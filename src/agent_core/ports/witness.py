@@ -70,16 +70,35 @@ class MonthTotal(_Model):
     held: Count
 
 
+class EnvelopeMark(_Model):
+    """G21 (E 21.4 ``envelope_state``): one envelope's state in the ledger."""
+
+    envelope_id: _Id
+    state: Literal["OPEN", "CLOSED"]
+
+
 class CostCheckpointBody(_Model):
+    """The ledger's head and month totals. G21: ``ledger_root`` is the Merkle root of
+    the ledger's records 1..``ledger_seq`` (``spend.chain.merkle_root``, E 21.3 R1) and
+    ``envelopes`` the state of every envelope of the ledger (E 21.4), sorted by id.
+    Both are left out of the signed message while ``None``, so a checkpoint without
+    them signs the bytes it signed before G21."""
+
     kind: Literal["COST_CHECKPOINT"]
     ledger_seq: _Seq
     ledger_hash: _Hash
     months: tuple[MonthTotal, ...]
+    ledger_root: _Hash | None = None
+    envelopes: tuple[EnvelopeMark, ...] | None = None
 
     @model_validator(mode="after")
     def _one_per_month(self) -> CostCheckpointBody:
         if len({m.month for m in self.months}) != len(self.months):
             raise ValueError("MONTH_TWICE")
+        if self.envelopes is not None:
+            ids = [m.envelope_id for m in self.envelopes]
+            if ids != sorted(set(ids)):
+                raise ValueError("envelopes are sorted and named once")
         return self
 
 
@@ -129,7 +148,8 @@ class WitnessRecord(_Model):
 
 def witness_message(*, seq: int, prev_hash: str, body: WitnessBody) -> bytes:
     """What P1 signs for a record at ``seq`` after ``prev_hash``."""
-    document = {"v": 1, "seq": seq, "prev_hash": prev_hash, "body": body.model_dump(mode="json")}
+    body_json = body.model_dump(mode="json", exclude_none=True)  # G21: absent while None
+    document = {"v": 1, "seq": seq, "prev_hash": prev_hash, "body": body_json}
     text = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return _DOMAIN + text.encode("ascii")
 

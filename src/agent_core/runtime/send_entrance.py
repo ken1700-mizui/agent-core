@@ -123,6 +123,7 @@ from typing import Protocol
 from agent_core.ports.witness import (
     GENESIS_HASH,
     CostCheckpointBody,
+    EnvelopeMark,
     GenerationFloorBody,
     MonthTotal,
     SpendAllocationBody,
@@ -556,7 +557,8 @@ class WitnessWriter:
     that fails, is refused, or whose outcome is not known) stops ``ledger``'s spending
     (G18) and is raised; the stop's reason says where it failed. ``checkpoint`` writes
     the ledger's head and month totals (``COST_CHECKPOINT``), ``floor`` a generation
-    floor (``GENERATION_FLOOR``)."""
+    floor (``GENERATION_FLOOR``). G21: the checkpoint carries the Merkle root of the
+    ledger's records (E 21.3 R1) and the state of every envelope (E 21.4)."""
 
     def __init__(
         self,
@@ -628,6 +630,11 @@ class WitnessWriter:
                 ledger_seq=head.seq,
                 ledger_hash=entry_hash(head),
                 months=month_totals(state),
+                ledger_root=state.ledger_root(),  # G21 (R1)
+                envelopes=tuple(  # G21 (E 21.4)
+                    EnvelopeMark(envelope_id=envelope_id, state=mark)
+                    for envelope_id, mark in state.envelope_states()
+                ),
             )
         )
 

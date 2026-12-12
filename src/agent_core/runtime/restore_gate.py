@@ -91,7 +91,7 @@ from agent_core.ports.witness import (
     witness_hash,
     witness_message,
 )
-from agent_core.spend.chain import entry_hash
+from agent_core.spend.chain import entry_hash, merkle_root
 from agent_core.spend.types import SignedEntry
 from agent_core.types.values import MAX_INT64, Epoch, PolicyVersion
 
@@ -199,6 +199,10 @@ class RestoreDecision:
     # G12: the hash of the witness record at ``witness_head`` when the gate is open:
     # what a ``USAGE_FLOOR`` record of the Spend Ledger names (None when blocked).
     witness_head_hash: str | None = None
+    # G21 (E 21.4): envelopes the witness saw (in its last checkpoint) that the restored
+    # ledger does not hold: opened after the backup. Reported; they are not in the
+    # restored ledger, so nothing can be allocated from them.
+    envelopes_after_backup: tuple[str, ...] = ()
     # G16: the gate's seal over every field above. Only ``decide_restore`` sets it; a
     # decision built by hand, or copied with other values (``dataclasses.replace``), has
     # none, and ``RestoreApplication`` takes no decision without it.
@@ -236,6 +240,7 @@ class RestoreDecision:
             f"source={c.source}"
             for c in self.ledger_corrections
         )
+        lines.extend(f"ENVELOPE_AFTER_BACKUP envelope={e}" for e in self.envelopes_after_backup)
         return tuple(lines)
 
     def accepts_permit(self, owner_epoch: int, access_epoch: int) -> bool:
@@ -270,6 +275,7 @@ def _seal_of(decision: RestoreDecision) -> bytes:
         decision.ledger_seq_witnessed,
         [[c.month, c.restored, c.corrected, c.source] for c in decision.ledger_corrections],
         decision.witness_head_hash,
+        list(decision.envelopes_after_backup),
     ]
     text = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hmac.new(_SEAL_KEY, text.encode(), hashlib.sha256).digest()
@@ -300,6 +306,8 @@ def _holds_together(records: tuple[WitnessRecord, ...], verifier: WitnessVerifie
     ledger_hashes: dict[int, str] = {}
     confirmed: dict[str, int] = {}
     floor: GenerationFloorBody | None = None
+    roots: dict[int, str] = {}
+    envelopes: dict[str, str] | None = None
     for i, record in enumerate(records, start=1):
         if record.seq != i or record.prev_hash != prev:
             return False
@@ -331,6 +339,25 @@ def _holds_together(records: tuple[WitnessRecord, ...], verifier: WitnessVerifie
             if any(now.get(month, 0) < amount for month, amount in confirmed.items()):
                 return False
             confirmed = now
+            # G21 (R1): once the witness carries the root it always does; one root a seq
+            if body.ledger_root is None:
+                if roots:
+                    return False
+            elif roots.setdefault(ledger_seq, body.ledger_root) != body.ledger_root:
+                return False
+            # G21 (E 21.4): an envelope is never forgotten, and a closed one never reopens
+            if body.envelopes is None:
+                if envelopes is not None:
+                    return False
+            else:
+                states: dict[str, str] = {m.envelope_id: m.state for m in body.envelopes}
+                for envelope_id, state in (envelopes or {}).items():
+                    if envelope_id not in states or (state, states[envelope_id]) == (
+                        "CLOSED",
+                        "OPEN",
+                    ):
+                        return False
+                envelopes = states
         else:
             if floor is not None and any(
                 getattr(body, name) < getattr(floor, name) for name in _GENERATIONS
@@ -373,6 +400,8 @@ def decide_restore(
     policy: PolicyVersionBody | None = None
     checkpoint: CostCheckpointBody | None = None
     checkpoints: dict[int, str] = {}
+    roots: dict[int, str] = {}  # G21 (R1)
+    envelope_marks: dict[int, frozenset[str]] = {}  # G21 (E 21.4): ids by ledger seq
     floor: GenerationFloorBody | None = None
     allocations: dict[str, SpendAllocationBody] = {}
     used: dict[str, int] = {}
@@ -383,6 +412,10 @@ def decide_restore(
         elif isinstance(body, CostCheckpointBody):
             checkpoint = body
             checkpoints[body.ledger_seq] = body.ledger_hash
+            if body.ledger_root is not None:
+                roots[body.ledger_seq] = body.ledger_root
+            if body.envelopes is not None:
+                envelope_marks[body.ledger_seq] = frozenset(m.envelope_id for m in body.envelopes)
         elif isinstance(body, SpendAllocationBody):
             allocations[body.allocation_id] = body
         elif isinstance(body, SpendReleaseBody):
@@ -431,6 +464,20 @@ def decide_restore(
         blocked.append("LEDGER_FORKED")  # at any checkpoint the ledger reaches (G10)
     elif ledger.head_seq < checkpoint.ledger_seq:
         rolled_back = True
+    # G21 (E 21.3 R1): every witnessed root the restored ledger reaches is the root of
+    # its records 1..seq, so no record of the backup differs from what was witnessed
+    # (the hashes at the checkpoint seqs alone do not show an earlier record changed).
+    reached = sorted(seq for seq in roots if seq <= ledger.head_seq)
+    if reached:
+        hashes = [ledger.hash_at(seq) for seq in range(1, reached[-1] + 1)]
+        if any(merkle_root(hashes[:seq]) != roots[seq] for seq in reached):
+            blocked.append("LEDGER_ROOT_MISMATCH")
+    # G21 (E 21.4): the restored ledger holds every envelope the witness saw at a ledger
+    # seq it reaches; the ones of later checkpoints were opened after the backup.
+    held = restored.envelope_ids
+    if any(not ids <= held for seq, ids in envelope_marks.items() if seq <= ledger.head_seq):
+        blocked.append("ENVELOPE_NOT_RESTORED")
+    last_marks = envelope_marks[max(envelope_marks)] if envelope_marks else frozenset()
 
     # R11: past every generation the restored state or the witness has seen.
     new: Generations | None = None
@@ -491,6 +538,7 @@ def decide_restore(
             void_approvals=restored.approval_ids,
             void_envelopes=restored.envelope_ids,
             witness_head_hash=witness_hash(records[head - 1]) if head else None,
+            envelopes_after_backup=tuple(sorted(last_marks - held)),
         )
     )
 
@@ -539,6 +587,10 @@ class RestoreLedger(Protocol):
         usage_floor: Mapping[str, int],
         void_envelopes: Collection[str],
     ) -> object: ...
+
+    def restore_resumed(self, witness_seq: int) -> bool:
+        """G21 (R12): the owner's ``RESTORE_RESUME`` of that restore is in the ledger."""
+        ...
 
 
 class RestoreBindings(Protocol):
@@ -642,8 +694,10 @@ class RestoreApplication:
 
     ``check`` is asked before anything is started, spent or sent: it raises while the
     restore is blocked, and while it is ``STOPPED`` (R5). ``owner_resume`` lifts the
-    stop: never for a blocked restore, and only after ``apply`` went through. That the
-    resume is the owner's is for the caller to establish.
+    stop: never for a blocked restore, only after ``apply`` went through, and only when
+    the ledger it applied to holds the owner's signed ``RESTORE_RESUME`` of this restore
+    (G21, R12: ``SpendLedger.resume_after_restore``; ``OWNER_RESUME_NOT_RECORDED``
+    otherwise). Until then the ledger itself is RECOVERING and takes no new spending.
 
     The application is the start mark of a restored P1 (G14): ``apply`` remembers the
     ledger and the binding book it was given, ``admits`` answers the send entrance
@@ -670,6 +724,7 @@ class RestoreApplication:
         self._floor_done: object | None = None
         self._applied = False
         self._resumed = False
+        self._resume_ledger: RestoreLedger | None = None
         self._bound: tuple[object, object] | None = None
         self._claimed = False
 
@@ -750,6 +805,7 @@ class RestoreApplication:
             )
             self._ledger_done = (ledger, result)
         acks = tuple(pep.revoke(new.revocation_gen) for pep in peps)
+        self._resume_ledger = ledger
         self._applied = True
         self._bound = (ledger, bindings)
         return AppliedRestore(void_approvals=voided, ledger=result, acks=acks)
@@ -764,6 +820,9 @@ class RestoreApplication:
     def owner_resume(self) -> None:
         if self._decision.blocked:
             raise RestoreRefusedError("RESTORE_BLOCKED")
-        if not self._applied:
+        ledger = self._resume_ledger
+        if not self._applied or ledger is None:
             raise RestoreRefusedError("RESTORE_NOT_APPLIED")
+        if ledger.restore_resumed(self._decision.witness_head) is not True:
+            raise RestoreRefusedError("OWNER_RESUME_NOT_RECORDED")  # G21 (R12)
         self._resumed = True

@@ -62,6 +62,7 @@ from pre3a_support.chain import (
     action_digest,
     bare,
     body_of,
+    owner_resumes_restore,
     owner_signer,
     p1_signer,
     witness_writer_for,
@@ -912,6 +913,9 @@ def test_a_handle_built_after_a_restart_gives_no_new_spending_before_the_restore
     assert isinstance(last, AppliedRestore)
     assert (last.witness_seq, last.witness_hash) == (9, WH)
     assert (ledger.after_restart, ledger.restore_pending) == (True, False)
+    # G21 changed this expectation: RECOVERING until the owner's signed resume (R12)
+    assert _reason(lambda: _alloc(ledger, 2)) == "RECOVERING"
+    owner_resumes_restore(ledger, 9)
     # from here the ledger's own rules decide again: the old allocation is sealed, a new
     # one is given
     assert _reason(lambda: ledger.hold_call(alloc_id=a, hold_id="h3", month=DEC, amount=1)) == (
@@ -977,6 +981,8 @@ def test_the_application_is_recorded_once_per_witness_head() -> None:
     assert _pending(other)
     assert len(store.entries) == count
     # a later restore (another witness head) is a new record
+    owner_resumes_restore(ledger, 9)  # G21 changed: RECOVERING until the owner resumes
+    count = len(store.entries)
     _alloc(ledger, 3)
     later, _ = _ledger(store, after_restart=True)
     done = _apply(later, seq=12)
@@ -1157,6 +1163,7 @@ def test_a_restored_p1s_ledger_refuses_a_direct_hold_until_the_restore_is_applie
     applied = restored.raw_store.entries[-1].body
     assert isinstance(applied, AppliedRestore)
     assert applied.witness_seq == decision.witness_head
+    owner_resumes_restore(restored.ledger, decision.witness_head)  # G21 changed: R12
     # (what the old allocation may still take is the seal's rule, G13)
     assert (
         _reason(

@@ -75,6 +75,7 @@ from pre3a_support.chain import (
     action_digest,
     bare,
     body_of,
+    owner_resumes_restore,
     witness_writer_for,
 )
 from pre3a_support.egress_fakes import FakePepInstances, FakeTransport
@@ -1040,6 +1041,10 @@ def test_the_application_knows_the_ledger_it_was_applied_to() -> None:
     app.bound_to(ledger=restored.ledger, bindings=restored.book)
     with pytest.raises(RestoreRefusedError, match="STOPPED"):
         app.admits(ledger=restored.ledger, bindings=restored.book)
+    # G21 changed this expectation: the owner's signed resume goes into the ledger first
+    with pytest.raises(RestoreRefusedError, match="OWNER_RESUME_NOT_RECORDED"):
+        app.owner_resume()
+    owner_resumes_restore(restored.ledger, decision.witness_head)
     app.owner_resume()
     app.admits(ledger=restored.ledger, bindings=restored.book)
     with pytest.raises(RestoreRefusedError, match="RESTORE_OTHER_LEDGER"):
