@@ -146,5 +146,7 @@
     - B10（変更を写しでなくメモリの帳に直に当てる）：両 UID で残る。書けなかった時は必ず file から読み直す（`_stale`）ので、外からは同じに見える。写しは「帳の操作が途中まで変えてから拒む」時の守りで、今の `BindingBook` の操作は拒む前に何も変えない。同値として扱う。
     - F09（親の持ち主に root を許さない）：uid0 だけで残る（uid0 では root が P1 自身）。uid1000 では殺される。
 - 静的検査：ruff・ruff format・mypy（470 file）・lint-imports（14 kept）・守る部品の AST（9b3002e と同じ）すべて通る。src の変更は新しい module 1 つだけ。
-- 全体の回帰・秘密の検査は commit の後に書き足す。
+- 全体の回帰（61bf5eb の `tests` 全部、1 回、その UID が持つ git clone の中、SIGINT・SIGHUP の wrapper 経由）：uid1000・uid0 とも 8477 passed、141 deselected、失敗 0、rc 0（G16 の 8388 + 89）。SigIgn 0000000001001000。`/tmp` は 1777 のまま。1 回目の起動は補助の script を写し忘れて clone の直後に止まった（rc 127、試験は 1 本も走っていない。証拠の `work/reg_attempt1/`）。写してから回し直した物が上の結果。
+- 秘密の検査（`tools/secret_scan.py`）：index・commit を 3 回ずつ、worktree を 1 回、すべて rc 0、指摘 0。
+- 証拠：`agent-core-evidence` の `claude/g17-evidence`（main cbf6b60 から）、`reviews/g17/`。
 
