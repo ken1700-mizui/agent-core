@@ -402,8 +402,8 @@ def test_the_folder_holds_only_its_own_names(tmp_path: Path) -> None:
     path = _path(tmp_path)
     _open(path).close()
     assert sorted(p.name for p in path.iterdir()) == sorted(
-        [".lock", FOLDER, LEDGER_HEAD, BINDINGS_HEAD]
-    )
+        [FOLDER, LEDGER_HEAD, BINDINGS_HEAD]
+    )  # G19: no ".lock" (the lock is on the folder itself)
     _write(path, "notes.txt", b"x")
     assert _reason(lambda: _open(path)) == "UNKNOWN_ENTRY"
     (path / "notes.txt").unlink()

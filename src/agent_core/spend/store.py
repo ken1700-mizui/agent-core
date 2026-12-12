@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from agent_core.spend.types import SignedEntry
 
@@ -57,3 +57,16 @@ class SpendLedgerStore(Protocol):
     def append_conditional(self, entry: SignedEntry, expected_head_seq: int) -> AppendResult: ...
 
     def read(self, from_seq: int) -> tuple[SignedEntry, ...]: ...
+
+
+@runtime_checkable
+class SpendingStopStore(Protocol):
+    """G19: a store that keeps the spending stop itself (P1's folder), so that every
+    ledger handle on it shares it, now and later. ``stop_spending`` keeps the first
+    reason. A store without it leaves the stop to the handles of one start
+    (``LedgerStart``)."""
+
+    @property
+    def spending_stopped(self) -> str | None: ...
+
+    def stop_spending(self, reason: str) -> None: ...

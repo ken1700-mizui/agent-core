@@ -211,3 +211,53 @@ G18 で 2・3・6・7 に答えがあった（15 章）。
 - 全体の回帰（904a143 の `tests` 全部、1 回、その UID が持つ git clone の中、SIGINT・SIGHUP の wrapper 経由）：uid1000・uid0 とも 8515 passed、141 deselected、失敗 0、rc 0（G17 の 8477 + 38）。SigIgn 0000000001001000。`/tmp` は 1777 のまま。
 - 秘密の検査（`tools/secret_scan.py`）：src・試験の commit（904a143）と文書の commit の前後で index・commit、すべて rc 0。
 - 証拠：`agent-core-evidence` の `claude/g18-evidence`（main cbf6b60 から）、`reviews/g18/`。
+
+## 16. G19：P137 の直し（追記）
+
+状態：**DRAFT**（独立の点検はまだ）。枝 `dev/pre-3a`、`12140d8` から。元は G19 の指示と P137 の報告（`agent-core-evidence` の `claude/p137-evidence` f5ced4d、`reviews/p137/P137_REPORT.md`）。
+
+### 16.1 低 1：close の失敗
+
+- 台帳・帳の行を足す所（`_append_line`）で、`close` を `except OSError` の内に入れた。行を書き始めた後の close の失敗は「書けたか分からない」（`StoreOutcomeUnknownError`）、書き始める前なら「書けなかった」（`StoreWriteError`）。どちらでも folder は止まる（15.4）。
+- 印の file（`.ledger.head.tmp`・`.bindings.head.tmp`・`.witness_head.json.tmp`）の close と folder の fsync は、前から `_replace` の `except OSError` の内にあり、folder が止まる（試験で確かめた）。
+- 試験：P137 の場面（run 1 を終える時の `bindings.jsonl` の close の失敗の後に、前から結ばれていた run 2 の call）をそのまま赤にした。`bindings.jsonl`・`ledger.jsonl`・3 つの印の file のどれで close が失敗しても、その folder・台帳の取っ手・入口が止まり、run 2 の call は `STOPPED` で 0 byte。close が失敗した行はメモリに取り込まず、folder を開き直した時に読む。
+
+### 16.2 低 2：止まりは folder（store）の単位
+
+- 止まりを取っ手でなく store が持つ。止まりを持てる store（`SpendingStopStore`：`spending_stopped`・`stop_spending`）は P1 の folder の台帳（`LedgerFileStore` → `P1Folder.spending_stopped`）。folder 自身が止まった時（書き込みの失敗）も、その理由が止まりになる（最初の理由を残す）。
+- 同じ folder から作った取っ手、これから作る取っ手（同じ start でも、後で作った別の start でも）は、`ALLOCATE`・`CALL_HOLD`・`HOLD_NEXT_MONTH` を `SPENDING_STOPPED` で拒み、何も書かない。この理由を、復元の前の `RESTORE_NOT_APPLIED` より先に言う。
+- 止まりが解けるのは、新しい `P1Folder` を開いた時だけ（process を作り直して folder を開き直す＝再起動の道。開いた folder は必ず `RESTART` で、復元が当たるまで支出は無い）。
+- 止まりを持たない store（偽物、P3 の store）は、1 つの start（`LedgerStart`）の取っ手が止まりを分け合う。次の start は台帳を読み直し、止まっていない。
+- 止まりの理由：folder が先に止まった時は folder の理由（例 `OPEN_FAILED`）。glue や入口の理由（`BOOK_NOT_WRITTEN` など）は start に残るが、表に出るのは store の最初の理由。
+
+### 16.3 指摘 ⑤：同時に 1 つ
+
+- 同時に 1 つの決まりを、folder そのもの（`O_DIRECTORY` で開いた fd）への `flock` にした。証人の folder も同じ。`.lock` の file はもう作らない。残った `.lock` は決まった名前でないので `UNKNOWN_ENTRY`。
+- 試験：folder を持っている間に `.lock` を消しても（そもそも無い）、別の process は `FOLDER_IN_USE` で開けない。持ち主が閉じれば開ける。P1 の folder と証人の folder の両方で確かめた。
+
+### 16.4 限界として書く指摘（①②④⑥）
+
+- ① checkpoint の無い folder で、台帳の最後の行を消して先頭の印を合わせ、checkpoint も消すと、folder だけでは見分けられない。関門と封で安全側に止まる（使用は下がらず、早い call は `RESTORE`、古い Run は `BINDING`）。同じ uid で folder を書き換えられる者は、folder の確かめの外。
+- ② 同じ ledger id の別の P1 の file 一式は開く（rolled_back、使用は下がらず安全側）。同じ id・同じ鍵の双子は `LEDGER_FORKED` で止まる。帳に MAC が無いので偽の登録行は読めるが、復元後の Run は `EPOCH_STALE` で拒まれる。帳の MAC は鍵の決定（0.2-2）の時に決める。
+- ④ 言語の限界：`copy.copy(LedgerStart)` の写しは同じ start として振る舞える、`_restore_pending` は誰でも下げられる、`restore_gate._sealed` を直に呼べる。どれも同じ process の中の悪いコードで、Python の言葉では防ぎきれない（src から試験の支えを名指す file は 0）。この台帳では `RESTORE_ALREADY_APPLIED` などで止まる。G19 の止まりも同じで、`P1Folder._spending_stopped` を直に消せば解ける。
+- ⑥ 床（floor）の数え方：floor を記録した時の差が残り、後の割り当てに上乗せされる。多めに数える向きで、下回りは無い（安全側）。意図した数え方かは、今の文書には書かれていない。
+
+### 16.5 指摘 ③：手での立て直し
+
+作りの途中や `FIRST_START` の前で落ちた folder は再起動として開き、関門が止める（送信は出ない）。そこから進めるには、folder を手で空からやり直す必要がある。**手での立て直しの手順はオーナーの作業**（手順は今は無い）。
+
+### 16.6 変えた古い試験（期待を変えたもの）
+
+- `test_g17_p1_folder.py`（`test_the_folder_holds_only_its_own_names`）：開いた後の名前の一覧に `.lock` が無い（16.3）。
+- `test_g18_answers.py`（CHARGE が書けない、Run を始める時に帳が書けない）：表に出る止まりの理由が folder の最初の理由（`OPEN_FAILED`）になった。glue の `BOOK_NOT_WRITTEN` は start に残ることを確かめる。拒むこと自体は同じ。
+- `test_g15_receipt_mark.py`（復元が途中で失敗した取っ手）：次の `ALLOCATE` の理由が `RESTORE_NOT_APPLIED` から `SPENDING_STOPPED` になった（止まりを先に言う。G18 からこの取っ手は止まっている）。復元がまだ当たっていないことも確かめる。
+
+### 16.7 試験と結果
+
+- 新しい `tests/unit/test_g19_p137_fixes.py`（15 本）。
+- 赤：12140d8 に新しい試験と期待を変えた試験を置いた木で、両 UID とも 17 failed・193 passed（同じ 17 本）。G19 の試験のうち、ledger の印と証人の印の close（前から止まる）の 2 本だけが通る。
+- 緑：`tests/unit -k "g0 or g1"`、両 UID で 2276 passed（G18 の 2261 + 15）。SigIgn 0000000001001000。
+- 変異（変えた所だけ、両 UID）：1 回目 24 個、両 UID とも 22 を殺した。残り：
+  - C02（close の失敗を「書けなかった」と取る）：試験に、close が失敗した時の答えの理由（帳は `WRITE_OUTCOME_UNKNOWN`、台帳は読み直して `UNAVAILABLE`）を足し、2 回目で両 UID とも殺した。
+  - H09（`_write` の確かめを start の止まりだけにする）：両 UID で残る。支出の 3 つの操作は、`_write` の前に `_no_spending_before_the_restore` で同じ止まり（store と start の両方）を確かめて拒むので、外からは同じに見える。`_write` の確かめは後の呼び手への守りとして残し、同値として扱う。
+- 静的検査：ruff・ruff format・mypy（479 file）・lint-imports（14 kept）・守る部品の AST（12140d8 と同じ）すべて通る。

@@ -65,6 +65,11 @@ use, P1's mark of the witness head) stops the handle with ``stop_spending``. Rec
 what already happened (``CHARGE``, ``RELEASE``, the stops) are still tried. A read that
 fails before a record was handed over does not stop the handle.
 
+The stop is not one handle's (G19): a store that keeps a stop (``SpendingStopStore``:
+P1's folder) keeps it for every handle on it, now and later, until P1 is started again
+(a new process opens the folder again); another store leaves it to the handles of one
+start (``LedgerStart``), until the next start reads the ledger back.
+
 The start is always told (G16): every handle is opened with a ``LedgerStart``, made by
 ``LedgerStart.first()`` or ``LedgerStart.restart()``; there is no default, so no handle
 exists that was "not told". The handles of one start of P1 are given the same object.
@@ -105,6 +110,7 @@ from agent_core.spend.signer import Signer
 from agent_core.spend.state import SpendLedgerState, fold, fold_more, valid_ledger_id
 from agent_core.spend.store import (
     AppendStatus,
+    SpendingStopStore,
     SpendLedgerStore,
     StoreOutcomeUnknownError,
     StoreReadError,
@@ -156,7 +162,14 @@ class LedgerStart:
     one. The handles of one start share it: what one of them learns or applies (the
     first look at the store, the restore) holds for all of them."""
 
-    __slots__ = ("_first_look", "_first_recorded", "_kind", "_restore_pending", "_start_id")
+    __slots__ = (
+        "_first_look",
+        "_first_recorded",
+        "_kind",
+        "_restore_pending",
+        "_spending_stopped",
+        "_start_id",
+    )
 
     def __init__(self, kind: Literal["FIRST", "RESTART"], made: object = None) -> None:
         if made is not _MADE or kind not in ("FIRST", "RESTART"):
@@ -165,6 +178,7 @@ class LedgerStart:
         self._restore_pending = kind == "RESTART"
         self._first_look: int | None = None  # the head seq of the first read
         self._first_recorded = False
+        self._spending_stopped: str | None = None
         self._start_id = secrets.token_hex(16)
 
     @classmethod
@@ -198,6 +212,15 @@ class LedgerStart:
         """Told to be a first start, but its first read found a ledger with records:
         no new spending, ever."""
         return self._kind == "FIRST" and bool(self._first_look)
+
+    @property
+    def spending_stopped(self) -> str | None:
+        """G19: why the handles of this start give no new spending any more, or None."""
+        return self._spending_stopped
+
+    def _stop_spending(self, reason: str) -> None:
+        if self._spending_stopped is None:
+            self._spending_stopped = reason
 
     def _looked(self, head_seq: int) -> None:
         if self._first_look is None:
@@ -256,7 +279,6 @@ class SpendLedger:
         self._mark: SpendLedgerState | None = None
         self._saved_head = -1
         self._start = start
-        self._spending_stopped: str | None = None
 
     @property
     def ledger_id(self) -> str | None:
@@ -281,17 +303,26 @@ class SpendLedger:
     def spending_stopped(self) -> str | None:
         """G18: why this handle gives no new spending any more (a write that failed), or
         None."""
-        return self._spending_stopped
+        store = self._store
+        if isinstance(store, SpendingStopStore):  # G19: the folder's stop
+            held = store.spending_stopped
+            if held is not None:
+                return held
+        return self._start.spending_stopped
 
     def stop_spending(self, reason: str) -> None:
         """G18: give no new spending from now on (see the module text). The first reason
-        is kept."""
+        is kept. G19: the stop is kept by the store when it keeps one (P1's folder: every
+        handle on it, now and later), else by this handle's start (every handle of it)."""
         if not reason:
             raise ValueError("reason")
-        if self._spending_stopped is None:
-            self._spending_stopped = reason
+        if isinstance(self._store, SpendingStopStore):
+            self._store.stop_spending(reason)
+        self._start._stop_spending(reason)
 
     def _no_spending_before_the_restore(self) -> None:
+        if self.spending_stopped is not None:  # G19: the stop is said first
+            raise SpendRefusedError("SPENDING_STOPPED")
         if self._start.restore_pending:
             raise SpendRefusedError("RESTORE_NOT_APPLIED")
 
@@ -706,7 +737,7 @@ class SpendLedger:
     ) -> SignedEntry:
         """``guard`` is asked before a new record is appended; ``found_guard`` (G13) before
         a record already stored under the key is handed back, on the state it is in."""
-        if body.kind in _SPENDING and self._spending_stopped is not None:
+        if body.kind in _SPENDING and self.spending_stopped is not None:
             raise SpendRefusedError("SPENDING_STOPPED")  # G18; nothing is written
         handed = [False]
         try:

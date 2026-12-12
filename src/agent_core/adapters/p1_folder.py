@@ -29,11 +29,13 @@ The folder (``open``):
 - the folder that really holds it (``..`` of the opened folder, whatever the path says)
   must belong to P1 or root, sticky or not, and let no group or other user write in it
   unless it is sticky (``PARENT_NOT_PRIVATE``; the check of G06g-add1);
-- one ``P1Folder`` (``WitnessFolder``) at a time holds the folder (an exclusive lock on ``.lock``:
-  ``FOLDER_IN_USE``); ``close`` lets it go, as the end of the process does;
-- it holds only the names above, their temporary files and ``.lock``
-  (``UNKNOWN_ENTRY``); ``folder.json`` names the ledger (``OTHER_LEDGER``) and is
-  written last when an empty folder is first opened, after both head marks (seq 0).
+- one ``P1Folder`` (``WitnessFolder``) at a time holds the folder: an exclusive lock on
+  the folder itself, through the descriptor it was opened with (``FOLDER_IN_USE``; G19:
+  no ``.lock`` file anyone of the same UID could remove); ``close`` lets it go, as the
+  end of the process does;
+- it holds only the names above and their temporary files (``UNKNOWN_ENTRY``);
+  ``folder.json`` names the ledger (``OTHER_LEDGER``) and is written last when an empty
+  folder is first opened, after both head marks (seq 0).
 
 Every file is opened without following a symlink and without waiting, and must be a
 regular file of the current effective UID with no bit of ``0o077`` and one link
@@ -123,7 +125,6 @@ BINDINGS_HEAD = "bindings.head"
 WITNESS_HEAD = "witness_head.json"
 CHECKPOINT = "checkpoint.json"
 FOLDER = "folder.json"
-LOCK = ".lock"
 _FILES = (LEDGER, LEDGER_HEAD, BINDINGS, BINDINGS_HEAD, CHECKPOINT, FOLDER)
 _WITNESS_FILES = (WITNESS_HEAD,)
 _BINDINGS_DOMAIN = b"agent-core/v1/p1-folder/bindings\x00"
@@ -177,7 +178,7 @@ class HeadMark:
 
 @dataclass(frozen=True)
 class FolderCopy:
-    """Every file of the folder (``.lock`` and temporary files left out), as bytes."""
+    """Every file of the folder (temporary files left out), as bytes."""
 
     ledger_id: str
     files: Mapping[str, bytes]
@@ -254,11 +255,10 @@ class _PrivateFolder:
         self._max = max_bytes
         self._stopped: str | None = None
         self._dir = -1
-        self._lock = -1
         self._dir = _open_folder(self.path)
         try:
-            self._lock = self._take_lock()
-            found = set(os.listdir(self._dir)) - {LOCK} - _temporary(self.names)
+            self._take_lock()
+            found = set(os.listdir(self._dir)) - _temporary(self.names)
             if found - set(self.names):
                 raise P1FolderError("UNKNOWN_ENTRY")
         except BaseException:
@@ -273,10 +273,9 @@ class _PrivateFolder:
         return self._stopped
 
     def close(self) -> None:
-        for fd in (self._lock, self._dir):
-            if fd >= 0:
-                os.close(fd)
-        self._lock = self._dir = -1
+        if self._dir >= 0:
+            os.close(self._dir)  # lets the lock go
+        self._dir = -1
 
     def __enter__(self) -> Any:
         return self
@@ -299,22 +298,14 @@ class _PrivateFolder:
         if self._stopped is None:
             self._stopped = reason
 
-    def _take_lock(self) -> int:
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    def _take_lock(self) -> None:
+        """G19: the lock is on the folder's own descriptor (``O_DIRECTORY``)."""
         try:
-            fd = os.open(LOCK, flags, 0o600, dir_fd=self._dir)
+            fcntl.flock(self._dir, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise P1FolderError("FOLDER_IN_USE") from exc
         except OSError as exc:
             raise P1FolderError("LOCK_UNAVAILABLE") from exc
-        try:
-            _check_file(fd, self._max)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise P1FolderError("FOLDER_IN_USE") from exc
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd
 
     # ---------------------------------------------------------------- files
 
@@ -376,6 +367,7 @@ class P1Folder(_PrivateFolder):
         max_bytes: int = MAX_FILE_BYTES,
     ) -> None:
         self.ledger_id = ledger_id
+        self._spending_stopped: str | None = None
         super().__init__(path, ops=ops, max_bytes=max_bytes)
         try:
             empty = not self._found
@@ -393,6 +385,21 @@ class P1Folder(_PrivateFolder):
 
     def __enter__(self) -> P1Folder:
         return self
+
+    @property
+    def spending_stopped(self) -> str | None:
+        """G19: why no handle of this folder gives new spending any more, or None: the
+        folder stopped (a write failed), or someone stopped its spending. Only a new
+        ``P1Folder`` (a new process, the way of a restart) starts without it."""
+        return self._stopped or self._spending_stopped
+
+    def stop_spending(self, reason: str) -> None:
+        """G19: no handle of this folder gives new spending from now on (the first reason
+        is kept). Its files still answer: the records of what already happened."""
+        if not reason:
+            raise ValueError("reason")
+        if self._spending_stopped is None:
+            self._spending_stopped = reason
 
     def _prepare(self, names: set[str]) -> None:
         """Write the head marks and ``folder.json`` into a folder that was not made, or
@@ -502,22 +509,23 @@ class P1Folder(_PrivateFolder):
         started = False
         try:
             try:
-                info = _check_file(fd, self._max)
-            except P1FolderError as exc:
-                raise StoreWriteError(exc.reason) from None
-            if info.st_size != size:
-                raise StoreWriteError("CHANGED")  # not the file that was read
-            started = True
-            _write_all(ops, fd, line + b"\n")
-            ops.fsync(fd)
-            if made:
-                ops.fsync_dir(directory)
+                try:
+                    info = _check_file(fd, self._max)
+                except P1FolderError as exc:
+                    raise StoreWriteError(exc.reason) from None
+                if info.st_size != size:
+                    raise StoreWriteError("CHANGED")  # not the file that was read
+                started = True
+                _write_all(ops, fd, line + b"\n")
+                ops.fsync(fd)
+                if made:
+                    ops.fsync_dir(directory)
+            finally:
+                ops.close(fd)  # G19: a close that fails is a write that failed
         except OSError as exc:
             if started:
                 raise StoreOutcomeUnknownError("WRITE_FAILED") from exc
             raise StoreWriteError("WRITE_FAILED") from exc
-        finally:
-            ops.close(fd)
         try:
             self._replace(head, self._mark(kind, seq, record_hash))
         except P1FolderError as exc:
@@ -656,11 +664,20 @@ def _write_all(ops: FileOps, fd: int, data: bytes) -> None:
 
 
 class LedgerFileStore:
-    """The Spend Ledger's store in P1's folder (``SpendLedgerStore`` by shape)."""
+    """The Spend Ledger's store in P1's folder (``SpendLedgerStore`` by shape). It keeps
+    the spending stop of the folder (G19, ``SpendingStopStore`` by shape): every ledger
+    handle on it shares it."""
 
     def __init__(self, folder: P1Folder) -> None:
         self._folder = folder
         self._load()
+
+    @property
+    def spending_stopped(self) -> str | None:
+        return self._folder.spending_stopped
+
+    def stop_spending(self, reason: str) -> None:
+        self._folder.stop_spending(reason)
 
     @property
     def head_seq(self) -> int:

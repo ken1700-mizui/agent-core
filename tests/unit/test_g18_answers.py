@@ -456,7 +456,10 @@ def test_the_charge_not_written_stops_the_next_call(tmp_path: Path) -> None:
     with pytest.raises(SpendStoreError, match="WRITE_FAILED"):
         chain.answer(result, actual=25)
     ops.arm()
-    assert chain.ledger.spending_stopped == "WRITE_FAILED"
+    # G19: the stop is the folder's, with its first reason (the open that failed)
+    assert chain.folder is not None
+    assert chain.folder.stopped == "OPEN_FAILED"
+    assert chain.ledger.spending_stopped == "OPEN_FAILED"
     with pytest.raises(SpendStoreError):  # P1's folder stopped
         _after_the_stop(chain, sent)
     assert _sent(chain) == sent
@@ -613,7 +616,11 @@ def test_a_binding_not_written_when_a_run_starts_stops_the_handle(tmp_path: Path
     with pytest.raises(P1FolderError):
         chain.start_run("plan-1", "run-1")
     ops.arm()
-    assert chain.ledger.spending_stopped == "BOOK_NOT_WRITTEN"
+    # G19: the folder stopped first (the open that failed); the glue's stop came after
+    assert chain.folder is not None
+    assert chain.folder.stopped == "OPEN_FAILED"
+    assert chain.ledger.start.spending_stopped == "BOOK_NOT_WRITTEN"
+    assert chain.ledger.spending_stopped == "OPEN_FAILED"
     with pytest.raises(SpendRefusedError, match="SPENDING_STOPPED"):
         chain.ledger.allocate(
             alloc_id="alloc-x",

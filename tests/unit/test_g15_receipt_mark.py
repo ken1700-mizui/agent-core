@@ -1056,7 +1056,10 @@ def test_a_restore_that_fails_in_the_middle_leaves_the_handle_shut() -> None:
         _apply(ledger, usage_floor={DEC: 500})
     assert _raw_kinds(store)[-1] == "ALLOCATION_SEAL"  # the seal went in, the floor did not
     assert _pending(ledger)
-    assert _reason(lambda: _alloc(ledger, 2)) == "RESTORE_NOT_APPLIED"
+    # G19: still refused; the reason now names the stop of the failed write first (G18:
+    # the handle stopped; the restore was not applied either)
+    assert _reason(lambda: _alloc(ledger, 2)) == "SPENDING_STOPPED"
+    assert _pending(ledger)
     store.append_conditional = real_append  # type: ignore[method-assign]
     done = _apply(ledger, usage_floor={DEC: 500})
     assert (done.sealed, done.floors) == ((), (DEC,))
