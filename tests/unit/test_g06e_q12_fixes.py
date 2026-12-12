@@ -46,7 +46,7 @@ from agent_core.spend.errors import (
     SpendRefusedError,
     SpendStoreError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import fold, fold_more
 from agent_core.spend.store import StoreReadError
@@ -73,7 +73,7 @@ from agent_core_egress.ledger_admin import BackendReadError, LedgerAdminService
 from agent_core_egress.request import CanonicalRequest, build_http11, canonicalize, check_request
 from pre3a_support.admin_fakes import FakeAudit, FakeBackend, SocketPairLink
 from pre3a_support.egress_fakes import FakeClock
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 P1_UID = os.getuid()
 DEC = "2026-12"
@@ -115,6 +115,9 @@ class MemCheckpoint:
 def _ledger(
     store: FakeSpendStore | None = None, checkpoint: MemCheckpoint | None = None
 ) -> tuple[SpendLedger, FakeSpendStore]:
+    # G16: a handle on a store the test hands in (it may hold records) is opened as a
+    # restart whose restore is applied; one on a new store as a first start
+    start = LedgerStart.first() if store is None else applied_restart()
     store = store if store is not None else FakeSpendStore()
     ledger = SpendLedger(
         store=store,
@@ -122,6 +125,7 @@ def _ledger(
         owner_verifier=_owner(),
         ledger_id=LEDGER_ID,
         checkpoint=checkpoint,
+        start=start,
     )
     return ledger, store
 
@@ -509,7 +513,9 @@ class _Rig:
 
     def restart(self) -> None:
         self.client = LedgerAdminStore(self.link)
-        self.ledger = SpendLedger(store=self.client, signer=_p1(), checkpoint=self.cp)
+        self.ledger = SpendLedger(
+            store=self.client, signer=_p1(), checkpoint=self.cp, start=applied_restart()
+        )
 
     @property
     def store(self) -> FakeSpendStore:
@@ -802,15 +808,15 @@ def test_a_left_temporary_file_does_not_block_the_next_save(tmp_path: Path) -> N
 def test_the_ledger_restarts_from_the_file(tmp_path: Path) -> None:
     f = SpendCheckpointFile(_private_dir(tmp_path) / "mark.json")
     store = FakeSpendStore()
-    ledger = SpendLedger(store=store, signer=_p1(), checkpoint=f)
+    ledger = SpendLedger(store=store, signer=_p1(), checkpoint=f, start=LedgerStart.first())
     ledger.open_envelope(envelope_id="e1", env_id="env-a", month=DEC, amount=10, monthly_cap=10)
     ledger.state()
     store.calls.clear()
-    restarted = SpendLedger(store=store, signer=_p1(), checkpoint=f)
+    restarted = SpendLedger(store=store, signer=_p1(), checkpoint=f, start=applied_restart())
     assert restarted.state().head_seq == 1
     assert _reads(store) == [1]
     os.chmod(f.path, 0o644)
-    again = SpendLedger(store=store, signer=_p1(), checkpoint=f)
+    again = SpendLedger(store=store, signer=_p1(), checkpoint=f, start=applied_restart())
     with pytest.raises(SpendStoreError) as exc:
         again.state()
     assert exc.value.reason == "CHECKPOINT_UNAVAILABLE"
@@ -1118,7 +1124,13 @@ def test_an_unknown_or_settled_hold_is_refused() -> None:
 
 def test_the_unsent_check_is_made_again_when_the_head_moves() -> None:
     ledger, store = _two_unsent()
-    other = SpendLedger(store=store, signer=_p1(), owner_verifier=_owner(), ledger_id=LEDGER_ID)
+    other = SpendLedger(
+        store=store,
+        signer=_p1(),
+        owner_verifier=_owner(),
+        ledger_id=LEDGER_ID,
+        start=applied_restart(),
+    )
 
     def resume_first(s: FakeSpendStore) -> None:
         del s

@@ -34,7 +34,7 @@ import pytest
 from agent_core.spend.admin_client import LedgerAdminStore
 from agent_core.spend.chain import GENESIS_HASH, entry_hash, seal
 from agent_core.spend.errors import SpendStoreError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.store import (
     AppendResult,
@@ -64,7 +64,7 @@ from agent_core_egress.ledger_admin import (
 from agent_core_egress.request import CanonicalRequest, build_http11, canonicalize, check_request
 from pre3a_support.admin_fakes import CallableLink, FakeAudit, FakeBackend, SocketPairLink
 from pre3a_support.egress_fakes import FakeClock
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 P1_UID = os.getuid()
@@ -95,7 +95,8 @@ class _Rig:
         )
         self.link = SocketPairLink(self.service)
         self.client = LedgerAdminStore(self.link)
-        self.ledger = SpendLedger(store=self.client, signer=_p1())
+        # G16: the tests fill the store before this handle first reads it
+        self.ledger = SpendLedger(store=self.client, signer=_p1(), start=applied_restart())
 
     @property
     def store(self) -> FakeSpendStore:
@@ -190,7 +191,7 @@ def test_a_ledger_longer_than_one_hours_reads_loads_over_two_hours() -> None:
 def test_the_allocates_of_one_hour_match_the_count_limits() -> None:
     assert ledger_admin.READ_RATE_LIMIT == ledger_admin.APPEND_RATE_LIMIT == 60
     rig = _Rig()
-    SpendLedger(store=rig.store, signer=_p1()).open_envelope(
+    SpendLedger(store=rig.store, signer=_p1(), start=LedgerStart.first()).open_envelope(
         envelope_id="env-1", env_id="env-1", month=DEC, amount=10**6, monthly_cap=10**6
     )
     outcomes = [rig.alloc(n) for n in range(1, 62)]
@@ -536,19 +537,19 @@ class _WrongHeadStore(FakeSpendStore):
 
 
 def test_the_g02_ledger_does_not_trust_an_appended_for_another_seq() -> None:
-    lying = SpendLedger(store=_WrongHeadStore(store=False), signer=_p1())
+    lying = SpendLedger(store=_WrongHeadStore(store=False), signer=_p1(), start=LedgerStart.first())
     with pytest.raises(SpendStoreError) as info:
         lying.open_envelope(envelope_id="e", env_id="e", month=DEC, amount=1, monthly_cap=1)
     assert info.value.reason == "NOT_CONFIRMED"
     store = _WrongHeadStore(store=True)
-    ledger = SpendLedger(store=store, signer=_p1())
+    ledger = SpendLedger(store=store, signer=_p1(), start=LedgerStart.first())
     opened = ledger.open_envelope(envelope_id="e", env_id="e", month=DEC, amount=1, monthly_cap=1)
     assert store.read(1) == (opened,)  # confirmed by reading it back
 
 
 def test_q10s_lying_backend_does_not_start_a_run() -> None:
     rig = _Rig()
-    SpendLedger(store=rig.store, signer=_p1()).open_envelope(
+    SpendLedger(store=rig.store, signer=_p1(), start=LedgerStart.first()).open_envelope(
         envelope_id="env-1", env_id="env-1", month=DEC, amount=100, monthly_cap=100
     )
     for _ in range(10):

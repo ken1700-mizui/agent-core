@@ -7,7 +7,8 @@ entrance signs the Receipt (and only after its stages), and the door verifies th
 whom it is for and that its one-time number is new. The key is a test key made at run
 time (``secrets``), handed to the signer and the verifier when they are built.
 
-The second part is the Spend Ledger: a handle built with ``after_restart=True`` refuses
+The second part is the Spend Ledger: a handle opened in a restart (G16: every handle is
+told its start, a ``LedgerStart``; the helper's ``after_restart=True``) refuses
 ``ALLOCATE``, ``CALL_HOLD`` and ``HOLD_NEXT_MONTH`` until ``apply_restore`` ended with
 its ``RESTORE_APPLIED`` record, also for a caller that goes around the entrance.
 """
@@ -35,7 +36,7 @@ from agent_core.runtime.send_entrance import (
 from agent_core.safety.revocation import RevocationCause
 from agent_core.spend.admin_client import LedgerAdminStore
 from agent_core.spend.errors import SpendConflictError, SpendRefusedError, SpendStoreError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.types import AppliedRestore, idempotency_key
 from agent_core_egress import entry
 from agent_core_egress.destination import DataLabel
@@ -65,7 +66,7 @@ from pre3a_support.chain import (
     p1_signer,
 )
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 from pre3a_support.witness_fakes import FakeWitness
 
 BODY = body_of("the draft the owner read and approved")
@@ -503,11 +504,14 @@ def test_an_entrance_opens_only_with_a_signer_and_a_named_ledger() -> None:
                 settings,
                 first_start(witness=FakeWitness(), seen_head=None),
                 ledger=SpendLedger(
-                    store=FakeSpendStore(), signer=p1_signer(), ledger_id="ledger-x"
+                    store=FakeSpendStore(),
+                    signer=p1_signer(),
+                    ledger_id="ledger-x",
+                    start=LedgerStart.first(),
                 ),
                 receipt_signer=bad,
             )
-    nameless = SpendLedger(store=FakeSpendStore(), signer=p1_signer())
+    nameless = SpendLedger(store=FakeSpendStore(), signer=p1_signer(), start=LedgerStart.first())
     assert (
         _reason(
             lambda: _open(
@@ -805,15 +809,23 @@ def test_the_door_is_built_with_a_verifier_a_ledger_and_an_owner_epoch() -> None
 
 
 def _ledger(
-    store: Any = None, *, after_restart: bool = False, checkpoint: Any = None
+    store: Any = None,
+    *,
+    after_restart: bool = False,
+    checkpoint: Any = None,
+    start: LedgerStart | None = None,
 ) -> tuple[SpendLedger, FakeSpendStore]:
+    """G16: a handle is told its start. ``after_restart`` opens it in a new restart,
+    otherwise in a new first start; ``start`` gives the start itself."""
     raw = FakeSpendStore()
+    if start is None:
+        start = LedgerStart.restart() if after_restart else LedgerStart.first()
     ledger = SpendLedger(
         store=store if store is not None else raw,
         signer=p1_signer(),
         owner_verifier=owner_signer(),
         ledger_id=LEDGER_ID,
-        after_restart=after_restart,
+        start=start,
         checkpoint=checkpoint,
     )
     return ledger, raw
@@ -904,18 +916,32 @@ def test_a_handle_built_after_a_restart_gives_no_new_spending_before_the_restore
     ledger.hold_call(alloc_id=b, hold_id="h4", month=DEC, amount=10)
 
 
-def test_a_handle_that_was_not_built_after_a_restart_is_as_before() -> None:
+def test_a_handle_told_a_first_start_spends_on_an_empty_ledger_only() -> None:
+    """G16 changed this test (it was
+    ``test_a_handle_that_was_not_built_after_a_restart_is_as_before``): G15 left a handle
+    that was not told of the restart spending as before (its judgement point 1). Now
+    every handle is told its start, there is no default, and one told "first start" on
+    a store that holds records gives no new spending."""
     store, a = _restored_store()
-    ledger, _ = _ledger(store)
+    ledger, _ = _ledger(store)  # told: a first start
     assert (ledger.after_restart, ledger.restore_pending) == (False, False)
-    ledger.hold_call(alloc_id=a, hold_id="h2", month=DEC, amount=10)
-    _alloc(ledger, 2)
-    # it still records an application (the record is written whoever applies)
+    before = list(store.entries)
+    assert _reason(lambda: ledger.hold_call(alloc_id=a, hold_id="h2", month=DEC, amount=10)) == (
+        "NOT_FIRST_START"
+    )
+    assert _reason(lambda: _alloc(ledger, 2)) == "NOT_FIRST_START"
+    assert store.entries == before
+    # it still records an application (the record is written whoever applies), and
+    # stays shut: it was not a first start
     _apply(ledger)
     assert _raw_kinds(store)[-1] == "RESTORE_APPLIED"
-    for bad in (1, 0, "yes", None):
-        with pytest.raises(TypeError, match="after_restart"):
-            SpendLedger(store=FakeSpendStore(), signer=p1_signer(), after_restart=bad)  # type: ignore[arg-type]
+    assert _reason(lambda: _alloc(ledger, 2)) == "NOT_FIRST_START"
+    # the start is always told, as a ``LedgerStart``
+    with pytest.raises(TypeError):
+        SpendLedger(store=FakeSpendStore(), signer=p1_signer())  # type: ignore[call-arg]
+    for bad in (True, False, "FIRST", None, 1):
+        with pytest.raises(TypeError, match="start"):
+            SpendLedger(store=FakeSpendStore(), signer=p1_signer(), start=bad)  # type: ignore[arg-type]
 
 
 def test_the_application_is_recorded_once_per_witness_head() -> None:
@@ -923,16 +949,21 @@ def test_the_application_is_recorded_once_per_witness_head() -> None:
     ledger, _ = _ledger(store, after_restart=True)
     _apply(ledger)
     count = len(store.entries)
-    key = idempotency_key(AppliedRestore(witness_seq=9, witness_hash=WH))
+    last = store.entries[-1].body
+    assert isinstance(last, AppliedRestore)
+    key = idempotency_key(last)
     assert key == "restore_applied:9"
+    assert last.start_id == ledger.start.start_id  # G16: the record names its start
     assert ledger.state().entry_by_key(key) == store.entries[-1]
-    # applied again (a crash after it): nothing new, by this handle or by a new one
-    _apply(ledger)
+    # applied again after it ended. G16 (review P136, low 2) changed this: before, the
+    # second application went through (writing nothing) and opened a new handle; now it
+    # is refused, to this handle and to a new one, which stays shut
+    assert _reason(lambda: _apply(ledger)) == "RESTORE_ALREADY_APPLIED"
     again, _ = _ledger(store, after_restart=True)
     assert _pending(again)
     assert _reason(lambda: _alloc(again, 3)) == "RESTORE_NOT_APPLIED"
-    _apply(again)
-    assert not _pending(again)
+    assert _reason(lambda: _apply(again)) == "RESTORE_ALREADY_APPLIED"
+    assert _pending(again)
     assert len(store.entries) == count
     # the same witness seq with another hash is not the same restore
     other, _ = _ledger(store, after_restart=True)
@@ -941,7 +972,7 @@ def test_the_application_is_recorded_once_per_witness_head() -> None:
     assert _pending(other)
     assert len(store.entries) == count
     # a later restore (another witness head) is a new record
-    _alloc(again, 3)
+    _alloc(ledger, 3)
     later, _ = _ledger(store, after_restart=True)
     done = _apply(later, seq=12)
     assert done.sealed == ("alloc-1", "alloc-3")  # a seal names its head (G13): both again
@@ -968,7 +999,7 @@ def test_the_record_is_taken_only_when_no_allocation_is_left_open() -> None:
     _open_envelope(ledger)
     a = _alloc(ledger, 1)
     b = _alloc(ledger, 2)
-    mark = AppliedRestore(witness_seq=9, witness_hash=WH)
+    mark = AppliedRestore(witness_seq=9, witness_hash=WH, start_id="0" * 32)
     assert _reason(lambda: ledger.state().check(mark)) == "RESTORE_NOT_COMPLETE"
     ledger.release(alloc_id=a, release_id="r-a", release_amount=100)
     assert _reason(lambda: ledger.state().check(mark)) == "RESTORE_NOT_COMPLETE"
@@ -978,7 +1009,7 @@ def test_the_record_is_taken_only_when_no_allocation_is_left_open() -> None:
     # (another handle on the store) stops the record, and the handle stays shut
     store, _a = _restored_store()
     pending, _ = _ledger(store, after_restart=True)
-    other, _ = _ledger(store)
+    other, _ = _ledger(store, start=applied_restart())  # G16: a handle that spends here
     real_close = pending.close_envelope
 
     def close_then_another_allocates(*, envelope_id: str) -> Any:
@@ -1146,18 +1177,22 @@ def test_a_blocked_restore_leaves_the_ledger_shut() -> None:
     assert restored.raw_store.entries == list(backup.entries)
 
 
-def test_limit_a_handle_that_was_not_told_of_the_restart_still_gives_a_hold() -> None:
-    """What G15 does not close (the document's limits): the stored records do not show
-    that they were put back, so a handle built without ``after_restart`` on a restored
-    store behaves as on a running one. No entrance opens for it (G14), but a caller that
-    goes around the entrance gets the hold."""
+def test_a_handle_told_a_first_start_on_a_restored_store_gives_no_hold() -> None:
+    """G16 closed the limit this test pinned for G15 (it was
+    ``test_limit_a_handle_that_was_not_told_of_the_restart_still_gives_a_hold``): the
+    stored records do not show that they were put back, and a handle that was not told
+    of the restart gave a hold to a caller going around the entrance. Now every handle
+    is told its start, and one told "first start" on a store that holds records gives
+    no new spending. No entrance opens for it either (G14)."""
     chain, backup = _history()
     untold = Chain(durable=chain.durable, entries=backup.entries, wall=chain.wall, with_pep=False)
     assert untold.entrance is None
     assert untold.entrance_refused == "NOT_FIRST_START"
     assert not _pending(untold.ledger)
-    untold.ledger.hold_call(alloc_id="alloc-run-1", hold_id="direct-1", month=DEC, amount=10)
-    assert _kinds(untold)[-1] == "CALL_HOLD"
+    before = _kinds(untold)
+    with pytest.raises(SpendRefusedError, match=r"^NOT_FIRST_START$"):
+        untold.ledger.hold_call(alloc_id="alloc-run-1", hold_id="direct-1", month=DEC, amount=10)
+    assert _kinds(untold) == before
 
 
 def test_the_canary_text_of_the_tests_is_not_a_key() -> None:

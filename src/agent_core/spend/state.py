@@ -74,18 +74,27 @@ Rules (``SpendLedgerState.check``; a record that breaks one is refused):
   ``amount_max - actual_confirmed`` if it is below (never lowered), so the whole
   allocation counts in ``month_total``, and the month stop this may owe is latched as
   for a ``CHARGE``. From then on the allocation takes no ``CALL_HOLD`` and no
-  ``HOLD_NEXT_MONTH``, also after a later ``CHARGE`` lowers what is counted: a seal is
-  never lifted. ``CHARGE`` and ``RELEASE`` stay as they are. Not refused by a stop.
+  ``HOLD_NEXT_MONTH``: a seal is never lifted. Not refused by a stop.
+  G16 (review P136): what a sealed allocation counts never goes below what it counted
+  when it was sealed (``seal_floor``, its ``actual + pending`` right after the seal). A
+  later ``CHARGE`` is still taken (it records what happened), and when its two sums are
+  below the seal's amount, ``pending_unknown`` is kept up to it. A ``RELEASE`` of a
+  sealed allocation is refused (``ALLOCATION_SEALED``): nothing of it is given back.
 - ``USAGE_FLOOR`` (G12): a restore's count of a month, tied to a witness record. When
   the month's usage is below the floor, the difference is kept as the month's extra and
   counts in ``month_usage`` and ``month_total`` from then on, so toward every later
   ``ALLOCATE``, ``ENVELOPE_OPEN``, ``CALL_HOLD`` and ``MONTH_RESUME`` of the month and
   toward its stop. A floor at or below the usage changes nothing; nothing lowers it.
+  G16: the largest floor recorded for a month also stays as a lower bound of
+  ``month_usage``, whatever is recorded later (a hold settled, a charge): the month's
+  usage is never below the records' own count and never below a floor.
 - ``RESTORE_APPLIED`` (G15): the last record of a restore's application, tied to the
   witness head the restore was decided at. Taken only when every allocation is released
   or sealed (``RESTORE_NOT_COMPLETE`` otherwise); it moves no sum and owes no stop. What
   it is for is the writer's rule: a handle opened after a restart gives no new spending
   before this record (``SpendLedger``, ``RESTORE_NOT_APPLIED``).
+- ``FIRST_START`` (G16): a first start took this ledger. Taken only as the ledger's
+  first record (``LEDGER_NOT_EMPTY`` otherwise), so once; it moves no sum.
 - Every sum is checked against 2**63 - 1 (``AMOUNT_OVERFLOW``; E 4.3).
 
 ``fold`` reads a stored ledger: ``seq`` from 1 without gaps, each ``prev_hash``
@@ -128,6 +137,7 @@ from agent_core.spend.types import (
     Charge,
     EnvelopeClose,
     EnvelopeOpen,
+    FirstStartRecord,
     HoldNextMonth,
     HoldSettle,
     Ident,
@@ -163,6 +173,7 @@ class _Alloc:
     released: int = 0
     release_done: bool = False
     sealed: bool = False  # G13: no new hold, ever
+    seal_floor: int = 0  # G16: ``actual + pending`` right after the seal; never below it
 
 
 @dataclass
@@ -274,6 +285,7 @@ class SpendLedgerState:
         self._runs: set[str] = set()
         self._holds: dict[str, _Hold] = {}
         self._floors: dict[str, int] = {}  # G12: a month's usage a restore added
+        self._floor_marks: dict[str, int] = {}  # G16: the largest floor recorded for a month
         self._call_holds: dict[str, _CallHold] = {}  # G13
         self._head: SignedEntry | None = None
 
@@ -292,6 +304,7 @@ class SpendLedgerState:
         new._runs = set(self._runs)
         new._holds = {k: replace(v) for k, v in self._holds.items()}
         new._floors = dict(self._floors)
+        new._floor_marks = dict(self._floor_marks)
         new._call_holds = {k: replace(v) for k, v in self._call_holds.items()}
         new._head = self._head
         return new
@@ -400,6 +413,18 @@ class SpendLedgerState:
         seals = {b.alloc_id for b in bodies if isinstance(b, AllocationSeal)}
         if {a.alloc_id for a in state._allocs.values() if a.sealed} != seals:
             raise ValueError("CHECKPOINT_PARTS")
+        # G16: a seal's floor is at least the whole allocation and holds; no seal, no floor
+        for a in state._allocs.values():
+            floor_ok = (
+                a.amount_max <= a.seal_floor <= a.actual + a.pending
+                if a.sealed
+                else a.seal_floor == 0
+            )
+            if not floor_ok:
+                raise ValueError("CHECKPOINT_PARTS")
+        for b in bodies:  # G16: the largest floor of a month follows from the records
+            if isinstance(b, UsageFloor):
+                state._floor_marks[b.month] = max(state._floor_marks.get(b.month, 0), b.floor)
         if state._call_holds != _call_holds_of(bodies):
             raise ValueError("CHECKPOINT_PARTS")
         return state
@@ -444,7 +469,8 @@ class SpendLedgerState:
 
     def month_usage(self, month: str) -> int:
         allocated = _add(*(_usage(a) for a in self._allocs.values() if a.month == month))
-        return _add(allocated, self._holds_usage(month), self._floors.get(month, 0))
+        counted = _add(allocated, self._holds_usage(month), self._floors.get(month, 0))
+        return max(counted, self._floor_marks.get(month, 0))  # G16: never below a floor
 
     def usage_floor_extra(self, month: str) -> int:
         """What ``USAGE_FLOOR`` records added to the month's count (G12)."""
@@ -554,6 +580,9 @@ class SpendLedgerState:
             self._check_seal(body)
         elif isinstance(body, AppliedRestore):
             self._check_applied_restore()
+        elif isinstance(body, FirstStartRecord):
+            if self.head_seq != 0:
+                raise SpendRefusedError("LEDGER_NOT_EMPTY")  # G16: only the first record
         else:
             self._check_release(body)
 
@@ -681,6 +710,8 @@ class SpendLedgerState:
             raise SpendRefusedError("UNKNOWN_ALLOCATION")
         if a.release_done:
             raise SpendRefusedError("RELEASE_DONE")
+        if a.sealed:
+            raise SpendRefusedError("ALLOCATION_SEALED")  # G16: nothing of it goes back
         unused = a.amount_max - a.actual - a.pending
         if b.release_amount > unused:
             raise SpendRefusedError("RELEASE_TOO_LARGE")
@@ -691,6 +722,8 @@ class SpendLedgerState:
             raise SpendRefusedError("UNKNOWN_ALLOCATION")
         if not b.month > a.month:
             raise SpendRefusedError("HOLD_MONTH_NOT_LATER")
+        if b.amount < 1:
+            raise SpendRefusedError("HOLD_AMOUNT_ZERO")  # G16: as for a CALL_HOLD (G13)
         if b.amount > a.amount_max:
             raise SpendRefusedError("HOLD_ABOVE_ALLOCATION")
         if b.hold_id in self._holds:
@@ -744,6 +777,8 @@ class SpendLedgerState:
             before_used, before_total = a.actual + a.pending, self.month_total(a.month)
             a.actual = b.actual_confirmed
             a.pending = b.pending_unknown
+            if a.sealed:  # G16: a sealed allocation never counts less than at its seal
+                a.pending = max(a.pending, a.seal_floor - a.actual)
             self._settle_call_holds(a.alloc_id)
             after_used = a.actual + a.pending
             grew_over = after_used > a.amount_max and after_used > before_used
@@ -786,16 +821,18 @@ class SpendLedgerState:
             short = b.floor - self.month_usage(b.month)
             if short > 0:  # raised to the floor, never lowered, never counted twice
                 self._floors[b.month] = self._floors.get(b.month, 0) + short
+            self._floor_marks[b.month] = max(self._floor_marks.get(b.month, 0), b.floor)
             self._owe_stop(b.month, entry.seq, before_total, None)
         elif isinstance(b, AllocationSeal):
             a = self._allocs[b.alloc_id]
             before_total = self.month_total(a.month)
             a.pending = max(a.pending, a.amount_max - a.actual)  # raised, never lowered
             a.sealed = True
+            a.seal_floor = a.actual + a.pending  # G16 (never below an earlier seal's)
             self._settle_call_holds(a.alloc_id)
             self._owe_stop(a.month, entry.seq, before_total, None)
-        elif isinstance(b, AppliedRestore):
-            pass  # G15: a mark for the writer and the reader; no sum moves
+        elif isinstance(b, (AppliedRestore, FirstStartRecord)):
+            pass  # G15, G16: marks for the writer and the reader; no sum moves
         else:
             a = self._allocs[b.alloc_id]
             a.released = b.release_amount
@@ -847,7 +884,7 @@ _BODY_FIELDS = frozenset(
 _ALLOC_TYPES: dict[str, type] = {
     "alloc_id": str, "run_plan_id": str, "run_id": str, "env_id": str, "envelope_id": str,
     "month": str, "amount_max": int, "actual": int, "pending": int, "released": int,
-    "release_done": bool, "sealed": bool,
+    "release_done": bool, "sealed": bool, "seal_floor": int,
 }  # fmt: skip
 _CALL_HOLD_TYPES: dict[str, type] = {"hold_id": str, "alloc_id": str, "settled": bool}
 _ENVELOPE_TYPES: dict[str, type] = {

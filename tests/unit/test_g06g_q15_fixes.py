@@ -29,7 +29,7 @@ from agent_core.safety.sag_checks import SagRefusedError
 from agent_core.spend import checkpoint as spend_checkpoint
 from agent_core.spend.checkpoint import read_checkpoint
 from agent_core.spend.errors import SpendIntegrityError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core_egress import inspector as g05i
 from pre3a_support.spend_fakes import FakeSpendStore
@@ -343,7 +343,13 @@ def _owner() -> HmacSha256Signer:
 
 def _body() -> dict[str, Any]:
     store = FakeSpendStore()
-    ledger = SpendLedger(store=store, signer=_p1(), owner_verifier=_owner(), ledger_id=LEDGER_ID)
+    ledger = SpendLedger(
+        store=store,
+        signer=_p1(),
+        owner_verifier=_owner(),
+        ledger_id=LEDGER_ID,
+        start=LedgerStart.first(),
+    )
     ledger.open_envelope(envelope_id=f"env-a-{DEC}", env_id="env-a", month=DEC,
                          amount=10_000, monthly_cap=10_000)  # fmt: skip
     ledger.allocate(alloc_id="alloc-1", run_plan_id="plan-1", run_id="run-1",

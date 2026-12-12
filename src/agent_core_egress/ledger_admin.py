@@ -74,6 +74,7 @@ ENTRY_KINDS = frozenset(
         "USAGE_FLOOR",
         "ALLOCATION_SEAL",
         "RESTORE_APPLIED",
+        "FIRST_START",
     }
 )
 # E 41: while stopped, reads and the safe-side records only. CHARGE records spend
@@ -82,6 +83,8 @@ ENTRY_KINDS = frozenset(
 # writes it, runs while stopped (G12). ALLOCATION_SEAL (G13) is a restore's record too:
 # it only raises what an allocation counts and shuts it for new holds. RESTORE_APPLIED
 # (G15) ends a restore's application, which runs while stopped; it moves no sum.
+# FIRST_START (G16) is the first record of a first start, not a restore's: it is not
+# taken while stopped.
 STOPPED_ALLOWED = frozenset(
     {
         "ENVELOPE_CLOSE",

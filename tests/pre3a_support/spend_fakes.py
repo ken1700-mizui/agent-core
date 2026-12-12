@@ -23,6 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Literal
 
+from agent_core.spend.ledger import LedgerStart
 from agent_core.spend.store import (
     AppendResult,
     AppendStatus,
@@ -96,3 +97,16 @@ class FakeSpendStore:
             self.read_faults.popleft()
             raise StoreReadError("injected")
         return tuple(self.entries[from_seq - 1 :])
+
+
+def applied_restart() -> LedgerStart:
+    """Test support (G16): the start for a handle a test opens on a store that already
+    holds records, where the test is about the ledger's other rules (written before a
+    handle was told its start): a restart whose restore counts as applied, so the
+    handle spends and nothing is added to the store or read from it. It sets the
+    start's private flag; nothing in ``src`` does (there, only ``apply_restore`` ends
+    a restart's hold). Tests of the start rules themselves use
+    ``LedgerStart.restart()`` and a real ``apply_restore``."""
+    start = LedgerStart.restart()
+    start._restore_pending = False
+    return start

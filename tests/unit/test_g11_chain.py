@@ -36,7 +36,7 @@ from agent_core.safety.sag_checks import Label, RequestStep
 from agent_core.spend.binding import BindingState
 from agent_core.spend.chain import entry_hash
 from agent_core.spend.errors import SpendRefusedError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import MonthStop, SignedEntry, UsageFloor
 from agent_core.types.safety import SecretKey
@@ -158,7 +158,14 @@ def test_s1_an_approved_call_passes_every_gate_and_its_charge_matches_the_ledger
     chain.finish_run("run-1")
     # the ledger: one allocation, the call's hold (G12), one charge of the real cost
     # in the hold's place, the rest released
-    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE", "CALL_HOLD", "CHARGE", "RELEASE"]
+    assert _kinds(chain) == [
+        "FIRST_START",
+        "ENVELOPE_OPEN",
+        "ALLOCATE",
+        "CALL_HOLD",
+        "CHARGE",
+        "RELEASE",
+    ]
     state = chain.state()
     view = state.allocation("alloc-run-1")
     assert view is not None
@@ -270,7 +277,7 @@ def test_s2_a_call_that_differs_from_the_approved_one_stops(change: dict[str, ob
     assert result.order is RequestStep.SAG_ADMITTED
     assert _nothing_left(chain)
     assert chain.exact_uses == {}
-    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE"]
+    assert _kinds(chain) == ["FIRST_START", "ENVELOPE_OPEN", "ALLOCATE"]
     # the approval is not burnt: the approved call itself still passes
     assert chain.call("run-1", approved, body=BODY).sent
     assert _wire(chain)[0].endswith(BODY)
@@ -314,7 +321,7 @@ def test_s2_a_run_above_its_plan_and_a_call_above_its_allocation_stop() -> None:
     chain = _world()
     assert _reason(lambda: chain.start_run("plan-1", "run-1", max_cost=101)) == "COST_ABOVE_PLAN"
     assert _reason(lambda: chain.start_run("plan-9", "run-9")) == "NOT_IN_PLAN"
-    assert _kinds(chain) == ["ENVELOPE_OPEN"]
+    assert _kinds(chain) == ["FIRST_START", "ENVELOPE_OPEN"]
     chain.start_run("plan-1", "run-1")
     assert _reason(lambda: chain.start_run("plan-1", "run-1b")) == "PLAN_ALREADY_BOUND"
     # a call approved for more than the allocation has left
@@ -552,7 +559,7 @@ def test_s4_a_send_that_definitely_failed_holds_nothing_but_uses_the_approval() 
         "OPEN_FAILED",
     )
     # the hold taken before the permit is given back: nothing left the host
-    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE", "CALL_HOLD", "CHARGE"]
+    assert _kinds(chain) == ["FIRST_START", "ENVELOPE_OPEN", "ALLOCATE", "CALL_HOLD", "CHARGE"]
     view = chain.state().allocation("alloc-run-1")
     assert view is not None
     assert (view.actual_confirmed, view.pending_unknown) == (0, 0)
@@ -927,7 +934,7 @@ def test_s7_a_registered_secret_in_the_path_stops_at_the_sag(name: str) -> None:
         RequestStep.REFUSED,
     )
     assert _nothing_left(chain)
-    assert _kinds(chain) == ["ENVELOPE_OPEN", "ALLOCATE"]
+    assert _kinds(chain) == ["FIRST_START", "ENVELOPE_OPEN", "ALLOCATE"]
     assert chain.exact_uses == {}  # the approval is not used
     assert chain.request_records == []
     (facts,) = chain.sag_audit.records
@@ -1069,6 +1076,7 @@ def test_closed_the_ledger_alone_keeps_what_the_restore_gate_corrected() -> None
         signer=p1_signer(),
         owner_verifier=owner_signer(),
         ledger_id=LEDGER_ID,
+        start=LedgerStart.first(),
     )
     assert alone.state().month_usage(DEC) == 85
     assert alone.state().usage_floor_extra(DEC) == 60

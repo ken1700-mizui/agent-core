@@ -24,7 +24,7 @@ from agent_core.spend.errors import (
     SpendRefusedError,
     SpendStoreError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer, Signature
 from agent_core.spend.state import RestoreDecision, RunPresence, assess_restore, fold
 from agent_core.spend.store import StoreOutcomeUnknownError
@@ -37,7 +37,7 @@ from agent_core.spend.types import (
     Release,
     SignedEntry,
 )
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 KEY = b"k" * 32
 M = "2026-12"
@@ -48,8 +48,11 @@ def _signer(key: bytes = KEY, key_id: str = "spend-test-1") -> HmacSha256Signer:
 
 
 def _ledger(store: FakeSpendStore | None = None) -> tuple[SpendLedger, FakeSpendStore]:
+    # G16: a handle on a store the test hands in (it may hold records) is opened as a
+    # restart whose restore is applied; one on a new store as a first start
+    start = LedgerStart.first() if store is None else applied_restart()
     store = store if store is not None else FakeSpendStore()
-    return SpendLedger(store=store, signer=_signer()), store
+    return SpendLedger(store=store, signer=_signer(), start=start), store
 
 
 def _open(
@@ -624,7 +627,7 @@ def test_the_signer_is_replaceable() -> None:
             )
 
     store = FakeSpendStore()
-    ledger = SpendLedger(store=store, signer=OtherSigner())
+    ledger = SpendLedger(store=store, signer=OtherSigner(), start=LedgerStart.first())
     _open(ledger)
     assert ledger.state().head_seq == 1
     with pytest.raises(SpendIntegrityError):
@@ -778,4 +781,5 @@ def test_the_spend_package_imports_only_itself_the_stdlib_and_pydantic() -> None
                         "zoneinfo",
                         "pydantic",
                         "re",
+                        "secrets",  # G16: a start's id (``LedgerStart``); the stdlib
                     }, (path.name, name)

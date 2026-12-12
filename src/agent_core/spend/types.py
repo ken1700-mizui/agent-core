@@ -160,11 +160,27 @@ class AppliedRestore(_Frozen):
     ``witness_seq`` / ``witness_hash``. The ledger takes it only when no allocation is
     left that is neither released nor sealed. It changes no sum; a ledger handle that
     was opened after a restart gives no ``ALLOCATE``, ``CALL_HOLD`` or
-    ``HOLD_NEXT_MONTH`` before it has written (or found) this record."""
+    ``HOLD_NEXT_MONTH`` before its start has written this record.
+
+    ``start_id`` (G16) names the start of P1 that applied the restore
+    (``LedgerStart.start_id``): one restore is applied once at a witness head, and a
+    start that finds the record of another start is refused."""
 
     kind: Literal["RESTORE_APPLIED"] = "RESTORE_APPLIED"
     witness_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_AMOUNT)]
     witness_hash: Hash
+    start_id: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")]
+
+
+class FirstStartRecord(_Frozen):
+    """A first start of P1 took this ledger (G16): the ledger's first record, written
+    when the send entrance opens on a first-start mark. The ledger takes it only while
+    it holds no record at all, and only once, so a second "first start" finds it and is
+    refused. ``start_id`` is the writing start's own random id (it tells a write of
+    this start that was not confirmed from another start's). It changes no sum."""
+
+    kind: Literal["FIRST_START"] = "FIRST_START"
+    start_id: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")]
 
 
 class Signature(_Frozen):
@@ -215,6 +231,7 @@ AnyBody = (
     | UsageFloor
     | AllocationSeal
     | AppliedRestore
+    | FirstStartRecord
 )
 
 Body = Annotated[
@@ -230,7 +247,8 @@ Body = Annotated[
     | CallHold
     | UsageFloor
     | AllocationSeal
-    | AppliedRestore,
+    | AppliedRestore
+    | FirstStartRecord,
     Field(discriminator="kind"),
 ]
 
@@ -261,6 +279,8 @@ def idempotency_key(body: AnyBody) -> str:
         return f"allocation_seal:{body.alloc_id}:{body.witness_seq}"
     if isinstance(body, AppliedRestore):
         return f"restore_applied:{body.witness_seq}"
+    if isinstance(body, FirstStartRecord):
+        return "first_start"
     return f"release:{body.release_id}"
 
 

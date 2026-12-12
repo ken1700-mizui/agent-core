@@ -41,7 +41,7 @@ from agent_core.spend.errors import (
     SpendRefusedError,
     SpendStoreError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState, fold
 from agent_core.spend.store import AppendStatus, StoreReadError
@@ -83,7 +83,13 @@ def _ledger(
     store: FakeSpendStore | None = None, *, ledger_id: str = LEDGER_A
 ) -> tuple[SpendLedger, FakeSpendStore]:
     store = store if store is not None else FakeSpendStore()
-    ledger = SpendLedger(store=store, signer=_p1(), owner_verifier=_owner(), ledger_id=ledger_id)
+    ledger = SpendLedger(
+        store=store,
+        signer=_p1(),
+        owner_verifier=_owner(),
+        ledger_id=ledger_id,
+        start=LedgerStart.first(),
+    )
     return ledger, store
 
 
@@ -254,7 +260,9 @@ def test_the_resume_message_carries_the_ledger_id() -> None:
 
 def test_an_owner_verifier_needs_the_ledger_id() -> None:
     with pytest.raises(ValueError, match="LEDGER_ID_REQUIRED"):
-        SpendLedger(store=FakeSpendStore(), signer=_p1(), owner_verifier=_owner())
+        SpendLedger(
+            store=FakeSpendStore(), signer=_p1(), owner_verifier=_owner(), start=LedgerStart.first()
+        )
     with pytest.raises(ValueError, match="LEDGER_ID_REQUIRED"):
         fold((), _p1(), owner_verifier=_owner())
 
@@ -262,7 +270,13 @@ def test_an_owner_verifier_needs_the_ledger_id() -> None:
 @pytest.mark.parametrize("bad", ["", "-x", "a b", "x" * 129, 7])
 def test_a_ledger_id_of_a_bad_shape_is_refused(bad: Any) -> None:
     with pytest.raises(ValueError, match="BAD_LEDGER_ID"):
-        SpendLedger(store=FakeSpendStore(), signer=_p1(), owner_verifier=_owner(), ledger_id=bad)
+        SpendLedger(
+            store=FakeSpendStore(),
+            signer=_p1(),
+            owner_verifier=_owner(),
+            ledger_id=bad,
+            start=LedgerStart.first(),
+        )
     with pytest.raises(ValueError, match="BAD_LEDGER_ID"):
         fold((), _p1(), owner_verifier=_owner(), ledger_id=bad)
 
@@ -270,11 +284,14 @@ def test_a_ledger_id_of_a_bad_shape_is_refused(bad: Any) -> None:
 def test_the_ledger_reads_its_id() -> None:
     ledger, _ = _ledger(ledger_id=LEDGER_B)
     assert ledger.ledger_id == LEDGER_B
-    assert SpendLedger(store=FakeSpendStore(), signer=_p1()).ledger_id is None
+    assert (
+        SpendLedger(store=FakeSpendStore(), signer=_p1(), start=LedgerStart.first()).ledger_id
+        is None
+    )
 
 
 def test_a_ledger_without_an_id_cannot_resume() -> None:
-    no_owner = SpendLedger(store=FakeSpendStore(), signer=_p1())
+    no_owner = SpendLedger(store=FakeSpendStore(), signer=_p1(), start=LedgerStart.first())
     _overrun(no_owner)
     (stop,) = _stops(no_owner._store)  # type: ignore[arg-type]
     with pytest.raises(SpendRefusedError) as exc:
@@ -285,7 +302,9 @@ def test_a_ledger_without_an_id_cannot_resume() -> None:
 
 
 def test_a_ledger_with_an_id_but_no_owner_verifier_cannot_resume() -> None:
-    ledger = SpendLedger(store=FakeSpendStore(), signer=_p1(), ledger_id=LEDGER_A)
+    ledger = SpendLedger(
+        store=FakeSpendStore(), signer=_p1(), ledger_id=LEDGER_A, start=LedgerStart.first()
+    )
     _overrun(ledger)
     (stop,) = _stops(ledger._store)  # type: ignore[arg-type]
     with pytest.raises(SpendRefusedError) as exc:
@@ -923,7 +942,7 @@ def test_the_client_keeps_nothing_and_p1_reads_on_from_its_mark() -> None:
         rig.store.raw_append(e)
     assert rig.client.read(1) == tuple(entries[:3])
     assert rig.client.read(2) == tuple(entries[1:3])
-    ledger = SpendLedger(store=rig.client, signer=_p1())
+    ledger = SpendLedger(store=rig.client, signer=_p1(), start=LedgerStart.first())
     assert ledger.state().head_seq == 3
     for e in entries[3:]:
         rig.store.raw_append(e)
@@ -934,7 +953,7 @@ def test_the_client_keeps_nothing_and_p1_reads_on_from_its_mark() -> None:
 
 def test_a_ledger_over_the_channel_reads_from_its_head() -> None:
     rig = _AdminRig()
-    ledger = SpendLedger(store=rig.client, signer=_p1())
+    ledger = SpendLedger(store=rig.client, signer=_p1(), start=LedgerStart.first())
     _open(ledger, amount=10_000, cap=10_000)
     _alloc(ledger, 1, 500)
     reads = rig.reads_from()

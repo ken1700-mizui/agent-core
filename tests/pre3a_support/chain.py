@@ -84,7 +84,7 @@ from agent_core.spend.approval import RunPlan, RunRequest, SpendApproval
 from agent_core.spend.binding import BindingBook, RunPlanBinding, allocation_for
 from agent_core.spend.chain import entry_hash, month_resume_message
 from agent_core.spend.errors import SpendRefusedError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.month import BudgetMonthConfig, CallGate, budget_month
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState
@@ -504,14 +504,15 @@ class Chain:
                 is_stopped=lambda: self.stopped,
             )
             store = LedgerAdminStore(SocketPairLink(service))
-        # G15: a P1 that does not start for the first time says so to its ledger handle,
-        # which then gives no new spending before the restore is applied
+        # G15, G16: P1 tells its ledger handle which start this is. After a restart the
+        # handle gives no new spending before the restore is applied; on a first start
+        # the entrance records it in the ledger (``FIRST_START``).
         self.ledger = SpendLedger(
             store=store,
             signer=p1_signer(),
             owner_verifier=owner_signer(),
             ledger_id=LEDGER_ID,
-            after_restart=restored,
+            start=LedgerStart.restart() if restored else LedgerStart.first(),
         )
         self.book = BindingBook()
         self.approvals: dict[str, SpendApproval] = {}

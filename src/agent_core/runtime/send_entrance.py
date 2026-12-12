@@ -33,6 +33,18 @@ on this very ledger and binding book; one mark opens one entrance. The entrance 
 the hold ids itself, ``call-w<witness head of its start>-<n>``: the witness head
 differs for every restore, so an id of before a restore cannot come again.
 
+One first start per ledger (G16, review P136): opening on a ``FirstStart`` writes the
+record ``FIRST_START`` into the ledger (``SpendLedger.record_first_start``), which the
+ledger takes only as its first record and from one start; a second first-start mark
+(the witness is still empty until its first record) opens no second entrance on that
+ledger. A restore is applied once at a witness head (the ledger's ``RESTORE_APPLIED``),
+so one decision does not open two entrances either.
+
+Faults that end as refusals (G16): a ``CALL_HOLD`` whose id is held with other content
+(``HOLD``, ``HOLD_ID_CONFLICT``; nothing of the other record is given back) and an
+``answer`` for a call whose request was only begun (``CALL_NOT_SENT``). The clean-up
+before the send also runs for a ``BaseException`` (a ``KeyboardInterrupt``).
+
 What an ExactApproval approves is fixed here (``call_action``): the destination, the
 keyed request hash and the largest cost, bound to the owner epoch by
 ``epoch_bound_action``.
@@ -95,9 +107,10 @@ from agent_core.safety.sag_checks import (
     request_head,
 )
 from agent_core.spend.binding import BindingBook
-from agent_core.spend.errors import SpendRefusedError
+from agent_core.spend.errors import SpendConflictError, SpendRefusedError
 from agent_core.spend.ledger import SpendLedger
 from agent_core.spend.month import CallGate
+from agent_core.spend.types import FirstStartRecord, SignedEntry
 from agent_core.types.errors import ApprovalRejectedError
 from agent_core.types.safety import SecretKey, SignedApproval
 
@@ -130,7 +143,9 @@ class EntranceRefusedError(ValueError):
     ``LEDGER_AFTER_RESTART`` / ``LEDGER_NOT_AFTER_RESTART`` (G15: the ledger handle's own
     start does not fit the start mark), ``LEDGER_ID_REQUIRED`` (G15), ``UNKNOWN_CALL``,
     ``CALL_NOT_OPEN``, ``CALL_NOT_UNKNOWN``, ``BAD_COST``, ``NOT_INSPECTED`` (the PEP
-    began to send without the last look)."""
+    began to send without the last look), ``CALL_NOT_SENT`` (G16: an answer for a call
+    whose request was not written out), ``FIRST_START_RECORDED`` (G16: the ledger was
+    taken by a first start already)."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -445,6 +460,15 @@ class _Ready:
     action: str  # the epoch-bound action the approval is checked against
 
 
+def _own_first_start(head: SignedEntry, ledger: SpendLedger) -> bool:
+    """The ledger's only record is the ``FIRST_START`` of this handle's own start: an
+    opening that failed after the record was written (the store's answer was lost) is
+    tried again; ``record_first_start`` then finds the record, and refuses when an
+    entrance already opened on it."""
+    body = head.body
+    return isinstance(body, FirstStartRecord) and body.start_id == ledger.start.start_id
+
+
 class SendEntrance:
     """One started P1's entrance for calls. See the module text for the order."""
 
@@ -474,7 +498,8 @@ class SendEntrance:
         if type(start) is FirstStart:
             if ledger.after_restart:
                 raise EntranceRefusedError("LEDGER_AFTER_RESTART")
-            if ledger.state().head_entry is not None:
+            head = ledger.state().head_entry
+            if head is not None and not _own_first_start(head, ledger):
                 raise EntranceRefusedError("LEDGER_NOT_EMPTY")
         elif type(start) is RestoreApplication:
             # G15: the handle of a restored P1 is one that holds spending back by itself
@@ -499,6 +524,12 @@ class SendEntrance:
         if not blocked and ledger.state().call_hold_settled(f"{self._prefix}-1") is not None:
             raise EntranceRefusedError("CALL_IDS_TAKEN")
         start.claim_entrance()
+        if type(start) is FirstStart:
+            # G16: the ledger records that a first start took it; it does so once
+            try:
+                ledger.record_first_start()
+            except SpendRefusedError as exc:
+                raise EntranceRefusedError(exc.reason) from exc
         self._start = start
         self._ledger = ledger
         self._bindings = bindings
@@ -730,6 +761,9 @@ class SendEntrance:
             )
         except SpendRefusedError as exc:
             return end("HOLD", exc.reason)
+        except SpendConflictError:
+            # G16: the id is held by a record with other content: not this call's hold
+            return end("HOLD", "HOLD_ID_CONFLICT")
         call = _Call(call_id=call_id, alloc_id=alloc_id, max_cost=max_cost, pending=max_cost)
         self._calls[call_id] = call
         return _Ready(
@@ -877,6 +911,9 @@ class SendEntrance:
             call = self._call_of(outcome)
             if call.state != _HELD or call.attempt is None:
                 raise EntranceRefusedError("CALL_NOT_OPEN")
+            if not call.attempt.written:
+                # G16: the request was only begun; there is no answer to complete
+                raise EntranceRefusedError("CALL_NOT_SENT")
             call.attempt.complete()
             self._charge(call, confirmed=actual, pending=0, phase="done")
             call.state = _DONE

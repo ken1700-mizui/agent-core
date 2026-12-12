@@ -46,20 +46,40 @@ not sent (``HoldView.unsent``); any other hold is ``HOLD_MAY_HAVE_BEEN_SENT``.
 
 After a restart (G15): a stored ledger does not show whether it is the one P1 last wrote
 or an older copy put back; the witness shows that, and the restore gate decides it. A
-handle built with ``after_restart=True`` (every start of P1 that is not its first)
-therefore gives no new spending -- ``ALLOCATE``, ``CALL_HOLD``, ``HOLD_NEXT_MONTH`` are
+handle of a restart (every start of P1 that is not its first) therefore gives no new
+spending -- ``ALLOCATE``, ``CALL_HOLD``, ``HOLD_NEXT_MONTH`` are
 ``SpendRefusedError("RESTORE_NOT_APPLIED")`` and nothing is written -- until
-``apply_restore`` has ended through this handle with its last record,
+``apply_restore`` has ended through a handle of that start with its last record,
 ``RESTORE_APPLIED``. Whoever holds the handle and calls it directly, around the send
 entrance, is refused the same way. Records of what already happened (``CHARGE``,
 ``RELEASE``, the stops) and the restore's own records are not held back. The handle
 cannot find out by itself that it was built after a restart: P1's start says so.
+
+The start is always told (G16): every handle is opened with a ``LedgerStart``, made by
+``LedgerStart.first()`` or ``LedgerStart.restart()``; there is no default, so no handle
+exists that was "not told". The handles of one start of P1 are given the same object.
+
+- A restart is held back as above, every time, also when nothing was put back: each
+  restart goes through the restore gate and ``apply_restore``.
+- A first start is for a ledger without records. When the first read made through a
+  handle of that start shows a ledger that already holds records, the start was not a
+  first start and its handles give no new spending, ever
+  (``SpendRefusedError("NOT_FIRST_START")``); no extra read is made for this.
+  ``record_first_start`` writes the record ``FIRST_START`` (the send entrance does so
+  when it opens on a first start): the ledger takes it only as its first record and a
+  start writes it once, so a ledger is taken by one first start, once.
+- ``apply_restore`` ends with ``RESTORE_APPLIED``, which names the start that applied
+  it. A restore decided at a witness head is applied once: a second application at that
+  head is ``SpendRefusedError("RESTORE_ALREADY_APPLIED")`` and writes nothing (a start
+  whose own application failed in the middle runs it again and completes it).
 """
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from agent_core.spend.chain import entry_message, seal
 from agent_core.spend.checkpoint import SpendCheckpointStore, make_checkpoint, read_checkpoint
@@ -89,6 +109,7 @@ from agent_core.spend.types import (
     Charge,
     EnvelopeClose,
     EnvelopeOpen,
+    FirstStartRecord,
     HoldNextMonth,
     HoldSettle,
     MonthResume,
@@ -113,6 +134,66 @@ class RestoreApplied:
     closed: tuple[str, ...]
 
 
+_MADE = object()
+_SPENDING = ("ALLOCATE", "CALL_HOLD", "HOLD_NEXT_MONTH")
+
+
+class LedgerStart:
+    """One start of P1, as the ledger handles opened in it know it (G16).
+
+    Made by ``LedgerStart.first()`` (the first start: the ledger holds no record) or
+    ``LedgerStart.restart()`` (every other start); a handle cannot be opened without
+    one. The handles of one start share it: what one of them learns or applies (the
+    first look at the store, the restore) holds for all of them."""
+
+    __slots__ = ("_first_look", "_first_recorded", "_kind", "_restore_pending", "_start_id")
+
+    def __init__(self, kind: Literal["FIRST", "RESTART"], made: object = None) -> None:
+        if made is not _MADE or kind not in ("FIRST", "RESTART"):
+            raise TypeError("LedgerStart.first() or LedgerStart.restart()")
+        self._kind = kind
+        self._restore_pending = kind == "RESTART"
+        self._first_look: int | None = None  # the head seq of the first read
+        self._first_recorded = False
+        self._start_id = secrets.token_hex(16)
+
+    @classmethod
+    def first(cls) -> LedgerStart:
+        return cls("FIRST", _MADE)
+
+    @classmethod
+    def restart(cls) -> LedgerStart:
+        return cls("RESTART", _MADE)
+
+    @property
+    def kind(self) -> Literal["FIRST", "RESTART"]:
+        return self._kind
+
+    @property
+    def start_id(self) -> str:
+        """Names this start in the records ``FIRST_START`` and ``RESTORE_APPLIED``."""
+        return self._start_id
+
+    @property
+    def after_restart(self) -> bool:
+        return self._kind == "RESTART"
+
+    @property
+    def restore_pending(self) -> bool:
+        """A restart no restore was applied in yet: no new spending."""
+        return self._restore_pending
+
+    @property
+    def not_first(self) -> bool:
+        """Told to be a first start, but its first read found a ledger with records:
+        no new spending, ever."""
+        return self._kind == "FIRST" and bool(self._first_look)
+
+    def _looked(self, head_seq: int) -> None:
+        if self._first_look is None:
+            self._first_look = head_seq
+
+
 _STOP_PENDING = {
     "USAGE_FLOOR": "FLOORED_STOP_PENDING",
     "ALLOCATION_SEAL": "SEALED_STOP_PENDING",
@@ -124,6 +205,9 @@ _STOP_PENDING = {
 
 class SpendLedger:
     """One writer handle on a Spend Ledger store. Several handles may share a store.
+
+    ``start`` (G16, required: there is no default) is the start of P1 this handle is
+    opened in; see ``LedgerStart`` and the module's text.
 
     ``ledger_id`` names this ledger (G06d); it is required with ``owner_verifier``,
     because the owner's ``MONTH_RESUME`` signature covers it. Each ledger needs its
@@ -142,10 +226,10 @@ class SpendLedger:
         owner_verifier: Signer | None = None,
         ledger_id: str | None = None,
         checkpoint: SpendCheckpointStore | None = None,
-        after_restart: bool = False,
+        start: LedgerStart,
     ) -> None:
-        if type(after_restart) is not bool:
-            raise TypeError("after_restart")
+        if type(start) is not LedgerStart:
+            raise TypeError("start")
         self._store = store
         self._signer = signer
         self._verifier = verifier if verifier is not None else signer
@@ -161,26 +245,29 @@ class SpendLedger:
         self._checkpoint = checkpoint
         self._mark: SpendLedgerState | None = None
         self._saved_head = -1
-        self._after_restart = after_restart
-        self._restore_pending = after_restart
+        self._start = start
 
     @property
     def ledger_id(self) -> str | None:
         return self._ledger_id
 
     @property
+    def start(self) -> LedgerStart:
+        return self._start
+
+    @property
     def after_restart(self) -> bool:
-        """This handle was built for a start of P1 that is not its first (G15)."""
-        return self._after_restart
+        """This handle was opened in a start of P1 that is not its first (G15)."""
+        return self._start.after_restart
 
     @property
     def restore_pending(self) -> bool:
-        """G15: built after a restart and no restore applied through it yet: it gives no
+        """G15: opened in a restart no restore was applied in yet: it gives no
         ``ALLOCATE``, ``CALL_HOLD`` or ``HOLD_NEXT_MONTH``."""
-        return self._restore_pending
+        return self._start.restore_pending
 
     def _no_spending_before_the_restore(self) -> None:
-        if self._restore_pending:
+        if self._start.restore_pending:
             raise SpendRefusedError("RESTORE_NOT_APPLIED")
 
     def state(self) -> SpendLedgerState:
@@ -194,7 +281,27 @@ class SpendLedger:
             raise SpendStoreError("UNAVAILABLE") from exc
         except Exception as exc:  # outside the store's contract: fail closed (G06b)
             raise SpendStoreError("UNAVAILABLE") from exc
-        return self._advance(base, entries)
+        state = self._advance(base, entries)
+        self._start._looked(state.head_seq)  # G16: the first look of this start
+        return state
+
+    def record_first_start(self) -> SignedEntry:
+        """G16: record that this handle's start, a first start, took this ledger
+        (``FIRST_START``). ``SpendRefusedError``: ``NOT_FIRST_START`` (the handle was
+        opened in a restart), ``LEDGER_NOT_EMPTY`` (the ledger holds a record: this is
+        not its first start), ``FIRST_START_RECORDED`` (this start recorded it already,
+        or another start did). Nothing is written then."""
+        start = self._start
+        if start.kind != "FIRST":
+            raise SpendRefusedError("NOT_FIRST_START")
+        if start._first_recorded:
+            raise SpendRefusedError("FIRST_START_RECORDED")
+        try:
+            entry = self._write(FirstStartRecord(start_id=start.start_id))
+        except SpendConflictError:
+            raise SpendRefusedError("FIRST_START_RECORDED") from None
+        start._first_recorded = True
+        return entry
 
     # ---------------------------------------------------------------- the mark (G06e)
 
@@ -372,16 +479,30 @@ class SpendLedger:
         3. every void envelope that is open is closed (one this ledger does not hold is
            passed over: nothing can be allocated from it);
         4. G15: the record ``RESTORE_APPLIED`` for this witness head is written (the
-           ledger takes it only when step 1 left no allocation open), and a handle built
-           with ``after_restart`` gives new spending from then on.
+           ledger takes it only when step 1 left no allocation open), and the handles
+           of this restart give new spending from then on.
 
         Nothing here is refused by a stop. Run again after a failure in the middle, it
-        writes only what is missing. Returns what this call wrote."""
-        # the witness head in the records' own form, whatever there is to write
-        head = UsageFloor(
-            month="2000-01", floor=0, witness_seq=witness_seq, witness_hash=witness_hash
+        writes only what is missing. Returns what this call wrote.
+
+        G16: a restore is applied once at a witness head. When ``RESTORE_APPLIED`` for
+        this head is already in the ledger -- written by another start, or by this
+        start in a call that ended -- ``SpendRefusedError("RESTORE_ALREADY_APPLIED")``
+        and nothing is written. (Another hash under that seq is a ``SpendConflictError``,
+        as for the other records.) The head is checked before anything is written."""
+        # the witness head in the records' own form, before anything is read or written
+        start = self._start
+        applied = AppliedRestore(
+            witness_seq=witness_seq, witness_hash=witness_hash, start_id=start.start_id
         )
-        seq, digest = head.witness_seq, head.witness_hash
+        seq, digest = applied.witness_seq, applied.witness_hash
+        found = self.state().entry_by_key(idempotency_key(applied))
+        if found is not None:
+            body = found.body
+            if not isinstance(body, AppliedRestore) or body.witness_hash != digest:
+                raise SpendConflictError(found.idempotency_key)
+            if body.start_id != start.start_id or not start.restore_pending:
+                raise SpendRefusedError("RESTORE_ALREADY_APPLIED")
         floors = [
             UsageFloor(month=month, floor=usage_floor[month], witness_seq=seq, witness_hash=digest)
             for month in sorted(usage_floor)
@@ -408,8 +529,8 @@ class SpendLedger:
             if self.state().envelope_state(envelope_id) == "OPEN":
                 self.close_envelope(envelope_id=envelope_id)
                 closed.append(envelope_id)
-        self._write(AppliedRestore(witness_seq=seq, witness_hash=digest))
-        self._restore_pending = False
+        self._write(applied)
+        start._restore_pending = False
         return RestoreApplied(sealed=tuple(sealed), floors=tuple(floored), closed=tuple(closed))
 
     def record_usage_floor(
@@ -563,6 +684,8 @@ class SpendLedger:
         key = idempotency_key(body)
         for _ in range(MAX_ATTEMPTS):
             state = self.state()
+            if body.kind in _SPENDING and self._start.not_first:
+                raise SpendRefusedError("NOT_FIRST_START")  # G16; nothing is written
             found = state.entry_by_key(key)
             if found is not None:
                 if found_guard is not None:

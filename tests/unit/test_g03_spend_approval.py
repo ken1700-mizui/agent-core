@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from agent_core.spend.approval import RunPlan, RunRequest, SpendApproval
 from agent_core.spend.binding import BindingBook, BindingState, StartKind, allocation_for
 from agent_core.spend.errors import SpendRefusedError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import Allocate
 from pre3a_support.spend_fakes import FakeSpendStore
@@ -453,7 +453,9 @@ def test_no_allocation_for_a_binding_that_is_not_bound() -> None:
 def test_one_binding_gets_one_allocation_in_the_g02_ledger() -> None:
     book = _book()
     store = FakeSpendStore()
-    ledger = SpendLedger(store=store, signer=HmacSha256Signer(key=b"k" * 32, key_id="t-1"))
+    ledger = SpendLedger(
+        store=store, signer=HmacSha256Signer(key=b"k" * 32, key_id="t-1"), start=LedgerStart.first()
+    )
     ledger.open_envelope(
         envelope_id="env-a-2026-12", env_id="env-a", month="2026-12", amount=1000, monthly_cap=1000
     )

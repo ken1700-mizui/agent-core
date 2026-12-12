@@ -19,7 +19,7 @@ from agent_core.spend.errors import (
     SpendIntegrityError,
     SpendRefusedError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.month import next_month_holds
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import fold
@@ -45,7 +45,7 @@ def _signer() -> HmacSha256Signer:
 
 def _ledger() -> tuple[SpendLedger, FakeSpendStore]:
     store = FakeSpendStore()
-    return SpendLedger(store=store, signer=_signer()), store
+    return SpendLedger(store=store, signer=_signer(), start=LedgerStart.first()), store
 
 
 def _open(ledger: SpendLedger, month: str, amount: int = 1000, cap: int = 1000) -> None:

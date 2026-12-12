@@ -46,7 +46,7 @@ from agent_core.spend.approval import RunPlan, RunRequest, SpendApproval
 from agent_core.spend.binding import BindingBook, BindingState
 from agent_core.spend.checkpoint import read_checkpoint, seal_checkpoint
 from agent_core.spend.errors import SpendConflictError, SpendIntegrityError, SpendRefusedError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState, fold
 from agent_core.spend.store import AppendResult, AppendStatus
@@ -75,7 +75,7 @@ from pre3a_support.chain import (
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
 from pre3a_support.gate_requests import DEST as GATE_DEST
 from pre3a_support.gate_requests import KEY, SEALED, WIRE, registry
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 S = AttemptState
 PEP = "pep-1"
@@ -107,6 +107,9 @@ def _ledger(store: Any = None) -> tuple[SpendLedger, FakeSpendStore]:
         signer=_p1(),
         owner_verifier=_owner(),
         ledger_id=LEDGER_ID,
+        # G16: a handle on a store the test hands in (it may hold records) is opened as
+        # a restart whose restore is applied; one on a new store as a first start
+        start=LedgerStart.first() if store is None else applied_restart(),
     )
     return ledger, raw
 
@@ -189,11 +192,13 @@ def test_a_sealed_allocation_counts_in_full_and_takes_no_hold_ever_again() -> No
         _hold(ledger, a, "h-new", 1)
     with _refused("ABOVE_ALLOCATION"):
         _hold(ledger, a, "h-new", 90)
-    # the real cost is learned later (a CHARGE is a fact): the count follows it, but the
-    # allocation stays sealed; its rest does not come back for a new call
+    # the real cost is learned later (a CHARGE is a fact and is taken), and the
+    # allocation stays sealed. G16 (review P136, low 1) changed what is counted then:
+    # a sealed allocation never counts less than at its seal, so the rest stays unknown
+    # (before: the count followed the charge down to 70 and the rest could be released)
     _charge(ledger, a, 2, 70)
-    assert _view(ledger, a) == (70, 0, True)
-    assert ledger.state().month_total(DEC) == 70
+    assert _view(ledger, a) == (70, 30, True)
+    assert ledger.state().month_total(DEC) == 100
     with _refused("ABOVE_ALLOCATION"):
         _hold(ledger, a, "h-new", 1)
     assert _kinds(raw).count("CALL_HOLD") == 1
@@ -239,21 +244,28 @@ def test_a_seal_is_for_an_allocation_that_is_not_released() -> None:
     assert "ALLOCATION_SEAL" not in _kinds(raw)
 
 
-def test_a_sealed_allocation_is_released_only_for_what_is_known_unused() -> None:
+def test_a_sealed_allocation_is_not_released() -> None:
+    """G16 (review P136, low 1) changed this test, which was
+    ``test_a_sealed_allocation_is_released_only_for_what_is_known_unused``: after a
+    later CHARGE of 70 the rest of 30 was released and the month counted 70. A direct
+    caller could so lower the count below what was spent (CHARGE(10, 0), then RELEASE
+    of 90). Now nothing of a sealed allocation is released and the month keeps 100."""
     ledger, _ = _ledger()
     _open(ledger)
     a = _alloc(ledger, 1, 100)
     _charge(ledger, a, 1, 10)
     _seal(ledger, a)
-    with _refused("RELEASE_TOO_LARGE"):
+    with _refused("ALLOCATION_SEALED"):
         ledger.release(alloc_id=a, release_id="r-1", release_amount=1)
     _charge(ledger, a, 2, 70)  # reconciled: 70 was the real cost
     with _refused("HOLDS_ABOVE_ALLOCATION"):  # nor a hold into the next month, ever
         ledger.hold_next_month(
             alloc_id=a, hold_id="nm-1", month="2027-01", call_id="call-1", amount=1
         )
-    ledger.release(alloc_id=a, release_id="r-1", release_amount=30)
-    assert ledger.state().month_usage(DEC) == 70
+    for amount in (30, 0):
+        with _refused("ALLOCATION_SEALED"):
+            ledger.release(alloc_id=a, release_id="r-1", release_amount=amount)
+    assert ledger.state().month_usage(DEC) == 100
 
 
 def test_a_seal_that_puts_the_month_above_its_cap_stops_the_month() -> None:
@@ -587,14 +599,16 @@ def test_apply_restore_seals_floors_and_closes_once() -> None:
     assert state.month_total(DEC) == 100 + 30 + 70
     assert state.envelope_state("envl-jan") == "OPEN"
     assert not state.allocation(b).sealed  # type: ignore[union-attr]
-    # applied again (a crash in the middle of it): nothing new
-    again = _apply(
-        ledger,
-        usage_floor={DEC: 200, "2027-01": 0, "2026-11": 40},
-        void_envelopes=frozenset({"envl-1", "envl-gone"}),
-    )
+    # applied again after it ended: G16 (review P136, low 2) changed this. Before, the
+    # second application went through and wrote nothing; now a restore is applied once
+    # at a witness head and the second one is refused (still nothing is written).
+    with _refused("RESTORE_ALREADY_APPLIED"):
+        _apply(
+            ledger,
+            usage_floor={DEC: 200, "2027-01": 0, "2026-11": 40},
+            void_envelopes=frozenset({"envl-1", "envl-gone"}),
+        )
     assert len(raw.entries) == before + 6
-    assert (again.sealed, again.floors, again.closed) == ((), (), ())
     empty, raw_empty = _ledger()  # also with nothing to write: the head is checked first
     for bad in ({"witness_seq": 0}, {"witness_hash": "x"}):
         for target in (ledger, empty):
@@ -652,7 +666,7 @@ class _Pep:
 
 def _decision(blocked: tuple[str, ...] = ()) -> Any:
     gens = restore_gate.Generations(owner_epoch=6, access_epoch=7, revocation_gen=10, worker_gen=3)
-    return restore_gate.RestoreDecision(
+    decision = restore_gate.RestoreDecision(
         blocked=blocked,
         witness_head=9,
         void_approvals=frozenset({"appr-1", "appr-2"}),
@@ -661,6 +675,11 @@ def _decision(blocked: tuple[str, ...] = ()) -> Any:
         new_generations=None if blocked else gens,
         witness_head_hash=None if blocked else WH,
     )
+    # G16: an application takes only a decision the gate sealed. These tests are about
+    # the application's steps for a decision of a chosen shape, so the test stands in
+    # for the gate here (its private seal); that a hand-made decision is refused is
+    # pinned in test_g16.
+    return restore_gate._sealed(decision)
 
 
 def _restore_refused(reason: str) -> Any:
@@ -1172,6 +1191,7 @@ def test_a_ledger_does_not_start_from_a_signed_mark_of_an_older_form(missing: st
         owner_verifier=_owner(),
         ledger_id=LEDGER_ID,
         checkpoint=_Mark(seal_checkpoint(old, _p1())),
+        start=LedgerStart.first(),
     )
     with pytest.raises(SpendIntegrityError, match=r"^CHECKPOINT_INVALID"):
         ledger.state()

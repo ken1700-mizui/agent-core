@@ -29,7 +29,7 @@ from agent_core.spend.errors import (
     SpendRefusedError,
     SpendStoreError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer, Signature
 from agent_core.spend.state import fold
 from agent_core.spend.store import AppendResult, AppendStatus
@@ -40,7 +40,7 @@ from agent_core.spend.types import (
     MonthStop,
     SignedEntry,
 )
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 from pre3a_support.tz_version import tzdata_version
 
 DEC = "2026-12"
@@ -61,10 +61,17 @@ def _owner() -> HmacSha256Signer:
 def _ledger(
     store: FakeSpendStore | None = None, *, owner: HmacSha256Signer | None = None
 ) -> tuple[SpendLedger, FakeSpendStore]:
+    # G16: a handle on a store the test hands in (it may hold records) is opened as a
+    # restart whose restore is applied; one on a new store as a first start
+    start = LedgerStart.first() if store is None else applied_restart()
     store = store if store is not None else FakeSpendStore()
     owner_verifier = owner if owner is not None else _owner()
     ledger = SpendLedger(
-        store=store, signer=_p1(), owner_verifier=owner_verifier, ledger_id=LEDGER_ID
+        store=store,
+        signer=_p1(),
+        owner_verifier=owner_verifier,
+        ledger_id=LEDGER_ID,
+        start=start,
     )
     return ledger, store
 
@@ -300,7 +307,13 @@ def test_a_resume_of_a_month_that_is_not_stopped_is_refused() -> None:
 
 def test_the_p1_key_cannot_be_the_owner_key() -> None:
     with pytest.raises(ValueError, match="OWNER_KEY_IS_P1"):
-        SpendLedger(store=FakeSpendStore(), signer=_p1(), owner_verifier=_p1(), ledger_id=LEDGER_ID)
+        SpendLedger(
+            store=FakeSpendStore(),
+            signer=_p1(),
+            owner_verifier=_p1(),
+            ledger_id=LEDGER_ID,
+            start=LedgerStart.first(),
+        )
     ledger, store = _overrun_by_pending()
     _charge(ledger, 1, "c2", 0, 0)
     (stop,) = _stops(store)
@@ -341,7 +354,7 @@ def test_a_resume_cannot_be_read_without_the_owner_verifier() -> None:
     with pytest.raises(SpendIntegrityError) as exc:
         fold(store.entries, _p1())
     assert exc.value.reason == "RULE:OWNER_UNVERIFIABLE"
-    no_owner = SpendLedger(store=FakeSpendStore(), signer=_p1())
+    no_owner = SpendLedger(store=FakeSpendStore(), signer=_p1(), start=LedgerStart.first())
     _open(no_owner, amount=10_000, cap=10_000)
     _alloc(no_owner, 1, 500)
     _charge(no_owner, 1, "c1", 0, 600)

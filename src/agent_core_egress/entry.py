@@ -211,8 +211,12 @@ class HmacReceiptVerifier:
     def verify(self, message: bytes, mac: str) -> bool:
         if type(message) is not bytes or type(mac) is not str:
             return False
+        try:
+            given = mac.encode("ascii")  # a mark is hex; anything else is not one (G16)
+        except UnicodeEncodeError:
+            return False
         own = hmac.new(self._key, message, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(own.encode(), mac.encode())
+        return hmac.compare_digest(own.encode(), given)
 
 
 # ------------------------------------------------------------------ P1's half: build and seal
@@ -505,7 +509,7 @@ class PepEntrance:
         caller's object is used after this."""
         try:
             own: dict[str, object] = dict(receipt)  # type: ignore[call-overload]
-        except (TypeError, ValueError):
+        except Exception:  # noqa: BLE001 (G16: whatever reading it raises, it is refused)
             return None, "BAD_RECEIPT"
         mac = own.pop("mac", None)
         try:
@@ -514,7 +518,11 @@ class PepEntrance:
             return None, "BAD_RECEIPT"
         if own["key_generation"] != self._verifier.key_generation:
             return None, "RECEIPT_KEY_GENERATION"
-        if type(mac) is not str or not self._verifier.verify(message, mac):
+        try:
+            authentic = type(mac) is str and self._verifier.verify(message, mac) is True
+        except Exception:  # noqa: BLE001 (G16: a verifier that fails has not verified)
+            authentic = False
+        if not authentic:
             return None, "RECEIPT_NOT_AUTHENTIC"
         if own["pep_instance_id"] != self._pep:
             return None, "RECEIPT_OTHER_PEP"

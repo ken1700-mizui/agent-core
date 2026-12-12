@@ -23,7 +23,7 @@ from agent_core.spend.errors import (
     SpendStopPendingError,
     SpendStoreError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import HoldNextMonth, MonthStop, SignedEntry
 from pre3a_support.spend_fakes import FakeSpendStore
@@ -44,6 +44,7 @@ def _ledger() -> tuple[SpendLedger, FakeSpendStore]:
         signer=HmacSha256Signer(key=b"k" * 32, key_id="spend-test-1"),
         owner_verifier=_owner(),
         ledger_id=LEDGER_ID,
+        start=LedgerStart.first(),
     )
     return ledger, store
 

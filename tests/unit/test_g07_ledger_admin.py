@@ -37,7 +37,7 @@ from agent_core.spend.admin_client import (
 )
 from agent_core.spend.chain import GENESIS_HASH, entry_hash, seal
 from agent_core.spend.errors import SpendStoreError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.store import (
     AppendStatus,
@@ -60,7 +60,7 @@ from agent_core_egress.ledger_admin import (
 )
 from pre3a_support.admin_fakes import CallableLink, FakeAudit, FakeBackend, SocketPairLink
 from pre3a_support.egress_fakes import FakeClock
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 P1_UID = os.getuid()
@@ -100,7 +100,8 @@ class Rig:
         )
         self.link = SocketPairLink(self.service)
         self.client = LedgerAdminStore(self.link)
-        self.ledger = SpendLedger(store=self.client, signer=_p1())
+        # G16: some tests fill the store before this handle first reads it
+        self.ledger = SpendLedger(store=self.client, signer=_p1(), start=applied_restart())
 
     @property
     def store(self) -> FakeSpendStore:
@@ -831,7 +832,7 @@ def test_a_conditional_append_with_a_moved_head_is_retried_by_the_ledger() -> No
     _open(rig.ledger, 1)
 
     def other_writer(store: FakeSpendStore) -> None:
-        other = SpendLedger(store=store, signer=_p1())
+        other = SpendLedger(store=store, signer=_p1(), start=applied_restart())
         _open(other, 2)
 
     rig.store.append_faults.append(other_writer)
@@ -848,7 +849,7 @@ def test_the_same_record_is_stored_once_and_a_duplicate_answer_is_verified() -> 
     _open(rig.ledger)
 
     def same_writer(store: FakeSpendStore) -> None:
-        _alloc(SpendLedger(store=store, signer=_p1()))
+        _alloc(SpendLedger(store=store, signer=_p1(), start=applied_restart()))
 
     rig.store.append_faults.append(same_writer)
     got = _alloc(rig.ledger)
@@ -924,7 +925,9 @@ def test_a_run_does_not_start_when_its_allocation_cannot_be_confirmed(
     p1_uid: int, breakage: Callable[[Rig], None]
 ) -> None:
     rig = Rig(p1_uid=p1_uid)
-    _open(SpendLedger(store=rig.store, signer=_p1()))  # set up without the channel
+    _open(
+        SpendLedger(store=rig.store, signer=_p1(), start=LedgerStart.first())
+    )  # set up without the channel
     breakage(rig)
     started: list[str] = []
 
@@ -939,7 +942,7 @@ def test_a_run_does_not_start_when_its_allocation_cannot_be_confirmed(
 
 def test_the_same_run_starts_when_the_channel_works() -> None:
     rig = Rig()
-    _open(SpendLedger(store=rig.store, signer=_p1()))
+    _open(SpendLedger(store=rig.store, signer=_p1(), start=LedgerStart.first()))
     assert _alloc(rig.ledger).body.kind == "ALLOCATE"
 
 

@@ -25,7 +25,7 @@ import pytest
 from pydantic import ValidationError
 
 from agent_core.spend.errors import SpendConflictError, SpendRefusedError, SpendStoreError
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.month import next_month_holds
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import Allocate, HoldNextMonth, SignedEntry, idempotency_key
@@ -59,7 +59,11 @@ FEB = "2027-02"
 
 def _ledger() -> tuple[SpendLedger, FakeSpendStore]:
     store = FakeSpendStore()
-    return SpendLedger(store=store, signer=HmacSha256Signer(key=b"k" * 32, key_id="spend-1")), store
+    return SpendLedger(
+        store=store,
+        signer=HmacSha256Signer(key=b"k" * 32, key_id="spend-1"),
+        start=LedgerStart.first(),
+    ), store
 
 
 def _open(ledger: SpendLedger, month: str, amount: int = 1000, cap: int = 1000) -> None:

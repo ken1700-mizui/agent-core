@@ -65,7 +65,10 @@ After a restore (G13, review P135): nothing granted before it is good after it.
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
 import re
+import secrets
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -194,6 +197,10 @@ class RestoreDecision:
     # G12: the hash of the witness record at ``witness_head`` when the gate is open:
     # what a ``USAGE_FLOOR`` record of the Spend Ledger names (None when blocked).
     witness_head_hash: str | None = None
+    # G16: the gate's seal over every field above. Only ``decide_restore`` sets it; a
+    # decision built by hand, or copied with other values (``dataclasses.replace``), has
+    # none, and ``RestoreApplication`` takes no decision without it.
+    seal: bytes = field(default=b"", init=False, repr=False, compare=False)
 
     @property
     def open(self) -> bool:
@@ -240,6 +247,46 @@ class RestoreDecision:
 
     def accepts_approval(self, approval_id: str) -> bool:
         return self.open and approval_id not in self.void_approvals
+
+
+_SEAL_KEY = secrets.token_bytes(32)  # this process's; a decision is not carried over
+
+
+def _seal_of(decision: RestoreDecision) -> bytes:
+    new = decision.new_generations
+    fields = [
+        list(decision.blocked),
+        decision.witness_head,
+        sorted(decision.void_approvals),
+        sorted(decision.void_envelopes),
+        sorted([month, floor] for month, floor in decision.usage_floor.items()),
+        decision.ledger_rolled_back,
+        list(decision.unreleased_allocations),
+        list(decision.lost_runs),
+        None if new is None else new.model_dump(mode="json"),
+        decision.ledger_seq_restored,
+        decision.ledger_seq_witnessed,
+        [[c.month, c.restored, c.corrected, c.source] for c in decision.ledger_corrections],
+        decision.witness_head_hash,
+    ]
+    text = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hmac.new(_SEAL_KEY, text.encode(), hashlib.sha256).digest()
+
+
+def _sealed(decision: RestoreDecision) -> RestoreDecision:
+    object.__setattr__(decision, "seal", _seal_of(decision))
+    return decision
+
+
+def _from_the_gate(decision: RestoreDecision) -> bool:
+    """The decision is one ``decide_restore`` made, with the values it made it with."""
+    seal = decision.seal
+    if type(seal) is not bytes or not seal:
+        return False
+    try:
+        return hmac.compare_digest(seal, _seal_of(decision))
+    except (AttributeError, TypeError, ValueError):
+        return False  # a hand-made decision of a shape the seal has no text for
 
 
 def _holds_together(records: tuple[WitnessRecord, ...], verifier: WitnessVerifier) -> bool:
@@ -303,11 +350,13 @@ def decide_restore(
 
     def stop(reasons: tuple[str, ...], head: int) -> RestoreDecision:
         # R7 holds whatever happens; nothing that would let the restored state run does.
-        return RestoreDecision(
-            blocked=reasons,
-            witness_head=head,
-            void_approvals=restored.approval_ids,
-            void_envelopes=restored.envelope_ids,
+        return _sealed(
+            RestoreDecision(
+                blocked=reasons,
+                witness_head=head,
+                void_approvals=restored.approval_ids,
+                void_envelopes=restored.envelope_ids,
+            )
         )
 
     try:
@@ -425,20 +474,22 @@ def decide_restore(
     for allocation in allocations.values():
         if allocation.run_id not in restored.journal_run_ids:
             lost.setdefault(allocation.run_id, None)
-    return RestoreDecision(
-        blocked=tuple(blocked),
-        witness_head=head,
-        usage_floor=MappingProxyType(floor_by_month),
-        ledger_rolled_back=rolled_back,
-        ledger_seq_restored=ledger.head_seq,
-        ledger_seq_witnessed=checkpoint.ledger_seq if checkpoint is not None else 0,
-        ledger_corrections=tuple(corrections),
-        unreleased_allocations=tuple(aid for aid in allocations if aid not in used),
-        lost_runs=tuple(lost),
-        new_generations=new,
-        void_approvals=restored.approval_ids,
-        void_envelopes=restored.envelope_ids,
-        witness_head_hash=witness_hash(records[head - 1]) if head else None,
+    return _sealed(
+        RestoreDecision(
+            blocked=tuple(blocked),
+            witness_head=head,
+            usage_floor=MappingProxyType(floor_by_month),
+            ledger_rolled_back=rolled_back,
+            ledger_seq_restored=ledger.head_seq,
+            ledger_seq_witnessed=checkpoint.ledger_seq if checkpoint is not None else 0,
+            ledger_corrections=tuple(corrections),
+            unreleased_allocations=tuple(aid for aid in allocations if aid not in used),
+            lost_runs=tuple(lost),
+            new_generations=new,
+            void_approvals=restored.approval_ids,
+            void_envelopes=restored.envelope_ids,
+            witness_head_hash=witness_hash(records[head - 1]) if head else None,
+        )
     )
 
 
@@ -467,7 +518,8 @@ class RestoreRefusedError(ValueError):
     """A restore does not let this go on. ``reason``: the decision's first stop reason
     when it is blocked, else ``STOPPED``, ``RESTORE_BLOCKED``, ``RESTORE_NOT_APPLIED``
     or ``DECISION_INCOMPLETE``; from the start marks (G14) also ``NOT_FIRST_START``,
-    ``WITNESS_UNREACHABLE``, ``RESTORE_OTHER_LEDGER`` and ``START_MARK_USED``."""
+    ``WITNESS_UNREACHABLE``, ``RESTORE_OTHER_LEDGER`` and ``START_MARK_USED``; for a
+    decision the gate did not make (G16), ``DECISION_NOT_FROM_GATE``."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -567,12 +619,23 @@ class RestoreApplication:
     whether those are the ones it holds (and then ``check``), and ``claim_entrance``
     lets one entrance open on it. ``witness_head`` (the witness head the decision was
     made at) numbers that entrance's call ids, so they differ from every earlier
-    start's."""
+    start's.
+
+    G16: only a decision ``decide_restore`` made is taken (its ``seal``): one built by
+    hand, or a copy with other values, is ``RestoreRefusedError(
+    "DECISION_NOT_FROM_GATE")``, here and again in ``apply``. The ledger takes one
+    application per witness head (``SpendLedger.apply_restore``): a second application
+    of the same decision is refused by it, so it is never applied and opens nothing.
+    Run again after a failure behind the ledger's step, ``apply`` does not ask the
+    ledger a second time."""
 
     def __init__(self, decision: RestoreDecision) -> None:
         if type(decision) is not RestoreDecision:
             raise TypeError("RestoreDecision")
+        if not _from_the_gate(decision):
+            raise RestoreRefusedError("DECISION_NOT_FROM_GATE")
         self._decision = decision
+        self._ledger_done: tuple[object, object] | None = None
         self._applied = False
         self._resumed = False
         self._bound: tuple[object, object] | None = None
@@ -624,6 +687,8 @@ class RestoreApplication:
         peps: Iterable[RestorePep] = (),
     ) -> AppliedRestore:
         decision = self._decision
+        if not _from_the_gate(decision):  # changed since it was taken
+            raise RestoreRefusedError("DECISION_NOT_FROM_GATE")
         voided = tuple(sorted(decision.void_approvals))
         for approval_id in voided:  # R7, also when blocked
             bindings.void_approval(approval_id)
@@ -633,12 +698,17 @@ class RestoreApplication:
         new, head_hash = decision.new_generations, decision.witness_head_hash
         if new is None or head_hash is None:
             raise RestoreRefusedError("DECISION_INCOMPLETE")
-        result = ledger.apply_restore(
-            witness_seq=decision.witness_head,
-            witness_hash=head_hash,
-            usage_floor=decision.usage_floor,
-            void_envelopes=decision.void_envelopes,
-        )
+        done = self._ledger_done
+        if done is not None and done[0] is ledger:
+            result = done[1]  # this ledger took the restore in an earlier run of apply
+        else:
+            result = ledger.apply_restore(
+                witness_seq=decision.witness_head,
+                witness_hash=head_hash,
+                usage_floor=decision.usage_floor,
+                void_envelopes=decision.void_envelopes,
+            )
+            self._ledger_done = (ledger, result)
         acks = tuple(pep.revoke(new.revocation_gen) for pep in peps)
         self._applied = True
         self._bound = (ledger, bindings)

@@ -37,10 +37,10 @@ from agent_core.spend.errors import (
     SpendIntegrityError,
     SpendRefusedError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import HoldNextMonth, HoldSettle, MonthStop, SignedEntry
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 DEC = "2026-12"
 JAN = "2027-01"
@@ -73,6 +73,9 @@ class MemCheckpoint:
 def _ledger(
     store: FakeSpendStore | None = None, checkpoint: MemCheckpoint | None = None
 ) -> tuple[SpendLedger, FakeSpendStore]:
+    # G16: a handle on a store the test hands in (it may hold records) is opened as a
+    # restart whose restore is applied; one on a new store as a first start
+    start = LedgerStart.first() if store is None else applied_restart()
     store = store if store is not None else FakeSpendStore()
     ledger = SpendLedger(
         store=store,
@@ -80,6 +83,7 @@ def _ledger(
         owner_verifier=_owner(),
         ledger_id=LEDGER_ID,
         checkpoint=checkpoint,
+        start=start,
     )
     return ledger, store
 

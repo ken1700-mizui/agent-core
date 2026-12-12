@@ -50,7 +50,7 @@ from agent_core.spend.errors import (
     SpendRefusedError,
     SpendStoreError,
 )
-from agent_core.spend.ledger import SpendLedger
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.state import SpendLedgerState, fold, fold_more
 from agent_core.spend.types import CallHold, MonthStop, SignedEntry, UsageFloor
@@ -290,6 +290,7 @@ def _ledger(store: Any = None) -> tuple[SpendLedger, FakeSpendStore]:
         signer=_p1(),
         owner_verifier=_owner(),
         ledger_id=LEDGER_ID,
+        start=LedgerStart.first(),
     )
     return ledger, raw
 

@@ -23,7 +23,7 @@ import pytest
 
 import pre3a_support.chain as chain_module
 from agent_core.ports.witness import PolicyVersionBody
-from agent_core.runtime import send_entrance
+from agent_core.runtime import restore_gate, send_entrance
 from agent_core.runtime.restore_gate import (
     FirstStart,
     RestoreApplication,
@@ -42,6 +42,7 @@ from agent_core.runtime.send_entrance import (
 from agent_core.safety.revocation import RevocationCause
 from agent_core.safety.sag_checks import Label, RequestStep
 from agent_core.spend.errors import SpendRefusedError
+from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.types import CallHold, Charge
 from agent_core_egress import entry
 from agent_core_egress.destination import DataLabel
@@ -76,6 +77,7 @@ from pre3a_support.chain import (
     body_of,
 )
 from pre3a_support.egress_fakes import FakePepInstances, FakeTransport
+from pre3a_support.spend_fakes import FakeSpendStore
 from pre3a_support.witness_fakes import FakeWitness
 
 BODY = body_of("the draft the owner read and approved")
@@ -894,6 +896,17 @@ def _open(chain: Chain, start: object, **change: object) -> SendEntrance:
     return SendEntrance(start=start, **parts)  # type: ignore[arg-type]
 
 
+def _untaken_ledger() -> SpendLedger:
+    """G16: a handle of a first start on a ledger without records."""
+    return SpendLedger(
+        store=FakeSpendStore(),
+        signer=chain_module.p1_signer(),
+        owner_verifier=chain_module.owner_signer(),
+        ledger_id=LEDGER_ID,
+        start=LedgerStart.first(),
+    )
+
+
 def _opening(chain: Chain, start: object, **change: object) -> str:
     try:
         _open(chain, start, **change)
@@ -909,14 +922,24 @@ def test_an_entrance_opens_only_on_a_start_mark() -> None:
     # a first start does not fit a ledger that has records
     mark = first_start(witness=FakeWitness(), seen_head=None)
     assert _opening(chain, mark) == "LEDGER_NOT_EMPTY"
-    # one mark, one entrance
+    # one mark, one entrance. G16 (review P136, low 2) changed the set-up: before, a
+    # second first-start mark opened a second entrance on the chain's own ledger, which
+    # was the hole. That ledger now holds its first start's record, so the second mark
+    # is refused there; the mark's own rule is shown on ledgers no start has taken.
     fresh = Chain()
+    another = first_start(witness=FakeWitness(), seen_head=None)
+    assert _opening(fresh, another) == "FIRST_START_RECORDED"
     mark = first_start(witness=FakeWitness(), seen_head=None)
-    _open(fresh, mark)
-    assert _opening(fresh, mark) == "START_MARK_USED"
-    assert _opening(fresh, mark, call_seconds=60.0) == "START_MARK_USED"
+    _open(fresh, mark, ledger=_untaken_ledger())
+    assert _opening(fresh, mark, ledger=_untaken_ledger()) == "START_MARK_USED"
+    assert _opening(fresh, mark, ledger=_untaken_ledger(), call_seconds=60.0) == "START_MARK_USED"
     with pytest.raises(ValueError, match="BAD_CALL_SECONDS"):
-        _open(Chain(), first_start(witness=FakeWitness(), seen_head=None), call_seconds=0)
+        _open(
+            Chain(),
+            first_start(witness=FakeWitness(), seen_head=None),
+            ledger=_untaken_ledger(),
+            call_seconds=0,
+        )
 
 
 def test_a_restored_ledger_opens_no_entrance_without_its_restores_application() -> None:
@@ -990,10 +1013,17 @@ def test_hold_ids_do_not_come_again_over_a_restore() -> None:
     assert new.call_id not in before
     # the PEP that outlived P1 holds the old ids' Receipts; the new one differs
     assert new.receipt_id not in {f"rcpt-{old}" for old in before}
-    # a second application of the same decision would number the same ids: refused
+    # a second application of the same decision would number the same ids: refused.
+    # G16 (review P136, low 2) changed where: before, the second application went
+    # through and only the entrance refused it (CALL_IDS_TAKEN); now the ledger takes a
+    # restore once at a witness head, so the second application is never applied.
     again = RestoreApplication(decision)
-    again.apply(ledger=restored.ledger, bindings=restored.book)
-    assert _opening(restored, again) == "CALL_IDS_TAKEN"
+    with pytest.raises(SpendRefusedError, match=r"^RESTORE_ALREADY_APPLIED$"):
+        again.apply(ledger=restored.ledger, bindings=restored.book)
+    assert not again.applied
+    assert _opening(restored, again) == "RESTORE_NOT_APPLIED"
+    # the first application, asked for a second entrance: its ids are taken
+    assert _opening(restored, restored.restore_app) == "CALL_IDS_TAKEN"
 
 
 def test_the_application_knows_the_ledger_it_was_applied_to() -> None:
@@ -1014,8 +1044,13 @@ def test_the_application_knows_the_ledger_it_was_applied_to() -> None:
     fresh = RestoreApplication(decision)
     with pytest.raises(RestoreRefusedError, match="RESTORE_NOT_APPLIED"):
         fresh.bound_to(ledger=restored.ledger, bindings=restored.book)
-    # a blocked decision binds too (its entrance opens and passes nothing)
-    blocked = RestoreApplication(dataclasses.replace(decision, blocked=("WITNESS_ROLLED_BACK",)))
+    # a blocked decision binds too (its entrance opens and passes nothing). G16: a copy
+    # of a decision with other values is not the gate's and is refused; the test stands
+    # in for the gate to get a blocked decision of this shape (its private seal).
+    changed = dataclasses.replace(decision, blocked=("WITNESS_ROLLED_BACK",))
+    with pytest.raises(RestoreRefusedError, match=r"^DECISION_NOT_FROM_GATE$"):
+        RestoreApplication(changed)
+    blocked = RestoreApplication(restore_gate._sealed(changed))
     blocked.apply(ledger=restored.ledger, bindings=restored.book)
     blocked.bound_to(ledger=restored.ledger, bindings=restored.book)
     with pytest.raises(RestoreRefusedError, match="WITNESS_ROLLED_BACK"):
