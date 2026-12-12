@@ -879,20 +879,32 @@ def _in_band(
 def _ni_in_band(out: AnalysisOutput, alpha: float, band: int, m: Maintained) -> bool:
     """U30 (P134 #1): stage 1 compares each end of the interval with its own
     value: the lower end with ``-delta_ni`` and, when a degradation within the
-    margin is not allowed, the upper end with 0. The metric is in the band when
-    either comparison's answer differs between the band's two intervals: the
+    margin is not allowed, the upper end with 0. U31 (the design lead's decision
+    on U30's reading 1): when any end used fails on both of the band's
+    intervals, the metric is a clear failure outside the band (``NI_NOT_MET``,
+    the preregistration 6.1 treatment 3 and 6.3 step 6). Otherwise the metric is
+    in the band when any end's answer differs between the two intervals: the
     wide one failing at its lower end and the narrow one at its upper end are
-    two comparisons in the band, not one outcome outside it. A lower end that
-    fails on both intervals is a clear failure of non-inferiority (D 8.4: a
-    degradation within the margin needs non-inferiority, so the upper end is not
-    compared)."""
+    two comparisons in the band, not one outcome outside it."""
     ends = monte_carlo_band(out, alpha=alpha, standard_errors=band)
     if ends is None:
         return False
-    wide, narrow = (classify(i, delta_ni=m.delta_ni, delta_imp=math.inf) for i in ends)
-    if wide.non_inferiority != narrow.non_inferiority:  # the lower end against -delta_ni
-        return True
-    return _ni_met(wide, m) != _ni_met(narrow, m)  # the upper end against 0
+    wide, narrow = (_ni_ends(i, m) for i in ends)
+    pairs = tuple(zip(wide, narrow, strict=True))
+    if any(not w and not n for w, n in pairs):  # an end fails clearly: outside the band
+        return False
+    return any(w != n for w, n in pairs)
+
+
+def _ni_ends(interval: Interval, m: Maintained) -> tuple[bool, ...]:
+    """U31: each end used by stage 1, met (True) or not: the lower end against
+    ``-delta_ni``; the upper end against 0 (not below it) only when a
+    degradation within the margin is not allowed."""
+    v = classify(interval, delta_ni=m.delta_ni, delta_imp=math.inf)
+    lower = v.non_inferiority == "NI_MET"
+    if m.allow_degraded_within_margin:
+        return (lower,)
+    return (lower, v.direction != "WORSE")
 
 
 def _meets(
@@ -931,7 +943,9 @@ def decide(
     is named ``MC_BAND:<metric>`` (never ``NI_NOT_MET``: it decides nothing);
     the registered band is 3 standard errors. U30 (P134 #1): a maintained
     metric's comparison is judged end by end (``_ni_in_band``), so an ADOPT
-    meets it on the wide and on the narrow interval."""
+    meets it on the wide and on the narrow interval. U31: an end that fails on
+    both intervals is a clear failure (``NI_NOT_MET``), also beside an end in
+    the band; the band's mark is written only when no end fails clearly."""
     if not plan.registered:  # U06b (C02 T13-F7): decided only on the registered analysis
         raise ValueError("a decision is made on a registered plan only")
     if registration.mc_band_standard_errors != REGISTERED_MC_BAND_STANDARD_ERRORS:

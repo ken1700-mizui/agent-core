@@ -163,6 +163,8 @@ def _scene(low: str, high: str) -> tuple[list[TaskPair], list[TaskPair], float]:
 def _expected(low: str, high: str, allow: bool) -> tuple[str, ...]:
     if low == "F":  # a clear failure of non-inferiority, outside the band
         return ("NI_NOT_MET:cost",)
+    if low == "B" and not allow and high == "F":  # U31: the upper end fails clearly
+        return ("NI_NOT_MET:cost",)
     if low == "B":
         return ("MC_BAND:cost",)
     if allow or high == "T":
@@ -177,7 +179,8 @@ def test_1_each_end_is_compared_on_its_own(low: str, high: str, allow: bool) -> 
     """The lower end against -delta_ni; the upper end against 0 when a
     degradation within the margin is not allowed. An end whose answer differs
     between the two intervals puts the metric in the band; a lower end that
-    fails on both is a clear failure (NI_NOT_MET), whatever the upper end."""
+    fails on both is a clear failure (NI_NOT_MET), whatever the upper end. U31:
+    so is an upper end that fails on both, beside a lower end in the band."""
     good, cost, margin = _scene(low, high)
     d = _decided(good, cost, margin, allow).band
     assert d.reasons == _expected(low, high, allow)
