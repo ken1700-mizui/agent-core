@@ -55,6 +55,16 @@ entrance, is refused the same way. Records of what already happened (``CHARGE``,
 ``RELEASE``, the stops) and the restore's own records are not held back. The handle
 cannot find out by itself that it was built after a restart: P1's start says so.
 
+After a write that failed (G18): once a record was handed to the store and the write
+ended in a ``SpendStoreError`` (nothing written, an outcome never confirmed, an answer
+not trusted, a store that cannot be read back), the handle stops giving new spending:
+``ALLOCATE``, ``CALL_HOLD``, ``HOLD_NEXT_MONTH`` are ``SpendRefusedError("SPENDING_STOPPED")``
+and nothing is written, until P1 is started again and reads its ledger back in a new
+handle. Whoever finds that another of P1's writes failed (the send entrance: an approval's
+use, P1's mark of the witness head) stops the handle with ``stop_spending``. Records of
+what already happened (``CHARGE``, ``RELEASE``, the stops) are still tried. A read that
+fails before a record was handed over does not stop the handle.
+
 The start is always told (G16): every handle is opened with a ``LedgerStart``, made by
 ``LedgerStart.first()`` or ``LedgerStart.restart()``; there is no default, so no handle
 exists that was "not told". The handles of one start of P1 are given the same object.
@@ -246,6 +256,7 @@ class SpendLedger:
         self._mark: SpendLedgerState | None = None
         self._saved_head = -1
         self._start = start
+        self._spending_stopped: str | None = None
 
     @property
     def ledger_id(self) -> str | None:
@@ -265,6 +276,20 @@ class SpendLedger:
         """G15: opened in a restart no restore was applied in yet: it gives no
         ``ALLOCATE``, ``CALL_HOLD`` or ``HOLD_NEXT_MONTH``."""
         return self._start.restore_pending
+
+    @property
+    def spending_stopped(self) -> str | None:
+        """G18: why this handle gives no new spending any more (a write that failed), or
+        None."""
+        return self._spending_stopped
+
+    def stop_spending(self, reason: str) -> None:
+        """G18: give no new spending from now on (see the module text). The first reason
+        is kept."""
+        if not reason:
+            raise ValueError("reason")
+        if self._spending_stopped is None:
+            self._spending_stopped = reason
 
     def _no_spending_before_the_restore(self) -> None:
         if self._start.restore_pending:
@@ -681,6 +706,23 @@ class SpendLedger:
     ) -> SignedEntry:
         """``guard`` is asked before a new record is appended; ``found_guard`` (G13) before
         a record already stored under the key is handed back, on the state it is in."""
+        if body.kind in _SPENDING and self._spending_stopped is not None:
+            raise SpendRefusedError("SPENDING_STOPPED")  # G18; nothing is written
+        handed = [False]
+        try:
+            return self._write_once(body, guard, found_guard, handed)
+        except SpendStoreError as exc:
+            if handed[0]:  # G18: a record went to the store and the write failed
+                self.stop_spending(exc.reason)
+            raise
+
+    def _write_once(
+        self,
+        body: Body | MonthStop | MonthResume,
+        guard: Callable[[SpendLedgerState], None] | None,
+        found_guard: Callable[[SpendLedgerState], None] | None,
+        handed: list[bool],
+    ) -> SignedEntry:
         key = idempotency_key(body)
         for _ in range(MAX_ATTEMPTS):
             state = self.state()
@@ -697,6 +739,7 @@ class SpendLedger:
             entry = seal(
                 seq=state.head_seq + 1, prev_hash=state.head_hash, body=body, signer=self._signer
             )
+            handed[0] = True
             try:
                 result = self._store.append_conditional(entry, state.head_seq)
             except StoreWriteError as exc:

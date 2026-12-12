@@ -106,6 +106,8 @@
 
 ## 11. 判断を仰ぐ点
 
+G18 で 2・3・6・7 に答えがあった（15 章）。
+
 1. **先頭の印の file を足した**（4 章）。指示は「連鎖を頭から確かめる」で、印は無かった。印が無いと、最後の行を消す・1 つの file だけ古い写しにする、を file だけでは拒めない（台帳は P1 の checkpoint で見つかるが、帳には checkpoint が無い）。
 2. **folder ごとの古い写しは、folder では見分けられない**。関門と証人に任せた（試験で確かめた）。G10 の設計では、P1 の証人の印は「backup が戻す物の外」に置く。この folder に置くと、folder ごとの backup に印も入る。backup を取る時は `witness_head.json` を外すか、別の置き場を決める必要がある（運用の決まり、または置き場の判断）。
 3. **証人の先頭の印に MAC を付けていない**（指示は「印の MAC は今までどおり」。今まで MAC は無かった）。
@@ -150,3 +152,59 @@
 - 秘密の検査（`tools/secret_scan.py`）：index・commit を 3 回ずつ、worktree を 1 回、すべて rc 0、指摘 0。
 - 証拠：`agent-core-evidence` の `claude/g17-evidence`（main cbf6b60 から）、`reviews/g17/`。
 
+
+## 15. G18：判断点への答え（追記）
+
+状態：**DRAFT**（独立の点検はまだ）。枝 `dev/pre-3a`、`cb6eb4d` から。元は G18 の指示（G17 の判断点 2・3・6・7 への答え）。判断点 1・4・5 は答えに無いので今のまま。
+
+### 15.1 証人の印の置き場（判断点 2）
+
+- P1 の証人の先頭の印（`witness_head.json`）を P1 の folder から外した。P1 の folder は 3 つ（台帳・結び付けの帳・checkpoint）だけを持ち、`witness_head.json` を見つけると `UNKNOWN_ENTRY` で拒む。
+- 印は別の folder `WitnessFolder`（同じ module）に置く。確かめは P1 の folder と同じ：0700、実の親の持ち主（自分か root、他の人が書ける親は sticky の時だけ）、symlink と `..` と相対の道を拒む、1 つの holder（flock）、決まった名前だけ。印は上げるだけ（`MARK_LOWERED`・`MARK_FORKED` は何も書かず、folder も止めない）。
+- P1 の folder は、印を置く口 `WitnessMarkStore`（`mark()`・`raise_mark()`）を受け取る。起動の種類を決める時に印も見る（15.3）。
+- 試験：P1 の folder だけを古い写しに戻すと、証人の folder の印は戻らず（印の seq は戻した台帳の先頭より大きい）、関門が `ledger_rolled_back` で止め、次の call は `RESTORE`／`STOPPED` で 1 byte も出ない。P1 の folder を空にして印だけ残った時も、初めての起動にはならず関門が止める。
+- **本番の置き場（別の機械・外部）は口（`WitnessMarkStore`）だけ。どこに置くかはオーナーの判断の後。** 今の `WitnessFolder` は同じ host の別の folder で、host ごと失う・host ごと古い写しに戻すことは防がない。
+
+### 15.2 印の MAC（判断点 3）
+
+今のまま（MAC は無い）。**鍵の決定（0.2-2）の時に決める。**
+
+### 15.3 作りの途中の folder（判断点 6）
+
+- 空として扱う（`LedgerStart.first()`）のは、P1 の folder に記録の行も印も 1 つも無く（`.lock` と一時の file は数えない）、証人の folder にも印が無い時だけ。
+- 1 つでもあれば再起動（`LedgerStart.restart()`）。`folder.json` が無く先頭の印だけがある folder（作りの途中で落ちた）は、無い方の印（seq 0）と `folder.json` を書いて作りを終え、再起動として開く。今ある印は書き直さない（seq 0 でない印が残っていれば、その印のまま拒まれる）。
+- `folder.json` が無く、記録の file（台帳・帳・checkpoint）がある時は `NOT_MADE`。`folder.json` だけの時は `HEAD_MISSING`。
+- 試験（境）：何も無い・一時の file だけ → FIRST。`ledger.head`・`bindings.head`・両方 → RESTART（作りは最後まで終わる）。`folder.json`・checkpoint・台帳・帳のどれか 1 つだけ → 拒む。seq 3 の印だけ → 拒み、印は書き直されない。
+
+### 15.4 書けなかった時（判断点 7）
+
+決まり：**帳に書けなかった記録は、メモリの中でも効かない。書けなかった後、その取っ手と送信の入口は止まり、再起動して読み直すまで、以後の `CALL_HOLD`・`ALLOCATE`・送信を拒む。**
+
+- folder：書き込みが失敗すると（台帳・帳の行、印、checkpoint、証人の印。`CHANGED`・I/O・印を上げられない、を含む）folder は止まる（`stopped` に最初の理由）。止まった後は、台帳の読み・書き、帳の操作、checkpoint、写し、証人の印の読みすべてが `STOPPED`。書けたか分からない行をメモリに取り込むこともしない（G17 の `_stale`・読み直しは外した）。止まらないもの：`NOT_NEXT`・`HEAD_MOVED`・`DUPLICATE`・拒まれた帳の変更・checkpoint の `TOO_LARGE`・印の `MARK_LOWERED`（どれも何も書いていない）。
+- 台帳の取っ手（`SpendLedger`）：記録を店に渡した後に `SpendStoreError` で終わると、自分で止まる（`spending_stopped`）。止まった取っ手は `ALLOCATE`・`CALL_HOLD`・`HOLD_NEXT_MONTH` を `SpendRefusedError("SPENDING_STOPPED")` で拒み、何も書かない。他の書き込みの失敗を見つけた者は `stop_spending(reason)` で止める（最初の理由を残す）。渡す前の読みの失敗では止まらない（呼び手が止める）。
+- 送信の入口（`SendEntrance`）：止まった取っ手の入口は、何かを聞く前に `STOPPED` で終わる（押さえも作らない）。各段の失敗で取っ手を止めて、失敗を外へ出す：帳が答えられない `BOOK_UNAVAILABLE`、押さえ `HOLD_NOT_WRITTEN`、承認の使用 `USE_NOT_WRITTEN`、`CHARGE` `CHARGE_NOT_WRITTEN`、証人の印 `MARK_NOT_WRITTEN`。拒まれた `CHARGE`（何も書いていない）では止まらない。
+- glue（試験の支え `Chain`）：Run を始める時の帳の失敗 `BOOK_NOT_WRITTEN`、証人の印の失敗 `MARK_NOT_WRITTEN` で取っ手を止める。
+- 試験（各段で 1 byte も出ない）：押さえ（行を開けない・fsync できない）、承認の使用（使用を書けない偽物）、`CHARGE`（答えの記録）、印の書き込み（`CHARGE` の後と Run を始める時）。どれも、失敗の後に送信の数・受けた bytes が変わらず、次の call は `STOPPED`（call id も無い）、新しい Run は割り当てられない。再起動して読み直した新しい取っ手は止まっていない。
+- 読み方：押さえ・使用は送る前の段なので、その call が送らない。`CHARGE`・印は送った後の段なので、以後の call が送らない（その call はもう出ている）。
+
+### 15.5 変えた古い試験（期待を変えたもの）
+
+- `test_g06d_hold_send.py`（止めの記録の失敗の後）：同じ取っ手は `SPENDING_STOPPED`。新しい取っ手（再起動の読み直し）で、元の「送れない同じ記録」を確かめる。
+- `test_g06d_q09_fixes.py`（書けなかった後の `ALLOCATE`）：古い取っ手は `SPENDING_STOPPED`（理由 `WRITE_FAILED`）。新しい取っ手で元の `MONTH_STOPPED`。
+- `test_g17_p1_folder.py`：証人の印の試験を `WitnessFolder` へ移した。作りの途中は再起動（`test_an_init_cut_short_is_a_restart`）。`CHANGED`・書き込みの失敗・帳の失敗・checkpoint の失敗は、読み直しでなく止まりを期待し、読み直しは開き直した folder で確かめる。落ちる場面の「印の置き換え」は checkpoint の置き換えにした。88 本から 91 本。
+- `test_g11_chain.py` 場面 8：証人の folder を別に作って `Chain` に渡す。
+
+### 15.6 限界
+
+- 承認の使用の数（`ApprovalUses`）は今もメモリだけ（folder に無い）。使用の失敗は、失敗する偽物で試した。
+- fsync が失敗した後、再起動せずに開き直すと、耐久が分からない行を読むことがある（本物の電源断は試していない）。
+- 止まった取っ手でも、送った call の `CHARGE`・`RELEASE`（起きたことの記録）は試みる。見つかった支出の記録を聞き直すことも `SPENDING_STOPPED` で拒む。
+- 帳の変更は今も写し（deepcopy）に当ててから書く（G17 の B10 と同じく、今の操作では同値と思われる）。
+
+### 15.7 試験と結果
+
+- 新しい `tests/unit/test_g18_answers.py`（35 本）。G17 の file は 91 本。
+- 赤：cb6eb4d に変えた試験と支えだけを置いた木で、両 UID とも G18/G17/G11 は集める時に `ImportError`（`WitnessFolder` が無い）、g06d の 2 本は失敗（57 passed）。加えて cb6eb4d の API だけで書いた証拠用の 6 本（repository には入れない）で、両 UID とも 5 failed・1 passed（対照）：証人の印が P1 の folder で受け入れられる（`NOT_MADE` で、`UNKNOWN_ENTRY` でない）、書けなかった後も `CALL_HOLD` を受ける、使用を書けなかった後も次の call が `SENT`、作りの途中が `FIRST`、書けなかった後も読める。
+- 緑：`tests/unit -k "g0 or g1"`、両 UID で 2261 passed（G17 の 2223 + 38）。SigIgn 0000000001001000。
+- 変異（変えた所だけ、両 UID）：1 回目 50 個、両 UID とも 41 を殺した。残った 9 個（印を書き直す B03、最初の理由 S03、入口の止め所 N02・N03・N04・N06・N07、拒まれた `CHARGE` で止める N08、glue の帳 G02）は、他の止め所が先に止めて隠れていた。それぞれの段を単独で失敗させる試験を足し、2 回目（9 個）で両 UID とも 9 を殺した。
+- 静的検査：ruff・ruff format・mypy（478 file）・lint-imports（14 kept）・守る部品の AST（cb6eb4d と同じ）すべて通る。

@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from agent_core.adapters.p1_folder import HeadMark, P1Folder
+from agent_core.adapters.p1_folder import HeadMark, P1Folder, WitnessFolder
 from agent_core.ports.witness import (
     CostCheckpointBody,
     GenerationFloorBody,
@@ -485,12 +485,17 @@ class Chain:
         with_pep: bool = True,
         restored: bool = False,
         folder: P1Folder | None = None,
+        witness_folder: WitnessFolder | None = None,
     ) -> None:
         self.durable = durable or _Durable()
-        # G17: P1's folder (the ledger, the binding book, P1's marks), or memory only
+        # G17: P1's folder (the ledger, the binding book, the checkpoint), or memory only;
+        # G18: P1's mark of the witness head in a folder of its own beside it
+        if (folder is None) != (witness_folder is None):
+            raise ValueError("FOLDERS_COME_TOGETHER")
         self.folder = folder
+        self.witness_folder = witness_folder
         if folder is not None:
-            restored = restored or not folder.was_empty
+            restored = restored or folder.start.kind == "RESTART"
         self.wall = wall or WallClock()
         self.mono = FakeClock()
         self.config = BudgetMonthConfig(timezone="UTC", margin=timedelta(minutes=30))
@@ -670,17 +675,22 @@ class Chain:
         between the two, the mark is ahead of the witness and the restore stops."""
         record = self.witness.seal(body)
         mark = WitnessHeadMark(seq=record.seq, record_hash=witness_hash(record))
-        if self.folder is not None:  # G17: kept in P1's folder
-            self.folder.raise_witness_mark(HeadMark(seq=mark.seq, record_hash=mark.record_hash))
+        if self.witness_folder is not None:  # G18: kept in its own folder
+            try:
+                self.witness_folder.raise_mark(HeadMark(seq=mark.seq, record_hash=mark.record_hash))
+            except BaseException:
+                # G18: a write of P1's that failed stops its spending until a restart
+                self.ledger.stop_spending("MARK_NOT_WRITTEN")
+                raise
         else:
             self.durable.mark = mark
         self.witness.append(record)
 
     def seen_head(self) -> WitnessHeadMark | None:
-        """P1's own mark of the witness head: in its folder (G17), else in memory."""
-        if self.folder is None:
+        """P1's own mark of the witness head: in its own folder (G18), else in memory."""
+        if self.witness_folder is None:
             return self.durable.mark
-        mark = self.folder.witness_mark()
+        mark = self.witness_folder.mark()
         if mark is None:
             return None
         return WitnessHeadMark(seq=mark.seq, record_hash=mark.record_hash)
@@ -873,9 +883,18 @@ class Chain:
             site_id=SITE,
             max_cost=max_cost if max_cost is not None else (plan.max_cost if plan else 1),
         )
-        binding = self.book.start(
-            request, now=self.wall.now(), current_epoch=self.approval_epoch, run_recovering=False
-        ).binding
+        try:
+            binding = self.book.start(
+                request,
+                now=self.wall.now(),
+                current_epoch=self.approval_epoch,
+                run_recovering=False,
+            ).binding
+        except SpendRefusedError:
+            raise
+        except BaseException:
+            self.ledger.stop_spending("BOOK_NOT_WRITTEN")  # G18
+            raise
         month = budget_month(self.wall.now(), self.config)
         body = allocation_for(self.book, binding, alloc_id=f"alloc-{run_id}", month=month)
         self._allocate(run_id, body)
@@ -1082,20 +1101,31 @@ class Chain:
         restored.start_pep()
         return restored
 
+    def let_folders_go(self) -> None:
+        """P1's process ends: it lets both its folders go."""
+        assert self.folder is not None
+        assert self.witness_folder is not None
+        self.folder.close()
+        self.witness_folder.close()
+
     def restart_from_folder(self) -> tuple[RestoreDecision, Chain]:
-        """G17: P1's process ends (it lets its folder go) and a new process reads P1's
-        folder back. The new P1 opens the ledger in a restart (the folder is not empty)
-        and passes the restore gate and ``RESTORE_APPLIED`` like any restart (G16): the
-        backup here is what the folder holds, P1's mark of the witness head included.
-        OWN-3: what the folder does not hold (the Journal's run and envelope ids, the
+        """G17: P1's process ends (it lets its folders go) and a new process reads them
+        back. The new P1 opens the ledger in a restart and passes the restore gate and
+        ``RESTORE_APPLIED`` like any restart (G16): the backup here is what P1's folder
+        holds; P1's mark of the witness head is read from its own folder (G18), so a P1
+        folder put back from an older copy does not bring an older mark with it.
+        OWN-3: what the folders do not hold (the Journal's run and envelope ids, the
         policy head, the generations) the glue takes over from the old P1."""
         assert self.folder is not None
-        path = self.folder.path
-        self.folder.close()
-        folder = P1Folder(path, ledger_id=LEDGER_ID)
+        assert self.witness_folder is not None
+        path, witness_path = self.folder.path, self.witness_folder.path
+        self.let_folders_go()
+        witness_folder = WitnessFolder(witness_path, ledger_id=LEDGER_ID)
+        folder = P1Folder(path, ledger_id=LEDGER_ID, witness=witness_folder)
         restored = Chain(
             durable=self.durable,
             folder=folder,
+            witness_folder=witness_folder,
             generations=self.generations,
             wall=self.wall,
             with_pep=False,  # R0: no PEP until the gate has decided

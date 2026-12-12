@@ -29,15 +29,24 @@ class CrashOps(FileOps):
         self.calls: list[str] = []
         self.stop_at: int | None = None
         self.fail_at: int | None = None
+        self.fail_on: str | None = None
         self._armed = False
         self._names: dict[int, str] = {}
         self._synced: dict[str, bytes | None] = {}  # None: the name is not on the disk
         self._renamed: list[tuple[str, bytes | None]] = []  # target, its bytes before
         self._made: set[str] = set()
 
-    def arm(self, *, stop_at: int | None = None, fail_at: int | None = None) -> None:
+    def arm(
+        self,
+        *,
+        stop_at: int | None = None,
+        fail_at: int | None = None,
+        fail_on: str | None = None,
+    ) -> None:
+        """Count the calls from now on; end the process before call ``stop_at``, fail
+        call ``fail_at``, or fail the first call whose label is ``fail_on`` (G18)."""
         self.calls.clear()
-        self.stop_at, self.fail_at = stop_at, fail_at
+        self.stop_at, self.fail_at, self.fail_on = stop_at, fail_at, fail_on
         self._armed = True
 
     def _bytes(self, name: str) -> bytes | None:
@@ -53,6 +62,9 @@ class CrashOps(FileOps):
         if len(self.calls) == self.stop_at:
             raise Crash(label)
         if len(self.calls) == self.fail_at:
+            raise OSError(errno.EIO, label)
+        if label == self.fail_on:
+            self.fail_on = None
             raise OSError(errno.EIO, label)
 
     # the calls

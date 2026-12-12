@@ -1,6 +1,6 @@
-"""P1's own folder: what outlives a crash of P1 (pre-3a G17; G11-plan B).
+"""P1's own folder: what outlives a crash of P1 (pre-3a G17; G11-plan B; G18).
 
-``P1Folder`` keeps, in one folder that only P1 may use, the four things P1 must find
+``P1Folder`` keeps, in one folder that only P1 may use, the three things P1 must find
 again after its process is made anew:
 
 - the Spend Ledger (every G02 record and later ones): ``ledger.jsonl``, one record per
@@ -12,9 +12,14 @@ again after its process is made anew:
   ``advance_epoch`` with their arguments; each line names the hash of the line before
   it), with the head mark ``bindings.head``; ``binding_book`` is a ``BindingBook`` that
   writes each change before it takes effect and replays the lines when opened;
-- P1's own mark of the witness head (G10): ``witness_head.json``, only ever raised;
 - P1's mark of the ledger it has verified (G06e, the checkpoint with P1's MAC):
   ``checkpoint.json``; ``checkpoint`` is a ``SpendCheckpointStore``.
+
+P1's own mark of the witness head (G10) is not in this folder (G18): put back with it
+from an older copy, it would agree with the older ledger. ``WitnessFolder`` keeps it,
+``witness_head.json`` only ever raised, in another folder with the same checks. Where it
+is kept in production (another machine, outside the host) waits for the owner's
+decision: ``WitnessMarkStore`` is the port.
 
 The folder (``open``):
 
@@ -24,7 +29,7 @@ The folder (``open``):
 - the folder that really holds it (``..`` of the opened folder, whatever the path says)
   must belong to P1 or root, sticky or not, and let no group or other user write in it
   unless it is sticky (``PARENT_NOT_PRIVATE``; the check of G06g-add1);
-- one ``P1Folder`` at a time holds the folder (an exclusive lock on ``.lock``:
+- one ``P1Folder`` (``WitnessFolder``) at a time holds the folder (an exclusive lock on ``.lock``:
   ``FOLDER_IN_USE``); ``close`` lets it go, as the end of the process does;
 - it holds only the names above, their temporary files and ``.lock``
   (``UNKNOWN_ENTRY``); ``folder.json`` names the ledger (``OTHER_LEDGER``) and is
@@ -46,15 +51,18 @@ record and before the mark: the mark is raised); anything else is ``HEAD_MISMATC
 So a line taken out, put in another order or changed, a file put back from an older
 copy or from another ledger, and a file whose head mark is gone, are refused.
 
-The marks (``ledger.head``, ``bindings.head``, ``witness_head.json``,
-``checkpoint.json``): written under a temporary name (``O_EXCL``, 0600), fsynced,
+The marks (``ledger.head``, ``bindings.head``, ``checkpoint.json``, and the witness
+mark in its own folder): written under a temporary name (``O_EXCL``, 0600), fsynced,
 renamed over the old one, and the folder fsynced. The checkpoint keeps P1's MAC as
 before; the others carry no MAC: only P1 may write the folder.
 
-``start``: ``LedgerStart.first()`` only when the folder was empty when it was opened (no
-record in either chain, no checkpoint, no witness mark); otherwise
+``start`` (G18): ``LedgerStart.first()`` only when the folder held no file at all when it
+was opened (no record line, no head mark, no checkpoint, no ``folder.json``; a temporary
+file is not one) and the witness mark store holds no mark; otherwise
 ``LedgerStart.restart()``: a ledger read back from the folder is always opened in a
-restart, and goes through the restore gate and ``RESTORE_APPLIED`` (G16).
+restart, and goes through the restore gate and ``RESTORE_APPLIED`` (G16). A folder whose
+making was cut short (a head mark without ``folder.json``) is made to the end and opened
+in a restart.
 
 A folder kept elsewhere (EXT) is not built: ``copy_to`` hands a ``FolderCopy`` of every
 file to an ``ExternalCopyPort``; where such a copy is kept waits for the owner's
@@ -62,8 +70,15 @@ decision.
 
 Anything else is a ``P1FolderError``. The ledger store answers with the store's errors
 (``StoreWriteError`` when nothing was written, ``StoreOutcomeUnknownError`` when a
-record may have been written, ``StoreReadError``); after either write error the folder
-reads the chain again from the file before the next answer.
+record may have been written, ``StoreReadError``).
+
+A write that fails (G18): the folder stops. Every later read or write of it -- the
+ledger store, the binding book, the checkpoint -- is refused (``STOPPED``) until the
+folder is let go and opened again, which reads every file from the start. What failed to
+be written takes effect nowhere in memory meanwhile. A record refused before anything
+was written (``NOT_NEXT``, a head that moved, a key already used, a refused binding
+change, a checkpoint above the limit, a witness mark lowered) does not stop the folder.
+The witness folder stops the same way.
 """
 
 from __future__ import annotations
@@ -109,8 +124,8 @@ WITNESS_HEAD = "witness_head.json"
 CHECKPOINT = "checkpoint.json"
 FOLDER = "folder.json"
 LOCK = ".lock"
-_FILES = (LEDGER, LEDGER_HEAD, BINDINGS, BINDINGS_HEAD, WITNESS_HEAD, CHECKPOINT, FOLDER)
-_TEMPORARY = frozenset(f".{name}.tmp" for name in _FILES)
+_FILES = (LEDGER, LEDGER_HEAD, BINDINGS, BINDINGS_HEAD, CHECKPOINT, FOLDER)
+_WITNESS_FILES = (WITNESS_HEAD,)
 _BINDINGS_DOMAIN = b"agent-core/v1/p1-folder/bindings\x00"
 _PRIVATE = 0o077
 _OTHERS_WRITE = 0o022
@@ -168,6 +183,16 @@ class FolderCopy:
     files: Mapping[str, bytes]
 
 
+class WitnessMarkStore(Protocol):
+    """Where P1's own mark of the witness head is kept, apart from P1's folder (G18).
+    ``WitnessFolder`` is one; the production place (another machine, outside the host)
+    waits for the owner's decision."""
+
+    def mark(self) -> HeadMark | None: ...
+
+    def raise_mark(self, mark: HeadMark) -> None: ...
+
+
 class ExternalCopyPort(Protocol):
     """Where a copy of P1's folder would be kept outside the host (EXT). Not built:
     where it is kept waits for the owner's decision."""
@@ -217,43 +242,35 @@ def _split(data: bytes) -> tuple[list[bytes], int]:
     return lines, end
 
 
-class P1Folder:
-    def __init__(
-        self,
-        path: Path,
-        *,
-        ledger_id: str,
-        ops: FileOps | None = None,
-        max_bytes: int = MAX_FILE_BYTES,
-    ) -> None:
+class _PrivateFolder:
+    """A folder only P1 may use, held by one opener at a time (see the module text);
+    ``names`` are the files it may hold. It stops after a write fails."""
+
+    names: tuple[str, ...] = ()
+
+    def __init__(self, path: Path, *, ops: FileOps | None, max_bytes: int) -> None:
         self.path = Path(path)
-        self.ledger_id = ledger_id
         self._ops = ops or FileOps()
         self._max = max_bytes
+        self._stopped: str | None = None
         self._dir = -1
         self._lock = -1
         self._dir = _open_folder(self.path)
         try:
             self._lock = self._take_lock()
-            self._prepare()
-            self.ledger_store = LedgerFileStore(self)
-            self.binding_book = DurableBindingBook(self)
-            self.checkpoint = CheckpointFile(self)
-            # every file is checked when the folder is opened, the marks read
-            found = (
-                self.ledger_store.head_seq,
-                self.binding_book.head_seq,
-                self.checkpoint.load() is not None,
-                self.witness_mark() is not None,
-            )
-            empty = not any(found)
+            found = set(os.listdir(self._dir)) - {LOCK} - _temporary(self.names)
+            if found - set(self.names):
+                raise P1FolderError("UNKNOWN_ENTRY")
         except BaseException:
             self.close()
             raise
-        self.was_empty = empty
-        self.start = LedgerStart.first() if empty else LedgerStart.restart()
+        self._found = found
 
-    # ---------------------------------------------------------------- the folder
+    @property
+    def stopped(self) -> str | None:
+        """Why a write failed, once one did: the folder refuses everything until it is
+        opened again."""
+        return self._stopped
 
     def close(self) -> None:
         for fd in (self._lock, self._dir):
@@ -261,7 +278,7 @@ class P1Folder:
                 os.close(fd)
         self._lock = self._dir = -1
 
-    def __enter__(self) -> P1Folder:
+    def __enter__(self) -> Any:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -271,6 +288,16 @@ class P1Folder:
         if self._dir < 0:
             raise P1FolderError("CLOSED")
         return self._dir
+
+    def _live(self) -> None:
+        """Open and not stopped (``CLOSED``, ``STOPPED``)."""
+        self._fd()
+        if self._stopped is not None:
+            raise P1FolderError("STOPPED")
+
+    def _stop(self, reason: str) -> None:
+        if self._stopped is None:
+            self._stopped = reason
 
     def _take_lock(self) -> int:
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -288,33 +315,6 @@ class P1Folder:
             os.close(fd)
             raise
         return fd
-
-    def _prepare(self) -> None:
-        """Check the names in the folder; write the head marks and ``folder.json`` into
-        one that was not made before."""
-        names = set(os.listdir(self._dir)) - {LOCK} - _TEMPORARY
-        if names - set(_FILES):
-            raise P1FolderError("UNKNOWN_ENTRY")
-        folder = self._read(FOLDER, MAX_MARK_BYTES)
-        if folder is None:
-            if names - {LEDGER_HEAD, BINDINGS_HEAD}:
-                raise P1FolderError("NOT_MADE")  # records without the folder's own file
-            for kind, name in (("ledger", LEDGER_HEAD), ("bindings", BINDINGS_HEAD)):
-                self._replace(name, self._mark(kind, 0, GENESIS_HASH))
-            self._replace(
-                FOLDER, canonical({"v": 1, "kind": "p1-folder", "ledger_id": self.ledger_id})
-            )
-            return
-        try:
-            document = _parse(folder)
-        except ValueError:
-            raise P1FolderError("FOLDER_BROKEN") from None
-        if set(document) != {"v", "kind", "ledger_id"} or document["v"] != 1:
-            raise P1FolderError("FOLDER_BROKEN")
-        if document["kind"] != "p1-folder":
-            raise P1FolderError("FOLDER_BROKEN")
-        if document["ledger_id"] != self.ledger_id:
-            raise P1FolderError("OTHER_LEDGER")
 
     # ---------------------------------------------------------------- files
 
@@ -356,7 +356,68 @@ class P1Folder:
             ops.replace(temporary, name, directory)
             ops.fsync_dir(directory)
         except OSError as exc:
+            self._stop("WRITE_FAILED")
             raise P1FolderError("WRITE_FAILED") from exc
+
+
+class P1Folder(_PrivateFolder):
+    """P1's folder (see the module text). ``witness`` is where P1's mark of the witness
+    head is kept: the start is a first start only when it holds no mark either."""
+
+    names = _FILES
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        ledger_id: str,
+        witness: WitnessMarkStore,
+        ops: FileOps | None = None,
+        max_bytes: int = MAX_FILE_BYTES,
+    ) -> None:
+        self.ledger_id = ledger_id
+        super().__init__(path, ops=ops, max_bytes=max_bytes)
+        try:
+            empty = not self._found
+            self._prepare(self._found)
+            self.ledger_store = LedgerFileStore(self)
+            self.binding_book = DurableBindingBook(self)
+            self.checkpoint = CheckpointFile(self)
+            self.checkpoint.load()  # every file is checked when the folder is opened
+            seen = witness.mark()
+        except BaseException:
+            self.close()
+            raise
+        self.was_empty = empty
+        self.start = LedgerStart.first() if empty and seen is None else LedgerStart.restart()
+
+    def __enter__(self) -> P1Folder:
+        return self
+
+    def _prepare(self, names: set[str]) -> None:
+        """Write the head marks and ``folder.json`` into a folder that was not made, or
+        whose making was cut short (head marks only); check ``folder.json``."""
+        folder = self._read(FOLDER, MAX_MARK_BYTES)
+        if folder is None:
+            if names - {LEDGER_HEAD, BINDINGS_HEAD}:
+                raise P1FolderError("NOT_MADE")  # records without the folder's own file
+            for kind, name in (("ledger", LEDGER_HEAD), ("bindings", BINDINGS_HEAD)):
+                if name not in names:
+                    self._replace(name, self._mark(kind, 0, GENESIS_HASH))
+            self._replace(
+                FOLDER, canonical({"v": 1, "kind": "p1-folder", "ledger_id": self.ledger_id})
+            )
+            return
+        try:
+            document = _parse(folder)
+        except ValueError:
+            raise P1FolderError("FOLDER_BROKEN") from None
+        if set(document) != {"v", "kind", "ledger_id"} or document["v"] != 1:
+            raise P1FolderError("FOLDER_BROKEN")
+        if document["kind"] != "p1-folder":
+            raise P1FolderError("FOLDER_BROKEN")
+        if document["ledger_id"] != self.ledger_id:
+            raise P1FolderError("OTHER_LEDGER")
 
     def _mark(self, kind: str, seq: int, record_hash: str) -> bytes:
         return canonical(
@@ -419,7 +480,17 @@ class P1Folder:
     ) -> None:
         """Append ``line`` (the record ``seq``) to a chain whose file is ``size`` bytes
         long, then raise its head mark. ``StoreWriteError`` when nothing was written,
-        ``StoreOutcomeUnknownError`` when the line may have been."""
+        ``StoreOutcomeUnknownError`` when the line may have been. Either stops the
+        folder (G18)."""
+        try:
+            self._append_line(kind, name, head, line, seq, record_hash, size)
+        except (StoreWriteError, StoreOutcomeUnknownError) as exc:
+            self._stop(str(exc))
+            raise
+
+    def _append_line(
+        self, kind: str, name: str, head: str, line: bytes, seq: int, record_hash: str, size: int
+    ) -> None:
         directory = self._fd()
         ops = self._ops
         made = size == 0
@@ -452,9 +523,44 @@ class P1Folder:
         except P1FolderError as exc:
             raise StoreOutcomeUnknownError("HEAD_NOT_RAISED") from exc
 
-    # ---------------------------------------------------------------- the witness mark
+    # ---------------------------------------------------------------- EXT
 
-    def witness_mark(self) -> HeadMark | None:
+    def copy(self) -> FolderCopy:
+        self._live()
+        files = {}
+        for name in _FILES:
+            data = self._read(name, self._max)
+            if data is not None:
+                files[name] = data
+        return FolderCopy(ledger_id=self.ledger_id, files=MappingProxyType(files))
+
+    def copy_to(self, external: ExternalCopyPort) -> FolderCopy:
+        """Hand a copy of every file to ``external`` (EXT: not built here)."""
+        folder_copy = self.copy()
+        external.keep(folder_copy)
+        return folder_copy
+
+
+class WitnessFolder(_PrivateFolder):
+    """P1's own mark of the witness head in a folder of its own (G18), with the checks
+    of P1's folder. A ``WitnessMarkStore``."""
+
+    names = _WITNESS_FILES
+
+    def __init__(self, path: Path, *, ledger_id: str, ops: FileOps | None = None) -> None:
+        self.ledger_id = ledger_id
+        super().__init__(path, ops=ops, max_bytes=MAX_MARK_BYTES)
+        try:
+            self.mark()  # checked when the folder is opened
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self) -> WitnessFolder:
+        return self
+
+    def mark(self) -> HeadMark | None:
+        self._live()
         data = self._read(WITNESS_HEAD, MAX_MARK_BYTES)
         if data is None:
             return None
@@ -472,11 +578,11 @@ class P1Folder:
             raise P1FolderError("OTHER_LEDGER")
         return HeadMark(seq=seq, record_hash=record_hash)
 
-    def raise_witness_mark(self, mark: HeadMark) -> None:
+    def raise_mark(self, mark: HeadMark) -> None:
         """Keep ``mark`` as P1's mark of the witness head. It is only ever raised:
         ``MARK_LOWERED`` for a smaller seq, ``MARK_FORKED`` for the same seq with
         another hash (nothing is written then; the same mark again writes nothing)."""
-        old = self.witness_mark()
+        old = self.mark()
         if old is not None:
             if mark.seq < old.seq:
                 raise P1FolderError("MARK_LOWERED")
@@ -493,21 +599,9 @@ class P1Folder:
         }
         self._replace(WITNESS_HEAD, canonical(document))
 
-    # ---------------------------------------------------------------- EXT
 
-    def copy(self) -> FolderCopy:
-        files = {}
-        for name in _FILES:
-            data = self._read(name, self._max)
-            if data is not None:
-                files[name] = data
-        return FolderCopy(ledger_id=self.ledger_id, files=MappingProxyType(files))
-
-    def copy_to(self, external: ExternalCopyPort) -> FolderCopy:
-        """Hand a copy of every file to ``external`` (EXT: not built here)."""
-        folder_copy = self.copy()
-        external.keep(folder_copy)
-        return folder_copy
+def _temporary(names: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(f".{name}.tmp" for name in names)
 
 
 def _open_folder(path: Path) -> int:
@@ -575,11 +669,8 @@ class LedgerFileStore:
     def _load(self) -> None:
         self._entries: list[SignedEntry] = []
         self._keys: dict[str, SignedEntry] = {}
-        self._size = 0
-        self._stale = True
         lines = self._folder._load_chain("ledger", LEDGER, LEDGER_HEAD, self._check)
         self._size = sum(len(line) + 1 for line in lines)
-        self._stale = False
 
     def _check(self, seq: int, line: bytes, previous: str) -> str:
         try:
@@ -596,14 +687,9 @@ class LedgerFileStore:
         self._keys[entry.idempotency_key] = entry
         return entry_hash(entry)
 
-    def _fresh(self) -> None:
-        self._folder._fd()  # CLOSED once the folder was let go
-        if self._stale:
-            self._load()
-
     def append_conditional(self, entry: SignedEntry, expected_head_seq: int) -> AppendResult:
         try:
-            self._fresh()
+            self._folder._live()
         except P1FolderError as exc:
             raise StoreWriteError(exc.reason) from exc
         head = len(self._entries)
@@ -617,13 +703,9 @@ class LedgerFileStore:
             raise StoreWriteError("NOT_NEXT")
         line = canonical(entry.model_dump(mode="json"))
         record_hash = entry_hash(entry)
-        try:
-            self._folder._append(
-                "ledger", LEDGER, LEDGER_HEAD, line, entry.seq, record_hash, self._size
-            )
-        except (StoreWriteError, StoreOutcomeUnknownError):
-            self._stale = True  # read the file again before the next answer
-            raise
+        self._folder._append(  # a failure stops the folder: nothing more is answered
+            "ledger", LEDGER, LEDGER_HEAD, line, entry.seq, record_hash, self._size
+        )
         self._entries.append(entry)
         self._keys[entry.idempotency_key] = entry
         self._size += len(line) + 1
@@ -631,7 +713,7 @@ class LedgerFileStore:
 
     def read(self, from_seq: int) -> tuple[SignedEntry, ...]:
         try:
-            self._fresh()
+            self._folder._live()
         except P1FolderError as exc:
             raise StoreReadError(exc.reason) from exc
         return tuple(self._entries[from_seq - 1 :])
@@ -647,9 +729,11 @@ class CheckpointFile:
         self._folder = folder
 
     def load(self) -> bytes | None:
+        self._folder._live()
         return self._folder._read(CHECKPOINT, MAX_FILE_BYTES)
 
     def save(self, data: bytes) -> None:
+        self._folder._live()
         if len(data) > MAX_FILE_BYTES:
             raise P1FolderError("TOO_LARGE")
         self._folder._replace(CHECKPOINT, data)
@@ -727,7 +811,8 @@ class DurableBindingBook(BindingBook):
     ``bindings.jsonl`` (and fsynced), and only then takes effect. Opening replays the
     lines. A write that failed (``P1FolderError``: ``WRITE_FAILED`` when nothing was
     written, ``WRITE_OUTCOME_UNKNOWN`` when the line may have been) changes nothing in
-    memory; the book reads its file again before the next answer."""
+    memory and stops the folder (G18): the book answers nothing more until the folder is
+    opened again."""
 
     def __init__(self, folder: P1Folder) -> None:
         super().__init__()
@@ -743,10 +828,8 @@ class DurableBindingBook(BindingBook):
         self._seq = 0
         self._size = 0
         self._last = GENESIS_HASH
-        self._stale = True
         lines = self._folder._load_chain("bindings", BINDINGS, BINDINGS_HEAD, self._check)
         self._size = sum(len(line) + 1 for line in lines)
-        self._stale = False
 
     def _check(self, seq: int, line: bytes, previous: str) -> str:
         try:
@@ -767,9 +850,7 @@ class DurableBindingBook(BindingBook):
         return self._last
 
     def _fresh(self) -> None:
-        self._folder._fd()  # CLOSED once the folder was let go
-        if self._stale:
-            self._load()
+        self._folder._live()  # CLOSED once the folder was let go, STOPPED after a failure
 
     def _change(self, op: str, args: dict[str, object], apply: Callable[[BindingBook], Any]) -> Any:
         self._fresh()
@@ -786,10 +867,8 @@ class DurableBindingBook(BindingBook):
                 "bindings", BINDINGS, BINDINGS_HEAD, line, seq, record_hash, self._size
             )
         except StoreWriteError as exc:
-            self._stale = True
             raise P1FolderError("WRITE_FAILED") from exc
         except StoreOutcomeUnknownError as exc:
-            self._stale = True
             raise P1FolderError("WRITE_OUTCOME_UNKNOWN") from exc
         self._book, self._seq, self._last = trial, seq, record_hash
         self._size += len(line) + 1

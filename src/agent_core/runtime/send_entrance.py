@@ -68,6 +68,14 @@ P1 does not import the Gateway package. The sealer and the PEP are ports
 One lock serialises this entrance's own ledger writes, permit step and bookkeeping;
 the PEP is called outside it. Starting and finishing a Run, the witness and the
 revocations stay with the caller (docs/reviews/G14_SEND_ENTRANCE.md).
+
+A write that fails (G18): the hold (``CALL_HOLD``), the approval's use (``claim``), a
+``CHARGE``, or P1's mark of the witness head after it (``after_charge``). The entrance
+stops its ledger handle (``SpendLedger.stop_spending``; the handle stops itself when
+one of its own writes failed) and raises the failure. A stopped entrance passes no call
+(``STOPPED``, before anything else is asked: nothing is sent) and its handle gives no
+``ALLOCATE`` or ``CALL_HOLD``, until P1 is started again and reads its ledger back. A
+call already sent may still be answered or found lost (its ``CHARGE`` is tried).
 """
 
 from __future__ import annotations
@@ -107,7 +115,7 @@ from agent_core.safety.sag_checks import (
     request_head,
 )
 from agent_core.spend.binding import BindingBook
-from agent_core.spend.errors import SpendConflictError, SpendRefusedError
+from agent_core.spend.errors import SpendConflictError, SpendRefusedError, SpendStoreError
 from agent_core.spend.ledger import SpendLedger
 from agent_core.spend.month import CallGate
 from agent_core.spend.types import FirstStartRecord, SignedEntry
@@ -567,6 +575,15 @@ class SendEntrance:
     def owner_epoch(self) -> int:
         return self._owner_epoch
 
+    @property
+    def stopped(self) -> str | None:
+        """G18: why the entrance passes no call any more (a write that failed), or None.
+        It is its ledger handle's stop."""
+        return self._ledger.spending_stopped
+
+    def _stop(self, reason: str) -> None:
+        self._ledger.stop_spending(reason)
+
     def check_start(self) -> None:
         """Asked before a Run is started or anything else is spent on this ledger:
         raises ``RestoreRefusedError`` while the entrance's start does not admit it (a
@@ -687,6 +704,9 @@ class SendEntrance:
         labels: frozenset[Label],
         max_cost: int,
     ) -> CallOutcome | _Ready:
+        stopped = self.stopped
+        if stopped is not None:  # G18: before anything is asked or built
+            return end("STOPPED", stopped)
         try:
             self.check_start()
         except RestoreRefusedError as exc:
@@ -698,6 +718,9 @@ class SendEntrance:
             binding = self._bindings.check_call(run_id, current_epoch=self._owner_epoch)
         except SpendRefusedError as exc:
             return end("BINDING", exc.reason)
+        except BaseException:
+            self._stop("BOOK_UNAVAILABLE")  # G18: the book cannot answer (it stopped)
+            raise
         view = self._ledger.state().allocation(alloc_id)
         if view is not None and (view.run_id != run_id or view.run_plan_id != binding.run_plan_id):
             return end("BINDING", "ALLOCATION_OF_ANOTHER_RUN")
@@ -760,7 +783,12 @@ class SendEntrance:
                 alloc_id=alloc_id, hold_id=call_id, month=window.month, amount=max_cost
             )
         except SpendRefusedError as exc:
+            if exc.reason == "SPENDING_STOPPED":
+                return end("STOPPED", self.stopped or exc.reason)
             return end("HOLD", exc.reason)
+        except SpendStoreError:
+            self._stop("HOLD_NOT_WRITTEN")  # G18 (the handle stopped itself if it wrote)
+            raise
         except SpendConflictError:
             # G16: the id is held by a record with other content: not this call's hold
             return end("HOLD", "HOLD_ID_CONFLICT")
@@ -807,7 +835,12 @@ class SendEntrance:
         if refusal is not None:
             return "APPROVAL", refusal
         exact = signed.approval
-        if not self._uses.claim(exact.approval_id, exact.max_uses):
+        try:
+            claimed = self._uses.claim(exact.approval_id, exact.max_uses)
+        except BaseException:
+            self._stop("USE_NOT_WRITTEN")  # G18
+            raise
+        if not claimed:
             return "APPROVAL", "USED"
         call_id = ready.call.call_id
         now_mono = self._mono.now()
@@ -872,18 +905,28 @@ class SendEntrance:
         """A CHARGE carries the allocation's sums, not a difference: this call's part
         of the pending sum is replaced by ``pending`` and ``confirmed`` is added."""
         with self._lock:
-            view = self._ledger.state().allocation(call.alloc_id)
-            if view is None:
-                raise EntranceRefusedError("UNKNOWN_CALL")
-            self._ledger.charge(
-                alloc_id=call.alloc_id,
-                charge_id=f"charge-{call.call_id}-{phase}",
-                actual_confirmed=view.actual_confirmed + confirmed,
-                pending_unknown=view.pending_unknown - call.pending + pending,
-            )
+            try:
+                view = self._ledger.state().allocation(call.alloc_id)
+                if view is None:
+                    raise EntranceRefusedError("UNKNOWN_CALL")
+                self._ledger.charge(
+                    alloc_id=call.alloc_id,
+                    charge_id=f"charge-{call.call_id}-{phase}",
+                    actual_confirmed=view.actual_confirmed + confirmed,
+                    pending_unknown=view.pending_unknown - call.pending + pending,
+                )
+            except (EntranceRefusedError, SpendRefusedError, SpendConflictError):
+                raise  # refused: nothing was written
+            except BaseException:
+                self._stop("CHARGE_NOT_WRITTEN")  # G18
+                raise
             call.pending = pending
             if self._after_charge is not None:
-                self._after_charge()
+                try:
+                    self._after_charge()
+                except BaseException:
+                    self._stop("MARK_NOT_WRITTEN")  # G18: P1's mark of the witness head
+                    raise
 
     def _give_back(self, call: _Call) -> None:
         with self._lock:

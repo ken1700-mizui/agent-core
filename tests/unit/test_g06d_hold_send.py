@@ -26,7 +26,7 @@ from agent_core.spend.errors import (
 from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import HoldNextMonth, MonthStop, SignedEntry
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 DEC = "2026-12"
 JAN = "2027-01"
@@ -133,8 +133,20 @@ def test_held_stop_pending_is_not_sent_and_a_later_call_again_is_not_sent_either
     assert _stops(store) == []
     ledger.write_owed_stops()
     assert len(_stops(store)) == 1
-    # The caller lost the answer and calls again: still no value, so no send.
-    err = _not_sendable(lambda: _hold(ledger, 400))
+    # G18: the handle whose write failed refuses the same call again outright (no send)
+    with pytest.raises(SpendRefusedError) as stopped:
+        _hold(ledger, 400)
+    assert stopped.value.reason == "SPENDING_STOPPED"
+    # The caller lost the answer and calls again on the next start's handle: still no
+    # value, so no send.
+    again = SpendLedger(
+        store=store,
+        signer=HmacSha256Signer(key=b"k" * 32, key_id="spend-test-1"),
+        owner_verifier=_owner(),
+        ledger_id=LEDGER_ID,
+        start=applied_restart(),
+    )
+    err = _not_sendable(lambda: _hold(again, 400))
     assert err.entry == hold
     assert _holds(store) == [hold]
 

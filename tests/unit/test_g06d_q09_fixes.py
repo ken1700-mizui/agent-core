@@ -61,7 +61,7 @@ from agent_core_egress.ledger_admin import BackendReadError, LedgerAdminService,
 from pre3a_support.admin_fakes import FakeAudit, FakeBackend, SocketPairLink
 from pre3a_support.egress_fakes import FakeClock, FakePepInstances, FakeTransport
 from pre3a_support.gate_requests import KEY, SEALED, registry
-from pre3a_support.spend_fakes import FakeSpendStore
+from pre3a_support.spend_fakes import FakeSpendStore, applied_restart
 
 DEC = "2026-12"
 JAN = "2027-01"
@@ -339,9 +339,22 @@ def test_a_charge_whose_stop_cannot_be_written_says_charged_stop_pending() -> No
     state = ledger.state()
     assert state.month_stopped(DEC)
     assert [s.month for s in state.owed_stops()] == [DEC]
+    # G18: the handle whose write failed gives no new spending at all until a restart
     with pytest.raises(SpendRefusedError) as exc2:
         _alloc(ledger, 2, 1)
-    assert _reason(exc2) == "MONTH_STOPPED"
+    assert _reason(exc2) == "SPENDING_STOPPED"
+    assert ledger.spending_stopped == "WRITE_FAILED"
+    # a handle of the next start reads the same store: the owed stop stops the month
+    again = SpendLedger(
+        store=store,
+        signer=_p1(),
+        owner_verifier=_owner(),
+        ledger_id=LEDGER_A,
+        start=applied_restart(),
+    )
+    with pytest.raises(SpendRefusedError) as exc3:
+        _alloc(again, 2, 1)
+    assert _reason(exc3) == "MONTH_STOPPED"
 
 
 def test_a_stop_pending_names_a_failed_read_too() -> None:

@@ -40,6 +40,7 @@ from agent_core.adapters.p1_folder import (
     HeadMark,
     P1Folder,
     P1FolderError,
+    WitnessFolder,
 )
 from agent_core.spend.approval import RunPlan, RunRequest, SpendApproval
 from agent_core.spend.binding import BindingBook, BindingState, StartKind
@@ -91,8 +92,30 @@ def _path(tmp_path: Path, name: str = "p1") -> Path:
     return path
 
 
-def _open(path: Path, **kw: Any) -> P1Folder:
-    return P1Folder(path, ledger_id=LEDGER_ID, **kw)
+class _Marks:
+    """P1's mark of the witness head kept in memory: the P1 folder's own tests (G18: the
+    mark is not in P1's folder; ``WitnessFolder`` has its tests)."""
+
+    def __init__(self, mark: HeadMark | None = None) -> None:
+        self.kept = mark
+
+    def mark(self) -> HeadMark | None:
+        return self.kept
+
+    def raise_mark(self, mark: HeadMark) -> None:
+        self.kept = mark
+
+
+def _open(path: Path, witness: _Marks | WitnessFolder | None = None, **kw: Any) -> P1Folder:
+    return P1Folder(path, ledger_id=LEDGER_ID, witness=witness or _Marks(), **kw)
+
+
+def _witness(path: Path, **kw: Any) -> WitnessFolder:
+    return WitnessFolder(path, ledger_id=LEDGER_ID, **kw)
+
+
+def _stop_reason(folder: P1Folder | WitnessFolder) -> str | None:
+    return folder.stopped
 
 
 def _reason(call: Callable[[], object]) -> str:
@@ -365,11 +388,11 @@ def test_one_holder_at_a_time(tmp_path: Path) -> None:
     assert _reason(lambda: _open(path)) == "FOLDER_IN_USE"
     first.close()
     with _open(path) as again:
-        # made the first time (the marks and folder.json), but nothing in it yet
-        assert again.was_empty
-        assert again.start.kind == "FIRST"
+        # made the first time (the marks and folder.json): G18, a restart from then on
+        assert not again.was_empty
+        assert again.start.kind == "RESTART"
     first.close()  # twice is nothing
-    assert _reason(first.witness_mark) == "CLOSED"
+    assert _reason(first.checkpoint.load) == "CLOSED"
     with pytest.raises(StoreReadError, match="CLOSED"):
         first.ledger_store.read(1)
     assert _reason(first.binding_book.bindings) == "CLOSED"
@@ -394,7 +417,10 @@ def test_the_folder_holds_only_its_own_names(tmp_path: Path) -> None:
 def test_folder_json_names_the_ledger(tmp_path: Path) -> None:
     path = _path(tmp_path)
     _open(path).close()
-    assert _reason(lambda: P1Folder(path, ledger_id="ledger-other")) == "OTHER_LEDGER"
+    assert (
+        _reason(lambda: P1Folder(path, ledger_id="ledger-other", witness=_Marks()))
+        == "OTHER_LEDGER"
+    )
     # the head marks are this ledger's; only folder.json names another
     _write(path, FOLDER, b'{"kind":"p1-folder","ledger_id":"ledger-other","v":1}')
     assert _reason(lambda: _open(path)) == "OTHER_LEDGER"
@@ -539,19 +565,19 @@ def test_a_refused_change_and_a_resume_write_nothing(tmp_path: Path) -> None:
 def test_the_witness_mark_is_only_raised(tmp_path: Path) -> None:
     path = _path(tmp_path)
     one, two = HeadMark(seq=1, record_hash=WH), HeadMark(seq=2, record_hash=WH)
-    with _open(path) as folder:
-        assert folder.witness_mark() is None
-        folder.raise_witness_mark(two)
-        assert _reason(lambda: folder.raise_witness_mark(one)) == "MARK_LOWERED"
+    with _witness(path) as folder:  # G18: in a folder of its own
+        assert folder.mark() is None
+        folder.raise_mark(two)
+        assert _reason(lambda: folder.raise_mark(one)) == "MARK_LOWERED"
         other = HeadMark(seq=2, record_hash="sha256:" + "8" * 64)
-        assert _reason(lambda: folder.raise_witness_mark(other)) == "MARK_FORKED"
+        assert _reason(lambda: folder.raise_mark(other)) == "MARK_FORKED"
+        assert folder.stopped is None  # refused before anything was written
         before = (path / WITNESS_HEAD).stat().st_mtime_ns, (path / WITNESS_HEAD).stat().st_ino
-        folder.raise_witness_mark(two)  # the same again: nothing written
+        folder.raise_mark(two)  # the same again: nothing written
         after = (path / WITNESS_HEAD).stat().st_mtime_ns, (path / WITNESS_HEAD).stat().st_ino
         assert before == after
-    with _open(path) as again:
-        assert again.witness_mark() == two
-        assert again.start.kind == "RESTART"
+    with _witness(path) as again:
+        assert again.mark() == two
 
 
 @pytest.mark.parametrize(
@@ -569,18 +595,18 @@ def test_the_witness_mark_is_only_raised(tmp_path: Path) -> None:
 )
 def test_a_witness_mark_not_of_its_form_is_refused(tmp_path: Path, broken: bytes) -> None:
     path = _path(tmp_path)
-    _open(path).close()
+    _witness(path).close()
     _write(path, WITNESS_HEAD, broken)
-    assert _reason(lambda: _open(path)) == "WITNESS_MARK_BROKEN"
+    assert _reason(lambda: _witness(path)) == "WITNESS_MARK_BROKEN"
 
 
 def test_a_witness_mark_of_another_ledger_is_refused(tmp_path: Path) -> None:
     path = _path(tmp_path)
-    _open(path).close()
-    with P1Folder(_path(tmp_path, "other"), ledger_id="ledger-other") as other:
-        other.raise_witness_mark(HeadMark(seq=1, record_hash=WH))
+    _witness(path).close()
+    with WitnessFolder(_path(tmp_path, "other"), ledger_id="ledger-other") as other:
+        other.raise_mark(HeadMark(seq=1, record_hash=WH))
         shutil.copy(other.path / WITNESS_HEAD, path / WITNESS_HEAD)
-    assert _reason(lambda: _open(path)) == "OTHER_LEDGER"
+    assert _reason(lambda: _witness(path)) == "OTHER_LEDGER"
 
 
 # ---------------------------------------------------------------- 3. the start
@@ -590,7 +616,6 @@ def test_a_first_start_only_on_an_empty_folder(tmp_path: Path) -> None:
     for name, act in (
         ("ledger", lambda f: _fill(f, _every_kind()[:1])),
         ("bindings", lambda f: f.binding_book.register(_approval())),
-        ("witness", lambda f: f.raise_witness_mark(HeadMark(seq=1, record_hash=WH))),
         ("checkpoint", lambda f: f.checkpoint.save(b"{}")),
     ):
         path = _path(tmp_path, name)
@@ -602,6 +627,12 @@ def test_a_first_start_only_on_an_empty_folder(tmp_path: Path) -> None:
             assert not again.was_empty, name
             assert again.start.kind == "RESTART"
             assert again.start.restore_pending
+    # G18: the folder holds nothing, but the witness mark store holds a mark
+    path = _path(tmp_path, "witness")
+    marks = _Marks(HeadMark(seq=1, record_hash=WH))
+    with _open(path, marks) as folder:
+        assert folder.was_empty
+        assert folder.start.kind == "RESTART"
 
 
 def test_a_ledger_read_back_gives_nothing_before_its_restore_is_applied(tmp_path: Path) -> None:
@@ -629,13 +660,17 @@ def test_a_ledger_read_back_gives_nothing_before_its_restore_is_applied(tmp_path
         assert again.ledger_store.read(1)[-1].body.kind == "RESTORE_APPLIED"
 
 
-def test_an_init_cut_short_is_still_an_empty_folder(tmp_path: Path) -> None:
+def test_an_init_cut_short_is_a_restart(tmp_path: Path) -> None:
+    """G18 (was: an empty folder): the head marks were written, ``folder.json`` not yet.
+    A mark is there, so the folder is not empty: it is made to the end and opened in a
+    restart."""
     path = _path(tmp_path)
     _open(path).close()
-    (path / FOLDER).unlink()  # the head marks were written, folder.json not yet
+    (path / FOLDER).unlink()
     with _open(path) as folder:
-        assert folder.was_empty
-        assert folder.start.kind == "FIRST"
+        assert not folder.was_empty
+        assert folder.start.kind == "RESTART"
+    assert (path / FOLDER).exists()
 
 
 # ---------------------------------------------------------------- 4. changed files
@@ -817,7 +852,7 @@ def test_a_file_of_another_ledger_is_refused(tmp_path: Path) -> None:
     with _open(path) as folder, pytest.raises(SpendIntegrityError):
         _ledger(folder).state()
     stranger = _path(tmp_path, "stranger")
-    with P1Folder(stranger, ledger_id="ledger-other") as folder:
+    with P1Folder(stranger, ledger_id="ledger-other", witness=_Marks()) as folder:
         _fill(folder, _every_kind()[:3])
     shutil.copy(stranger / LEDGER_HEAD, path / LEDGER_HEAD)
     assert _reason(lambda: _open(path)) == "OTHER_LEDGER"
@@ -954,36 +989,50 @@ def test_a_file_changed_under_p1_is_not_appended_to(tmp_path: Path) -> None:
             f.write(b"x\n")
         with pytest.raises(StoreWriteError, match="CHANGED"):
             folder.ledger_store.append_conditional(entries[2], 2)
-        # it reads the file again before the next answer: the change is found
-        with pytest.raises(StoreReadError):
+        # G18: the folder stops; opened again, the change is found
+        assert folder.stopped == "CHANGED"
+        with pytest.raises(StoreReadError, match="STOPPED"):
             folder.ledger_store.read(1)
+    with pytest.raises(P1FolderError, match="CHAIN_BROKEN"):
+        _open(path)
 
 
-def test_a_write_that_fails_says_whether_it_may_have_landed(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("fail_at", "error", "landed"),
+    [
+        (1, StoreWriteError, False),  # the open
+        (2, StoreOutcomeUnknownError, False),  # the write
+        (3, StoreOutcomeUnknownError, True),  # the fsync: the line is in the file
+        (9, StoreOutcomeUnknownError, True),  # the mark's rename (HEAD_NOT_RAISED)
+    ],
+)
+def test_a_write_that_fails_says_whether_it_may_have_landed(
+    tmp_path: Path, fail_at: int, error: type[Exception], landed: bool
+) -> None:
+    """G18: after either error the folder stops (nothing more is read or written in this
+    process); opened again, it reads what is in the file."""
     path = _path(tmp_path)
     entries = _every_kind()
     ops = CrashOps(path)
     with _open(path, ops=ops) as folder:
         _fill(folder, entries[:2])
         store = folder.ledger_store
-        ops.arm(fail_at=1)  # the open
-        with pytest.raises(StoreWriteError):
+        ops.arm(fail_at=fail_at)
+        with pytest.raises(error):
             store.append_conditional(entries[2], 2)
-        ops.arm(fail_at=2)  # the write
-        with pytest.raises(StoreOutcomeUnknownError):
-            store.append_conditional(entries[2], 2)
-        assert store.read(1) == entries[:2]  # read again: nothing landed
-        ops.arm(fail_at=3)  # the fsync: the line is in the file
-        with pytest.raises(StoreOutcomeUnknownError):
-            store.append_conditional(entries[2], 2)
-        assert store.read(1) == entries[:3]  # read again: it landed (the mark raised)
-        ops.arm(fail_at=9)  # the mark's rename
-        with pytest.raises(StoreOutcomeUnknownError, match="HEAD_NOT_RAISED"):
-            store.append_conditional(entries[3], 3)
-        assert store.read(1) == entries[:4]
         ops.arm()
+        assert folder.stopped is not None
+        with pytest.raises(StoreReadError, match="STOPPED"):
+            store.read(1)
+        with pytest.raises(StoreWriteError, match="STOPPED"):
+            store.append_conditional(entries[2], 2)
+        assert _reason(folder.binding_book.bindings) == "STOPPED"
+        assert _reason(folder.checkpoint.load) == "STOPPED"
+        assert _reason(lambda: folder.checkpoint.save(b"{}")) == "STOPPED"
+        assert _reason(folder.copy) == "STOPPED"
     with _open(path) as again:
-        assert again.ledger_store.read(1) == entries[:4]
+        assert again.stopped is None
+        assert again.ledger_store.read(1) == entries[: 3 if landed else 2]
 
 
 def test_a_binding_change_that_fails_changes_nothing(tmp_path: Path) -> None:
@@ -1001,39 +1050,36 @@ def test_a_binding_change_that_fails_changes_nothing(tmp_path: Path) -> None:
             )
             == "WRITE_FAILED"
         )
-        binding = book.binding_for_plan("plan-1")
-        assert binding is not None
-        assert binding.state is BindingState.AVAILABLE
-        ops.arm(fail_at=2)
-        assert (
-            _reason(
-                lambda: book.start(
-                    _request("run-1", "plan-1"), now=NOW, current_epoch=5, run_recovering=False
+        # G18: the folder stops; the book answers nothing until it is opened again
+        assert folder.stopped is not None
+        assert _reason(lambda: book.binding_for_plan("plan-1")) == "STOPPED"
+        assert _reason(lambda: book.consume("run-1")) == "STOPPED"
+        with pytest.raises(StoreReadError, match="STOPPED"):
+            folder.ledger_store.read(1)
+    for fail_at in (2, 3):  # the write (nothing lands), the fsync (the line is there)
+        with _open(path, ops=ops) as folder:
+            book = folder.binding_book
+            binding = book.binding_for_plan("plan-1")
+            assert binding is not None
+            assert binding.state is BindingState.AVAILABLE  # nothing landed before
+            ops.arm(fail_at=fail_at)
+            assert (
+                _reason(
+                    lambda: book.start(  # noqa: B023 (called at once)
+                        _request("run-1", "plan-1"),
+                        now=NOW,
+                        current_epoch=5,
+                        run_recovering=False,
+                    )
                 )
+                == "WRITE_OUTCOME_UNKNOWN"
             )
-            == "WRITE_OUTCOME_UNKNOWN"
-        )
-        binding = book.binding_for_plan("plan-1")
-        assert binding is not None
-        assert binding.state is BindingState.AVAILABLE
-        ops.arm(fail_at=3)  # the fsync: the line is in the file
-        assert (
-            _reason(
-                lambda: book.start(
-                    _request("run-1", "plan-1"), now=NOW, current_epoch=5, run_recovering=False
-                )
-            )
-            == "WRITE_OUTCOME_UNKNOWN"
-        )
-        binding = book.binding_for_plan("plan-1")  # read again: it landed
-        assert binding is not None
-        assert binding.state is BindingState.BOUND
-        ops.arm()
-        book.consume("run-1")
-    with _open(path) as again:
+            ops.arm()
+            assert _reason(lambda: book.binding_for_plan("plan-1")) == "STOPPED"  # noqa: B023
+    with _open(path) as again:  # the line written before its fsync failed is read back
         binding = again.binding_book.binding_for_plan("plan-1")
         assert binding is not None
-        assert binding.state is BindingState.CONSUMED
+        assert binding.state is BindingState.BOUND
 
 
 def test_a_checkpoint_or_a_mark_that_cannot_be_written_is_an_error(
@@ -1042,24 +1088,38 @@ def test_a_checkpoint_or_a_mark_that_cannot_be_written_is_an_error(
     path = _path(tmp_path)
     ops = CrashOps(path)
     with _open(path, ops=ops) as folder:
+        monkeypatch.setattr(p1_folder, "MAX_FILE_BYTES", 10)
+        assert _reason(lambda: folder.checkpoint.save(b"x" * 11)) == "TOO_LARGE"
+        assert _stop_reason(folder) is None  # refused before anything was written
+        folder.checkpoint.save(b"x" * 10)
+        assert (path / CHECKPOINT).read_bytes() == b"x" * 10
+        monkeypatch.undo()
         ops.arm(fail_at=2)  # the temporary file
         assert _reason(lambda: folder.checkpoint.save(b"{}")) == "WRITE_FAILED"
-        ops.arm(fail_at=5)
-        mark = HeadMark(seq=1, record_hash=WH)
-        assert _reason(lambda: folder.raise_witness_mark(mark)) == "WRITE_FAILED"
+        assert folder.stopped == "WRITE_FAILED"  # G18
         ops.arm()
-        folder.raise_witness_mark(mark)
-        assert folder.witness_mark() == mark
+    assert (path / CHECKPOINT).read_bytes() == b"x" * 10  # the old one stays
+    second = _path(tmp_path, "second")
+    ops = CrashOps(second)
+    with _open(second, ops=ops) as folder:
         folder.ledger_store.append_conditional(_every_kind()[0], 0)
         ops.arm(fail_at=1)  # the ledger's checkpoint after it read the record
         with pytest.raises(SpendStoreError, match="CHECKPOINT_UNAVAILABLE"):
             _ledger(folder, LedgerStart.first()).state()
         ops.arm()
-        monkeypatch.setattr(p1_folder, "MAX_FILE_BYTES", 10)
-        assert _reason(lambda: folder.checkpoint.save(b"x" * 11)) == "TOO_LARGE"
-        assert not (path / CHECKPOINT).exists()
-        folder.checkpoint.save(b"x" * 10)
-        assert (path / CHECKPOINT).read_bytes() == b"x" * 10
+        assert folder.stopped == "WRITE_FAILED"
+    witness = _path(tmp_path, "witness")
+    wops = CrashOps(witness)
+    mark = HeadMark(seq=1, record_hash=WH)
+    with _witness(witness, ops=wops) as marks:
+        wops.arm(fail_at=5)
+        assert _reason(lambda: marks.raise_mark(mark)) == "WRITE_FAILED"
+        wops.arm()
+        assert marks.stopped == "WRITE_FAILED"
+        assert _reason(marks.mark) == "STOPPED"
+        assert _reason(lambda: marks.raise_mark(mark)) == "STOPPED"
+    with _witness(witness) as again:
+        assert again.mark() in (None, mark)  # the rename landed or not
 
 
 # ---------------------------------------------------------------- 5. crashes
@@ -1162,23 +1222,20 @@ def test_crashes_while_a_binding_is_consumed_bring_nothing_back(tmp_path: Path) 
     _crash_each_call(tmp_path, prepare, act, check)
 
 
-def test_crashes_while_the_marks_are_replaced(tmp_path: Path) -> None:
-    one, two = HeadMark(seq=1, record_hash=WH), HeadMark(seq=2, record_hash=WH)
+def test_crashes_while_the_checkpoint_is_replaced(tmp_path: Path) -> None:
+    """(G18: the witness mark's crashes are tested in its own folder, test_g18.)"""
 
     def prepare(folder: P1Folder) -> None:
-        folder.raise_witness_mark(one)
         folder.checkpoint.save(b"old")
 
     def act(folder: P1Folder) -> None:
-        folder.raise_witness_mark(two)
         folder.checkpoint.save(b"new")
 
     def check(folder: P1Folder, _: object) -> None:
-        mark, saved = folder.witness_mark(), folder.checkpoint.load()
-        assert (mark, saved) in {(one, b"old"), (two, b"old"), (two, b"new")}
+        assert folder.checkpoint.load() in {b"old", b"new"}
 
     calls = _crash_each_call(tmp_path, prepare, act, check)
-    assert calls.count("fsync_dir") == 2
+    assert calls.count("fsync_dir") == 1
 
 
 def test_crashes_while_an_empty_folder_is_made(tmp_path: Path) -> None:
@@ -1198,9 +1255,12 @@ def test_crashes_while_an_empty_folder_is_made(tmp_path: Path) -> None:
                 _open(path, ops=ops)
             if cut:
                 ops.cut_power()
-            with _open(path) as again:  # the lock was let go; still an empty folder
-                assert again.was_empty
-                assert again.start.kind == "FIRST"
+            # G18: empty only when no file landed (a temporary file is not one)
+            landed = {n for n in os.listdir(path) if n != ".lock" and not n.endswith(".tmp")}
+            with _open(path) as again:  # the lock was let go
+                assert again.was_empty == (not landed)
+                assert again.start.kind == ("RESTART" if landed else "FIRST")
+                assert (path / FOLDER).exists()  # made to the end
 
 
 def test_crashes_while_a_cut_off_line_is_dropped_or_a_mark_raised(tmp_path: Path) -> None:
@@ -1257,7 +1317,6 @@ def test_a_copy_of_every_file_is_handed_to_the_external_port(tmp_path: Path) -> 
     with _open(path) as folder:
         _spend(_ledger(folder))
         folder.binding_book.register(_approval())
-        folder.raise_witness_mark(HeadMark(seq=1, record_hash=WH))
         handed = folder.copy_to(External())
     assert kept == [handed]
     assert handed.ledger_id == LEDGER_ID
@@ -1267,7 +1326,6 @@ def test_a_copy_of_every_file_is_handed_to_the_external_port(tmp_path: Path) -> 
         LEDGER_HEAD,
         BINDINGS,
         BINDINGS_HEAD,
-        WITNESS_HEAD,
         CHECKPOINT,
     }
     for name, data in handed.files.items():
@@ -1279,23 +1337,29 @@ def test_a_copy_of_every_file_is_handed_to_the_external_port(tmp_path: Path) -> 
 # ---------------------------------------------------------------- the chain
 
 
-def test_the_chain_on_a_folder_keeps_the_witness_mark_there(tmp_path: Path) -> None:
-    path = _path(tmp_path)
-    chain = Chain(folder=_open(path))
+def _chain(tmp_path: Path) -> Chain:
+    """A chain on P1's folder and the witness mark's own folder (G18)."""
+    witness = _witness(_path(tmp_path, "witness"))
+    return Chain(folder=_open(_path(tmp_path), witness), witness_folder=witness)
+
+
+def test_the_chain_keeps_the_witness_mark_in_its_own_folder(tmp_path: Path) -> None:
+    chain = _chain(tmp_path)
     try:
         assert chain.folder is not None
+        assert chain.witness_folder is not None
         assert chain.entrance is not None
         chain.boot()
-        mark = chain.folder.witness_mark()
+        mark = chain.witness_folder.mark()
         assert mark is not None
         assert chain.durable.mark is None
+        assert not (chain.folder.path / WITNESS_HEAD).exists()
         seen = chain.seen_head()
         assert seen is not None
         assert (seen.seq, seen.record_hash) == (mark.seq, mark.record_hash)
         assert chain.folder.ledger_store.read(1)[0].body.kind == "FIRST_START"
     finally:
-        assert chain.folder is not None
-        chain.folder.close()
+        chain.let_folders_go()
 
 
 def test_a_whole_folder_put_back_from_an_older_copy_goes_through_the_restore_gate(
@@ -1305,8 +1369,9 @@ def test_a_whole_folder_put_back_from_an_older_copy_goes_through_the_restore_gat
     folder cannot tell it from the newest. The restore gate does, from the witness: the
     ledger is found behind the witnessed checkpoint and the month is raised to it, so
     the used amount does not go down."""
-    path = _path(tmp_path)
-    chain = Chain(folder=_open(path))
+    chain = _chain(tmp_path)
+    assert chain.folder is not None
+    path = chain.folder.path
     chain.boot()
     chain.owner_spend_approval(("plan-1", 100), ("plan-2", 100))
     chain.owner_opens_envelope("envl-1", amount=300, monthly_cap=300)

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.adapters.p1_folder import P1Folder
+from agent_core.adapters.p1_folder import P1Folder, WitnessFolder
 from agent_core.ports.witness import CostCheckpointBody, SpendReleaseBody, witness_hash
 from agent_core.runtime.restore_gate import WitnessHeadMark, epoch_bound_action
 from agent_core.safety.revocation import (
@@ -1146,10 +1146,15 @@ def test_s8_p1_is_made_anew_and_reads_its_folder_back(tmp_path: Path) -> None:
     in a restart (the folder is not empty), and passes the restore gate and
     ``RESTORE_APPLIED`` like every restart (G16). Nothing it had is lost, nothing used
     goes down, and nothing granted before comes back."""
-    path = tmp_path / "p1"
-    path.mkdir()
-    path.chmod(0o700)
-    chain = Chain(folder=P1Folder(path, ledger_id=LEDGER_ID))
+    path, witness_path = tmp_path / "p1", tmp_path / "witness"
+    for folder_path in (path, witness_path):
+        folder_path.mkdir()
+        folder_path.chmod(0o700)
+    # G18: P1's mark of the witness head in a folder of its own
+    witness = WitnessFolder(witness_path, ledger_id=LEDGER_ID)
+    chain = Chain(
+        folder=P1Folder(path, ledger_id=LEDGER_ID, witness=witness), witness_folder=witness
+    )
     assert chain.folder is not None
     assert chain.folder.start.kind == "FIRST"
     chain.boot()
@@ -1210,4 +1215,4 @@ def test_s8_p1_is_made_anew_and_reads_its_folder_back(tmp_path: Path) -> None:
     assert third.folder.ledger_store.read(1)[: len(second)] == second
     assert third.state().month_usage(DEC) >= used
     assert third.folder.ledger_store.read(1)[-1].body.kind == "RESTORE_APPLIED"
-    third.folder.close()
+    third.let_folders_go()
