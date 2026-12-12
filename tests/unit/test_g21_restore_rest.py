@@ -16,6 +16,11 @@
    envelope (OPEN / CLOSED); the restore gate checks that the witness never reopens or
    forgets one, and that the restored ledger holds every envelope the witness saw at or
    before its head.
+
+G22 added (P138 and the answers to G21's points): an envelope is not opened while
+RECOVERING, the records of what happened still pass (point 1); ``RESTORE_RESUME`` lifts
+RECOVERING only, not a month stop, the ledger's spending stop or the folder's (point 4);
+the envelope check at the restored head's seq (P138's mutant O02).
 """
 
 from __future__ import annotations
@@ -23,10 +28,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from agent_core.adapters.p1_folder import P1Folder, WitnessFolder
 from agent_core.ports import witness as witness_port
 from agent_core.ports.witness import CostCheckpointBody, witness_message
 from agent_core.runtime.restore_gate import (
@@ -43,7 +50,18 @@ from agent_core.spend.chain import GENESIS_HASH, entry_hash
 from agent_core.spend.errors import SpendRefusedError
 from agent_core.spend.ledger import LedgerStart, SpendLedger
 from agent_core.spend.state import SpendLedgerState
-from agent_core.spend.types import Allocate, CallHold, HoldNextMonth, SignedEntry
+from agent_core.spend.types import (
+    Allocate,
+    CallHold,
+    Charge,
+    EnvelopeClose,
+    EnvelopeOpen,
+    HoldNextMonth,
+    HoldSettle,
+    OutcomeUnknown,
+    Release,
+    SignedEntry,
+)
 from agent_core_egress import ledger_admin
 from pre3a_support.chain import (
     DEC,
@@ -632,7 +650,10 @@ def test_r12_after_a_restore_the_ledger_is_recovering_and_refuses_new_spending()
     ledger, _raw, _result, _before = _restored()
     state = ledger.state()
     assert state.recovering == 9
-    ledger.open_envelope(envelope_id="envl-2", env_id=ENV, month=FEB, amount=50, monthly_cap=50)
+    # G22 changed (G21 point 1): no envelope is opened while RECOVERING either (before:
+    # the envelope was opened here, and only the ALLOCATE was refused)
+    envelope: dict[str, Any] = {"env_id": ENV, "month": FEB, "amount": 50, "monthly_cap": 50}
+    assert _reason(lambda: ledger.open_envelope(envelope_id="envl-2", **envelope)) == ("RECOVERING")
     new: dict[str, Any] = {"run_plan_id": "plan-9", "run_id": "run-9", "env_id": ENV, "month": FEB}
     assert _reason(lambda: ledger.allocate(alloc_id="alloc-9", amount_max=10, **new)) == (
         "RECOVERING"
@@ -748,3 +769,187 @@ def test_r12_the_application_opens_only_on_the_owners_resume_in_the_ledger() -> 
     _resume(restored.ledger, seq=decision.witness_head)
     app.owner_resume()
     app.check()
+
+
+# ---------------------------------------------------------------- G22
+
+
+def test_g22_no_envelope_is_opened_while_recovering() -> None:
+    ledger, raw, _result, _before = _restored()
+    envelope: dict[str, Any] = {"env_id": ENV, "month": FEB, "amount": 50, "monthly_cap": 50}
+    count = len(raw.entries)
+    assert _reason(lambda: ledger.open_envelope(envelope_id="envl-2", **envelope)) == ("RECOVERING")
+    with pytest.raises(SpendRefusedError, match=r"^RECOVERING$"):
+        ledger.state().check(EnvelopeOpen(envelope_id="envl-2", **envelope))
+    assert len(raw.entries) == count
+    _resume(ledger)
+    ledger.open_envelope(envelope_id="envl-2", **envelope)
+    assert ledger.state().envelope_state("envl-2") == "OPEN"
+
+
+def test_g22_the_records_of_what_happened_pass_while_recovering() -> None:
+    ledger, raw, _result, _before = _restored()
+    assert ledger.state().recovering == 9
+    # the lost answer of alloc-2's call comes late: its CHARGE
+    ledger.charge(alloc_id="alloc-2", charge_id="c-2b", actual_confirmed=30, pending_unknown=0)
+    # the next-month hold of alloc-3 is settled at its amount
+    ledger.settle_hold(hold_id="nm-1", settle_id="s-1", kept=15)
+    # a revocation is recorded
+    ledger.record_revocation(revocation_gen=1, cause="PERMISSION_REVOKED", scopes=("egress:x",))
+    # a second restore (its sends were marked by the first one) is taken while RECOVERING
+    later = _ledger(raw, LedgerStart.restart())
+    later.apply_restore(witness_seq=12, witness_hash=WH, usage_floor={}, void_envelopes=[])
+    # RELEASE, ENVELOPE_CLOSE and the rest are judged by their own rules, not by RECOVERING
+    state = later.state()
+    assert state.recovering == 12
+    for body in (
+        Release(alloc_id="alloc-2", release_id="r-2", release_amount=0),
+        EnvelopeClose(envelope_id="envl-1"),
+        Charge(alloc_id="alloc-1", charge_id="c-1", actual_confirmed=30, pending_unknown=0),
+        HoldSettle(hold_id="nm-1", settle_id="s-2", kept=15),
+        OutcomeUnknown(
+            subject="CALL_HOLD",
+            ref_id="h-1",
+            alloc_id="alloc-1",
+            amount=30,
+            witness_seq=12,
+            witness_hash=WH,
+        ),
+    ):
+        assert _refusal(state, body) != "RECOVERING", body
+
+
+def _refusal(state: SpendLedgerState, body: Any) -> str | None:
+    """The state's refusal of ``body``, or None when it would take it."""
+    try:
+        state.check(body)
+    except SpendRefusedError as exc:
+        return exc.reason
+    return None
+
+
+def _month_stopped_at_the_restore() -> tuple[SpendLedger, FakeSpendStore]:
+    """An allocation of 100 in a month capped at 100; the witness saw 150 used: the
+    restore's seal puts the month above its cap and stops it (as in G13)."""
+    raw = FakeSpendStore()
+    first = _ledger(raw, LedgerStart.first())
+    first.open_envelope(envelope_id="envl-1", env_id=ENV, month=DEC, amount=100, monthly_cap=100)
+    first.allocate(
+        alloc_id="alloc-1",
+        run_plan_id="plan-1",
+        run_id="run-1",
+        env_id=ENV,
+        month=DEC,
+        amount_max=100,
+    )
+    first.charge(alloc_id="alloc-1", charge_id="c-1", actual_confirmed=10, pending_unknown=0)
+    ledger = _ledger(raw, LedgerStart.restart())
+    ledger.record_usage_floor(month=DEC, floor=150, witness_seq=9, witness_hash=WH)
+    ledger.apply_restore(witness_seq=9, witness_hash=WH, usage_floor={DEC: 150}, void_envelopes=[])
+    return ledger, raw
+
+
+def test_g22_the_restore_resume_does_not_lift_a_month_stop() -> None:
+    ledger, raw = _month_stopped_at_the_restore()
+    state = ledger.state()
+    assert state.month_stopped(DEC)
+    assert state.recovering == 9
+    assert [e.body.kind for e in raw.entries][-2:] == ["MONTH_STOP", "RESTORE_APPLIED"]
+    _resume(ledger)
+    state = ledger.state()
+    assert state.recovering is None
+    assert state.month_stopped(DEC)  # only a MONTH_RESUME lifts it
+    refused = _reason(
+        lambda: ledger.allocate(
+            alloc_id="alloc-2",
+            run_plan_id="plan-2",
+            run_id="run-2",
+            env_id=ENV,
+            month=DEC,
+            amount_max=1,
+        )
+    )
+    assert refused == "MONTH_STOPPED"
+
+
+def test_g22_the_restore_resume_does_not_lift_the_ledgers_spending_stop() -> None:
+    ledger, raw, _result, _before = _restored()
+    ledger.stop_spending("G22_STOP")
+    _resume(ledger)  # recorded: it is not spending
+    assert raw.entries[-1].body.kind == "RESTORE_RESUME"
+    assert ledger.state().recovering is None
+    assert ledger.spending_stopped == "G22_STOP"
+    envelope: dict[str, Any] = {"env_id": ENV, "month": FEB, "amount": 50, "monthly_cap": 50}
+    ledger.open_envelope(envelope_id="envl-2", **envelope)
+    refused = _reason(
+        lambda: ledger.allocate(
+            alloc_id="alloc-9",
+            run_plan_id="plan-9",
+            run_id="run-9",
+            env_id=ENV,
+            month=FEB,
+            amount_max=1,
+        )
+    )
+    assert refused == "SPENDING_STOPPED"
+    # a new handle of the same start is stopped too
+    other = _ledger(raw, LedgerStart.restart())
+    assert other.state().recovering is None
+
+
+def test_g22_the_restore_resume_does_not_lift_the_folders_stop(tmp_path: Path) -> None:
+    paths = {}
+    for name in ("p1", "w"):
+        paths[name] = tmp_path / name
+        paths[name].mkdir()
+        paths[name].chmod(0o700)
+    witness = WitnessFolder(paths["w"], ledger_id=LEDGER_ID)
+    chain = Chain(
+        folder=P1Folder(paths["p1"], ledger_id=LEDGER_ID, witness=witness),
+        witness_folder=witness,
+    )
+    chain.boot()
+    chain.owner_spend_approval(("plan-1", 100), ("plan-2", 100))
+    chain.owner_opens_envelope("envl-1", amount=300, monthly_cap=300)
+    chain.start_run("plan-1", "run-1")
+    call = chain.call("run-1", chain.owner_approves(BODY, max_cost=40), body=BODY)
+    chain.answer(call, actual=25)
+    decision, restarted = chain.restart_from_folder()
+    assert decision.open
+    folder = restarted.folder
+    assert folder is not None
+    assert restarted.state().recovering == decision.witness_head
+    folder.stop_spending("G22_FOLDER")
+    restarted.owner_resumes_after_restore()
+    assert restarted.state().recovering is None
+    assert folder.spending_stopped == "G22_FOLDER"
+    assert restarted.ledger.spending_stopped == "G22_FOLDER"
+    restarted.owner_opens_envelope("envl-2", amount=100, monthly_cap=300)
+    restarted.owner_spend_approval(("plan-9", 50), approval_id="appr-9")
+    assert _reason(lambda: restarted.start_run("plan-9", "run-9", approval_id="appr-9")) == (
+        "SPENDING_STOPPED"
+    )
+    restarted.let_folders_go()
+
+
+def test_g22_an_envelope_first_seen_at_the_backups_head_must_be_restored() -> None:
+    """P138 E14 (its mutant O02: ``<=`` to ``<`` at the restored head's seq): the
+    witness first sees envl-2 in the checkpoint at the backup's head."""
+    chain, _old, _months = _history()
+    chain.owner_opens_envelope("envl-2", amount=10, monthly_cap=300, month=JAN)
+    chain.witness_checkpoint()
+    backup = chain.backup()
+    months = month_totals(chain.state())
+    head = backup.entries[-1].seq
+    first_seen = min(
+        b.ledger_seq
+        for b in _checkpoints(chain)
+        if any(m.envelope_id == "envl-2" for m in b.envelopes or ())
+    )
+    assert first_seen == head  # the boundary itself
+    assert "envl-2" in backup.envelope_ids
+    held = _decide(chain, backup, months)
+    assert held.open
+    lost = _decide(chain, backup, months, envelope_ids=frozenset(backup.envelope_ids - {"envl-2"}))
+    assert "ENVELOPE_NOT_RESTORED" in lost.blocked
+    assert not lost.open

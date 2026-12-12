@@ -1309,6 +1309,12 @@ class SendEntrance:
         entrance's lock."""
         if ready.call.state != _HELD:  # G20: its Run finished while it was held
             return "PERMIT", "RUN_FINISHED"
+        # G22 (P138 low 1): the stop is asked again here, not only at the door. A call
+        # held at the PEP's EgressCheck while a write failed (a revocation part way, of
+        # this scope or another) or another handle stopped the folder is not sent.
+        stopped = self.stopped
+        if stopped is not None:
+            return "STOPPED", stopped
         try:
             gen = self._revocations.check_issue(egress_scope(destination_id))
         except RevocationRefusedError as exc:

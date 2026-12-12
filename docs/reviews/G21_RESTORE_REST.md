@@ -1,6 +1,6 @@
 # G21：復元の残りの判定（R1・R9・R12・`envelope_state`）
 
-状態：**DRAFT**（独立の点検はまだ）。枝 `dev/pre-3a`、`be92282` から。元は G21 の指示（G11-plan の案 C）。G01 の計画、E 21.3・21.4、G09 の文書は、この木の `docs/` にある版を読んだ。G11-plan の文書そのものは受け取っていない。
+状態：**DRAFT**（P138 の点検を受け、G22 で直した。10 章）。枝 `dev/pre-3a`、`be92282` から。元は G21 の指示（G11-plan の案 C）。G01 の計画、E 21.3・21.4、G09 の文書は、この木の `docs/` にある版を読んだ。G11-plan の文書そのものは受け取っていない。
 
 ## 1. 要約
 
@@ -55,7 +55,7 @@
 
 ### 4.3 R12：RECOVERING とオーナーの再開
 
-- `SpendLedgerState.recovering`：`RESTORE_APPLIED` があり、同じ witness seq の `RESTORE_RESUME` が無い時、その witness seq（複数なら最大）。台帳は、その間 `ALLOCATE`・`CALL_HOLD`・`HOLD_NEXT_MONTH` を `RECOVERING` で拒む。封筒を開く・閉じる、`CHARGE`（起きた事の記録）、`RELEASE`、清算、停止は今までどおり。
+- `SpendLedgerState.recovering`：`RESTORE_APPLIED` があり、同じ witness seq の `RESTORE_RESUME` が無い時、その witness seq（複数なら最大）。台帳は、その間 `ALLOCATE`・`CALL_HOLD`・`HOLD_NEXT_MONTH` を `RECOVERING` で拒む。G22 で `ENVELOPE_OPEN` も拒むようにした（10 章）。封筒を閉じる、`CHARGE`（起きた事の記録）、`RELEASE`、清算、`OUTCOME_UNKNOWN`、停止は今までどおり。
 - 台帳の新しい記録 `RESTORE_RESUME`（`ledger_id`、`witness_seq`、`applied_hash`：その `RESTORE_APPLIED` の hash、`owner_signature`）。オーナーは `chain.restore_resume_message`（専用の label）に署名する。台帳の確かめは `MONTH_RESUME` と同じ（`_check_owner` に共通化）：オーナーの検証鍵があること、台帳の id、P1 の鍵でないこと、署名。加えて、その witness seq の `RESTORE_APPLIED` があること（`NOT_RECOVERING`）、hash が合うこと（`APPLIED_MISMATCH`）。
 - `SpendLedger.resume_after_restore(witness_seq=, owner_signature=)`、`SpendLedger.restore_resumed(witness_seq)`。
 - `RestoreApplication.owner_resume()`：適用した台帳に `RESTORE_RESUME` が無ければ `OWNER_RESUME_NOT_RECORDED`（前は署名の無い印だけ）。`RestoreLedger` の protocol に `restore_resumed` を足した。
@@ -114,10 +114,62 @@ src（すべて pre-3a で足した module）：`ports/witness.py`、`runtime/re
 - 証人の封筒の状態は checkpoint の時の物。オーナーが封筒を開いた・閉じた直後に checkpoint の前で P1 が失われると、その変化は証人に無い。R7 で復元した封筒は全部無効になるので、使える額は増えない。
 - 署名は試験用の HMAC。鍵の決定（0.2-2）の後に実の署名に替える。
 - RECOVERING は台帳の決まり。送信の入口は今までどおり `RestoreApplication.check()`（`STOPPED`）で先に止める。
+- （G22 で追記。P138 指 1）最後の checkpoint より後の記録は、どの根にも縛られない。P1 の鍵があれば書き換えられる（連鎖を付け直せば復元は開く）。月の floor は証人の数を下回らない。checkpoint を取る間隔は、実の鍵の決定（0.2-2）の時に見直す。P1 の鍵が無ければ、署名の確かめで拒まれる。
 
 ## 9. 判断を仰ぐ点
 
-1. RECOVERING の間に封筒を開くことを許している（新しい承認の準備のため）。割り当てと送信は拒む。封筒を開くことも再開の後にするか。
+1. RECOVERING の間に封筒を開くことを許している（新しい承認の準備のため）。割り当てと送信は拒む。封筒を開くことも再開の後にするか。→ **G22 の答え：開けない（拒む）。起きたことの記録だけは通す。** 10 章。
 2. 台帳が送っていないと示せる次の月の押さえ（`unsent`）も、指示の定義どおり不明として全額のまま。0 での清算（`settle_unsent_hold`）を、不明の記録があっても許すか。
 3. 封筒の「封」の状態は、この木に無い。E 21.4 の `envelope_state` に「封」を足す必要があるか（足すなら台帳の新しい記録になる）。
-4. `RESTORE_RESUME` を管理の口の停止中に受けない（`MONTH_RESUME` と同じ）。復元の後の停止の解き方と合わせて決める。
+4. `RESTORE_RESUME` を管理の口の停止中に受けない（`MONTH_RESUME` と同じ）。復元の後の停止の解き方と合わせて決める。→ **G22 の答え：`RESTORE_RESUME` は RECOVERING だけを解き、月の止め・`SPENDING_STOPPED`・folder の止まりは解かない。** 試験で固定した。10 章。
+
+## 10. G22 の追記：P138 の直しと、9 章への答え
+
+状態：**DRAFT**。`edcae31` から。元は G22 の指示と P138 の報告（`claude/p138-evidence` `4749dfa`）。
+
+### 10.1 P138 低 1：Permit を出す段で、止まりをもう一度確かめる
+
+- 原因（P138 の見立てのとおり）：`SendEntrance.call` は止まりを入口でだけ聞き、`_permit` は聞き直さなかった。PEP の確かめ（EgressCheck）で待つ間に、取り消しが途中で失敗して入口が止まっても、待っていた call は送られた（P138 R2–R4。別の scope の取り消しの失敗でも同じ：R6）。
+- 直し：`_permit` で、Run が終わったかの確かめの次、取り消しの確かめの前に `self.stopped` を聞く（入口の止まり＝台帳の取っ手の止まり。folder の止まりも含む）。止まっていれば `("STOPPED", 理由)` を返し、押さえを返して終わる。承認の使用は数えない。止まりを取り消しより先に言うのは、入口と同じ順。
+- 試験（`tests/unit/test_g22_permit_stop.py`、13 件）：
+  - 台帳の書き込みの失敗（R3）、帳の記録の失敗（R4）、それぞれ同じ scope と別の scope（R6）で、待っていた call は送られない（PEP の送信 0、bytes 0）。結果は `STOPPED` と止まりの理由（`WRITE_FAILED`・`REVOCATION_NOT_RECORDED`）。押さえは返り（未確定 0）、月の数は下がらない。次の call も入口で `STOPPED`。
+  - 証人の floor の失敗（R2、同じ scope と別の scope）：止まりの理由は `WITNESS_NOT_WRITTEN`。call は Permit の段で拒まれ、押さえは台帳で返るが、その後の checkpoint が書けない（証人が P1 の印の所に無い）ので、call は `WitnessWriteError` で終わる。送信は 0。
+  - checkpoint の失敗（R5）：前から送られない。例外で終わる形を固定した。
+  - 待つ間に台帳の取っ手が止まる、folder が止まる（別の取っ手から）：どちらも `STOPPED`、送信 0。
+  - 止まりで拒んだ call は承認の使用を数えない。取り消しの成功と止まりが重なれば `STOPPED` を先に言う。
+  - 対照：取り消しが成功すれば `PERMIT REVOCATION_NOT_ENFORCED`（前と同じ）。別の scope の取り消しが成功しただけなら Permit の段は通る（PEP は世代が古いので `REVOKED_GEN` で拒む。PEP の側の確かめ）。
+
+### 10.2 9 章の 1 への答え：RECOVERING の間は封筒を開けない
+
+- `SpendLedgerState.check` の RECOVERING の拒みに `ENVELOPE_OPEN` を足した。通すもの：起きたことの記録（`CHARGE`・`RELEASE`・`HOLD_SETTLE`・`OUTCOME_UNKNOWN`・`REVOCATION_RECORDED`、停止）と、狭めるだけの `ENVELOPE_CLOSE`。これらは RECOVERING ではなく、それぞれの決まりで判断する（封じた割り当ての `RELEASE` は前と同じく `ALLOCATION_SEALED`）。
+- 試験：RECOVERING の間の `open_envelope` と状態の確かめは `RECOVERING`、何も書かない。再開の後は開ける。遅い `CHARGE`、次の月の押さえの清算、取り消しの記録、二つ目の復元は通る。
+- 期待を変えた既存の試験：`test_g21_restore_rest.py` の `test_r12_after_a_restore_the_ledger_is_recovering_and_refuses_new_spending`（前は RECOVERING の間に封筒を開いていた。注 `G22 changed`）。ほかの既存の試験は変わらない（pre-3a の組 2383 件が通った）。
+
+### 10.3 9 章の 4 への答え：`RESTORE_RESUME` は RECOVERING だけを解く
+
+- 働きは G21 のままで変えていない（P138 で確かめ済み）。試験で形を固定した：
+  - 復元の封で月が上限を超えて止まった（`MONTH_STOP`）後、オーナーの `RESTORE_RESUME` で RECOVERING は解けるが、月は止まったまま（`ALLOCATE` は `MONTH_STOPPED`）。月を解くのは `MONTH_RESUME` だけ。
+  - 台帳の取っ手の止まり（`SPENDING_STOPPED`）の中でも `RESTORE_RESUME` は書ける（使う記録ではない）。RECOVERING は解け、止まりは残る（`ALLOCATE` は `SPENDING_STOPPED`）。
+  - P1 の folder から開き直した後、folder が止まった中で再開しても、folder の止まりは残る（新しい Run は `SPENDING_STOPPED`）。
+- 管理の口（`ledger_admin`）の停止中に `RESTORE_RESUME` を受けないことは、G21 のまま。
+
+### 10.4 P138 指 2：復元した先頭の seq での封筒の照らし
+
+- 試験 `test_g22_an_envelope_first_seen_at_the_backups_head_must_be_restored`：証人が封筒を初めて見たのが backup の先頭の checkpoint（seq が先頭と同じ）で、Journal にその封筒が無ければ `ENVELOPE_NOT_RESTORED` で止まる。ある時は開く。code は変えていない（正しかった）。P138 の変異 O02（`seq <= head` を `<`）はこの試験で殺される。
+
+### 10.5 P138 指 1
+
+- 8 章に限界として書いた。
+
+### 10.6 試験と結果
+
+- 赤：`edcae31` の写しに新しい試験を当てて、両 UID で 12 失敗・42 合格（`_permit` の 10 件と、RECOVERING の封筒の 2 件）。境の試験、再開の範囲の試験、R5、対照は前から通る（守りの試験）。
+- 変異（変えた所と O02 だけ、両 UID、同じ結果）：14 個。1 回目で 12 個を殺した。残った P02（止まりを承認の使用を数えた後に聞く）に向けて試験を足し、2 回目で殺した。P03 は変異の作り違い（元と同じ位置に戻していた）で、取り消しの確かめの後に置く形（P03b）に作り直し、「止まりを先に言う」の試験で殺した。O02 も殺した。等価・残りは 0。
+- 全体の回帰・静的検査・秘密の検査：10.7。
+
+### 10.7 変えた所
+
+- src（どちらも pre-3a で足した module）：`runtime/send_entrance.py`（`_permit`）、`spend/state.py`（RECOVERING の拒みと docstring）。
+- 試験：新しい `tests/unit/test_g22_permit_stop.py`。`tests/unit/test_g21_restore_rest.py` に G22 の節（6 件）と、期待を変えた 1 件。
+- 文書：この文書（状態、4.3、8 章、9 章、10 章）。
+- 変えていない：Phase 2 までの src と型、守る部品、`tests/support`、`tests/prototypes`（`c6_foundation` を含む）、`e6_c6.py`、`docs/decisions`、`docs/STATUS.md`。

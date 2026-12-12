@@ -493,7 +493,7 @@ class SpendLedgerState:
         """G21 (E 21.3 R12): the witness seq of a restore applied here (``RESTORE_APPLIED``)
         that the owner has not resumed (``RESTORE_RESUME``), the largest if more than
         one; ``None`` when there is none. While it is not ``None`` the ledger takes no
-        ``ALLOCATE``, ``CALL_HOLD`` or ``HOLD_NEXT_MONTH``."""
+        ``ALLOCATE``, ``CALL_HOLD``, ``HOLD_NEXT_MONTH`` or (G22) ``ENVELOPE_OPEN``."""
         open_ = [
             e.body.witness_seq
             for e in self._by_key.values()
@@ -664,8 +664,15 @@ class SpendLedgerState:
 
     def check(self, body: AnyBody) -> None:
         """Raise ``SpendRefusedError`` unless ``body`` may be appended now."""
-        if isinstance(body, (Allocate, CallHold, HoldNextMonth)) and self.recovering is not None:
-            raise SpendRefusedError("RECOVERING")  # G21 (R12): until the owner resumes
+        if (
+            isinstance(body, (Allocate, CallHold, HoldNextMonth, EnvelopeOpen))
+            and self.recovering is not None
+        ):
+            # G21 (R12): until the owner resumes. G22 (G21 point 1): no envelope is opened
+            # either; the records of what happened (CHARGE, RELEASE, HOLD_SETTLE,
+            # OUTCOME_UNKNOWN, the stops) and those that only narrow (ENVELOPE_CLOSE)
+            # still pass.
+            raise SpendRefusedError("RECOVERING")
         if isinstance(body, EnvelopeOpen):
             self._check_open(body)
         elif isinstance(body, EnvelopeClose):
