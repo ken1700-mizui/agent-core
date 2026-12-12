@@ -261,3 +261,6 @@ G18 で 2・3・6・7 に答えがあった（15 章）。
   - C02（close の失敗を「書けなかった」と取る）：試験に、close が失敗した時の答えの理由（帳は `WRITE_OUTCOME_UNKNOWN`、台帳は読み直して `UNAVAILABLE`）を足し、2 回目で両 UID とも殺した。
   - H09（`_write` の確かめを start の止まりだけにする）：両 UID で残る。支出の 3 つの操作は、`_write` の前に `_no_spending_before_the_restore` で同じ止まり（store と start の両方）を確かめて拒むので、外からは同じに見える。`_write` の確かめは後の呼び手への守りとして残し、同値として扱う。
 - 静的検査：ruff・ruff format・mypy（479 file）・lint-imports（14 kept）・守る部品の AST（12140d8 と同じ）すべて通る。
+- 全体の回帰（54e363d の `tests` 全部、1 回、その UID が持つ git clone の中、SIGINT・SIGHUP の wrapper 経由）：uid1000・uid0 とも 8530 passed、141 deselected、失敗 0、rc 0（G18 の 8515 + 15）。SigIgn 0000000001001000。`/tmp` は 1777 のまま。
+- 秘密の検査（`tools/secret_scan.py`）：src・試験の commit（54e363d）と結果の commit の前後で index・commit、worktree、すべて rc 0。
+- 証拠：`agent-core-evidence` の `claude/g19-evidence`（main cbf6b60 から）、`reviews/g19/`。
