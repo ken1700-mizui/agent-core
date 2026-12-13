@@ -12,7 +12,7 @@ from agent_core_harness.accounts import AccountBook, Platform
 from agent_core_harness.checks import PostChecker
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.posts import Draft
-from agent_core_harness.stop import EmergencyStop
+from agent_core_harness.stop import SnsStop
 
 
 @dataclass(frozen=True)
@@ -31,10 +31,8 @@ class NotePage:
         return "\n".join(lines) + "\n"
 
 
-def note_page(
-    draft: Draft, *, book: AccountBook, checker: PostChecker, stop: EmergencyStop
-) -> NotePage:
-    stop.check()
+def note_page(draft: Draft, *, book: AccountBook, checker: PostChecker, stop: SnsStop) -> NotePage:
+    stop.check(draft.account_id)
     if book.account(draft.account_id).platform is not Platform.NOTE:
         raise HarnessRefusedError("NOT_NOTE")
     checker.require(draft)

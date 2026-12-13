@@ -24,6 +24,7 @@ from agent_core.spend.errors import SpendRefusedError
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import Signature
 from agent_core_harness.accounts import (
+    ALL,
     DEFAULT_DAILY_LIMIT,
     Account,
     AccountBook,
@@ -32,7 +33,7 @@ from agent_core_harness.accounts import (
     book_message,
     limit_document,
 )
-from agent_core_harness.approval import ApprovedPost, post_approval_message
+from agent_core_harness.approval import ApprovedPost, DeviceApproval, post_approval_message
 from agent_core_harness.checks import PostChecker, similarity
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.metrics import weekly_report
@@ -40,7 +41,6 @@ from agent_core_harness.note import note_page
 from agent_core_harness.posts import Draft, post_body
 from agent_core_harness.publisher import PostLog, Publisher
 from agent_core_harness.roles import Topic
-from agent_core_harness.stop import STOP_REASON
 from pre3a_support.chain import CANARY, SECRET, owner_signer, p1_signer
 from sns_support.world import (
     AUDIT_KEY,
@@ -74,6 +74,14 @@ def _draft(account_id: str = "acct-a", text: str = "A calm first line.", **kw: A
     return Draft(account_id=account_id, text=f"{text}\n{LABEL}", **kw)
 
 
+def _issue(w: World, draft: Draft, request: Any, signature: Signature) -> ApprovedPost:
+    """S2: the desk only verifies. The approver's ``signature`` with the owner's real
+    approval of another post: the checks before the approval's own are what refuse."""
+    other = w.approve(_draft(text="An unrelated approved line."))
+    device = DeviceApproval(approver_signature=signature, signed=other.signed)
+    return w.desk.verify(draft, request, device, expected=other.signed.approval)
+
+
 def _texts(n: int) -> list[str]:
     return [
         "Morning light on the counter while the kettle warms up slowly.",
@@ -99,7 +107,7 @@ def test_one_day_collects_plans_writes_approves_publishes_and_measures() -> None
             images = ("img://1",) if acct.platform is Platform.INSTAGRAM else ()
             draft = w.writer.write(acct, topic, image_refs=images)
             assert w.checker.reasons(draft) == ()
-            outcome = w.publisher.publish("run-post", w.approve(draft))
+            outcome = w.publisher.publish(w.approve(draft))
             assert (outcome.stage, outcome.reason) == ("SENT", "")
             sent.setdefault(account_id, []).append(outcome)
     # behind the PEP: each Fake platform got its own account's posts, with the AI label
@@ -151,24 +159,19 @@ def test_an_unapproved_or_changed_text_is_not_sent() -> None:
     request = w.desk.request_for(changed, max_cost=5)
     # the approver signed the first text: the desk refuses the second
     signature = w.approvers["acct-a"].sign(w.desk.message(approved.request))
-    assert _reason(lambda: w.desk.issue(changed, request, approver_signature=signature)) == (
-        "APPROVER_SIGNATURE"
-    )
-    assert (
-        _reason(lambda: w.desk.issue(changed, approved.request, approver_signature=signature))
-        == "REQUEST_MISMATCH"
-    )
+    assert _reason(lambda: _issue(w, changed, request, signature)) == ("APPROVER_SIGNATURE")
+    assert _reason(lambda: _issue(w, changed, approved.request, signature)) == "REQUEST_MISMATCH"
     # the first approval put on the changed text: the entrance refuses the action
     forged = ApprovedPost(request=request, draft=changed, signed=approved.signed)
-    outcome = w.publisher.publish("run-post", forged)
+    outcome = w.publisher.publish(forged)
     assert (outcome.stage, outcome.reason) == ("APPROVAL", "WRONG_ACTION")
     # the request's body changed under the approved draft: the publisher refuses
     tampered = replace(approved, request=replace(approved.request, body=request.body))
-    assert _reason(lambda: w.publisher.publish("run-post", tampered)) == "BODY_MISMATCH"
+    assert _reason(lambda: w.publisher.publish(tampered)) == "BODY_MISMATCH"
     assert sent_bytes(w.chain) == 0
     # the approved text goes, once
-    assert w.publisher.publish("run-post", approved).stage == "SENT"
-    assert _reason(lambda: w.publisher.publish("run-post", approved)) == "OVERLAP"
+    assert w.publisher.publish(approved).stage == "SENT"
+    assert _reason(lambda: w.publisher.publish(approved)) == "OVERLAP"
     assert len(posts_on(w.chain, "threads-a")) == 1
 
 
@@ -176,10 +179,10 @@ def test_a_changed_path_is_refused_and_a_used_approval_stays_used_after_a_restar
     w = world()
     approved = w.approve(_draft())
     moved = replace(approved, request=replace(approved.request, path="/v1/threads/other"))
-    assert _reason(lambda: w.publisher.publish("run-post", moved)) == "PATH_MISMATCH"
-    assert w.publisher.publish("run-post", approved).stage == "SENT"
-    # the post log is in memory: after a restart it is empty, and the entrance's one-use
-    # approval is what still refuses the same post
+    assert _reason(lambda: w.publisher.publish(moved)) == "PATH_MISMATCH"
+    assert w.publisher.publish(approved).stage == "SENT"
+    # S2: the post log is kept in a folder now (test_s2 R01/R02); a harness that lost
+    # its log (an empty one) is still refused by the entrance's one-use approval
     log = PostLog()
     checker = PostChecker(book=w.book, scanner=w.chain.scanner, audit_key=AUDIT_KEY, history=log)
     assert w.chain.entrance is not None
@@ -188,10 +191,11 @@ def test_a_changed_path_is_refused_and_a_used_approval_stays_used_after_a_restar
         checker=checker,
         entrance=w.chain.entrance,
         log=log,
-        stop=w.stop,
+        stop=w.stops,
+        runs=w.runs,
         wall=w.chain.wall,
     )
-    outcome = restarted.publish("run-post", approved)
+    outcome = restarted.publish(approved)
     assert (outcome.stage, outcome.reason) == ("APPROVAL", "USED")
     assert len(posts_on(w.chain, "threads-a")) == 1
 
@@ -209,14 +213,15 @@ def test_a_post_whose_call_broke_counts_as_unknown_against_the_limit() -> None:
         checker=w.checker,
         entrance=_Broken(),
         log=w.log,
-        stop=w.stop,
+        stop=w.stops,
+        runs=w.runs,
         wall=w.chain.wall,
     )
     with pytest.raises(ConnectionError):
-        broken.publish("run-post", w.approve(_draft()))
+        broken.publish(w.approve(_draft()))
     assert [r.stage for r in w.log.records()] == ["UNKNOWN"]
     later = w.approve(_draft(text=_texts(2)[1]))
-    assert _reason(lambda: w.publisher.publish("run-post", later)) == "DAILY_LIMIT"
+    assert _reason(lambda: w.publisher.publish(later)) == "DAILY_LIMIT"
     assert sent_bytes(w.chain) == 0
 
 
@@ -226,25 +231,21 @@ def test_an_approval_or_destination_of_one_account_is_not_valid_for_another() ->
     request_a = w.desk.request_for(draft_a, max_cost=5)
     # B's approver signs A's post: A's key only is asked
     by_b = w.approvers["acct-b"].sign(w.desk.message(request_a))
-    assert _reason(lambda: w.desk.issue(draft_a, request_a, approver_signature=by_b)) == (
-        "APPROVER_SIGNATURE"
-    )
+    assert _reason(lambda: _issue(w, draft_a, request_a, by_b)) == ("APPROVER_SIGNATURE")
     approved_a = w.approve(draft_a)
     # A's approval moved to B's destination, or put under B's draft
     to_b = replace(approved_a, request=replace(approved_a.request, destination_id="insta-b"))
-    assert _reason(lambda: w.publisher.publish("run-post", to_b)) == "DESTINATION_MISMATCH"
+    assert _reason(lambda: w.publisher.publish(to_b)) == "DESTINATION_MISMATCH"
     draft_b = _draft("acct-b")
     # A's request put under B's draft at the desk
-    assert _reason(lambda: w.desk.issue(draft_b, request_a, approver_signature=by_b)) == (
-        "ACCOUNT_MISMATCH"
-    )
+    assert _reason(lambda: _issue(w, draft_b, request_a, by_b)) == ("ACCOUNT_MISMATCH")
     as_b = ApprovedPost(
         request=w.desk.request_for(draft_b, max_cost=5), draft=draft_b, signed=approved_a.signed
     )
-    outcome = w.publisher.publish("run-post", as_b)
+    outcome = w.publisher.publish(as_b)
     assert (outcome.stage, outcome.reason) == ("APPROVAL", "WRONG_ACTION")
     mixed = ApprovedPost(request=approved_a.request, draft=draft_b, signed=approved_a.signed)
-    assert _reason(lambda: w.publisher.publish("run-post", mixed)) == "ACCOUNT_MISMATCH"
+    assert _reason(lambda: w.publisher.publish(mixed)) == "ACCOUNT_MISMATCH"
     assert sent_bytes(w.chain) == 0
 
 
@@ -253,18 +254,18 @@ def test_the_daily_limit_is_agent_cores_and_only_the_owner_changes_it() -> None:
     assert w.book.limit("acct-a") == DEFAULT_DAILY_LIMIT[Platform.THREADS] == 50
     w.set_limit("acct-a", 2)
     for text in _texts(2):
-        assert w.publisher.publish("run-post", w.approve(_draft(text=text))).stage == "SENT"
+        assert w.publisher.publish(w.approve(_draft(text=text))).stage == "SENT"
     third = w.approve(_draft(text=_texts(3)[2]))
     before = sent_bytes(w.chain)
-    assert _reason(lambda: w.publisher.publish("run-post", third)) == "DAILY_LIMIT"
+    assert _reason(lambda: w.publisher.publish(third)) == "DAILY_LIMIT"
     assert sent_bytes(w.chain) == before
     # B's limit is its own
     assert w.book.limit("acct-b") == DEFAULT_DAILY_LIMIT[Platform.INSTAGRAM]
-    assert w.publisher.publish("run-post", w.approve(_draft("acct-b"))).stage == "SENT"
+    assert w.publisher.publish(w.approve(_draft("acct-b"))).stage == "SENT"
     # the next UTC day counts again
     w.chain.wall.t += timedelta(days=1)
     fresh = w.approve(_draft(text=_texts(4)[3]))
-    assert w.publisher.publish("run-post", fresh).stage == "SENT"
+    assert w.publisher.publish(fresh).stage == "SENT"
     # a limit signed by anyone but the owner, for another book, or replayed, is refused
     document = limit_document("acct-a", 40)
     seq = w.book.next_seq
@@ -318,35 +319,29 @@ def test_a_text_the_checker_refuses_is_neither_approved_nor_sent(draft: Draft, r
     if reason != "UNKNOWN_ACCOUNT":
         request = w.desk.request_for(draft, max_cost=5)
         sig = w.approvers[draft.account_id].sign(w.desk.message(request))
-        assert (
-            _reason(lambda: w.desk.issue(draft, request, approver_signature=sig))
-            == (w.checker.reasons(draft)[0])
-        )
+        assert _reason(lambda: _issue(w, draft, request, sig)) == (w.checker.reasons(draft)[0])
         # an ExactApproval made around the desk (the owner channel signs the exact request)
         # still meets the publisher's checker
         approved = w.chain.owner_approves(
             request.body, max_cost=5, path=request.path, destination_id=request.destination_id
         )
         forged = ApprovedPost(request=request, draft=draft, signed=approved.signed)
-        assert (
-            _reason(lambda: w.publisher.publish("run-post", forged))
-            == (w.checker.reasons(draft)[0])
-        )
+        assert _reason(lambda: w.publisher.publish(forged)) == (w.checker.reasons(draft)[0])
     assert sent_bytes(w.chain) == 0
 
 
 def test_a_text_too_like_an_earlier_post_of_the_account_is_refused() -> None:
     w = world()
     first = _draft(text="Morning light on the counter while the kettle warms up.")
-    assert w.publisher.publish("run-post", w.approve(first)).stage == "SENT"
+    assert w.publisher.publish(w.approve(first)).stage == "SENT"
     near = _draft(text="Morning light on the counter while the kettle warms up!")
     assert w.checker.reasons(near) == ("OVERLAP",)
     assert _reason(lambda: w.approve(near)) == "OVERLAP"
     # approved before the first went out: the publisher checks again
     w2 = world()
     a1, a2 = w2.approve(first), w2.approve(near)
-    assert w2.publisher.publish("run-post", a1).stage == "SENT"
-    assert _reason(lambda: w2.publisher.publish("run-post", a2)) == "OVERLAP"
+    assert w2.publisher.publish(a1).stage == "SENT"
+    assert _reason(lambda: w2.publisher.publish(a2)) == "OVERLAP"
     # another account's history is not this one's; the label alone is no overlap
     assert w.checker.reasons(_draft("acct-b", text=first.text.split("\n")[0])) == ()
     assert similarity("abc", "abc") == 1.0
@@ -365,29 +360,32 @@ def test_an_owner_made_exact_approval_meets_the_publishers_checks_only() -> None
         request.body, max_cost=5, path=request.path, destination_id=request.destination_id
     )
     post = ApprovedPost(request=request, draft=draft, signed=approved.signed)
-    assert w.publisher.publish("run-post", post).stage == "SENT"
+    assert w.publisher.publish(post).stage == "SENT"
 
 
 # ---------------------------------------------------------------- the emergency stop
 
 
 def test_after_the_emergency_stop_nothing_goes_out() -> None:
+    """S2: the SNS stop (scope ``ALL``, the owner's signed record) stops the SNS Runs
+    and sends; the ledger's stop (MONTH_STOP) is not touched (test_s2 R07-R11)."""
     w = world()
     ready = w.approve(_draft())
-    w.stop.trip("owner pressed stop")
-    assert w.stop.stopped == "owner pressed stop"
-    w.stop.trip("second")
-    assert w.stop.stopped == "owner pressed stop"
-    assert w.chain.ledger.spending_stopped == STOP_REASON
-    assert _reason(lambda: w.publisher.publish("run-post", ready)) == "EMERGENCY_STOP"
-    assert _reason(lambda: w.approve(_draft(text="Another line."))) == "EMERGENCY_STOP"
-    assert _reason(lambda: w.budgeted.complete("collect\ngenre: x", max_cost=1)) == "EMERGENCY_STOP"
+    w.stop(ALL, "owner pressed stop")
+    assert w.stops.stopped() == "owner pressed stop"
+    assert _reason(lambda: w.stop(ALL, "second")) == "ALREADY_STOPPED"
+    assert w.stops.stopped() == "owner pressed stop"
+    assert w.chain.ledger.spending_stopped is None
+    assert _reason(lambda: w.publisher.publish(ready)) == "SNS_STOPPED"
+    assert _reason(lambda: w.approve(_draft(text="Another line."))) == "SNS_STOPPED"
+    assert _reason(lambda: w.budgeted.complete("collect\ngenre: x", max_cost=1)) == "SNS_STOPPED"
     acct = w.book.account("acct-a")
-    assert _reason(lambda: w.collector.collect(acct, [])) == "EMERGENCY_STOP"
-    # the entrance itself refuses too (the ledger stopped)
+    assert _reason(lambda: w.collector.collect(acct, [])) == "SNS_STOPPED"
+    # the entrance itself refuses too: the post Run is finished
     assert w.chain.entrance is not None
+    assert "run-post-a" not in w.chain.entrance.open_runs
     outcome = w.chain.entrance.call(
-        "run-post",
+        "run-post-a",
         ready.signed,
         destination_id="threads-a",
         method="POST",
@@ -397,45 +395,19 @@ def test_after_the_emergency_stop_nothing_goes_out() -> None:
         labels=frozenset(),
         max_cost=5,
     )
-    assert outcome.stage == "STOPPED"
+    # the finished Run's binding is used up: the entrance refuses before the PEP
+    assert (outcome.stage, outcome.reason) == ("BINDING", "BINDING_CONSUMED")
     assert sent_bytes(w.chain) == 0
-
-
-class _StopDuringCheck:
-    """A PEP port that trips the emergency stop while the post waits at its check."""
-
-    def __init__(self, w: World) -> None:
-        self.p3, self.w, self.sends = w.chain.p3, w, 0
-
-    @property
-    def pep_instance_id(self) -> Any:
-        return self.p3.pep_instance_id
-
-    def check(self, sealed: object, **kw: Any) -> Any:
-        answer = self.p3.check(sealed, **kw)
-        self.w.stop.trip("stop while waiting")
-        return answer
-
-    def grant_lease(self, ttl: float) -> None:
-        self.p3.entrance.grant_lease(ttl)
-
-    def send(self, *args: Any, **kw: Any) -> Any:
-        self.sends += 1
-        return self.p3.entrance.send(*args, **kw)
-
-    def revoke(self, new_gen: int) -> Any:
-        return self.p3.revoke(new_gen)
 
 
 def test_a_post_waiting_at_the_peps_check_is_not_sent_after_the_stop() -> None:
     w = world()
     ready = w.approve(_draft())
-    assert w.chain.entrance is not None
-    port = _StopDuringCheck(w)
-    w.chain.entrance.use_pep(port)
-    outcome = w.publisher.publish("run-post", ready)
-    assert (outcome.stage, outcome.reason) == ("STOPPED", STOP_REASON)
-    assert (port.sends, sent_bytes(w.chain)) == (0, 0)
+    sends: list[int] = []
+    w.stop_during_check(ALL, "stop while waiting", sends)
+    outcome = w.publisher.publish(ready)
+    assert (outcome.stage, outcome.reason) == ("PERMIT", "RUN_FINISHED")
+    assert (sends, sent_bytes(w.chain)) == ([], 0)
 
 
 # ---------------------------------------------------------------- two accounts
@@ -556,9 +528,7 @@ def test_the_desk_compares_the_approvers_key_id_itself() -> None:
     draft = _draft("acct-c")
     request = w.desk.request_for(draft, max_cost=5)
     other = Signature(key_id="approver-x", value="0" * 64)
-    assert _reason(lambda: w.desk.issue(draft, request, approver_signature=other)) == (
-        "APPROVER_SIGNATURE"
-    )
+    assert _reason(lambda: _issue(w, draft, request, other)) == ("APPROVER_SIGNATURE")
 
 
 def test_the_approval_message_names_the_book_account_destination_body_and_cost() -> None:
@@ -643,24 +613,29 @@ def test_the_note_page_is_made_after_the_checks_and_is_never_sent() -> None:
     draft = w.writer.write(
         w.book.account("acct-n"), Topic("A slow Sunday"), image_refs=("img://n1",)
     )
-    page = note_page(draft, book=w.book, checker=w.checker, stop=w.stop)
+    page = note_page(draft, book=w.book, checker=w.checker, stop=w.stops)
     assert page.title == "A slow Sunday"
     text = page.text()
     assert text.startswith("# A slow Sunday\n\n")
     for part in (LABEL, "![](img://n1)", "#coffee"):
         assert part in text
     untitled = replace(draft, title=None)
-    assert _reason(lambda: note_page(untitled, book=w.book, checker=w.checker, stop=w.stop)) == (
+    assert _reason(lambda: note_page(untitled, book=w.book, checker=w.checker, stop=w.stops)) == (
         "NO_TITLE"
     )
-    assert _reason(lambda: note_page(_draft(), book=w.book, checker=w.checker, stop=w.stop)) == (
+    assert _reason(lambda: note_page(_draft(), book=w.book, checker=w.checker, stop=w.stops)) == (
         "NOT_NOTE"
     )
     assert _reason(lambda: w.desk.request_for(draft, max_cost=5)) == "MANUAL_ONLY"
     assert _reason(lambda: post_body(w.book.account("acct-n"), draft)) == "MANUAL_ONLY"
-    w.stop.trip("stop")
-    assert _reason(lambda: note_page(draft, book=w.book, checker=w.checker, stop=w.stop)) == (
-        "EMERGENCY_STOP"
+    w.stop("acct-n", "stop")
+    assert _reason(lambda: note_page(draft, book=w.book, checker=w.checker, stop=w.stops)) == (
+        "ACCOUNT_STOPPED"
+    )
+    w.resume("acct-n")
+    w.stop(ALL, "stop")
+    assert _reason(lambda: note_page(draft, book=w.book, checker=w.checker, stop=w.stops)) == (
+        "SNS_STOPPED"
     )
     assert sent_bytes(w.chain) == 0
 
@@ -692,14 +667,18 @@ def test_the_core_never_imports_the_harness_and_the_harness_goes_through_the_ent
     for package in _CORE:
         for path in (src / package).rglob("*.py"):
             assert not any(n.split(".")[0] == "agent_core_harness" for n in _imports(path)), path
-    harness = set().union(*(_imports(p) for p in (src / "agent_core_harness").rglob("*.py")))
+    modules = {p.name: _imports(p) for p in (src / "agent_core_harness").rglob("*.py")}
+    screen = modules.pop("web.py")  # S2: the approval screen, a server on loopback only
+    harness = set().union(*modules.values())
     # no transport, no egress internals, no storage: sending is the entrance's
-    for forbidden in (
-        "agent_core_egress",
-        "agent_core.adapters",
-        "socket",
-        "http",
-        "urllib",
-        "sqlite3",
-    ):
-        assert not any(n == forbidden or n.startswith(forbidden + ".") for n in harness), forbidden
+    forbidden = ("agent_core_egress", "agent_core.adapters", "socket", "http", "urllib", "sqlite3")
+    for name in forbidden:
+        assert not any(n == name or n.startswith(name + ".") for n in harness), name
+    # the screen serves (http.server) and reads its forms (urllib.parse); it opens no
+    # connection and no other part imports it
+    served = {"socket", "socketserver", "http", "http.server", "urllib.parse"}
+    for name in forbidden:
+        assert not any(
+            (n == name or n.startswith(name + ".")) and n not in served for n in screen
+        ), name
+    assert not any(n == "agent_core_harness.web" for n in harness)

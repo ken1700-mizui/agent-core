@@ -1,12 +1,17 @@
 """The publisher: every post goes out through the send entrance (G14), never around it.
 
-Before the entrance is asked, the publisher checks the emergency stop, that the post is
-of a known account and goes to that account's own destination and path with the body
-the draft makes, the checker once more (an earlier post may now overlap), and the
-account's daily limit (Agent Core's count, in the wall clock's UTC day). The entrance then
-checks the ExactApproval, the Run, the ledger's hold, the SAG and the PEP's EgressCheck;
-the send itself happens behind the PEP. A post whose outcome is not known (the entrance
-raised) counts toward the limit, as a sent one does.
+Before the entrance is asked, the publisher checks the stops (S2: the whole harness, the
+account, the folder), that the post is of a known account and goes to that account's own
+destination and path with the body the draft makes, the checker once more (an earlier
+post may now overlap), that the account has an open post Run, and the account's daily
+limit (Agent Core's count, in the wall clock's UTC day). The entrance then checks the
+ExactApproval, the Run, the ledger's hold, the SAG and the PEP's EgressCheck; the send
+itself happens behind the PEP.
+
+S2: the post log is kept in the harness's folder. A ``STARTED`` record is kept before
+the entrance is asked (nothing is sent when it cannot be kept) and the outcome after; a
+post's last record decides its stage, and ``SENT``, ``STARTED`` and ``UNKNOWN`` count
+toward the limit. So a post whose process ended in the middle counts after the restart.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from datetime import UTC
-from typing import Protocol
+from typing import Any, Protocol
 
 from agent_core.runtime.send_entrance import CallOutcome, WallClock
 from agent_core.safety.sag_checks import Label
@@ -24,7 +29,8 @@ from agent_core_harness.approval import ApprovedPost
 from agent_core_harness.checks import PostChecker
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.posts import JSON_TYPE, path_for, post_body
-from agent_core_harness.stop import EmergencyStop
+from agent_core_harness.stop import SnsRuns, SnsStop
+from agent_core_harness.store import Journal, MemoryJournal, keep
 
 _COUNTED = frozenset({"SENT", "STARTED", "UNKNOWN"})
 
@@ -47,6 +53,7 @@ class EntrancePort(Protocol):
 
 @dataclass(frozen=True)
 class PostRecord:
+    post_id: str
     account_id: str
     day: str
     call_id: str
@@ -55,19 +62,39 @@ class PostRecord:
 
 
 class PostLog:
-    """What the publisher handed to the entrance and how it ended (in memory)."""
+    """What the publisher handed to the entrance and how it ended, kept in ``journal``
+    (S2: the harness's folder). ``records`` gives each post's last record."""
 
-    def __init__(self) -> None:
-        self._records: list[PostRecord] = []
+    def __init__(self, journal: Journal | None = None) -> None:
+        self._journal: Journal = journal if journal is not None else MemoryJournal()
         self._lock = threading.Lock()
+        self._last: dict[str, PostRecord] = {}
+        for raw in self._journal.records():
+            record = _record_of(raw)
+            self._last[record.post_id] = record
+
+    @property
+    def stopped(self) -> str | None:
+        return self._journal.stopped
 
     def add(self, record: PostRecord) -> None:
+        """Keep ``record`` (``HarnessRefusedError`` ``STORE_*`` when it cannot be)."""
         with self._lock:
-            self._records.append(record)
+            keep(self._journal, {"kind": "POST", **record.__dict__})
+            self._last[record.post_id] = record
+
+    def counted(self, post_id: str) -> bool:
+        """Whether ``post_id``'s last record counts (sent, started or unknown)."""
+        with self._lock:
+            last = self._last.get(post_id)
+        return last is not None and last.stage in _COUNTED
+
+    def raw(self) -> tuple[dict[str, Any], ...]:
+        return self._journal.records()
 
     def records(self) -> tuple[PostRecord, ...]:
         with self._lock:
-            return tuple(self._records)
+            return tuple(self._last.values())
 
     def count(self, account_id: str, day: str) -> int:
         return sum(
@@ -82,6 +109,15 @@ class PostLog:
         )
 
 
+def _record_of(raw: dict[str, Any]) -> PostRecord:
+    fields = ("post_id", "account_id", "day", "call_id", "text", "stage")
+    if set(raw) != {"kind", *fields} or raw["kind"] != "POST":
+        raise HarnessRefusedError("POST_RECORD_BROKEN")
+    if not all(isinstance(raw[f], str) for f in fields):
+        raise HarnessRefusedError("POST_RECORD_BROKEN")
+    return PostRecord(**{f: raw[f] for f in fields})
+
+
 class Publisher:
     def __init__(
         self,
@@ -90,7 +126,8 @@ class Publisher:
         checker: PostChecker,
         entrance: EntrancePort,
         log: PostLog,
-        stop: EmergencyStop,
+        stop: SnsStop,
+        runs: SnsRuns,
         wall: WallClock,
     ) -> None:
         self._book = book
@@ -98,13 +135,17 @@ class Publisher:
         self._entrance = entrance
         self._log = log
         self._stop = stop
+        self._runs = runs
         self._wall = wall
         self._lock = threading.Lock()
 
-    def publish(self, run_id: str, post: ApprovedPost) -> CallOutcome:
+    def day(self) -> str:
+        return self._wall.now().astimezone(UTC).date().isoformat()
+
+    def publish(self, post: ApprovedPost) -> CallOutcome:
         request, draft = post.request, post.draft
         with self._lock:
-            self._stop.check()
+            self._stop.check(request.account_id)
             account = self._book.account(request.account_id)
             if draft.account_id != account.account_id:
                 raise HarnessRefusedError("ACCOUNT_MISMATCH")
@@ -115,9 +156,17 @@ class Publisher:
             if request.body != post_body(account, draft):
                 raise HarnessRefusedError("BODY_MISMATCH")
             self._checker.require(draft)
-            day = self._wall.now().astimezone(UTC).date().isoformat()
+            post_id = str(post.signed.approval.approval_id)
+            if self._log.counted(post_id):  # a refused attempt may be tried again
+                raise HarnessRefusedError("ALREADY_POSTED")
+            run_id = self._runs.post_run(account.account_id)
+            if run_id is None:
+                raise HarnessRefusedError("NO_RUN")
+            day = self.day()
             if self._log.count(account.account_id, day) >= self._book.limit(account.account_id):
                 raise HarnessRefusedError("DAILY_LIMIT")
+            record = PostRecord(post_id, account.account_id, day, "", draft.text, "STARTED")
+            self._log.add(record)  # before the entrance is asked
             try:
                 outcome = self._entrance.call(
                     run_id,
@@ -130,10 +179,15 @@ class Publisher:
                     labels=frozenset({Label.PUBLIC}),
                     max_cost=request.max_cost,
                 )
-            except BaseException:
-                self._log.add(PostRecord(account.account_id, day, "", draft.text, "UNKNOWN"))
+            except BaseException as exc:
+                try:
+                    self._log.add(PostRecord(**{**record.__dict__, "stage": "UNKNOWN"}))
+                except HarnessRefusedError as kept:  # STARTED stands and counts
+                    exc.add_note(f"post log: {kept.reason}")
                 raise
             self._log.add(
-                PostRecord(account.account_id, day, outcome.call_id, draft.text, outcome.stage)
+                PostRecord(
+                    **{**record.__dict__, "call_id": outcome.call_id, "stage": outcome.stage}
+                )
             )
             return outcome

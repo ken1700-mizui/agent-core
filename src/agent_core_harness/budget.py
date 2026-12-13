@@ -16,7 +16,7 @@ from typing import Protocol
 
 from agent_core.spend.ledger import SpendLedger
 from agent_core_harness.errors import HarnessRefusedError
-from agent_core_harness.stop import EmergencyStop
+from agent_core_harness.stop import SnsStop
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ class BudgetedModel:
         ledger: SpendLedger,
         alloc_id: str,
         month: str,
-        stop: EmergencyStop,
+        stop: SnsStop,
         prefix: str = "sns-model",
     ) -> None:
         self._model = model

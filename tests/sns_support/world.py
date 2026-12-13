@@ -1,6 +1,14 @@
-"""S1: an SNS harness on the pre-3a chain (P1's send entrance, the ledger, the PEP), with
-Fakes only: the model, the metrics, and the platforms (Threads and Instagram are PEP
-destinations whose fake transport records the bytes; ``posts_on`` reads them back).
+"""S1/S2: an SNS harness on the pre-3a chain (P1's send entrance, the ledger, the PEP),
+with Fakes only: the model, the metrics, the owner's device, and the platforms (Threads
+and Instagram are PEP destinations whose fake transport records the bytes; ``posts_on``
+reads them back).
+
+S2: each account posts through its own Run (``run-post-a``, ``run-post-b``), the model
+through ``run-model``, and ``run-other`` is a Run outside the SNS harness. With
+``folder`` the book and the post log are kept in an ``SnsFolder`` there; ``reopen`` makes
+the harness anew on the same folder and the same P1 (a restart of the harness). The
+signing keys are the device's (``FakeOwnerDevice``) and the test's: the harness gets
+verifiers only.
 """
 
 from __future__ import annotations
@@ -8,8 +16,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
+from agent_core.safety.approval import OwnerApprovalChannel
 from agent_core.spend.signer import HmacSha256Signer
 from agent_core.spend.types import Signature
 from agent_core.types.ids import SiteId, UserId
@@ -21,7 +31,7 @@ from agent_core_egress.destination import (
     PolicyStatus,
     Purpose,
 )
-from agent_core_egress.request import request_hash
+from agent_core_egress.request import canonicalize, request_hash
 from agent_core_harness.accounts import (
     Account,
     AccountBook,
@@ -30,26 +40,33 @@ from agent_core_harness.accounts import (
     book_message,
     default_limit,
     limit_document,
+    resume_document,
+    stop_document,
 )
 from agent_core_harness.approval import ApprovalDesk, ApprovedPost
 from agent_core_harness.budget import BudgetedModel, ModelAnswer
 from agent_core_harness.checks import PostChecker
 from agent_core_harness.metrics import PostMetrics
-from agent_core_harness.posts import PATHS, Draft
+from agent_core_harness.posts import JSON_TYPE, PATHS, Draft
 from agent_core_harness.publisher import PostLog, Publisher
 from agent_core_harness.roles import Collector, Planner, Writer
-from agent_core_harness.stop import EmergencyStop
+from agent_core_harness.stop import SnsRuns, SnsStop
+from agent_core_harness.store import FileOps, SnsFolder
 from pre3a_support.chain import (
     _ID_SITE,
     _ID_TS,
+    _OWNER_APPROVAL_KEY,
     DEC,
     SEAL_KEY,
     T0,
     TENANT,
+    CallResult,
     Chain,
+    body_of,
     owner_signer,
     p1_signer,
 )
+from sns_support.device import DeviceApprovalVerifier, FakeOwnerDevice, HmacVerifier
 
 BOOK_ID = "sns-book-1"
 AUDIT_KEY = b"x" * 32
@@ -143,12 +160,17 @@ def sent_bytes(chain: Chain) -> int:
     return sum(len(c.received) for c in chain.p3.transport.connections)
 
 
+POST_RUNS = {"acct-a": "run-post-a", "acct-b": "run-post-b"}
+
+
 @dataclass
 class World:
     chain: Chain
+    folder: SnsFolder | None
     book: AccountBook
     log: PostLog
-    stop: EmergencyStop
+    runs: SnsRuns
+    stops: SnsStop
     checker: PostChecker
     desk: ApprovalDesk
     publisher: Publisher
@@ -157,18 +179,28 @@ class World:
     collector: Collector
     planner: Planner
     writer: Writer
+    device: FakeOwnerDevice
     approvers: dict[str, HmacSha256Signer] = field(default_factory=dict)
+    verifiers: dict[str, HmacVerifier] = field(default_factory=dict)
+
+    # ---------------------------------------------------------------- the owner
 
     def owner_signs(self, kind: str, document: dict[str, object]) -> Signature:
         return owner_signer().sign(book_message(BOOK_ID, self.book.next_seq, kind, document))
 
     def add_account(self, account: Account, approver: HmacSha256Signer) -> None:
+        verifier = verifier_of(approver)
         self.book.register(
             account,
-            approver=approver,
+            approver=verifier,
             owner_signature=self.owner_signs("ACCOUNT", account_document(account)),
         )
         self.approvers[account.account_id] = approver
+        self.verifiers[approver.key_id] = verifier
+        self.device.add_approver(account.account_id, approver)
+
+    def approver_signer(self, account_id: str) -> HmacSha256Signer:
+        return self.approvers[account_id]
 
     def set_limit(self, account_id: str, limit: int) -> None:
         self.book.change_limit(
@@ -177,12 +209,96 @@ class World:
             owner_signature=self.owner_signs("LIMIT", limit_document(account_id, limit)),
         )
 
-    def approve(self, draft: Draft, *, max_cost: int = 5, approver: Any = None) -> ApprovedPost:
-        request = self.desk.request_for(draft, max_cost=max_cost)
-        signer = approver or self.approvers[draft.account_id]
-        return self.desk.issue(
-            draft, request, approver_signature=signer.sign(self.desk.message(request))
+    def stop(self, scope: str, reason: str = "owner") -> None:
+        self.stop_with(scope, reason, self.owner_signs("STOP", stop_document(scope, reason)))
+
+    def stop_with(self, scope: str, reason: str, signature: Signature) -> None:
+        self.stops.stop(scope, reason, owner_signature=signature)
+
+    def resume(self, scope: str) -> None:
+        self.resume_with(scope, self.owner_signs("RESUME", resume_document(scope)))
+
+    def resume_with(self, scope: str, signature: Signature) -> None:
+        self.stops.resume(scope, owner_signature=signature)
+
+    def attach_run(self, account_id: str, run_id: str) -> None:
+        """A new post Run for ``account_id`` (the owner's spend approval lists it)."""
+        approval_id = f"appr-{run_id}"
+        self.chain.owner_spend_approval((f"plan-{run_id}", 100), approval_id=approval_id)
+        self.chain.start_run(f"plan-{run_id}", run_id, approval_id=approval_id)
+        self.runs.attach(account_id, run_id)
+
+    # ---------------------------------------------------------------- the flow
+
+    def approve(self, draft: Draft, *, max_cost: int = 5) -> ApprovedPost:
+        """Propose, have the owner's device sign, and verify."""
+        proposal = self.desk.propose(draft, max_cost=max_cost)
+        return self.desk.accept(proposal.proposal_id, self.device.sign(proposal.challenge()))
+
+    def publish(self, post: ApprovedPost) -> Any:
+        return self.publisher.publish(post)
+
+    def today(self) -> str:
+        return self.publisher.day()
+
+    def sent_bytes(self) -> int:
+        return sent_bytes(self.chain)
+
+    def other_call(self) -> CallResult:
+        """A call of ``run-other``, a Run outside the SNS harness."""
+        body = body_of("not an SNS post")
+        return self.chain.call("run-other", self.chain.owner_approves(body, max_cost=5), body=body)
+
+    def stop_during_check(self, scope: str, reason: str, sends: list[int]) -> None:
+        """The next post's PEP check sets the stop ``scope`` while it waits."""
+        assert self.chain.entrance is not None
+        self.chain.entrance.use_pep(_StopDuringCheck(self, scope, reason, sends))
+
+    # ---------------------------------------------------------------- a restart
+
+    def reopen(self, *, ops: FileOps | None = None) -> World:
+        """The harness made anew on the same folder and P1 (its memory is gone)."""
+        assert self.folder is not None, "a world in memory cannot be reopened"
+        self.folder.close()
+        runs = SnsRuns(model_run=self.runs.model_run)
+        for account_id in self.book.account_ids():
+            run_id = self.runs.post_run(account_id)
+            if run_id is not None:
+                runs.attach(account_id, run_id)
+        return _build(
+            self.chain,
+            folder=SnsFolder(self.folder.path, book_id=BOOK_ID, ops=ops),
+            runs=runs,
+            device=self.device,
+            approvers=dict(self.approvers),
+            verifiers=dict(self.verifiers),
         )
+
+
+class _StopDuringCheck:
+    """A PEP port that sets an SNS stop while the post waits at its check."""
+
+    def __init__(self, w: World, scope: str, reason: str, sends: list[int]) -> None:
+        self.p3, self.w, self.scope, self.reason, self.sends = w.chain.p3, w, scope, reason, sends
+
+    @property
+    def pep_instance_id(self) -> Any:
+        return self.p3.pep_instance_id
+
+    def check(self, sealed: object, **kw: Any) -> Any:
+        answer = self.p3.check(sealed, **kw)
+        self.w.stop(self.scope, self.reason)
+        return answer
+
+    def grant_lease(self, ttl: float) -> None:
+        self.p3.entrance.grant_lease(ttl)
+
+    def send(self, *args: Any, **kw: Any) -> Any:
+        self.sends.append(1)
+        return self.p3.entrance.send(*args, **kw)
+
+    def revoke(self, new_gen: int) -> Any:
+        return self.p3.revoke(new_gen)
 
 
 def account(
@@ -210,11 +326,48 @@ def account(
     )
 
 
+class RequestHashOf:
+    """The request hash of a post (what the entrance hashes), from P3's destinations
+    only (not the whole test chain, which holds the owner channel)."""
+
+    def __init__(self, registry: Any) -> None:
+        self._registry = registry
+
+    def __call__(self, destination_id: str, path: str, body: bytes) -> str:
+        built = canonicalize(
+            self._registry.get(destination_id),
+            method="POST",
+            path=path,
+            body=body,
+            content_type=JSON_TYPE,
+        )
+        return request_hash(built, SEAL_KEY)
+
+
+def approver_key(name: str) -> bytes:
+    return name.encode().ljust(32, b"-")
+
+
 def approver(name: str) -> HmacSha256Signer:
-    return HmacSha256Signer(key=name.encode().ljust(32, b"-"), key_id=f"approver-{name}")
+    return HmacSha256Signer(key=approver_key(name), key_id=f"approver-{name}")
 
 
-def world(*, with_accounts: bool = True) -> World:
+def verifier_of(signer: HmacSha256Signer) -> HmacVerifier:
+    """The verify-only half of a test signer (the key bytes are the test's)."""
+    name = signer.key_id.removeprefix("approver-")
+    if signer.key_id == owner_signer().key_id:
+        return HmacVerifier(b"w" * 32, signer.key_id)
+    if signer.key_id == p1_signer().key_id:
+        return HmacVerifier(b"p" * 32, signer.key_id)
+    return HmacVerifier(approver_key(name), signer.key_id)
+
+
+def world(
+    *,
+    with_accounts: bool = True,
+    folder: Path | None = None,
+    ops: FileOps | None = None,
+) -> World:
     chain = Chain()
     chain.registry.register(
         platform_destination("threads-a", "threads.fake.test", PATHS[Platform.THREADS])
@@ -223,56 +376,32 @@ def world(*, with_accounts: bool = True) -> World:
         platform_destination("insta-b", "instagram.fake.test", PATHS[Platform.INSTAGRAM])
     )
     chain.boot()
-    chain.owner_spend_approval(("plan-model", 100), ("plan-post", 200))
-    chain.owner_opens_envelope("envl-1", amount=600, monthly_cap=600)
+    chain.owner_spend_approval(
+        ("plan-model", 100), ("plan-post-a", 200), ("plan-post-b", 200), ("plan-other", 50)
+    )
+    chain.owner_opens_envelope("envl-1", amount=1000, monthly_cap=1000)
     chain.start_run("plan-model", "run-model")
-    chain.start_run("plan-post", "run-post")
+    chain.start_run("plan-other", "run-other")
+    runs = SnsRuns(model_run="run-model")
+    if with_accounts:
+        for account_id, run_id in POST_RUNS.items():
+            chain.start_run(f"plan-post-{account_id[-1]}", run_id)
+            runs.attach(account_id, run_id)
     assert chain.entrance is not None
-    book = AccountBook(
-        book_id=BOOK_ID,
-        owner_verifier=owner_signer(),
-        p1_key_ids=frozenset({p1_signer().key_id}),
-    )
-    log = PostLog()
-    stop = EmergencyStop(ledger=chain.ledger)
-    checker = PostChecker(
-        book=book, scanner=chain.scanner, audit_key=AUDIT_KEY, history=log, banned_words=BANNED
-    )
 
-    def hasher(destination_id: str, path: str, body: bytes) -> str:
-        return request_hash(chain.build(body, path, destination_id), SEAL_KEY)
-
-    desk = ApprovalDesk(
-        book=book,
-        checker=checker,
-        signer=chain.owner_channel,
+    hasher = RequestHashOf(chain.registry)
+    device = FakeOwnerDevice(
+        channel=OwnerApprovalChannel(_OWNER_APPROVAL_KEY),
         hasher=hasher,
         action=chain.entrance.approved_action,
-        tenant_id=TENANT,
-        site=SiteId("dev01"),
-        wall=chain.wall,
-        stop=stop,
     )
-    publisher = Publisher(
-        book=book, checker=checker, entrance=chain.entrance, log=log, stop=stop, wall=chain.wall
-    )
-    model = FakeModel()
-    budgeted = BudgetedModel(
-        model=model, ledger=chain.ledger, alloc_id="alloc-run-model", month=DEC, stop=stop
-    )
-    w = World(
-        chain=chain,
-        book=book,
-        log=log,
-        stop=stop,
-        checker=checker,
-        desk=desk,
-        publisher=publisher,
-        model=model,
-        budgeted=budgeted,
-        collector=Collector(budgeted, max_cost=3),
-        planner=Planner(budgeted, max_cost=3),
-        writer=Writer(budgeted, max_cost=3),
+    w = _build(
+        chain,
+        folder=SnsFolder(folder, book_id=BOOK_ID, ops=ops) if folder is not None else None,
+        runs=runs,
+        device=device,
+        approvers={},
+        verifiers={},
     )
     if with_accounts:
         w.add_account(
@@ -297,3 +426,74 @@ def world(*, with_accounts: bool = True) -> World:
             approver("b"),
         )
     return w
+
+
+def _build(
+    chain: Chain,
+    *,
+    folder: SnsFolder | None,
+    runs: SnsRuns,
+    device: FakeOwnerDevice,
+    approvers: dict[str, HmacSha256Signer],
+    verifiers: dict[str, HmacVerifier],
+) -> World:
+    """The harness's objects on ``chain``: given verifiers only, never a signer."""
+    assert chain.entrance is not None
+    entrance = chain.entrance
+    book = AccountBook(
+        book_id=BOOK_ID,
+        owner_verifier=HmacVerifier(b"w" * 32, owner_signer().key_id),
+        p1_key_ids=frozenset({p1_signer().key_id}),
+        journal=folder.book if folder is not None else None,
+        approvers=dict(verifiers),
+    )
+    log = PostLog(folder.posts if folder is not None else None)
+    stops = SnsStop(book=book, runs=runs, closer=entrance)
+    checker = PostChecker(
+        book=book, scanner=chain.scanner, audit_key=AUDIT_KEY, history=log, banned_words=BANNED
+    )
+
+    hasher = RequestHashOf(chain.registry)
+    desk = ApprovalDesk(
+        book=book,
+        checker=checker,
+        verifier=DeviceApprovalVerifier(_OWNER_APPROVAL_KEY),
+        hasher=hasher,
+        action=entrance.approved_action,
+        tenant_id=TENANT,
+        site=SiteId("dev01"),
+        wall=chain.wall,
+        stop=stops,
+    )
+    publisher = Publisher(
+        book=book,
+        checker=checker,
+        entrance=entrance,
+        log=log,
+        stop=stops,
+        runs=runs,
+        wall=chain.wall,
+    )
+    model = FakeModel()
+    budgeted = BudgetedModel(
+        model=model, ledger=chain.ledger, alloc_id="alloc-run-model", month=DEC, stop=stops
+    )
+    return World(
+        chain=chain,
+        folder=folder,
+        book=book,
+        log=log,
+        runs=runs,
+        stops=stops,
+        checker=checker,
+        desk=desk,
+        publisher=publisher,
+        model=model,
+        budgeted=budgeted,
+        collector=Collector(budgeted, max_cost=3),
+        planner=Planner(budgeted, max_cost=3),
+        writer=Writer(budgeted, max_cost=3),
+        device=device,
+        approvers=approvers,
+        verifiers=verifiers,
+    )

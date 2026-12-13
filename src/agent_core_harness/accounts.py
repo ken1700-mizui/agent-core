@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 from typing import Annotated, Protocol
 
@@ -23,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from agent_core.spend.types import Signature
 from agent_core_harness.errors import HarnessRefusedError
+from agent_core_harness.store import Journal, MemoryJournal, keep
 
 BOOK_DOMAIN = b"agent-core/v1/sns/account-book\x00"
 
@@ -96,16 +98,34 @@ def limit_document(account_id: str, daily_limit: int) -> dict[str, object]:
     return {"account_id": account_id, "daily_limit": daily_limit}
 
 
+ALL = "ALL"  # S2: the scope of a stop of the whole harness
+
+
+def stop_document(scope: str, reason: str) -> dict[str, object]:
+    return {"scope": scope, "reason": reason}
+
+
+def resume_document(scope: str) -> dict[str, object]:
+    return {"scope": scope}
+
+
 _BOOK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 
 
 class AccountBook:
+    """The book (see the module text). Its records are kept in ``journal`` (S2: the
+    harness's folder) before they take effect, and read back when the book is made: each
+    is checked again (the owner's signature at its sequence number, the same rules).
+    ``approvers`` names the approver verifiers by key id for the accounts read back."""
+
     def __init__(
         self,
         *,
         book_id: str,
         owner_verifier: Verifier,
         p1_key_ids: frozenset[str] = frozenset(),
+        journal: Journal | None = None,
+        approvers: Mapping[str, Verifier] | None = None,
     ) -> None:
         if _BOOK_ID.fullmatch(book_id) is None:
             raise ValueError("book_id")
@@ -114,11 +134,16 @@ class AccountBook:
         self.book_id = book_id
         self._owner = owner_verifier
         self._p1_key_ids = p1_key_ids
+        self._journal: Journal = journal if journal is not None else MemoryJournal()
+        self._known: dict[str, Verifier] = dict(approvers or {})
         self._accounts: dict[str, Account] = {}
         self._approvers: dict[str, Verifier] = {}
         self._limits: dict[str, int] = {}
+        self._stops: dict[str, str] = {}
         self._records: list[tuple[int, str, dict[str, object], Signature]] = []
         self._lock = threading.Lock()
+        for record in self._journal.records():
+            self._replay(record)
 
     @property
     def next_seq(self) -> int:
@@ -128,50 +153,187 @@ class AccountBook:
     def records(self) -> tuple[tuple[int, str, dict[str, object], Signature], ...]:
         return tuple(self._records)
 
-    def _owner_signed(self, kind: str, document: dict[str, object], sig: Signature) -> None:
-        if sig.key_id in self._p1_key_ids:
-            raise HarnessRefusedError("OWNER_KEY_IS_P1")
-        if sig.key_id != self._owner.key_id or not self._owner.verify(
-            book_message(self.book_id, self.next_seq, kind, document), sig
-        ):
-            raise HarnessRefusedError("OWNER_SIGNATURE")
+    # ---------------------------------------------------------------- changes
 
     def register(self, account: Account, *, approver: Verifier, owner_signature: Signature) -> None:
         """Take ``account`` with its approver's verifier, on the owner's signature."""
-        document = account_document(account)
         with self._lock:
-            self._owner_signed("ACCOUNT", document, owner_signature)
-            if account.account_id in self._accounts:
-                raise HarnessRefusedError("ACCOUNT_TAKEN")
-            if approver.key_id != account.approver_key_id:
-                raise HarnessRefusedError("APPROVER_KEY_MISMATCH")
-            if approver.key_id == self._owner.key_id or approver.key_id in self._p1_key_ids:
-                raise HarnessRefusedError("APPROVER_KEY_NOT_ITS_OWN")
-            for other in self._accounts.values():
-                if other.approver_key_id == account.approver_key_id:
-                    raise HarnessRefusedError("APPROVER_KEY_SHARED")
-                if account.destination_id is not None and (
-                    other.destination_id == account.destination_id
-                ):
-                    raise HarnessRefusedError("DESTINATION_SHARED")
-            self._records.append((self.next_seq, "ACCOUNT", document, owner_signature))
-            self._accounts[account.account_id] = account
-            self._approvers[account.account_id] = approver
-            self._limits[account.account_id] = account.daily_limit
+            self._known_live()
+            self._change("ACCOUNT", account_document(account), owner_signature, approver)
 
     def change_limit(
         self, account_id: str, daily_limit: int, *, owner_signature: Signature
     ) -> None:
         """A new daily limit for one account, on the owner's signature only."""
+        with self._lock:
+            self._known_live()
+            self._change("LIMIT", limit_document(account_id, daily_limit), owner_signature)
+
+    def stop(self, scope: str, reason: str, *, owner_signature: Signature) -> None:
+        """S2: stop one account (``scope`` its id) or the whole harness (``ALL``), on the
+        owner's signature only."""
+        with self._lock:
+            self._known_live()
+            self._change("STOP", stop_document(scope, reason), owner_signature)
+
+    def resume(self, scope: str, *, owner_signature: Signature) -> None:
+        """S2: lift a stop, on the owner's signature only."""
+        with self._lock:
+            self._known_live()
+            self._change("RESUME", resume_document(scope), owner_signature)
+
+    def _known_live(self) -> None:
+        if self._journal.stopped is not None:
+            raise HarnessRefusedError("STORE_STOPPED")
+
+    def _change(
+        self,
+        kind: str,
+        document: dict[str, object],
+        sig: Signature,
+        approver: Verifier | None = None,
+    ) -> None:
+        seq = self.next_seq
+        apply = self._check(kind, seq, document, sig, approver)
+        record = {
+            "kind": kind,
+            "seq": seq,
+            "document": document,
+            "signature": {"key_id": sig.key_id, "value": sig.value},
+        }
+        keep(self._journal, record)  # before it takes effect
+        apply()
+        self._records.append((seq, kind, document, sig))
+
+    def _replay(self, record: dict[str, object]) -> None:
+        try:
+            kind, seq, document = record["kind"], record["seq"], record["document"]
+            raw = record["signature"]
+            if not isinstance(raw, dict) or not isinstance(document, dict):
+                raise TypeError("record")
+            sig = Signature(key_id=raw["key_id"], value=raw["value"])
+        except (KeyError, TypeError, ValueError):
+            raise HarnessRefusedError("BOOK_RECORD_BROKEN") from None
+        if seq != self.next_seq or not isinstance(kind, str):
+            raise HarnessRefusedError("BOOK_RECORD_BROKEN")
+        approver = None
+        if kind == "ACCOUNT":
+            approver = self._known.get(str(document.get("approver_key_id")))
+            if approver is None:
+                raise HarnessRefusedError("APPROVER_UNKNOWN")
+        self._check(kind, seq, document, sig, approver)()
+        self._records.append((seq, kind, document, sig))
+
+    # ---------------------------------------------------------------- the rules
+
+    def _owner_signed(
+        self, kind: str, seq: int, document: dict[str, object], sig: Signature
+    ) -> None:
+        if sig.key_id in self._p1_key_ids:
+            raise HarnessRefusedError("OWNER_KEY_IS_P1")
+        if sig.key_id != self._owner.key_id or not self._owner.verify(
+            book_message(self.book_id, seq, kind, document), sig
+        ):
+            raise HarnessRefusedError("OWNER_SIGNATURE")
+
+    def _check(
+        self,
+        kind: str,
+        seq: int,
+        document: dict[str, object],
+        sig: Signature,
+        approver: Verifier | None,
+    ) -> Callable[[], None]:
+        """Check one record; return what applies it."""
+        if kind == "ACCOUNT":
+            return self._check_account(seq, document, sig, approver)
+        if kind == "LIMIT":
+            return self._check_limit(seq, document, sig)
+        if kind in ("STOP", "RESUME"):
+            return self._check_stop(kind, seq, document, sig)
+        raise HarnessRefusedError("BOOK_RECORD_BROKEN")
+
+    def _check_account(
+        self, seq: int, document: dict[str, object], sig: Signature, approver: Verifier | None
+    ) -> Callable[[], None]:
+        try:
+            account = Account.model_validate_json(json.dumps(document))
+        except ValueError:
+            raise HarnessRefusedError("BAD_ACCOUNT") from None
+        self._owner_signed("ACCOUNT", seq, document, sig)
+        if approver is None:
+            raise HarnessRefusedError("APPROVER_UNKNOWN")
+        if account.account_id in self._accounts:
+            raise HarnessRefusedError("ACCOUNT_TAKEN")
+        if approver.key_id != account.approver_key_id:
+            raise HarnessRefusedError("APPROVER_KEY_MISMATCH")
+        if approver.key_id == self._owner.key_id or approver.key_id in self._p1_key_ids:
+            raise HarnessRefusedError("APPROVER_KEY_NOT_ITS_OWN")
+        for other in self._accounts.values():
+            if other.approver_key_id == account.approver_key_id:
+                raise HarnessRefusedError("APPROVER_KEY_SHARED")
+            if account.destination_id is not None and (
+                other.destination_id == account.destination_id
+            ):
+                raise HarnessRefusedError("DESTINATION_SHARED")
+
+        def apply() -> None:
+            self._accounts[account.account_id] = account
+            self._approvers[account.account_id] = approver
+            self._known[approver.key_id] = approver
+            self._limits[account.account_id] = account.daily_limit
+
+        return apply
+
+    def _check_limit(
+        self, seq: int, document: dict[str, object], sig: Signature
+    ) -> Callable[[], None]:
+        account_id, daily_limit = document.get("account_id"), document.get("daily_limit")
+        if set(document) != {"account_id", "daily_limit"} or not isinstance(account_id, str):
+            raise HarnessRefusedError("BAD_LIMIT")
         if type(daily_limit) is not int or not 1 <= daily_limit <= MAX_DAILY_LIMIT:
             raise HarnessRefusedError("BAD_LIMIT")
-        document = limit_document(account_id, daily_limit)
-        with self._lock:
-            if account_id not in self._accounts:
-                raise HarnessRefusedError("UNKNOWN_ACCOUNT")
-            self._owner_signed("LIMIT", document, owner_signature)
-            self._records.append((self.next_seq, "LIMIT", document, owner_signature))
+        if account_id not in self._accounts:
+            raise HarnessRefusedError("UNKNOWN_ACCOUNT")
+        self._owner_signed("LIMIT", seq, document, sig)
+
+        def apply() -> None:
             self._limits[account_id] = daily_limit
+
+        return apply
+
+    def _check_stop(
+        self, kind: str, seq: int, document: dict[str, object], sig: Signature
+    ) -> Callable[[], None]:
+        scope = document.get("scope")
+        if not isinstance(scope, str):
+            raise HarnessRefusedError("BAD_SCOPE")
+        if scope != ALL and scope not in self._accounts:
+            raise HarnessRefusedError("UNKNOWN_ACCOUNT")
+        if kind == "STOP":
+            reason = document.get("reason")
+            if set(document) != {"scope", "reason"} or not isinstance(reason, str):
+                raise HarnessRefusedError("BAD_STOP")
+            if not 1 <= len(reason) <= 200:
+                raise HarnessRefusedError("BAD_STOP")
+            if scope in self._stops:
+                raise HarnessRefusedError("ALREADY_STOPPED")
+        else:
+            if set(document) != {"scope"}:
+                raise HarnessRefusedError("BAD_STOP")
+            if scope not in self._stops:
+                raise HarnessRefusedError("NOT_STOPPED")
+        self._owner_signed(kind, seq, document, sig)
+
+        def apply() -> None:
+            if kind == "STOP":
+                self._stops[scope] = str(document["reason"])
+            else:
+                del self._stops[scope]
+
+        return apply
+
+    # ---------------------------------------------------------------- reads
 
     def account(self, account_id: str) -> Account:
         found = self._accounts.get(account_id)
@@ -189,3 +351,15 @@ class AccountBook:
 
     def account_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._accounts))
+
+    def stopped(self, account_id: str | None = None) -> str | None:
+        """Why the whole harness, or else ``account_id``, is stopped; None when neither."""
+        if ALL in self._stops:
+            return self._stops[ALL]
+        if account_id is None:
+            return None
+        return self._stops.get(account_id)
+
+    @property
+    def store_stopped(self) -> str | None:
+        return self._journal.stopped
