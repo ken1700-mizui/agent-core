@@ -12,6 +12,8 @@ S2: the post log is kept in the harness's folder. A ``STARTED`` record is kept b
 the entrance is asked (nothing is sent when it cannot be kept) and the outcome after; a
 post's last record decides its stage, and ``SENT``, ``STARTED`` and ``UNKNOWN`` count
 toward the limit. So a post whose process ended in the middle counts after the restart.
+S3: an answer after a send attempt that cannot say nothing was sent is kept as
+``UNKNOWN`` (``_kept``).
 """
 
 from __future__ import annotations
@@ -33,6 +35,16 @@ from agent_core_harness.stop import SnsRuns, SnsStop
 from agent_core_harness.store import Journal, MemoryJournal, keep
 
 _COUNTED = frozenset({"SENT", "STARTED", "UNKNOWN"})
+
+
+def _kept(outcome: CallOutcome) -> str:
+    """S3 (P140 low 1): the stage kept for an entrance answer. An answer after a send
+    attempt that cannot say nothing was sent (a write that failed after bytes left: stage
+    ``GATE``) is ``UNKNOWN``: it may have been posted, so it counts."""
+    attempt = outcome.attempt
+    if outcome.stage in ("SENT", "STARTED") or attempt is None or attempt.nothing_sent:
+        return outcome.stage
+    return "UNKNOWN"
 
 
 class EntrancePort(Protocol):
@@ -187,7 +199,7 @@ class Publisher:
                 raise
             self._log.add(
                 PostRecord(
-                    **{**record.__dict__, "call_id": outcome.call_id, "stage": outcome.stage}
+                    **{**record.__dict__, "call_id": outcome.call_id, "stage": _kept(outcome)}
                 )
             )
             return outcome

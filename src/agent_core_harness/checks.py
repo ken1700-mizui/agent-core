@@ -10,7 +10,11 @@ Reasons (all are reported, the first is raised by ``require``):
 - ``SECRET``: the SAG's credential scanner finds anything in the full post (patterns,
   registered secrets by fingerprint, canaries);
 - ``OVERLAP``: the text (without the AI label) is too like an earlier post of the same
-  account: character 3-gram Jaccard similarity at or above the limit, or the same text.
+  account: character 3-gram Jaccard similarity at or above the limit, or the same text;
+- ``BIDI_CONTROL`` (S3, P140 note 2): a character that changes the writing direction
+  (U+202A to U+202E, U+2066 to U+2069) in the text, the title, a hashtag or an image
+  reference: what the owner reads could be shown in another order than what is posted.
+  Other invisible characters are not refused; the approval screen marks them.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from agent_core_harness.posts import MAX_CHARS, MAX_HASHTAGS, Draft
 
 DEFAULT_OVERLAP = 0.6
 _HASHTAG = re.compile(r"^#\w{1,50}$")
+BIDI_CONTROLS = frozenset(chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A)))
 
 
 class SecretScanner(Protocol):
@@ -104,6 +109,9 @@ class PostChecker:
         scanned = "\n".join((draft.title or "", full, *draft.image_refs))
         if self._scanner.scan(scanned.encode("utf-8"), self._audit_key):
             out.append("SECRET")
+        parts = (draft.text, draft.title or "", *draft.hashtags, *draft.image_refs)
+        if any(BIDI_CONTROLS.intersection(part) for part in parts):
+            out.append("BIDI_CONTROL")
         for earlier in self._history.texts(draft.account_id):
             if similarity(own, earlier.replace(account.ai_label, "")) >= self._overlap:
                 out.append("OVERLAP")

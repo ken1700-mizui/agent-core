@@ -2,9 +2,11 @@
 
 A stop is set, and lifted, only by an owner-signed record of the account book (``STOP``
 and ``RESUME``, scope an account id or ``ALL``); the book keeps it in the harness's
-folder, so it outlives a restart. Once the record is kept, the stop finishes the SNS
-Runs it covers at P1's send entrance (``finish_run``): every account's post Run for
-``ALL`` (and the model Run), the account's post Run for one account. A call of such a
+folder, so it outlives a restart. S3: the stop holds in memory first, then finishes the
+SNS Runs it covers, then its record is kept (a record that cannot be kept leaves the
+stop held until a restart). It finishes the SNS Runs it covers at P1's send entrance
+(``finish_run``): every account's post Run for ``ALL`` (and the model Run), the
+account's post Run for one account. A call of such a
 Run that waits at the PEP's check is then refused at the permit step (``RUN_FINISHED``,
 G20) and is not sent.
 
@@ -101,15 +103,24 @@ class SnsStop:
             raise HarnessRefusedError("ACCOUNT_STOPPED")
 
     def stop(self, scope: str, reason: str, *, owner_signature: Signature) -> None:
-        """Keep the owner's ``STOP`` record, then finish the Runs it covers."""
+        """S3 (P140 low 2): hold the owner's stop in memory, finish the Runs it covers,
+        then keep its ``STOP`` record (also when finishing a Run failed). A record that
+        cannot be kept leaves the stop held, the Runs finished."""
         with self._lock:
-            self._book.stop(scope, reason, owner_signature=owner_signature)
-            for run_id in self._runs.detach(None if scope == ALL else scope):
-                try:
-                    self._closer.finish_run(run_id)
-                except EntranceRefusedError as exc:
-                    if exc.reason != "RUN_NOT_OPEN":  # finished already: nothing to do
-                        raise
+            self._book.stop(
+                scope,
+                reason,
+                owner_signature=owner_signature,
+                before_write=lambda: self._finish(scope),
+            )
+
+    def _finish(self, scope: str) -> None:
+        for run_id in self._runs.detach(None if scope == ALL else scope):
+            try:
+                self._closer.finish_run(run_id)
+            except EntranceRefusedError as exc:
+                if exc.reason != "RUN_NOT_OPEN":  # finished already: nothing to do
+                    raise
 
     def resume(self, scope: str, *, owner_signature: Signature) -> None:
         """Keep the owner's ``RESUME`` record. Finished Runs stay finished."""

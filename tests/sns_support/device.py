@@ -30,6 +30,8 @@ from agent_core_harness.approval import (
 )
 from agent_core_harness.errors import HarnessRefusedError
 
+_FINGERPRINT = b"agent-core/v1/test-key-fingerprint\x00"
+
 
 class HmacVerifier:
     """Verifies what an ``HmacSha256Signer`` with the same key signed; signs nothing."""
@@ -39,6 +41,11 @@ class HmacVerifier:
     def __init__(self, key: bytes, key_id: str) -> None:
         self._key = key
         self.key_id = key_id
+
+    @property
+    def fingerprint(self) -> str:
+        """S3: names the key bytes (a hash over a domain and the key)."""
+        return "sha256:" + hashlib.sha256(_FINGERPRINT + self._key).hexdigest()
 
     def verify(self, message: bytes, signature: Signature) -> bool:
         if signature.key_id != self.key_id:

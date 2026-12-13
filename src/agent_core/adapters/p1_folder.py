@@ -21,6 +21,16 @@ from an older copy, it would agree with the older ledger. ``WitnessFolder`` keep
 is kept in production (another machine, outside the host) waits for the owner's
 decision: ``WitnessMarkStore`` is the port.
 
+S3 (P140 note 3): the head of the ``uses`` chain is marked the same way, in the witness
+folder (``chain_marks.json``, a ``ChainMarkStore``): a use is held there with its line
+first, appended, then let go (``settle``). Opening meets the chain with its mark: the
+same record opens; one record short with the held line following the chain appends it
+again (as G23); fewer records is ``ROLLED_BACK``; anything else ``MARK_MISMATCH``; no
+mark while the witness folder holds a witness mark is ``MARK_MISSING``. A witness mark
+store that keeps no chain marks (a test double) gets them in memory only. The ledger
+and the binding book are not marked here: the ledger is held by the witness and P1's
+checkpoint; the witness folder taken away as a whole stays outside (G18's premise).
+
 The folder (``open``):
 
 - the path is absolute, has no ``..`` part and no symlink on the way (``BAD_PATH``,
@@ -98,7 +108,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import ValidationError
 
@@ -127,11 +137,13 @@ BINDINGS_HEAD = "bindings.head"
 USES = "uses.jsonl"  # G23 (P139 #20)
 USES_HEAD = "uses.head"
 WITNESS_HEAD = "witness_head.json"
+CHAIN_MARKS = "chain_marks.json"  # S3 (P140 note 3): in the witness folder
 CHECKPOINT = "checkpoint.json"
 FOLDER = "folder.json"
 _FILES = (LEDGER, LEDGER_HEAD, BINDINGS, BINDINGS_HEAD, USES, USES_HEAD, CHECKPOINT, FOLDER)
 _HEADS = (("ledger", LEDGER_HEAD), ("bindings", BINDINGS_HEAD), ("uses", USES_HEAD))
-_WITNESS_FILES = (WITNESS_HEAD,)
+_WITNESS_FILES = (WITNESS_HEAD, CHAIN_MARKS)
+_CHAIN_KINDS = frozenset({"uses"})
 _BINDINGS_DOMAIN = b"agent-core/v1/p1-folder/bindings\x00"
 _USES_DOMAIN = b"agent-core/v1/p1-folder/uses\x00"
 _MARK_FIELDS = frozenset({"v", "kind", "ledger_id", "seq", "record_hash"})
@@ -210,6 +222,79 @@ class WitnessMarkStore(Protocol):
     def mark(self) -> HeadMark | None: ...
 
     def raise_mark(self, mark: HeadMark) -> None: ...
+
+
+# S3: seq, line hash, the held line or None, the ledger's head seq when it was marked
+ChainMark = tuple[int, str, bytes | None, int]
+
+
+@runtime_checkable
+class ChainMarkStore(Protocol):
+    """S3: where the head of a chain of P1's folder is marked (``WitnessFolder``)."""
+
+    def chain_mark(self, kind: str) -> ChainMark | None: ...
+
+    def start_chain(self, kind: str, seq: int, record_hash: str, ledger_seq: int) -> None: ...
+
+    def hold_chain(
+        self, kind: str, seq: int, record_hash: str, line: bytes, ledger_seq: int
+    ) -> None: ...
+
+    def settle_chain(self, kind: str, seq: int, record_hash: str) -> None: ...
+
+    def rebase_chain(self, kind: str, seq: int, record_hash: str, ledger_seq: int) -> None: ...
+
+
+class MemoryChainMarks:
+    """S3: chain marks in memory, for a witness mark store that keeps none (a test
+    double): they do not outlive the process."""
+
+    def __init__(self) -> None:
+        self._marks: dict[str, ChainMark] = {}
+
+    def chain_mark(self, kind: str) -> ChainMark | None:
+        return self._marks.get(kind)
+
+    def start_chain(self, kind: str, seq: int, record_hash: str, ledger_seq: int) -> None:
+        self._marks = _next_marks(self._marks, kind, "start", (seq, record_hash, None, ledger_seq))
+
+    def hold_chain(
+        self, kind: str, seq: int, record_hash: str, line: bytes, ledger_seq: int
+    ) -> None:
+        self._marks = _next_marks(self._marks, kind, "hold", (seq, record_hash, line, ledger_seq))
+
+    def settle_chain(self, kind: str, seq: int, record_hash: str) -> None:
+        self._marks = _next_marks(self._marks, kind, "settle", (seq, record_hash, None, 0))
+
+    def rebase_chain(self, kind: str, seq: int, record_hash: str, ledger_seq: int) -> None:
+        self._marks = _next_marks(self._marks, kind, "rebase", (seq, record_hash, None, ledger_seq))
+
+
+def _next_marks(
+    marks: Mapping[str, ChainMark], kind: str, step: str, new: ChainMark
+) -> dict[str, ChainMark]:
+    """S3: the chain marks after ``step``: ``start`` (no mark yet), ``hold`` (the next
+    record with its line), ``settle`` (the held line let go; the rest kept), ``rebase``
+    (the restore gate's case only: see ``DurableApprovalUses._meet``)."""
+    seq, record_hash, _line, ledger_seq = new
+    if kind not in _CHAIN_KINDS or type(seq) is not int or type(record_hash) is not str:
+        raise P1FolderError("BAD_MARK")
+    if type(ledger_seq) is not int:
+        raise P1FolderError("BAD_MARK")
+    old = marks.get(kind)
+    if step == "start":
+        if old is not None:
+            raise P1FolderError("MARK_MISMATCH")
+    elif old is None:
+        raise P1FolderError("MARK_MISSING")
+    elif step == "hold":
+        if seq != old[0] + 1 or old[2] is not None:
+            raise P1FolderError("MARK_MISMATCH")
+    elif step == "settle":
+        if old[:2] != (seq, record_hash):
+            raise P1FolderError("MARK_MISMATCH")
+        new = (seq, record_hash, None, old[3])
+    return {**marks, kind: new}
 
 
 class ExternalCopyPort(Protocol):
@@ -386,6 +471,12 @@ class P1Folder(_PrivateFolder):
     ) -> None:
         self.ledger_id = ledger_id
         self._spending_stopped: str | None = None
+        self._witness = witness
+        self.uses_rolled_back: tuple[int, int] | None = None  # S3: (the folder's, the mark's)
+        self._marks_kept = isinstance(witness, ChainMarkStore)
+        self._chain_marks: ChainMarkStore = (
+            witness if isinstance(witness, ChainMarkStore) else MemoryChainMarks()
+        )
         super().__init__(path, ops=ops, max_bytes=max_bytes)
         try:
             empty = not self._found
@@ -579,6 +670,7 @@ class WitnessFolder(_PrivateFolder):
         super().__init__(path, ops=ops, max_bytes=MAX_MARK_BYTES)
         try:
             self.mark()  # checked when the folder is opened
+            self._chain_marks()
         except BaseException:
             self.close()
             raise
@@ -671,6 +763,82 @@ class WitnessFolder(_PrivateFolder):
         if record is not None:
             document["pending"] = record.model_dump(mode="json")
         return document
+
+    # ---------------------------------------------------------------- S3: chain marks
+
+    def chain_mark(self, kind: str) -> ChainMark | None:
+        """The mark of P1's chain ``kind`` (seq, line hash, the held line or None), or
+        None when none was written."""
+        marks = self._chain_marks()
+        return None if marks is None else marks.get(kind)
+
+    def start_chain(self, kind: str, seq: int, record_hash: str, ledger_seq: int) -> None:
+        new = (seq, record_hash, None, ledger_seq)
+        self._write_chains(_next_marks(self._chain_marks() or {}, kind, "start", new))
+
+    def hold_chain(
+        self, kind: str, seq: int, record_hash: str, line: bytes, ledger_seq: int
+    ) -> None:
+        new = (seq, record_hash, line, ledger_seq)
+        self._write_chains(_next_marks(self._chain_marks() or {}, kind, "hold", new))
+
+    def settle_chain(self, kind: str, seq: int, record_hash: str) -> None:
+        marks = self._chain_marks() or {}
+        before = marks.get(kind)
+        after = _next_marks(marks, kind, "settle", (seq, record_hash, None, 0))
+        if before is not None and before[2] is not None:
+            self._write_chains(after)
+
+    def rebase_chain(self, kind: str, seq: int, record_hash: str, ledger_seq: int) -> None:
+        new = (seq, record_hash, None, ledger_seq)
+        self._write_chains(_next_marks(self._chain_marks() or {}, kind, "rebase", new))
+
+    def _chain_marks(self) -> dict[str, ChainMark] | None:
+        self._live()
+        data = self._read(CHAIN_MARKS, MAX_MARK_BYTES)
+        if data is None:
+            return None
+        try:
+            document = _parse(data)
+        except ValueError:
+            raise P1FolderError("CHAIN_MARK_BROKEN") from None
+        if set(document) != {"v", "kind", "ledger_id", "chains"} or document["v"] != 1:
+            raise P1FolderError("CHAIN_MARK_BROKEN")
+        chains = document["chains"]
+        if document["kind"] != "chain-marks" or not isinstance(chains, dict):
+            raise P1FolderError("CHAIN_MARK_BROKEN")
+        if document["ledger_id"] != self.ledger_id:
+            raise P1FolderError("OTHER_LEDGER")
+        if not set(chains) <= _CHAIN_KINDS:
+            raise P1FolderError("CHAIN_MARK_BROKEN")
+        marks: dict[str, ChainMark] = {}
+        for kind, mark in chains.items():
+            fields = {"seq", "hash", "ledger_seq"}
+            if not isinstance(mark, dict) or set(mark) - {"line"} != fields:
+                raise P1FolderError("CHAIN_MARK_BROKEN")
+            seq, record_hash, line = mark["seq"], mark["hash"], mark.get("line")
+            ledger_seq = mark["ledger_seq"]
+            if not _is_int(seq) or seq < 0 or not isinstance(record_hash, str):
+                raise P1FolderError("CHAIN_MARK_BROKEN")
+            if not _is_int(ledger_seq) or ledger_seq < 0:
+                raise P1FolderError("CHAIN_MARK_BROKEN")
+            if line is not None and (not isinstance(line, str) or not line.isascii()):
+                raise P1FolderError("CHAIN_MARK_BROKEN")
+            held = None if line is None else line.encode("ascii")
+            marks[kind] = (seq, record_hash, held, ledger_seq)
+        return marks
+
+    def _write_chains(self, marks: Mapping[str, ChainMark]) -> None:
+        chains: dict[str, dict[str, object]] = {}
+        for kind, (seq, record_hash, line, ledger_seq) in marks.items():
+            chains[kind] = {"seq": seq, "hash": record_hash, "ledger_seq": ledger_seq}
+            if line is not None:
+                chains[kind]["line"] = line.decode("ascii")
+        document = {"v": 1, "kind": "chain-marks", "ledger_id": self.ledger_id, "chains": chains}
+        data = canonical(document)
+        if len(data) > MAX_MARK_BYTES:
+            raise P1FolderError("MARK_TOO_BIG")
+        self._replace(CHAIN_MARKS, data)
 
 
 def _waiting(document: object, mark: HeadMark) -> WitnessRecord:
@@ -926,6 +1094,45 @@ class DurableApprovalUses:
         self._last = GENESIS_HASH
         lines = folder._load_chain("uses", USES, USES_HEAD, self._check)
         self._size = sum(len(line) + 1 for line in lines)
+        self._meet()
+
+    def _meet(self) -> None:
+        """S3: the chain's head against its mark (see the module text)."""
+        folder = self._folder
+        marks = folder._chain_marks
+        mark = marks.chain_mark("uses")
+        ledger_seq = folder.ledger_store.head_seq
+        if mark is None:
+            if folder._marks_kept and folder._witness.mark() is not None:
+                raise P1FolderError("MARK_MISSING")  # the chain's mark was taken away
+            marks.start_chain("uses", self._seq, self._last, ledger_seq)
+            return
+        seq, record_hash, line, marked_ledger = mark
+        if (self._seq, self._last) == (seq, record_hash):
+            if line is not None:
+                marks.settle_chain("uses", seq, record_hash)
+            return
+        if line is not None and self._seq == seq - 1:
+            if _uses_hash(line) != record_hash:
+                raise P1FolderError("MARK_MISMATCH")
+            previous = self._last
+            try:
+                self._check(seq, line, previous)  # checks it, then counts it
+            except P1FolderError:
+                raise P1FolderError("MARK_MISMATCH") from None
+            folder._append("uses", USES, USES_HEAD, line, seq, record_hash, self._size)
+            self._size += len(line) + 1
+            marks.settle_chain("uses", seq, record_hash)
+            return
+        if self._seq < seq and ledger_seq < marked_ledger:
+            # the whole folder from an older copy, its ledger too: the restore gate's case
+            # (G17/G18): it finds the ledger behind the witness and stops P1 until the
+            # owner resumes, and a restart's epoch refuses the approvals signed before.
+            # The mark follows the folder (``uses_rolled_back`` reports it).
+            folder.uses_rolled_back = (self._seq, seq)
+            marks.rebase_chain("uses", self._seq, self._last, ledger_seq)
+            return
+        raise P1FolderError("ROLLED_BACK" if self._seq < seq else "MARK_MISMATCH")
 
     @property
     def head_seq(self) -> int:
@@ -961,8 +1168,15 @@ class DurableApprovalUses:
         document = {"v": 1, "seq": seq, "prev": self._last, "op": op, "approval_id": approval_id}
         line = canonical(document)
         record_hash = _uses_hash(line)
+        folder = self._folder
         try:
-            self._folder._append("uses", USES, USES_HEAD, line, seq, record_hash, self._size)
+            ledger_seq = folder.ledger_store.head_seq
+            folder._chain_marks.hold_chain("uses", seq, record_hash, line, ledger_seq)
+        except P1FolderError as exc:
+            folder._stop(exc.reason)
+            raise P1FolderError("WRITE_FAILED") from exc
+        try:
+            folder._append("uses", USES, USES_HEAD, line, seq, record_hash, self._size)
         except StoreWriteError as exc:
             raise P1FolderError("WRITE_FAILED") from exc
         except StoreOutcomeUnknownError as exc:
@@ -970,6 +1184,11 @@ class DurableApprovalUses:
         self._apply(op, approval_id)
         self._seq, self._last = seq, record_hash
         self._size += len(line) + 1
+        try:
+            folder._chain_marks.settle_chain("uses", seq, record_hash)
+        except P1FolderError as exc:
+            folder._stop(exc.reason)
+            raise P1FolderError("WRITE_OUTCOME_UNKNOWN") from exc
 
     def uses(self, approval_id: str) -> int:
         with self._lock:

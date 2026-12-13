@@ -7,6 +7,18 @@ of a limit only as a record signed by the owner, for this book and at the book's
 sequence number (a record cannot be replayed or moved to another book). The owner's key is
 neither an approver's key nor P1's.
 
+S3 (P140 note 1): the book's owner key is not the ledger owner's key either: the same key
+id, or the same key bytes (``fingerprint``), is refused when the book is made, and an
+approver key may not be the ledger owner's. This only keeps the two keys apart in the
+harness's wiring; the real separation (the owner's passkey, and the entrance checking
+which key signed what) is a change of the passkey and the entrance's checks, after the
+decision on the keys.
+
+S3 (P140 low 2): a stop holds in memory before its record is kept: ``stop`` checks the
+record, holds the stop (``stopped`` answers it at once), runs ``before_write`` (the Runs
+are finished), then keeps the record. A record that cannot be kept leaves the stop held
+(the folder stops too) until the harness is made anew.
+
 Each account has its own approver key and its own destination: no two accounts share
 either, so an approval or a destination of one account is never valid for another.
 """
@@ -53,6 +65,14 @@ class Verifier(Protocol):
     key_id: str
 
     def verify(self, message: bytes, signature: Signature) -> bool: ...
+
+
+class OwnerVerifier(Verifier, Protocol):
+    """S3: an owner's verifier also names its key bytes by a fingerprint (a hash over a
+    domain and the key; never the key)."""
+
+    @property
+    def fingerprint(self) -> str: ...
 
 
 class Account(BaseModel):
@@ -122,7 +142,8 @@ class AccountBook:
         self,
         *,
         book_id: str,
-        owner_verifier: Verifier,
+        owner_verifier: OwnerVerifier,
+        ledger_owner: OwnerVerifier,
         p1_key_ids: frozenset[str] = frozenset(),
         journal: Journal | None = None,
         approvers: Mapping[str, Verifier] | None = None,
@@ -131,8 +152,13 @@ class AccountBook:
             raise ValueError("book_id")
         if owner_verifier.key_id in p1_key_ids:
             raise ValueError("the owner's key is not P1's")
+        if owner_verifier.key_id == ledger_owner.key_id or (
+            owner_verifier.fingerprint == ledger_owner.fingerprint
+        ):
+            raise ValueError("the book's owner key is not the ledger owner's")
         self.book_id = book_id
         self._owner = owner_verifier
+        self._ledger_owner_key_id = ledger_owner.key_id
         self._p1_key_ids = p1_key_ids
         self._journal: Journal = journal if journal is not None else MemoryJournal()
         self._known: dict[str, Verifier] = dict(approvers or {})
@@ -140,10 +166,15 @@ class AccountBook:
         self._approvers: dict[str, Verifier] = {}
         self._limits: dict[str, int] = {}
         self._stops: dict[str, str] = {}
+        self._held: dict[str, str] = {}  # S3: stops held whose records are not kept yet
         self._records: list[tuple[int, str, dict[str, object], Signature]] = []
         self._lock = threading.Lock()
         for record in self._journal.records():
             self._replay(record)
+
+    @property
+    def owner_key_id(self) -> str:
+        return self._owner.key_id
 
     @property
     def next_seq(self) -> int:
@@ -169,12 +200,30 @@ class AccountBook:
             self._known_live()
             self._change("LIMIT", limit_document(account_id, daily_limit), owner_signature)
 
-    def stop(self, scope: str, reason: str, *, owner_signature: Signature) -> None:
+    def stop(
+        self,
+        scope: str,
+        reason: str,
+        *,
+        owner_signature: Signature,
+        before_write: Callable[[], None] | None = None,
+    ) -> None:
         """S2: stop one account (``scope`` its id) or the whole harness (``ALL``), on the
-        owner's signature only."""
+        owner's signature only. S3: the checked stop holds in memory first, then
+        ``before_write`` runs, then its record is kept (also when ``before_write``
+        raised); a record that cannot be kept leaves the stop held."""
         with self._lock:
             self._known_live()
-            self._change("STOP", stop_document(scope, reason), owner_signature)
+            document = stop_document(scope, reason)
+            seq = self.next_seq
+            apply = self._check("STOP", seq, document, owner_signature, None)
+            self._held[scope] = reason
+            try:
+                if before_write is not None:
+                    before_write()
+            finally:
+                self._keep("STOP", seq, document, owner_signature, apply)
+                del self._held[scope]
 
     def resume(self, scope: str, *, owner_signature: Signature) -> None:
         """S2: lift a stop, on the owner's signature only."""
@@ -195,6 +244,16 @@ class AccountBook:
     ) -> None:
         seq = self.next_seq
         apply = self._check(kind, seq, document, sig, approver)
+        self._keep(kind, seq, document, sig, apply)
+
+    def _keep(
+        self,
+        kind: str,
+        seq: int,
+        document: dict[str, object],
+        sig: Signature,
+        apply: Callable[[], None],
+    ) -> None:
         record = {
             "kind": kind,
             "seq": seq,
@@ -267,7 +326,9 @@ class AccountBook:
             raise HarnessRefusedError("ACCOUNT_TAKEN")
         if approver.key_id != account.approver_key_id:
             raise HarnessRefusedError("APPROVER_KEY_MISMATCH")
-        if approver.key_id == self._owner.key_id or approver.key_id in self._p1_key_ids:
+        if approver.key_id in (self._owner.key_id, self._ledger_owner_key_id) or (
+            approver.key_id in self._p1_key_ids
+        ):
             raise HarnessRefusedError("APPROVER_KEY_NOT_ITS_OWN")
         for other in self._accounts.values():
             if other.approver_key_id == account.approver_key_id:
@@ -316,7 +377,7 @@ class AccountBook:
                 raise HarnessRefusedError("BAD_STOP")
             if not 1 <= len(reason) <= 200:
                 raise HarnessRefusedError("BAD_STOP")
-            if scope in self._stops:
+            if scope in self._stops or scope in self._held:
                 raise HarnessRefusedError("ALREADY_STOPPED")
         else:
             if set(document) != {"scope"}:
@@ -353,12 +414,14 @@ class AccountBook:
         return tuple(sorted(self._accounts))
 
     def stopped(self, account_id: str | None = None) -> str | None:
-        """Why the whole harness, or else ``account_id``, is stopped; None when neither."""
-        if ALL in self._stops:
-            return self._stops[ALL]
+        """Why the whole harness, or else ``account_id``, is stopped; None when neither.
+        S3: a stop held whose record is not kept (yet, or at all) counts."""
+        for stops in (self._stops, self._held):
+            if ALL in stops:
+                return stops[ALL]
         if account_id is None:
             return None
-        return self._stops.get(account_id)
+        return self._stops.get(account_id) or self._held.get(account_id)
 
     @property
     def store_stopped(self) -> str | None:

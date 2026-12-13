@@ -590,10 +590,13 @@ def test_t14_a_use_not_written_counts_nothing_and_stops(tmp_path: Path) -> None:
     # nothing more (G18)
     assert (chain.entrance.stopped, folder.stopped) == ("OPEN_FAILED", "OPEN_FAILED")
     chain.let_folders_go()
-    # after a restart the use was not counted: the same approval is not "used"
+    # S3 (P140 note 3): the use was held with its mark in the witness folder before its
+    # line failed: after a restart it is appended again and counts (the approval is
+    # "used"; nothing was sent with it)
     witness = WitnessFolder(tmp_path / "w", ledger_id=LEDGER_ID)
     reopened = P1Folder(tmp_path / "p1", ledger_id=LEDGER_ID, witness=witness)
-    assert reopened.approval_uses.uses(str(approved.signed.approval.approval_id)) == 0
+    assert reopened.approval_uses.uses(str(approved.signed.approval.approval_id)) == 1
+    assert _sends(chain) == before
     reopened.close()
     witness.close()
 

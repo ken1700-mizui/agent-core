@@ -50,8 +50,10 @@ from sns_support.world import (
     World,
     account,
     approver,
+    book_owner_signer,
     posts_on,
     sent_bytes,
+    verifier_of,
     world,
 )
 
@@ -272,20 +274,21 @@ def test_the_daily_limit_is_agent_cores_and_only_the_owner_changes_it() -> None:
     for signer in (
         w.approvers["acct-a"],
         p1_signer(),
-        HmacSha256Signer(key=b"q" * 32, key_id="owner-spend-1"),
+        HmacSha256Signer(key=b"q" * 32, key_id=book_owner_signer().key_id),
+        owner_signer(),  # S3: the ledger owner's key is not the book's
     ):
         sig = signer.sign(book_message(BOOK_ID, seq, "LIMIT", document))
         assert _refused(w.book.change_limit, "acct-a", 40, owner_signature=sig) in {
             "OWNER_SIGNATURE",
             "OWNER_KEY_IS_P1",
         }
-    other_book = owner_signer().sign(book_message("sns-book-2", seq, "LIMIT", document))
-    old_seq = owner_signer().sign(book_message(BOOK_ID, seq - 1, "LIMIT", document))
+    other_book = book_owner_signer().sign(book_message("sns-book-2", seq, "LIMIT", document))
+    old_seq = book_owner_signer().sign(book_message(BOOK_ID, seq - 1, "LIMIT", document))
     for sig in (other_book, old_seq):
         assert _refused(w.book.change_limit, "acct-a", 40, owner_signature=sig) == (
             "OWNER_SIGNATURE"
         )
-    signed_b = owner_signer().sign(
+    signed_b = book_owner_signer().sign(
         book_message(BOOK_ID, seq, "LIMIT", limit_document("acct-b", 40))
     )
     assert _reason(lambda: w.book.change_limit("acct-a", 40, owner_signature=signed_b)) == (
@@ -474,9 +477,10 @@ def test_the_book_takes_an_account_only_on_the_owners_signature() -> None:
     document = account_document(acct)
     for sig in (
         approver("a").sign(book_message(BOOK_ID, 1, "ACCOUNT", document)),
-        owner_signer().sign(book_message(BOOK_ID, 2, "ACCOUNT", document)),
-        owner_signer().sign(book_message(BOOK_ID, 1, "LIMIT", document)),
-        owner_signer().sign(book_message("sns-book-2", 1, "ACCOUNT", document)),
+        book_owner_signer().sign(book_message(BOOK_ID, 2, "ACCOUNT", document)),
+        book_owner_signer().sign(book_message(BOOK_ID, 1, "LIMIT", document)),
+        book_owner_signer().sign(book_message("sns-book-2", 1, "ACCOUNT", document)),
+        owner_signer().sign(book_message(BOOK_ID, 1, "ACCOUNT", document)),  # S3
     ):
         assert _refused(w.book.register, acct, approver=approver("a"), owner_signature=sig) == (
             "OWNER_SIGNATURE"
@@ -493,10 +497,17 @@ def test_the_book_takes_an_account_only_on_the_owners_signature() -> None:
     assert _reason(lambda: w.set_limit("acct-b", 3)) == "UNKNOWN_ACCOUNT"
     with pytest.raises(ValueError, match="P1"):
         AccountBook(
-            book_id=BOOK_ID, owner_verifier=p1_signer(), p1_key_ids=frozenset({"p1-spend-1"})
+            book_id=BOOK_ID,
+            owner_verifier=verifier_of(p1_signer()),
+            ledger_owner=verifier_of(owner_signer()),
+            p1_key_ids=frozenset({"p1-spend-1"}),
         )
     with pytest.raises(ValueError, match="book_id"):
-        AccountBook(book_id="Bad Id", owner_verifier=owner_signer())
+        AccountBook(
+            book_id="Bad Id",
+            owner_verifier=verifier_of(book_owner_signer()),
+            ledger_owner=verifier_of(owner_signer()),
+        )
     with pytest.raises(ValueError, match="note account"):
         account("acct-n", Platform.NOTE, destination_id="x-1", approver_key_id="k-n", approver_n=5)
 

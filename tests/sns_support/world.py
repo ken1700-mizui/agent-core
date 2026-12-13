@@ -51,7 +51,7 @@ from agent_core_harness.posts import JSON_TYPE, PATHS, Draft
 from agent_core_harness.publisher import PostLog, Publisher
 from agent_core_harness.roles import Collector, Planner, Writer
 from agent_core_harness.stop import SnsRuns, SnsStop
-from agent_core_harness.store import FileOps, SnsFolder
+from agent_core_harness.store import FileOps, SnsFolder, SnsMarkFolder
 from pre3a_support.chain import (
     _ID_SITE,
     _ID_TS,
@@ -69,6 +69,7 @@ from pre3a_support.chain import (
 from sns_support.device import DeviceApprovalVerifier, FakeOwnerDevice, HmacVerifier
 
 BOOK_ID = "sns-book-1"
+BOOK_OWNER_KEY = b"s" * 32  # S3: the book's owner key (the ledger owner's is b"w" * 32)
 AUDIT_KEY = b"x" * 32
 BANNED = ("forbidden-word",)
 SENTENCES = (
@@ -186,7 +187,7 @@ class World:
     # ---------------------------------------------------------------- the owner
 
     def owner_signs(self, kind: str, document: dict[str, object]) -> Signature:
-        return owner_signer().sign(book_message(BOOK_ID, self.book.next_seq, kind, document))
+        return book_owner_signer().sign(book_message(BOOK_ID, self.book.next_seq, kind, document))
 
     def add_account(self, account: Account, approver: HmacSha256Signer) -> None:
         verifier = verifier_of(approver)
@@ -267,7 +268,7 @@ class World:
                 runs.attach(account_id, run_id)
         return _build(
             self.chain,
-            folder=SnsFolder(self.folder.path, book_id=BOOK_ID, ops=ops),
+            folder=open_folder(self.folder.path, ops),
             runs=runs,
             device=self.device,
             approvers=dict(self.approvers),
@@ -348,6 +349,11 @@ def approver_key(name: str) -> bytes:
     return name.encode().ljust(32, b"-")
 
 
+def book_owner_signer() -> HmacSha256Signer:
+    """S3: the book's owner key, not the ledger owner's (``owner_signer``)."""
+    return HmacSha256Signer(key=BOOK_OWNER_KEY, key_id="sns-owner-1")
+
+
 def approver(name: str) -> HmacSha256Signer:
     return HmacSha256Signer(key=approver_key(name), key_id=f"approver-{name}")
 
@@ -357,9 +363,24 @@ def verifier_of(signer: HmacSha256Signer) -> HmacVerifier:
     name = signer.key_id.removeprefix("approver-")
     if signer.key_id == owner_signer().key_id:
         return HmacVerifier(b"w" * 32, signer.key_id)
+    if signer.key_id == book_owner_signer().key_id:
+        return HmacVerifier(BOOK_OWNER_KEY, signer.key_id)
     if signer.key_id == p1_signer().key_id:
         return HmacVerifier(b"p" * 32, signer.key_id)
     return HmacVerifier(approver_key(name), signer.key_id)
+
+
+def marks_path(folder: Path) -> Path:
+    """S3: the folder of the SNS folder's marks, beside it (made 0700 when missing)."""
+    path = folder.with_name(f"{folder.name}-marks")
+    if not path.exists():
+        path.mkdir(mode=0o700)
+    return path
+
+
+def open_folder(folder: Path, ops: FileOps | None = None) -> SnsFolder:
+    marks = SnsMarkFolder(marks_path(folder), book_id=BOOK_ID, ops=ops)
+    return SnsFolder(folder, book_id=BOOK_ID, marks=marks, ops=ops)
 
 
 def world(
@@ -397,7 +418,7 @@ def world(
     )
     w = _build(
         chain,
-        folder=SnsFolder(folder, book_id=BOOK_ID, ops=ops) if folder is not None else None,
+        folder=open_folder(folder, ops) if folder is not None else None,
         runs=runs,
         device=device,
         approvers={},
@@ -442,7 +463,8 @@ def _build(
     entrance = chain.entrance
     book = AccountBook(
         book_id=BOOK_ID,
-        owner_verifier=HmacVerifier(b"w" * 32, owner_signer().key_id),
+        owner_verifier=HmacVerifier(BOOK_OWNER_KEY, book_owner_signer().key_id),
+        ledger_owner=HmacVerifier(b"w" * 32, owner_signer().key_id),
         p1_key_ids=frozenset({p1_signer().key_id}),
         journal=folder.book if folder is not None else None,
         approvers=dict(verifiers),

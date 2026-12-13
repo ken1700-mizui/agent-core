@@ -23,6 +23,13 @@ one shown (``TEXT_CHANGED`` otherwise) and the approval exactly the one proposed
 by the device. The screen holds no signing key. Logging in to the screen waits for the
 owner's decision on keys: it is a port only (``AccessCheck``; open to anyone who can reach
 the loopback address until then).
+
+S3 (P140 note 2): a character that cannot be seen (a format or control character other
+than a line end or a tab, a line or paragraph separator: U+200B, U+2060, U+FEFF, U+00AD,
+tag characters, ...) is shown on the pages as a visible mark ``⟨U+XXXX⟩``, and the draft
+page lists the ones found. Only what is shown changes: the text's SHA-256 stays that of
+the text itself, and the revise form keeps the text as it is. Direction controls are
+refused by the checker (``BIDI_CONTROL``).
 """
 
 from __future__ import annotations
@@ -34,6 +41,8 @@ import re
 import secrets
 import socket
 import threading
+import unicodedata
+from collections import Counter
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import BaseServer, TCPServer
@@ -267,7 +276,8 @@ class ApprovalWeb:
     def _list_page(self) -> str:
         items = []
         for p in self._desk.pending():
-            first = p.shown_text.splitlines()[0] if p.shown_text else ""
+            shown = visible(p.shown_text)
+            first = shown.splitlines()[0] if shown else ""
             found = _findings(p)
             items.append(
                 f'<div class="card"><a href="/draft/{html.escape(p.proposal_id)}">'
@@ -286,7 +296,8 @@ class ApprovalWeb:
         pid = html.escape(p.proposal_id)
         challenge = json.dumps(p.challenge(), ensure_ascii=True).replace("<", "\\u003c")
         inner = (
-            f'<div class="card"><pre>{html.escape(p.shown_text)}</pre>'
+            f'<div class="card"><pre>{html.escape(visible(p.shown_text))}</pre>'
+            f"{html.escape(_hidden_line(p.shown_text))}<br>"
             f"アカウント: {html.escape(account)}<br>宛先: {html.escape(p.request.destination_id)}"
             f"<br>{label}<br>検査: {_findings(p)}"
             f'<br>本文の SHA-256: <span class="hash">{html.escape(p.text_sha256)}</span></div>'
@@ -350,3 +361,21 @@ def _device_answer(text: str) -> DeviceApproval:
     except (ValueError, KeyError, TypeError) as exc:
         raise _BadAnswerError("DEVICE_ANSWER") from exc
     return DeviceApproval(approver_signature=signature, signed=signed)
+
+
+def _hidden(char: str) -> bool:
+    if char in "\n\t":
+        return False
+    return unicodedata.category(char) in ("Cf", "Cc", "Zl", "Zp")
+
+
+def visible(text: str) -> str:
+    """S3: ``text`` with each character that cannot be seen shown as ``⟨U+XXXX⟩``."""
+    return "".join(f"⟨U+{ord(c):04X}⟩" if _hidden(c) else c for c in text)
+
+
+def _hidden_line(text: str) -> str:
+    found = Counter(f"U+{ord(c):04X}" for c in text if _hidden(c))
+    if not found:
+        return "見えない字: なし"
+    return "見えない字: " + "、".join(f"{code} x{n}" for code, n in sorted(found.items()))
