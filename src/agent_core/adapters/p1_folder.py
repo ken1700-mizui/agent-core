@@ -92,6 +92,7 @@ import hashlib
 import json
 import os
 import stat
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -101,6 +102,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from agent_core.ports.witness import WitnessRecord, witness_hash
 from agent_core.spend.approval import RunRequest, SpendApproval
 from agent_core.spend.binding import BindingBook, RunPlanBinding, StartDecision, StartKind
 from agent_core.spend.chain import GENESIS_HASH, entry_hash
@@ -122,12 +124,17 @@ LEDGER = "ledger.jsonl"
 LEDGER_HEAD = "ledger.head"
 BINDINGS = "bindings.jsonl"
 BINDINGS_HEAD = "bindings.head"
+USES = "uses.jsonl"  # G23 (P139 #20)
+USES_HEAD = "uses.head"
 WITNESS_HEAD = "witness_head.json"
 CHECKPOINT = "checkpoint.json"
 FOLDER = "folder.json"
-_FILES = (LEDGER, LEDGER_HEAD, BINDINGS, BINDINGS_HEAD, CHECKPOINT, FOLDER)
+_FILES = (LEDGER, LEDGER_HEAD, BINDINGS, BINDINGS_HEAD, USES, USES_HEAD, CHECKPOINT, FOLDER)
+_HEADS = (("ledger", LEDGER_HEAD), ("bindings", BINDINGS_HEAD), ("uses", USES_HEAD))
 _WITNESS_FILES = (WITNESS_HEAD,)
 _BINDINGS_DOMAIN = b"agent-core/v1/p1-folder/bindings\x00"
+_USES_DOMAIN = b"agent-core/v1/p1-folder/uses\x00"
+_MARK_FIELDS = frozenset({"v", "kind", "ledger_id", "seq", "record_hash"})
 _PRIVATE = 0o077
 _OTHERS_WRITE = 0o022
 
@@ -385,6 +392,7 @@ class P1Folder(_PrivateFolder):
             self._prepare(self._found)
             self.ledger_store = LedgerFileStore(self)
             self.binding_book = DurableBindingBook(self)
+            self.approval_uses = DurableApprovalUses(self)  # G23 (P139 #20)
             self.checkpoint = CheckpointFile(self)
             self.checkpoint.load()  # every file is checked when the folder is opened
             seen = witness.mark()
@@ -417,9 +425,9 @@ class P1Folder(_PrivateFolder):
         whose making was cut short (head marks only); check ``folder.json``."""
         folder = self._read(FOLDER, MAX_MARK_BYTES)
         if folder is None:
-            if names - {LEDGER_HEAD, BINDINGS_HEAD}:
+            if names - {name for _, name in _HEADS}:
                 raise P1FolderError("NOT_MADE")  # records without the folder's own file
-            for kind, name in (("ledger", LEDGER_HEAD), ("bindings", BINDINGS_HEAD)):
+            for kind, name in _HEADS:
                 if name not in names:
                     self._replace(name, self._mark(kind, 0, GENESIS_HASH))
             self._replace(
@@ -579,48 +587,106 @@ class WitnessFolder(_PrivateFolder):
         return self
 
     def mark(self) -> HeadMark | None:
+        return self._load()[0]
+
+    def pending(self) -> WitnessRecord | None:
+        """G23: the record kept with the mark that is not known to be in the witness yet
+        (``hold``), or None."""
+        return self._load()[1]
+
+    def _load(self) -> tuple[HeadMark | None, WitnessRecord | None]:
         self._live()
         data = self._read(WITNESS_HEAD, MAX_MARK_BYTES)
         if data is None:
-            return None
+            return None, None
         try:
             document = _parse(data)
         except ValueError:
             raise P1FolderError("WITNESS_MARK_BROKEN") from None
-        fields = {"v", "kind", "ledger_id", "seq", "record_hash"}
-        if set(document) != fields or document["v"] != 1 or document["kind"] != "witness-head":
+        if set(document) not in (_MARK_FIELDS, _MARK_FIELDS | {"pending"}):
+            raise P1FolderError("WITNESS_MARK_BROKEN")
+        if document["v"] != 1 or document["kind"] != "witness-head":
             raise P1FolderError("WITNESS_MARK_BROKEN")
         seq, record_hash = document["seq"], document["record_hash"]
         if not _is_int(seq) or seq < 1 or not isinstance(record_hash, str):
             raise P1FolderError("WITNESS_MARK_BROKEN")
         if document["ledger_id"] != self.ledger_id:
             raise P1FolderError("OTHER_LEDGER")
-        return HeadMark(seq=seq, record_hash=record_hash)
+        mark = HeadMark(seq=seq, record_hash=record_hash)
+        if "pending" not in document:
+            return mark, None
+        return mark, _waiting(document["pending"], mark)
 
     def raise_mark(self, mark: MarkFields) -> None:
         """Keep ``mark`` as P1's mark of the witness head. It is only ever raised:
         ``MARK_LOWERED`` for a smaller seq, ``MARK_FORKED`` for the same seq with
         another hash (nothing is written then; the same mark again writes nothing).
         G20: any mark of that form is taken (its two values are copied first)."""
+        self._keep(mark, None)
+
+    def hold(self, mark: MarkFields, record: WitnessRecord) -> None:
+        """G23: raise the mark to ``record`` and keep the record with it, in the same
+        write (``record`` must be the one the mark names: its seq, its hash). It waits
+        there until ``settle``: added to the witness, or found there."""
+        self._keep(mark, record)
+
+    def settle(self, mark: MarkFields) -> None:
+        """G23: the record kept with ``mark`` is in the witness. Nothing to do when the
+        mark was raised past it, or no record waits."""
+        held, record = self._load()
+        if record is None or held is None:
+            return
+        if (held.seq, held.record_hash) != (mark.seq, mark.record_hash):
+            return
+        self._replace(WITNESS_HEAD, canonical(self._document(held, None)))
+
+    def _keep(self, mark: MarkFields, record: WitnessRecord | None) -> None:
         mark = HeadMark(seq=mark.seq, record_hash=mark.record_hash)
         if type(mark.seq) is not int or type(mark.record_hash) is not str:
             raise P1FolderError("BAD_MARK")
-        old = self.mark()
+        if record is not None:
+            _waiting(record.model_dump(mode="json"), mark)  # the record the mark names
+        old, waiting = self._load()
         if old is not None:
             if mark.seq < old.seq:
                 raise P1FolderError("MARK_LOWERED")
             if mark.seq == old.seq:
                 if mark.record_hash != old.record_hash:
                     raise P1FolderError("MARK_FORKED")
-                return
-        document = {
+                if record is None or waiting is not None:
+                    return
+        data = canonical(self._document(mark, record))
+        if len(data) > MAX_MARK_BYTES:
+            raise P1FolderError("MARK_TOO_BIG")  # G23: written only if it can be read back
+        self._replace(WITNESS_HEAD, data)
+
+    def _document(self, mark: HeadMark, record: WitnessRecord | None) -> dict[str, object]:
+        document: dict[str, object] = {
             "v": 1,
             "kind": "witness-head",
             "ledger_id": self.ledger_id,
             "seq": mark.seq,
             "record_hash": mark.record_hash,
         }
-        self._replace(WITNESS_HEAD, canonical(document))
+        if record is not None:
+            document["pending"] = record.model_dump(mode="json")
+        return document
+
+
+def _waiting(document: object, mark: HeadMark) -> WitnessRecord:
+    """G23: the waiting record as kept: a ``WitnessRecord`` whose canonical form is the
+    one kept, at the mark's seq, whose hash is the mark's (``WITNESS_MARK_BROKEN``
+    otherwise)."""
+    try:
+        kept = canonical(document)
+        record = WitnessRecord.model_validate_json(kept)  # strict, as JSON
+        if canonical(record.model_dump(mode="json")) != kept:
+            raise ValueError("not as kept")
+    except (ValueError, ValidationError):
+        raise P1FolderError("WITNESS_MARK_BROKEN") from None
+    if record.seq != mark.seq or witness_hash(record) != mark.record_hash:
+        raise P1FolderError("WITNESS_MARK_BROKEN")
+    return record
 
 
 def _temporary(names: tuple[str, ...]) -> frozenset[str]:
@@ -838,6 +904,104 @@ def _replay(book: BindingBook, op: str, args: Mapping[str, object]) -> object:
     return book.advance_epoch(_number(args["new_epoch"]))
 
 
+def _uses_hash(line: bytes) -> str:
+    return "sha256:" + hashlib.sha256(_USES_DOMAIN + line).hexdigest()
+
+
+class DurableApprovalUses:
+    """G23 (P139 #20): how often each ExactApproval was used, and which are withdrawn,
+    kept in P1's folder (``uses.jsonl``), so a restart still counts them. Each change is
+    written (and fsynced) before it counts; a write that failed counts nothing and stops
+    the folder, as for the binding book (``WRITE_FAILED`` / ``WRITE_OUTCOME_UNKNOWN``).
+    Same answers as the entrance's ``ApprovalUses``; opening replays the lines."""
+
+    _OPS = frozenset({"use", "revoke"})
+
+    def __init__(self, folder: P1Folder) -> None:
+        self._folder = folder
+        self._lock = threading.Lock()
+        self._uses: dict[str, int] = {}
+        self._revoked: set[str] = set()
+        self._seq = 0
+        self._last = GENESIS_HASH
+        lines = folder._load_chain("uses", USES, USES_HEAD, self._check)
+        self._size = sum(len(line) + 1 for line in lines)
+
+    @property
+    def head_seq(self) -> int:
+        return self._seq
+
+    def _check(self, seq: int, line: bytes, previous: str) -> str:
+        try:
+            document = _parse(line)
+            if set(document) != {"v", "seq", "prev", "op", "approval_id"} or document["v"] != 1:
+                raise ValueError("other fields")
+            if not _is_int(document["seq"]) or document["seq"] != seq:
+                raise ValueError("seq")
+            if document["prev"] != previous or document["op"] not in self._OPS:
+                raise ValueError("chain")
+            approval_id = document["approval_id"]
+            if not isinstance(approval_id, str) or not approval_id:
+                raise ValueError("approval_id")
+        except ValueError:
+            raise P1FolderError("CHAIN_BROKEN") from None
+        self._apply(document["op"], approval_id)
+        self._seq = seq
+        self._last = _uses_hash(line)
+        return self._last
+
+    def _apply(self, op: str, approval_id: str) -> None:
+        if op == "use":
+            self._uses[approval_id] = self._uses.get(approval_id, 0) + 1
+        else:
+            self._revoked.add(approval_id)
+
+    def _write(self, op: str, approval_id: str) -> None:
+        seq = self._seq + 1
+        document = {"v": 1, "seq": seq, "prev": self._last, "op": op, "approval_id": approval_id}
+        line = canonical(document)
+        record_hash = _uses_hash(line)
+        try:
+            self._folder._append("uses", USES, USES_HEAD, line, seq, record_hash, self._size)
+        except StoreWriteError as exc:
+            raise P1FolderError("WRITE_FAILED") from exc
+        except StoreOutcomeUnknownError as exc:
+            raise P1FolderError("WRITE_OUTCOME_UNKNOWN") from exc
+        self._apply(op, approval_id)
+        self._seq, self._last = seq, record_hash
+        self._size += len(line) + 1
+
+    def uses(self, approval_id: str) -> int:
+        with self._lock:
+            self._folder._live()
+            return self._uses.get(approval_id, 0)
+
+    def revoked(self, approval_id: str) -> bool:
+        with self._lock:
+            self._folder._live()
+            return approval_id in self._revoked
+
+    def revoke(self, approval_id: str) -> None:
+        with self._lock:
+            self._folder._live()
+            if approval_id not in self._revoked:
+                self._write("revoke", approval_id)
+
+    def claim(self, approval_id: str, max_uses: int) -> bool:
+        with self._lock:
+            self._folder._live()
+            used = self._uses.get(approval_id, 0)
+            if used >= max_uses or approval_id in self._revoked:
+                return False
+            self._write("use", approval_id)
+            return True
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            self._folder._live()
+            return dict(self._uses)
+
+
 class DurableBindingBook(BindingBook):
     """The binding book in P1's folder: each change is checked on a copy, written to
     ``bindings.jsonl`` (and fsynced), and only then takes effect. Opening replays the
@@ -928,9 +1092,9 @@ class DurableBindingBook(BindingBook):
         self._fresh()
         return self._book.retry(run_id, now=now, current_epoch=current_epoch)
 
-    def check_call(self, run_id: str, *, current_epoch: int) -> RunPlanBinding:
+    def check_call(self, run_id: str, *, current_epoch: int, now: datetime) -> RunPlanBinding:
         self._fresh()
-        return self._book.check_call(run_id, current_epoch=current_epoch)
+        return self._book.check_call(run_id, current_epoch=current_epoch, now=now)
 
     # changes
 

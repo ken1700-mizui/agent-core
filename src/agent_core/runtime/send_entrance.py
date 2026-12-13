@@ -495,16 +495,32 @@ class HeadMarks(Protocol):
     def raise_mark(self, mark: WitnessHeadMark) -> None: ...
 
 
+class WaitingMarks(HeadMarks, Protocol):
+    """G23: marks that keep, with the mark, the record it names until that record is
+    known to be in the witness (``hold``, ``pending``, ``settle``). ``WitnessFolder`` and
+    ``MemoryHeadMarks`` do; marks without them work as before (no record waits)."""
+
+    def hold(self, mark: WitnessHeadMark, record: WitnessRecord) -> None: ...
+
+    def pending(self) -> WitnessRecord | None: ...
+
+    def settle(self, mark: WitnessHeadMark) -> None: ...
+
+
 class MemoryHeadMarks:
     """P1's mark of the witness head in memory (test-grade: it is lost with the
     process). Like ``WitnessFolder`` it is only ever raised (``MARK_LOWERED``,
-    ``MARK_FORKED``)."""
+    ``MARK_FORKED``). G23: it keeps the waiting record too (``hold``)."""
 
     def __init__(self) -> None:
         self._mark: WitnessHeadMark | None = None
+        self._pending: WitnessRecord | None = None
 
     def mark(self) -> WitnessHeadMark | None:
         return self._mark
+
+    def pending(self) -> WitnessRecord | None:
+        return self._pending
 
     def raise_mark(self, mark: WitnessHeadMark) -> None:
         new = WitnessHeadMark(seq=mark.seq, record_hash=mark.record_hash)
@@ -514,7 +530,21 @@ class MemoryHeadMarks:
                 raise ValueError("MARK_LOWERED")
             if new.seq == old.seq and new.record_hash != old.record_hash:
                 raise ValueError("MARK_FORKED")
+        if old is None or new.seq > old.seq:
+            self._pending = None  # a record raised past is no longer the one waiting
         self._mark = new
+
+    def hold(self, mark: WitnessHeadMark, record: WitnessRecord) -> None:
+        if record.seq != mark.seq or witness_hash(record) != mark.record_hash:
+            raise ValueError("NOT_THE_MARKS_RECORD")
+        self.raise_mark(mark)
+        if self._pending is None:
+            self._pending = record
+
+    def settle(self, mark: WitnessHeadMark) -> None:
+        held = self._mark
+        if held is not None and (held.seq, held.record_hash) == (mark.seq, mark.record_hash):
+            self._pending = None
 
 
 class WitnessSigner(Protocol):
@@ -530,6 +560,18 @@ class WitnessWriteError(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _same_record(a: WitnessRecord, b: WitnessRecord) -> bool:
+    """G23: the same record to the byte: the same hash and the same canonical form."""
+    if witness_hash(a) != witness_hash(b):
+        return False
+    return _json_bytes(a) == _json_bytes(b)
+
+
+def _json_bytes(record: WitnessRecord) -> bytes:
+    document = record.model_dump(mode="json")
+    return json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
 
 
 def month_totals(state: SpendLedgerState) -> tuple[MonthTotal, ...]:
@@ -587,8 +629,61 @@ class WitnessWriter:
         mark = self._marks.mark()
         return None if mark is None else WitnessHeadMark(seq=mark.seq, record_hash=mark.record_hash)
 
+    def add_waiting(self) -> WitnessRecord | None:
+        """G23 (P139 指1): add again the record that waits with P1's mark (P1 raised its
+        mark to it, then could not append it). Only when the witness head is the record
+        just before it (the mark's seq - 1, the record's ``prev_hash`` its hash) and the
+        waiting record is the mark's own (its seq, its hash, so every byte), it is
+        appended; when the witness holds that very record at the mark's seq already
+        (an append whose answer was lost) nothing is appended. Either way the record no
+        longer waits, and it is returned. Any other disagreement adds nothing and
+        returns None: the mark stays ahead and the checks after (``write``, the restore
+        decision) stop as before. A read, append or settle that fails stops ``ledger``'s
+        spending (``WAITING_NOT_ADDED``) and is raised; an append refused for a taken
+        seq stops it too (``WITNESS_SEQ_TAKEN``). It never lifts a stop of a running
+        ledger (G18): the restart that follows opens a new one."""
+        with self._lock:
+            pending = getattr(self._marks, "pending", None)
+            if not callable(pending):
+                return None
+            where = "WAITING_NOT_ADDED"
+            try:
+                record = pending()
+                if record is None:
+                    return None
+                if not isinstance(record, WitnessRecord):
+                    raise TypeError("WitnessRecord")
+                mark = self.seen_head()
+                if mark is None or (record.seq, witness_hash(record)) != (
+                    mark.seq,
+                    mark.record_hash,
+                ):
+                    return None
+                tail = self._witness.read(max(1, record.seq - 1))
+                if record.seq > 1:
+                    if not tail or tail[0].seq != record.seq - 1:
+                        return None
+                    before, after = tail[0], tail[1:]
+                    prev = witness_hash(before)
+                else:
+                    after, prev = tail, GENESIS_HASH
+                if after:
+                    if not _same_record(after[0], record):
+                        return None  # another record at the mark's seq: a fork
+                elif record.prev_hash != prev:
+                    return None
+                elif not self._witness.append(record):
+                    where = "WITNESS_SEQ_TAKEN"
+                    raise WitnessWriteError(where)
+                self._marks.settle(mark)  # type: ignore[attr-defined]
+            except BaseException:
+                self._ledger.stop_spending(where)
+                raise
+            return record
+
     def write(self, body: WitnessBody) -> WitnessRecord:
         with self._lock:
+            self.add_waiting()  # G23: a record left waiting goes first
             where = "WITNESS_NOT_READ"
             try:
                 mark = self.seen_head()
@@ -604,11 +699,19 @@ class WitnessWriter:
                 signature = self._signer.sign(witness_message(seq=seq, prev_hash=prev, body=body))
                 record = WitnessRecord(seq=seq, prev_hash=prev, body=body, signature=signature)
                 where = "MARK_NOT_WRITTEN"
-                self._marks.raise_mark(WitnessHeadMark(seq=seq, record_hash=witness_hash(record)))
+                new_mark = WitnessHeadMark(seq=seq, record_hash=witness_hash(record))
+                hold = getattr(self._marks, "hold", None)
+                if callable(hold):
+                    hold(new_mark, record)  # G23: the record waits with the mark
+                else:
+                    self._marks.raise_mark(new_mark)
                 where = "WITNESS_NOT_WRITTEN"
                 if not self._witness.append(record):
                     where = "WITNESS_SEQ_TAKEN"
                     raise WitnessWriteError(where)
+                if callable(hold):
+                    where = "WAITING_NOT_SETTLED"
+                    self._marks.settle(new_mark)  # type: ignore[attr-defined]
             except BaseException:
                 self._ledger.stop_spending(where)
                 raise
@@ -648,6 +751,21 @@ class WitnessWriter:
                 worker_gen=generations.worker_gen,
             )
         )
+
+
+class UseCounter(Protocol):
+    """G23: what the entrance asks of the ExactApproval use counter: ``ApprovalUses``
+    in memory, or the one kept in P1's folder (``DurableApprovalUses``, P139 #20)."""
+
+    def uses(self, approval_id: str) -> int: ...
+
+    def revoked(self, approval_id: str) -> bool: ...
+
+    def revoke(self, approval_id: str) -> None: ...
+
+    def claim(self, approval_id: str, max_uses: int) -> bool: ...
+
+    def snapshot(self) -> dict[str, int]: ...
 
 
 class ApprovalUses:
@@ -750,7 +868,7 @@ class SendEntrance:
         bindings: BindingBook,
         call_gate: CallGate,
         revocations: RevocationBook,
-        uses: ApprovalUses,
+        uses: UseCounter,
         approval_key: SecretKey,
         tenant_id: str,
         max_approval_ttl_ms: int,
@@ -1193,7 +1311,9 @@ class SendEntrance:
         if pep is None:
             return end("PEP", "NO_PEP")
         try:
-            binding = self._bindings.check_call(run_id, current_epoch=self._owner_epoch)
+            binding = self._bindings.check_call(
+                run_id, current_epoch=self._owner_epoch, now=self._wall.now()
+            )
         except SpendRefusedError as exc:
             return end("BINDING", exc.reason)
         except BaseException:

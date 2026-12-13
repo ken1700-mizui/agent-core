@@ -27,6 +27,7 @@ from agent_core.adapters.p1_folder import (
     FOLDER,
     LEDGER,
     LEDGER_HEAD,
+    USES_HEAD,
     WITNESS_HEAD,
     HeadMark,
     P1Folder,
@@ -545,18 +546,25 @@ def test_empty_means_no_file_at_all(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "names",
-    [(LEDGER_HEAD,), (BINDINGS_HEAD,), (LEDGER_HEAD, BINDINGS_HEAD)],
+    [
+        (LEDGER_HEAD,),
+        (BINDINGS_HEAD,),
+        (LEDGER_HEAD, BINDINGS_HEAD),
+        (USES_HEAD,),  # G23
+        (LEDGER_HEAD, BINDINGS_HEAD, USES_HEAD),
+    ],
 )
 def test_one_mark_makes_it_a_restart(tmp_path: Path, names: tuple[str, ...]) -> None:
     path = _path(tmp_path, "p1")
+    kinds = {LEDGER_HEAD: "ledger", BINDINGS_HEAD: "bindings", USES_HEAD: "uses"}
     for name in names:
-        _put(path, name, _head("ledger" if name == LEDGER_HEAD else "bindings"))
+        _put(path, name, _head(kinds[name]))
     with _p1(path) as folder:
         assert not folder.was_empty
         assert folder.start.kind == "RESTART"
         assert folder.start.restore_pending
     assert sorted(p.name for p in path.iterdir() if p.name != ".lock") == sorted(
-        [BINDINGS_HEAD, FOLDER, LEDGER_HEAD]
+        [BINDINGS_HEAD, FOLDER, LEDGER_HEAD, USES_HEAD]
     )  # made to the end
 
 
@@ -593,7 +601,7 @@ def test_a_book_that_cannot_answer_stops_the_entrance(
     _ready(chain)
     before = _sent(chain)
 
-    def check_call(run_id: str, *, current_epoch: int) -> object:
+    def check_call(run_id: str, *, current_epoch: int, now: object) -> object:
         raise OSError("the book cannot answer")
 
     monkeypatch.setattr(chain.book, "check_call", check_call)

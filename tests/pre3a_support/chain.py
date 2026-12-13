@@ -25,10 +25,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from agent_core.adapters.p1_folder import P1Folder, WitnessFolder
+from agent_core.adapters.p1_folder import DurableApprovalUses, P1Folder, WitnessFolder
 from agent_core.ports.witness import (
     PolicyVersionBody,
     WitnessBody,
+    WitnessRecord,
 )
 from agent_core.runtime.restore_gate import (
     FirstStart,
@@ -453,6 +454,17 @@ class _DurableMarks:
     def raise_mark(self, mark: WitnessHeadMark) -> None:
         self._marks.raise_mark(mark)
 
+    # G23: the record that waits with the mark (``MemoryHeadMarks`` keeps it)
+
+    def hold(self, mark: WitnessHeadMark, record: WitnessRecord) -> None:
+        self._marks.hold(mark, record)
+
+    def pending(self) -> WitnessRecord | None:
+        return self._marks.pending()
+
+    def settle(self, mark: WitnessHeadMark) -> None:
+        self._marks.settle(mark)
+
     def plant(self, mark: WitnessHeadMark | None) -> None:
         self._marks = MemoryHeadMarks()
         if mark is not None:
@@ -556,7 +568,10 @@ class Chain:
             owner_epoch=5, access_epoch=6, revocation_gen=9, worker_gen=2
         )
         self.owner_channel = OwnerApprovalChannel(_OWNER_APPROVAL_KEY)
-        self.uses = ApprovalUses()
+        # G23 (P139 #20): the ExactApproval uses are kept in P1's folder when it has one
+        self.uses: ApprovalUses | DurableApprovalUses = (
+            ApprovalUses() if folder is None else folder.approval_uses
+        )
         self.scanner = CredentialScanner(
             scan_key=_SCAN_KEY,
             fingerprints=frozenset({sag_fingerprint(SECRET, _SCAN_KEY)}),
@@ -1089,6 +1104,14 @@ class Chain:
         restored.policy = self.policy
         restored.envelope_ids = set(self.envelope_ids)
         restored.run_ids = set(self.run_ids)
+        restored._serial = self._serial  # the owner's id counter outlives P1's process
+        try:
+            # G23 (P139 指1): a record left waiting with P1's mark goes to the witness
+            # first; if it cannot, nothing is opened and the folders are let go
+            restored.witness_writer.add_waiting()
+        except BaseException:
+            restored.let_folders_go()
+            raise
         approvals = {b.approval_id for b in restored.book.bindings()}
         for approval_id in approvals:
             approval = restored.book.approval(approval_id)

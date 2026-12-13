@@ -848,21 +848,24 @@ def _book() -> BindingBook:
 
 def test_a_call_needs_the_live_binding_of_its_run() -> None:
     book = _book()
-    bound = book.check_call("run-1", current_epoch=5)
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)  # G23: check_call asks the time too
+    bound = book.check_call("run-1", current_epoch=5, now=now)
     assert (bound.run_id, bound.state) == ("run-1", BindingState.BOUND)
     with _refused("NOT_BOUND"):
-        book.check_call("run-9", current_epoch=5)
+        book.check_call("run-9", current_epoch=5, now=now)
     with _refused("EPOCH_STALE"):
-        book.check_call("run-1", current_epoch=6)
+        book.check_call("run-1", current_epoch=6, now=now)
     book.consume("run-2")
     with _refused("BINDING_CONSUMED"):
-        book.check_call("run-2", current_epoch=5)
+        book.check_call("run-2", current_epoch=5, now=now)
     book.void_approval("appr-1")  # what a restore does (R7)
     with _refused("BINDING_VOID"):
-        book.check_call("run-1", current_epoch=5)
+        book.check_call("run-1", current_epoch=5, now=now)
     book.advance_epoch(6)
     with _refused("EPOCH_BELOW_FLOOR"):  # the book's floor: an older epoch is not asked
-        book.check_call("run-1", current_epoch=5)
+        book.check_call("run-1", current_epoch=5, now=now)
 
 
 # ============================================================== 2, 5. the send gate

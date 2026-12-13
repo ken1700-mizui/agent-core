@@ -1357,8 +1357,8 @@ def test_the_allocation_is_of_this_run_and_of_this_plan(monkeypatch: pytest.Monk
         monkeypatch.setattr(
             chain.book,
             "check_call",
-            lambda run_id, *, current_epoch: dataclasses.replace(
-                real(run_id, current_epoch=current_epoch), run_plan_id=plan
+            lambda run_id, *, current_epoch, now: dataclasses.replace(
+                real(run_id, current_epoch=current_epoch, now=now), run_plan_id=plan
             ),
         )
 

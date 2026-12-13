@@ -35,6 +35,7 @@ from agent_core.adapters.p1_folder import (
     FOLDER,
     LEDGER,
     LEDGER_HEAD,
+    USES_HEAD,
     WITNESS_HEAD,
     FolderCopy,
     HeadMark,
@@ -402,8 +403,8 @@ def test_the_folder_holds_only_its_own_names(tmp_path: Path) -> None:
     path = _path(tmp_path)
     _open(path).close()
     assert sorted(p.name for p in path.iterdir()) == sorted(
-        [FOLDER, LEDGER_HEAD, BINDINGS_HEAD]
-    )  # G19: no ".lock" (the lock is on the folder itself)
+        [FOLDER, LEDGER_HEAD, BINDINGS_HEAD, USES_HEAD]
+    )  # G19: no ".lock" (the lock is on the folder itself); G23: the uses' head
     _write(path, "notes.txt", b"x")
     assert _reason(lambda: _open(path)) == "UNKNOWN_ENTRY"
     (path / "notes.txt").unlink()
@@ -557,7 +558,7 @@ def test_a_refused_change_and_a_resume_write_nothing(tmp_path: Path) -> None:
         )
         assert decision.kind is StartKind.RESUME
         book.retry("run-1", now=NOW, current_epoch=5)
-        book.check_call("run-1", current_epoch=5)
+        book.check_call("run-1", current_epoch=5, now=NOW)
         assert (path / BINDINGS).stat().st_size == size
         assert book.head_seq == 2
 
@@ -1326,6 +1327,7 @@ def test_a_copy_of_every_file_is_handed_to_the_external_port(tmp_path: Path) -> 
         LEDGER_HEAD,
         BINDINGS,
         BINDINGS_HEAD,
+        USES_HEAD,  # G23 (no use yet: no uses.jsonl)
         CHECKPOINT,
     }
     for name, data in handed.files.items():

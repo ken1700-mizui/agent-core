@@ -184,10 +184,12 @@ def test_a_call_waiting_at_the_check_is_not_sent_after_a_failed_revocation(
 
 @pytest.mark.parametrize("scope", [SCOPE, OTHER_SCOPE])  # P138 R2 and its R6 form
 def test_a_waiting_call_is_not_sent_when_the_revocations_witness_floor_failed(scope: str) -> None:
-    """The witness writer stopped the entrance (``WITNESS_NOT_WRITTEN``) and the witness
-    is no longer at P1's mark: the call is refused at the permit step, its hold is given
-    back in the ledger, and the checkpoint after that give-back cannot be written, so the
-    call ends by raising ``WitnessWriteError``. Nothing of it is sent."""
+    """The witness writer stopped the entrance (``WITNESS_NOT_WRITTEN``): the call is
+    refused at the permit step and its hold is given back in the ledger. G23 (P139 指1):
+    the floor P1 could not append waits with P1's mark, and the checkpoint after the
+    give-back adds it again first (the witness was down once), so the call ends
+    ``STOPPED`` instead of raising (G22 had ``WitnessWriteError``: the witness was no
+    longer at P1's mark). Nothing of it is sent, and the stop stays (G18)."""
     chain = _running()
     usage = chain.state().month_usage(DEC)
     outcome, port, sent = _scene_or_raise(chain, _revoking(chain, _witness_down, scope))
@@ -195,7 +197,11 @@ def test_a_waiting_call_is_not_sent_when_the_revocations_witness_floor_failed(sc
     assert chain.entrance is not None
     assert chain.entrance.stopped == "WITNESS_NOT_WRITTEN"
     assert (port.sends, sent) == (0, 0)
-    assert isinstance(outcome, WitnessWriteError)
+    assert (outcome.stage, outcome.reason) == ("STOPPED", "WITNESS_NOT_WRITTEN")
+    mark = chain.seen_head()
+    assert mark is not None  # the floor was added again; the checkpoint followed it
+    assert chain.witness.head_seq == mark.seq
+    assert chain.witness.records[-2].body.kind == "GENERATION_FLOOR"
     assert chain.state().month_usage(DEC) >= usage
     assert chain.state().allocation("alloc-run-1").pending_unknown == 0  # type: ignore[union-attr]
     before = _sends(chain)
@@ -205,18 +211,51 @@ def test_a_waiting_call_is_not_sent_when_the_revocations_witness_floor_failed(sc
 
 def test_a_failed_checkpoint_after_the_revocation_sends_nothing() -> None:
     """P138 R5: the floor, the ledger and the book took the revocation, the checkpoint
-    failed. The witness is no longer at P1's mark, so the waiting call's hold cannot be
-    given back with a checkpoint: the call raises, and nothing of it is sent."""
+    failed. G23 (P139 指1): the checkpoint waits with P1's mark and the give-back's
+    checkpoint adds it again first (G22: the call raised ``WITNESS_NOT_AT_MARK``). The
+    call ends ``STOPPED``, nothing of it is sent, and the stop stays (G18)."""
     chain = _running()
     assert chain.entrance is not None
     port = _DuringCheck(chain, _revoking(chain, _checkpoint_fails, SCOPE))
     chain.entrance.use_pep(port)
     before = _sends(chain)
-    with pytest.raises(Exception, match="WITNESS_NOT_AT_MARK"):
-        _call(chain, cost=25)
+    outcome = _call(chain, cost=25)
+    assert outcome.stage == "STOPPED"
     assert port.raised is not None
     assert chain.entrance.stopped is not None
     assert (port.sends, _sends(chain) - before) == (0, 0)
+    mark = chain.seen_head()
+    assert mark is not None
+    assert chain.witness.head_seq == mark.seq  # nothing is left waiting
+
+
+def _witness_stays_down(chain: Chain) -> None:
+    witness = chain.witness
+
+    def down(_record: Any) -> bool:
+        raise WitnessUnreachableError("down")
+
+    witness.append = down  # type: ignore[method-assign,assignment]
+
+
+@pytest.mark.parametrize("scope", [SCOPE, OTHER_SCOPE])
+def test_a_waiting_call_is_not_sent_when_the_witness_stays_down(scope: str) -> None:
+    """G23: the witness does not come back. The give-back's checkpoint cannot add the
+    waiting floor again: the call raises the witness's error, P1's mark stays one above
+    the witness head (so a restart stops as before), and nothing of it is sent."""
+    chain = _running()
+    assert chain.entrance is not None
+    port = _DuringCheck(chain, _revoking(chain, _witness_stays_down, scope))
+    chain.entrance.use_pep(port)
+    before = _sends(chain)
+    with pytest.raises(WitnessUnreachableError):
+        _call(chain, cost=25)
+    assert port.raised is not None
+    assert chain.entrance.stopped == "WITNESS_NOT_WRITTEN"
+    assert (port.sends, _sends(chain) - before) == (0, 0)
+    mark = chain.seen_head()
+    assert mark is not None
+    assert mark.seq == chain.witness.head_seq + 1
 
 
 def test_control_a_revocation_that_succeeds_refuses_the_waiting_call_by_its_scope() -> None:
