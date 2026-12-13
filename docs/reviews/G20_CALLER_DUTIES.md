@@ -101,6 +101,14 @@
 - GAP-2・GAP-3・GAP-18・#20：Phase 2 までの型（`types.safety`・`types.ids`・ラベル）を変えないと閉じられない。取り込みの時に、ExactApproval の `sha256:`、ラベルの enum の 1 本化、id の型、使用回数の保存を行う。
 - `RevocationBook` そのものの保存、folder の Journal の id・方針の先頭・世代・ApprovalUses（G17 12 章）。
 - GAP-13・#21・#22・秘密の 2 重登録・関門の止め・再開・`owner_resume` の本物さ・`raise_owner_epoch`：設計またはオーナーの決め事として一覧に残す。
+- （G23 で追記。P139 指 2）次の 6 つも取り込みの時の作業にする。中身は `docs/reviews/G23_P139_FIXES.md` 5 章・6 章。
+  1. 足し直し：証人に足せなかった記録を印と一緒に残し、次の書き込みか起動の時に足し直す道（G23 で部品に入れた。本物の証人・本物の folder の上で、起動の手順の始めに `WitnessWriter.add_waiting()` を呼ぶこと）。
+  2. 立て直しの手順：証人が戻らない時、確定の CHARGE を失った時、作りの途中で落ちた folder の、オーナーの手での立て直し（G23 6 章の下書きを、取り込みの時に確かめて決める）。
+  3. OWN-2 の設定：Receipt の鍵（G15）・証人の鍵・folder の持ち主と権限（0700）・folder を置く場所を、実の鍵の決定（0.2-2）と合わせて決める。
+  4. つなぎの部品が行う復元の手順：folder を開く → 待ちの記録を足し直す → 印を読む → 復元の判断 → `RestoreApplication` → オーナーの再開。試験の `Chain.restart_from_folder` が今の形。本物のつなぎの部品はまだ無い。
+  5. backup の中身：P1 の folder の全部の file（`ledger.*`・`bindings.*`・`uses.*`・`checkpoint.json`・`folder.json`）。証人の印の folder（`witness_head.json`）は backup から戻さない（G18）。
+  6. 本番では harness を P1 と別の process で動かす（P1 の鍵・folder・証人への書き手を harness から離す）。
+- （G23 で追記）#20（ExactApproval の使用回数の保存）は G23 で P1 の folder に入れた。上の 1 行目の「使用回数の保存」は済み。ApprovalUses の型そのもの（`runtime.send_entrance`）は変えていない。
 
 ## 7. 期待を変えた古い試験
 
