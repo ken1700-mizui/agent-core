@@ -19,6 +19,13 @@ record, holds the stop (``stopped`` answers it at once), runs ``before_write`` (
 are finished), then keeps the record. A record that cannot be kept leaves the stop held
 (the folder stops too) until the harness is made anew.
 
+S4 (the first genre, practical AI tips): an account may be a tip account (each post needs
+the record of its check, old after ``verify_days``), adds hype words, PR marks,
+promotional query names and domains to the harness's lists, and a Threads account may
+lead to a note account's paid articles at a rate (``note_guide_percent``). The AI label
+has three default choices; the owner picks one with a LABEL record (one of the choices
+only), and until then ``ai_label`` is empty.
+
 Each account has its own approver key and its own destination: no two accounts share
 either, so an approval or a destination of one account is never valid for another.
 """
@@ -37,6 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from agent_core.spend.types import Signature
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.store import Journal, MemoryJournal, keep
+from agent_core_harness.tips import AI_LABEL_CHOICES, DEFAULT_VERIFY_DAYS, MAX_VERIFY_DAYS
 
 BOOK_DOMAIN = b"agent-core/v1/sns/account-book\x00"
 
@@ -59,6 +67,9 @@ MAX_DAILY_LIMIT = 1000
 _Id = Annotated[str, StringConstraints(strict=True, pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")]
 _Text = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=200)]
 _Limit = Annotated[int, Field(strict=True, ge=1, le=MAX_DAILY_LIMIT)]
+_Label = Annotated[str, StringConstraints(strict=True, max_length=200)]
+_Days = Annotated[int, Field(strict=True, ge=1, le=MAX_VERIFY_DAYS)]
+_Percent = Annotated[int, Field(strict=True, ge=0, le=100)]
 
 
 class Verifier(Protocol):
@@ -84,15 +95,36 @@ class Account(BaseModel):
     brand: _Text
     genre: _Text
     daily_limit: _Limit
-    ai_label: _Text
     approver_id: _Text
     approver_key_id: _Text
     destination_id: _Id | None
+    # S4: empty until the owner picks one of ``ai_label_choices`` (a LABEL record); while
+    # empty, a post may carry any of the choices and the approval screen warns
+    ai_label: _Label = ""
     banned_words: tuple[_Text, ...] = ()
+    # S4: the first genre, practical AI tips (see ``tips``)
+    ai_label_choices: tuple[_Text, ...] = AI_LABEL_CHOICES
+    tips: bool = False  # each post needs the record of its check
+    verify_days: _Days = DEFAULT_VERIFY_DAYS
+    hype_words: tuple[_Text, ...] = ()
+    pr_marks: tuple[_Text, ...] = ()
+    promo_queries: tuple[_Text, ...] = ()
+    promo_domains: tuple[_Text, ...] = ()
+    note_account_id: _Id | None = None  # a Threads account's paid articles
+    note_url: _Text | None = None
+    note_guide_percent: _Percent = 0
 
     def model_post_init(self, _context: object) -> None:
         if (self.platform is Platform.NOTE) != (self.destination_id is None):
             raise ValueError("a note account has no destination; every other account has one")
+        if not self.ai_label_choices:
+            raise ValueError("an account has at least one AI label choice")
+        if self.note_account_id is not None and self.platform is not Platform.THREADS:
+            raise ValueError("only a Threads account leads to note articles")
+
+    def labels(self) -> tuple[str, ...]:
+        """The AI labels a post may carry: the picked one, or any choice until one is."""
+        return (self.ai_label,) if self.ai_label else self.ai_label_choices
 
 
 def default_limit(platform: Platform) -> int:
@@ -116,6 +148,11 @@ def account_document(account: Account) -> dict[str, object]:
 
 def limit_document(account_id: str, daily_limit: int) -> dict[str, object]:
     return {"account_id": account_id, "daily_limit": daily_limit}
+
+
+def label_document(account_id: str, ai_label: str) -> dict[str, object]:
+    """S4: the owner's pick of an account's AI label (one of its choices)."""
+    return {"account_id": account_id, "ai_label": ai_label}
 
 
 ALL = "ALL"  # S2: the scope of a stop of the whole harness
@@ -199,6 +236,12 @@ class AccountBook:
         with self._lock:
             self._known_live()
             self._change("LIMIT", limit_document(account_id, daily_limit), owner_signature)
+
+    def choose_label(self, account_id: str, ai_label: str, *, owner_signature: Signature) -> None:
+        """S4: the owner picks the AI label of one account from its choices."""
+        with self._lock:
+            self._known_live()
+            self._change("LABEL", label_document(account_id, ai_label), owner_signature)
 
     def stop(
         self,
@@ -308,6 +351,8 @@ class AccountBook:
             return self._check_account(seq, document, sig, approver)
         if kind == "LIMIT":
             return self._check_limit(seq, document, sig)
+        if kind == "LABEL":
+            return self._check_label(seq, document, sig)
         if kind in ("STOP", "RESUME"):
             return self._check_stop(kind, seq, document, sig)
         raise HarnessRefusedError("BOOK_RECORD_BROKEN")
@@ -360,6 +405,24 @@ class AccountBook:
 
         def apply() -> None:
             self._limits[account_id] = daily_limit
+
+        return apply
+
+    def _check_label(
+        self, seq: int, document: dict[str, object], sig: Signature
+    ) -> Callable[[], None]:
+        account_id, ai_label = document.get("account_id"), document.get("ai_label")
+        if set(document) != {"account_id", "ai_label"} or not isinstance(account_id, str):
+            raise HarnessRefusedError("BAD_LABEL")
+        found = self._accounts.get(account_id)
+        if found is None:
+            raise HarnessRefusedError("UNKNOWN_ACCOUNT")
+        if not isinstance(ai_label, str) or ai_label not in found.ai_label_choices:
+            raise HarnessRefusedError("BAD_LABEL")
+        self._owner_signed("LABEL", seq, document, sig)
+
+        def apply() -> None:
+            self._accounts[account_id] = found.model_copy(update={"ai_label": ai_label})
 
         return apply
 

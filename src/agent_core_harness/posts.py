@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from agent_core_harness.accounts import Account, Platform
 from agent_core_harness.errors import HarnessRefusedError
+from agent_core_harness.tips import Verification
 
 PATHS: dict[Platform, str] = {
     Platform.THREADS: "/v1/threads/posts",
@@ -39,6 +40,11 @@ class Draft:
     hashtags: tuple[str, ...] = ()
     image_refs: tuple[str, ...] = ()
     title: str | None = None
+    # S4: the record of the tip's check, the records of the tips a paid article quotes,
+    # and the free-and-paid pair the draft belongs to (none of them is sent)
+    verification: Verification | None = None
+    quotes: tuple[Verification, ...] = ()
+    pair_id: str | None = None
 
     def full_text(self) -> str:
         if not self.hashtags:

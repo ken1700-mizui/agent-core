@@ -14,8 +14,9 @@ verifiers only.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from agent_core_harness.accounts import (
     account_document,
     book_message,
     default_limit,
+    label_document,
     limit_document,
     resume_document,
     stop_document,
@@ -208,6 +210,14 @@ class World:
             account_id,
             limit,
             owner_signature=self.owner_signs("LIMIT", limit_document(account_id, limit)),
+        )
+
+    def choose_label(self, account_id: str, label: str) -> None:
+        """S4: the owner picks an account's AI label."""
+        self.book.choose_label(
+            account_id,
+            label,
+            owner_signature=self.owner_signs("LABEL", label_document(account_id, label)),
         )
 
     def stop(self, scope: str, reason: str = "owner") -> None:
@@ -388,7 +398,11 @@ def world(
     with_accounts: bool = True,
     folder: Path | None = None,
     ops: FileOps | None = None,
+    with_tips: bool = False,
 ) -> World:
+    """S4: ``with_tips`` adds the tip accounts ``acct-t`` (Threads, its own destination
+    ``threads-t`` and Run ``run-post-t``; the AI label not picked; half of its free tips
+    lead to ``acct-n``) and ``acct-n`` (note, paid articles)."""
     chain = Chain()
     chain.registry.register(
         platform_destination("threads-a", "threads.fake.test", PATHS[Platform.THREADS])
@@ -396,10 +410,15 @@ def world(
     chain.registry.register(
         platform_destination("insta-b", "instagram.fake.test", PATHS[Platform.INSTAGRAM])
     )
+    if with_tips:
+        chain.registry.register(
+            platform_destination("threads-t", "threads-t.fake.test", PATHS[Platform.THREADS])
+        )
     chain.boot()
-    chain.owner_spend_approval(
-        ("plan-model", 100), ("plan-post-a", 200), ("plan-post-b", 200), ("plan-other", 50)
-    )
+    plans = [("plan-model", 100), ("plan-post-a", 200), ("plan-post-b", 200), ("plan-other", 50)]
+    if with_tips:
+        plans.append(("plan-post-t", 200))
+    chain.owner_spend_approval(*plans)
     chain.owner_opens_envelope("envl-1", amount=1000, monthly_cap=1000)
     chain.start_run("plan-model", "run-model")
     chain.start_run("plan-other", "run-other")
@@ -408,6 +427,9 @@ def world(
         for account_id, run_id in POST_RUNS.items():
             chain.start_run(f"plan-post-{account_id[-1]}", run_id)
             runs.attach(account_id, run_id)
+    if with_tips:
+        chain.start_run("plan-post-t", "run-post-t")
+        runs.attach("acct-t", "run-post-t")
     assert chain.entrance is not None
 
     hasher = RequestHashOf(chain.registry)
@@ -446,7 +468,47 @@ def world(
             ),
             approver("b"),
         )
+    if with_tips:
+        for tip_account, signer in tip_accounts():
+            w.add_account(tip_account, signer)
     return w
+
+
+TIPS_GENRE = "AI の小技"
+
+
+def tip_accounts() -> tuple[tuple[Account, HmacSha256Signer], ...]:
+    """S4: a Threads tip account leading to a note account's paid articles."""
+    free = account(
+        "acct-t",
+        Platform.THREADS,
+        destination_id="threads-t",
+        approver_key_id="approver-t",
+        approver_n=4,
+        genre=TIPS_GENRE,
+    ).model_copy(
+        update={
+            "ai_label": "",
+            "tips": True,
+            "note_account_id": "acct-n",
+            "note_url": "https://note.example/owner",
+            "note_guide_percent": 50,
+        }
+    )
+    paid = account(
+        "acct-n",
+        Platform.NOTE,
+        destination_id=None,
+        approver_key_id="approver-n",
+        approver_n=5,
+        genre=TIPS_GENRE,
+    ).model_copy(update={"ai_label": "", "tips": True})
+    return ((free, approver("t")), (paid, approver("n")))
+
+
+def _utc_day(wall: Any) -> Callable[[], date]:
+    """The checker's clock: the wall clock's UTC day (it reaches the wall clock only)."""
+    return lambda: wall.now().astimezone(UTC).date()
 
 
 def _build(
@@ -472,7 +534,12 @@ def _build(
     log = PostLog(folder.posts if folder is not None else None)
     stops = SnsStop(book=book, runs=runs, closer=entrance)
     checker = PostChecker(
-        book=book, scanner=chain.scanner, audit_key=AUDIT_KEY, history=log, banned_words=BANNED
+        book=book,
+        scanner=chain.scanner,
+        audit_key=AUDIT_KEY,
+        history=log,
+        banned_words=BANNED,
+        today=_utc_day(chain.wall),
     )
 
     hasher = RequestHashOf(chain.registry)

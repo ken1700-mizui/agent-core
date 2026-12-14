@@ -15,18 +15,26 @@ Reasons (all are reported, the first is raised by ``require``):
   (U+202A to U+202E, U+2066 to U+2069) in the text, the title, a hashtag or an image
   reference: what the owner reads could be shown in another order than what is posted.
   Other invisible characters are not refused; the approval screen marks them.
+- S4: ``NO_AI_LABEL`` takes any of the account's AI label choices while the owner has
+  picked none; ``HYPE`` (a hype word of ``tips.HYPE_WORDS`` or the account's);
+  ``PROMO_WITHOUT_PR`` (a promotional URL without a PR mark); on a tip account
+  ``NOT_VERIFIED`` (the draft, or a tip it quotes, has no record of a passed check of a
+  day not after today) and ``STALE`` (a record older than the account's ``verify_days``).
+  Without a clock (``today``) a tip account's draft is ``NO_CLOCK``.
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from datetime import date
 from typing import Protocol
 
 from agent_core_harness.accounts import AccountBook, Platform
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.posts import MAX_CHARS, MAX_HASHTAGS, Draft
+from agent_core_harness.tips import has_pr_mark, hype_found, is_stale, promo_urls, record_ok
 
 DEFAULT_OVERLAP = 0.6
 _HASHTAG = re.compile(r"^#\w{1,50}$")
@@ -60,6 +68,12 @@ def similarity(a: str, b: str) -> float:
     return len(ga & gb) / len(ga | gb)
 
 
+def _without(text: str, labels: tuple[str, ...]) -> str:
+    for label in labels:
+        text = text.replace(label, "")
+    return text
+
+
 class PostChecker:
     def __init__(
         self,
@@ -70,6 +84,7 @@ class PostChecker:
         history: History,
         banned_words: tuple[str, ...] = (),
         overlap_limit: float = DEFAULT_OVERLAP,
+        today: Callable[[], date] | None = None,
     ) -> None:
         if not 0.0 < overlap_limit <= 1.0:
             raise ValueError("overlap_limit")
@@ -79,6 +94,7 @@ class PostChecker:
         self._history = history
         self._banned = banned_words
         self._overlap = overlap_limit
+        self._today = today
 
     def reasons(self, draft: Draft) -> tuple[str, ...]:
         try:
@@ -87,7 +103,8 @@ class PostChecker:
             return (exc.reason,)
         out: list[str] = []
         full = draft.full_text()
-        own = draft.text.replace(account.ai_label, "")
+        labels = account.labels()
+        own = _without(draft.text, labels)
         if not own.strip():
             out.append("EMPTY")
         if len(full) > MAX_CHARS[account.platform]:
@@ -100,12 +117,21 @@ class PostChecker:
             out.append("NO_IMAGE")
         if account.platform is Platform.NOTE and not (draft.title or "").strip():
             out.append("NO_TITLE")
-        if account.ai_label not in draft.text:
+        if not any(label in draft.text for label in labels):
             out.append("NO_AI_LABEL")
         folded = unicodedata.normalize("NFKC", full + "\n" + (draft.title or "")).casefold()
         words = (*self._banned, *account.banned_words)
         if any(unicodedata.normalize("NFKC", w).casefold() in folded for w in words):
             out.append("BANNED_WORD")
+        shown = full + "\n" + (draft.title or "")
+        if hype_found(shown, account.hype_words):
+            out.append("HYPE")
+        if promo_urls(shown, account.promo_domains, account.promo_queries) and not has_pr_mark(
+            shown, account.pr_marks
+        ):
+            out.append("PROMO_WITHOUT_PR")
+        if account.tips:
+            out.extend(self._tip_reasons(draft, account.verify_days))
         scanned = "\n".join((draft.title or "", full, *draft.image_refs))
         if self._scanner.scan(scanned.encode("utf-8"), self._audit_key):
             out.append("SECRET")
@@ -113,10 +139,21 @@ class PostChecker:
         if any(BIDI_CONTROLS.intersection(part) for part in parts):
             out.append("BIDI_CONTROL")
         for earlier in self._history.texts(draft.account_id):
-            if similarity(own, earlier.replace(account.ai_label, "")) >= self._overlap:
+            if similarity(own, _without(earlier, labels)) >= self._overlap:
                 out.append("OVERLAP")
                 break
         return tuple(out)
+
+    def _tip_reasons(self, draft: Draft, verify_days: int) -> tuple[str, ...]:
+        if self._today is None:
+            return ("NO_CLOCK",)
+        today = self._today()
+        records = (draft.verification, *draft.quotes)
+        if not all(record_ok(r, today) for r in records):
+            return ("NOT_VERIFIED",)
+        if any(r is not None and is_stale(r, today, verify_days) for r in records):
+            return ("STALE",)
+        return ()
 
     def require(self, draft: Draft) -> None:
         found = self.reasons(draft)

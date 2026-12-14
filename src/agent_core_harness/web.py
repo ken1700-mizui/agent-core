@@ -30,6 +30,10 @@ tag characters, ...) is shown on the pages as a visible mark ``⟨U+XXXX⟩``, a
 page lists the ones found. Only what is shown changes: the text's SHA-256 stays that of
 the text itself, and the revise form keeps the text as it is. Direction controls are
 refused by the checker (``BIDI_CONTROL``).
+
+S4: the draft page shows a tip's check record (tool, version, day, the steps' result) and,
+for an old record, the mark 「古い」 asking for a new check; while the account's AI label is
+not picked yet (empty), the page warns.
 """
 
 from __future__ import annotations
@@ -299,7 +303,7 @@ class ApprovalWeb:
             f'<div class="card"><pre>{html.escape(visible(p.shown_text))}</pre>'
             f"{html.escape(_hidden_line(p.shown_text))}<br>"
             f"アカウント: {html.escape(account)}<br>宛先: {html.escape(p.request.destination_id)}"
-            f"<br>{label}<br>検査: {_findings(p)}"
+            f"<br>{label}{_tip_line(p)}<br>検査: {_findings(p)}"
             f'<br>本文の SHA-256: <span class="hash">{html.escape(p.text_sha256)}</span></div>'
             f'<script type="application/json" id="challenge">{challenge}</script>'
             f'<form method="post" action="/draft/{pid}/approve" class="card">'
@@ -323,12 +327,24 @@ class ApprovalWeb:
             ai_label = self._desk_label(p.request.account_id)
         except HarnessRefusedError:
             return '<span class="ng">AI ラベル: アカウントが分かりません</span>'
+        if not ai_label:  # S4: the owner has not picked one of the choices yet
+            carried = "あり" if any(x in p.draft.text for x in self._desk_labels(p)) else "無い"
+            return (
+                '<span class="ng">AI ラベル: 文がまだ選ばれていません'
+                f"(オーナーが候補から選んでください。候補の文は本文に{carried})</span>"
+            )
         if ai_label in p.draft.text:
             return f'<span class="ok">AI ラベル: あり({html.escape(ai_label)})</span>'
         return f'<span class="ng">AI ラベル: 無い({html.escape(ai_label)})</span>'
 
     def _desk_label(self, account_id: str) -> str:
         return self._desk.account_label(account_id)
+
+    def _desk_labels(self, p: Proposal) -> tuple[str, ...]:
+        try:
+            return self._desk.account_labels(p.request.account_id)
+        except HarnessRefusedError:
+            return ()
 
 
 class _LoopbackServer(ThreadingHTTPServer):
@@ -343,6 +359,26 @@ class _LoopbackServer(ThreadingHTTPServer):
 
 class _BadAnswerError(ValueError):
     pass
+
+
+def _tip_line(p: Proposal) -> str:
+    """S4: the record of the tip's check, and the old mark."""
+    record = p.draft.verification
+    if record is None:
+        return ""
+    text = (
+        f"確かめた記録: {record.tool} {record.version}・{record.checked_on.isoformat()}"
+        f"・{record.steps}"
+    )
+    line = f"<br>{html.escape(visible(text))}"
+    if p.draft.quotes:
+        line += f"<br>引用する小技の記録: {len(p.draft.quotes)} 件"
+    if "STALE" in p.checks:
+        line += (
+            '<br><span class="ng">古い: 確かめた日から日数が過ぎています。'
+            "確かめ直しが要ります</span>"
+        )
+    return line
 
 
 def _findings(p: Proposal) -> str:

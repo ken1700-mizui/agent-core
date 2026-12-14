@@ -17,6 +17,10 @@ checks the approval once more, with its own key, at its permit step.
 
 ``accept`` with ``shown_sha256`` (the approval screen) also requires that the text shown
 is the proposal's: the screen cannot change the text after it showed it.
+
+S4: a tip account's draft without the record of its check (``NOT_VERIFIED``, or
+``NO_CLOCK`` when the checker has no clock) is refused by ``propose``: it is never shown
+for approval. An old record (``STALE``) is shown, marked, and cannot be accepted.
 """
 
 from __future__ import annotations
@@ -40,6 +44,8 @@ from agent_core_harness.stop import SnsStop
 
 POST_DOMAIN = b"agent-core/v1/sns/post-approval\x00"
 DEFAULT_TTL_MS = 600_000
+# S4: findings a proposal is never made with (the draft is not shown for approval)
+_NOT_SHOWN = ("NOT_VERIFIED", "NO_CLOCK")
 
 
 @dataclass(frozen=True)
@@ -183,6 +189,10 @@ class ApprovalDesk:
     def account_label(self, account_id: str) -> str:
         return self._book.account(account_id).ai_label
 
+    def account_labels(self, account_id: str) -> tuple[str, ...]:
+        """S4: the labels a post may carry (the picked one, or every choice)."""
+        return self._book.account(account_id).labels()
+
     def _approval_for(self, request: PostRequest) -> ExactApproval:
         account = self._book.account(request.account_id)
         try:
@@ -217,6 +227,10 @@ class ApprovalDesk:
         self._stop.check(draft.account_id)
         request = self.request_for(draft, max_cost=max_cost)
         approval = self._approval_for(request)
+        checks = self._checker.reasons(draft)
+        for unshown in _NOT_SHOWN:  # S4: a tip without a record is never shown
+            if unshown in checks:
+                raise HarnessRefusedError(unshown)
         shown = draft.full_text()
         proposal = Proposal(
             proposal_id=str(approval.approval_id),
@@ -226,7 +240,7 @@ class ApprovalDesk:
             approval=approval,
             shown_text=shown,
             text_sha256=text_sha256(shown),
-            checks=self._checker.reasons(draft),
+            checks=checks,
         )
         with self._lock:
             self._pending[proposal.proposal_id] = proposal
