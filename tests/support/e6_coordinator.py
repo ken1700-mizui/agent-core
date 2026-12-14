@@ -57,7 +57,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path, PurePath
 from typing import Any
 
-from agent_core_broker.__main__ import supervision_problem
+from agent_core_broker.launch_args import supervision_problem
 from support.e6_adapters import AdapterSet, UnavailableKillObserver, _Unavailable, is_missing
 from support.e6_cases import (
     CASES,

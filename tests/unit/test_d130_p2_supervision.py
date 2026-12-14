@@ -1,11 +1,13 @@
 """D130 (carry-over 2): whether a P2 started with given arguments may serve
-a formal run (``agent_core_broker.__main__.supervision_problem``).
+a formal run (``agent_core_broker.launch_args.supervision_problem``).
 
 A formal run needs P2 serving with its supervisor. The dev environment's
 fixed-diagnostics mode (``--diagnostics-without-supervisor``, D17) is
 refused for it -- also when the supervisor is named too, and however the
-parser lets it be written. The arguments are read by ``main``'s own parser:
-nothing is started and nothing is printed. ``main`` itself is unchanged:
+parser lets it be written. The arguments are read by ``main``'s own parser
+(``launch_args.parser``, apart from ``__main__``: the E-6 coordinator reads
+P2's launch without importing the command line, D121): nothing is started
+and nothing is printed. ``main`` itself is unchanged:
 outside a formal run the diagnostics mode still serves.
 
 - S-1: the supervised P2 may serve; S-2: the diagnostics mode is refused;
@@ -18,7 +20,8 @@ from __future__ import annotations
 
 import pytest
 
-from agent_core_broker import __main__ as cli
+from agent_core_broker import __main__ as main_module
+from agent_core_broker import launch_args as cli
 
 BASE = (
     "serve", "--socket", "/run/p2.sock", "--record", "/var/lib/p2.db",
@@ -86,10 +89,11 @@ def test_s_4_not_serve_or_unparsed_is_refused(
 def test_s_5_mains_parser_is_unchanged() -> None:
     """S-5 (held): outside a formal run the diagnostics mode still parses
     as before (``main`` reads the same parser)."""
-    args = cli._parser().parse_args([*BASE, "--diagnostics-without-supervisor"])
+    assert vars(main_module)["parser"] is cli.parser
+    args = cli.parser().parse_args([*BASE, "--diagnostics-without-supervisor"])
     assert args.command == "serve"
     assert args.diagnostics_without_supervisor is True
     assert args.supervisor_socket is None
-    args = cli._parser().parse_args([*BASE, *SUPERVISOR])
+    args = cli.parser().parse_args([*BASE, *SUPERVISOR])
     assert args.diagnostics_without_supervisor is False
     assert args.supervisor_uid == 1003
