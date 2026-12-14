@@ -48,6 +48,7 @@ PASS.
 from __future__ import annotations
 
 import copy
+import inspect
 import threading
 import time
 from collections import Counter
@@ -56,6 +57,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path, PurePath
 from typing import Any
 
+from agent_core_broker.__main__ import supervision_problem
 from support.e6_adapters import AdapterSet, UnavailableKillObserver, _Unavailable, is_missing
 from support.e6_cases import (
     CASES,
@@ -637,6 +639,8 @@ def run_e6(
     progress = _Progress(kills_unread_ns=time.monotonic_ns())
     # D128 (B5): no reading of the kills waits for its observer without end
     adapters = _kills_time_limited(adapters)
+    # D130: nor any other call that would keep the run from ending
+    adapters = _calls_time_limited(adapters)
     once = _Once(finish)
     try:
         report = _run_e6(
@@ -816,6 +820,11 @@ def _run_e6(
         and isinstance(adapters.kill_observer, _RefusedKills)
         else ()
     )
+    # D130: a formal plan's P2 serves with its supervisor; its
+    # fixed-diagnostics mode (--diagnostics-without-supervisor) is refused
+    # here, and so is a launch the run adapter cannot show
+    if trust.provenance == FORMAL_PROVENANCE and "run_adapter" not in missing:
+        busy = (*busy, *_p2_supervision(adapters.run_adapter))
     if missing or busy:
         blocked = [
             CaseOutcome(p.request.case_id, p.request.receipt, "blocked", (*missing, *busy))
@@ -1082,27 +1091,163 @@ READING_OUT = "an earlier reading has not returned"
 KILL_OBSERVER_BUSY = (
     "E6_KILL_OBSERVER_BUSY: an earlier reading of the kill observer has not returned"
 )
-# D129 (B5-recheck): the kill observers one of whose readings passed its
-# limit and has not returned, by the OBSERVER (its id) -- not by the wrapper
-# of one run: the next ``run_e6`` handed the same observer finds it here.
-# Only the reading's thread is kept: while it lives it holds the observer
-# (so the id names no other object), and a call that returned is dropped at
-# the next look (the registry itself never keeps an observer alive).
-_READINGS_OUT: dict[int, threading.Thread] = {}
-_READINGS_LOCK = threading.Lock()
+
+
+# D129 (B5-recheck): the kill observers one of whose readings is out, by the
+# OBSERVER (its id) -- not by the wrapper of one run: the next ``run_e6``
+# handed the same observer finds it here. Only the reading's thread is kept:
+# while it lives it holds the observer (so the id names no other object), and
+# the registry itself never keeps an observer alive.
+# D130 (B5-recheck2): each observer has its own slot and lock (``_Slot``);
+# "no reading is out, so this one is" is decided and registered in ONE step,
+# BEFORE the reading starts (``_claim``): one reading of an observer runs at a
+# time, and a second one that overlaps it is refused at once (two overlapping
+# readings registered one over the other before, and the later one's return
+# hid the earlier one that was still out). The registration is removed only
+# by the reading's own thread when it ends (``_release``), never by a look.
+@dataclass
+class _Slot:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    thread: threading.Thread | None = None
+
+
+_READINGS_OUT: dict[int, _Slot] = {}
+_READINGS_LOCK = threading.Lock()  # guards the registry; each slot's lock its thread
+
+
+def _claim(target: Any, thread: threading.Thread) -> bool:
+    """D130: register ``thread`` as the one call of ``target`` that is out,
+    unless one is already: checked and registered in one step."""
+    with _READINGS_LOCK:
+        slot = _READINGS_OUT.setdefault(id(target), _Slot())
+        with slot.lock:
+            if slot.thread is not None:
+                return False
+            slot.thread = thread
+            return True
+
+
+def _release(target: Any, thread: threading.Thread) -> None:
+    """D130: the end of ``thread``'s call of ``target`` (only that thread's
+    own registration is removed)."""
+    with _READINGS_LOCK:
+        slot = _READINGS_OUT.get(id(target))
+        if slot is None:
+            return
+        with slot.lock:
+            if slot.thread is thread:
+                slot.thread = None
+                del _READINGS_OUT[id(target)]
 
 
 def _reading_out(observer: Any) -> bool:
-    """Whether a reading of ``observer`` that passed its limit is still out."""
+    """Whether a call of ``observer`` (D130: any of its calls, within its
+    limit or past it) has not returned."""
     with _READINGS_LOCK:
-        for key in [k for k, thread in _READINGS_OUT.items() if not thread.is_alive()]:
-            del _READINGS_OUT[key]
-        return id(observer) in _READINGS_OUT
+        slot = _READINGS_OUT.get(id(observer))
+        if slot is None:
+            return False
+        with slot.lock:
+            return slot.thread is not None
 
 
-def _note_reading_out(observer: Any, thread: threading.Thread) -> None:
-    with _READINGS_LOCK:
-        _READINGS_OUT[id(observer)] = thread
+def _call_limited(
+    target: Any,
+    fn: Callable[[], Any],
+    *,
+    limit: float,
+    name: str,
+    busy: Callable[[], BaseException],
+    late: Callable[[], BaseException],
+) -> Any:
+    """D128/D129/D130: ``fn`` (a call of ``target``) on its own daemon thread,
+    claimed for ``target`` before it starts; the caller waits ``limit`` real
+    seconds at most (``late()`` is raised then; the answer that comes later is
+    dropped). While a call of ``target`` is out, ``busy()`` is raised at once
+    and ``target`` is not asked. The answer and the call's own failure pass
+    unchanged."""
+    held: dict[str, Any] = {}
+
+    def call() -> None:
+        try:
+            held["answer"] = fn()
+        except BaseException as exc:  # noqa: BLE001 -- raised again in the caller
+            held["failure"] = exc
+        finally:
+            _release(target, thread)
+
+    thread = threading.Thread(target=call, name=name, daemon=True)
+    if not _claim(target, thread):
+        raise busy()
+    try:
+        thread.start()
+    except BaseException:
+        _release(target, thread)
+        raise
+    thread.join(limit)
+    if thread.is_alive():
+        raise late()
+    if "failure" in held:
+        raise held["failure"]
+    return held["answer"]
+
+
+_PAST_LIMIT: dict[int, set[threading.Thread]] = {}
+_PAST_LIMIT_LOCK = threading.Lock()
+
+
+def _past_limit(target: Any) -> bool:
+    """D130: whether a call of ``target`` passed its limit and has not
+    returned."""
+    with _PAST_LIMIT_LOCK:
+        return bool(_PAST_LIMIT.get(id(target)))
+
+
+def _call_open(
+    target: Any,
+    fn: Callable[[], Any],
+    *,
+    limit: float,
+    name: str,
+    busy: Callable[[], BaseException],
+    late: Callable[[], BaseException],
+) -> Any:
+    """D130: ``fn`` (a call of ``target``, an adapter other than the kill
+    observer) on its own daemon thread; the caller waits ``limit`` real
+    seconds at most (``late()`` is raised then; the answer that comes later
+    is dropped). Calls of one adapter may overlap and nest (a probe reads
+    the record while it runs); only a call that passed its limit and has not
+    returned keeps ``target`` from being asked again (``busy()`` at once).
+    The answer and the call's own failure pass unchanged."""
+    held: dict[str, Any] = {}
+    state = {"done": False}
+
+    def call() -> None:
+        try:
+            held["answer"] = fn()
+        except BaseException as exc:  # noqa: BLE001 -- raised again in the caller
+            held["failure"] = exc
+        finally:
+            with _PAST_LIMIT_LOCK:
+                state["done"] = True
+                out = _PAST_LIMIT.get(id(target))
+                if out is not None:
+                    out.discard(thread)
+                    if not out:
+                        del _PAST_LIMIT[id(target)]
+
+    if _past_limit(target):
+        raise busy()
+    thread = threading.Thread(target=call, name=name, daemon=True)
+    thread.start()
+    thread.join(limit)
+    with _PAST_LIMIT_LOCK:
+        if not state["done"]:
+            _PAST_LIMIT.setdefault(id(target), set()).add(thread)
+            raise late()
+    if "failure" in held:
+        raise held["failure"]
+    return held["answer"]
 
 
 class _TimeLimitedKills:
@@ -1120,7 +1265,11 @@ class _TimeLimitedKills:
     D129 (B5-recheck): the call that is out is remembered by the observer
     (``_READINGS_OUT``), so no other wrapper of it asks it either; and the
     observer's ``kills`` attribute is looked up on the reading's thread,
-    inside the limit (a lookup may not return any more than a call)."""
+    inside the limit (a lookup may not return any more than a call).
+
+    D130 (B5-recheck2): a reading is registered before it starts, not when
+    it passes its limit: a reading that overlaps another of the same
+    observer (another run's, within its limit) is refused at once."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
@@ -1130,26 +1279,15 @@ class _TimeLimitedKills:
 
     def kills(self, since_ns: int, until_ns: int) -> Any:
         inner = self._inner
-        if _reading_out(inner):
-            raise KillReadTimeoutError(f"{KILL_READ_TIMEOUT}: {READING_OUT}")
-        held: dict[str, Any] = {}
-
-        def call() -> None:
-            try:
-                held["answer"] = inner.kills(since_ns, until_ns)  # looked up here, as it is now
-            except BaseException as exc:  # noqa: BLE001 -- raised again in the caller
-                held["failure"] = exc
-
         limit = KILL_READ_LIMIT_S
-        thread = threading.Thread(target=call, name="e6-kill-reading", daemon=True)
-        thread.start()
-        thread.join(limit)
-        if thread.is_alive():
-            _note_reading_out(inner, thread)
-            raise KillReadTimeoutError(f"{KILL_READ_TIMEOUT} ({limit:g} s)")
-        if "failure" in held:
-            raise held["failure"]
-        return held["answer"]
+        return _call_limited(
+            inner,
+            lambda: inner.kills(since_ns, until_ns),  # looked up there, as it is now
+            limit=limit,
+            name="e6-kill-reading",
+            busy=lambda: KillReadTimeoutError(f"{KILL_READ_TIMEOUT}: {READING_OUT}"),
+            late=lambda: KillReadTimeoutError(f"{KILL_READ_TIMEOUT} ({limit:g} s)"),
+        )
 
 
 class _RefusedKills:
@@ -1178,6 +1316,118 @@ def _kills_time_limited(adapters: AdapterSet) -> AdapterSet:
     if _reading_out(observer):
         return replace(adapters, kill_observer=_RefusedKills())
     return replace(adapters, kill_observer=_TimeLimitedKills(observer))
+
+
+# D130 (the other adapters): the calls that, if they did not return, would
+# keep the run from ending, time-limited like the kill readings (D128, D129):
+# each on its own daemon thread, ``ADAPTER_CALL_LIMIT_S`` real seconds at
+# most, the late answer dropped (``_call_open``). Calls of one adapter may
+# overlap and nest (a probe reads the record while it runs); a call that
+# passed its limit and has not returned keeps the adapter from being asked
+# again (refused at once). The failure is an ``AdapterCallTimeoutError``:
+# the collection is interrupted and recorded (the case is not collected; the
+# run is never accepted on it), a probe's or a recovery's call fails like any
+# failure of the adapter. NOT time-limited (the list is
+# ``TIME_LIMITED_CALLS``): the run adapter's calls (each carries its own
+# deadline and the external emergency stop outside the VM is their
+# enforcement), the P1 journal reader (it reads P1's journal through a
+# connection usable only on the thread that opened it; SQLite's own busy
+# timeout bounds its wait), the run's ``finish``, the record reading of the
+# run (``DiagnosticSource``) and the trusted collector.
+ADAPTER_CALL_LIMIT_S = 10.0
+ADAPTER_CALL_TIMEOUT = "the adapter's call passed its time limit"
+CALL_OUT = "an earlier call of the adapter passed its time limit and has not returned"
+TIME_LIMITED_CALLS: dict[str, frozenset[str]] = {
+    "trace_source": frozenset({"start", "stop", "is_active"}),
+    "unit_inspector": frozenset({"invocation_id", "result_of"}),
+    "admission_prober": frozenset({"probe", "head", "events"}),
+    "fault_adapter": frozenset({"apply", "restore", "is_active"}),
+    "dispatch_monitor": frozenset({"mark", "identify"}),
+}
+_ABSENT = object()
+
+
+class AdapterCallTimeoutError(Exception):
+    """D130: a time-limited call of an adapter did not return within its
+    limit, or was refused because an earlier call of it is out."""
+
+
+class _TimeLimitedCalls:
+    """D130: an adapter whose listed calls are time-limited. The method is
+    looked up on the call's thread, inside the limit (D129 G); every other
+    attribute passes unchanged. A listed name the adapter does not have
+    stays absent (``getattr(..., None)`` still finds nothing)."""
+
+    def __init__(self, inner: Any, label: str, methods: frozenset[str]) -> None:
+        self._inner, self._label, self._methods = inner, label, methods
+
+    def __getattr__(self, name: str) -> Any:
+        inner = self._inner
+        if name not in self._methods:
+            return getattr(inner, name)
+        if inspect.getattr_static(inner, name, _ABSENT) is _ABSENT:
+            getattr(inner, name)  # one made on demand is there; an absent one raises
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            limit = ADAPTER_CALL_LIMIT_S
+            what = f"{self._label}.{name}"
+            return _call_open(
+                inner,
+                lambda: getattr(inner, name)(*args, **kwargs),
+                limit=limit,
+                name=f"e6-call-{what}",
+                busy=lambda: AdapterCallTimeoutError(f"{ADAPTER_CALL_TIMEOUT}: {what}: {CALL_OUT}"),
+                late=lambda: AdapterCallTimeoutError(
+                    f"{ADAPTER_CALL_TIMEOUT}: {what} ({limit:g} s)"
+                ),
+            )
+
+        return call
+
+
+P2_LAUNCH_UNKNOWN = "E6_P2_LAUNCH_UNKNOWN"
+P2_WITHOUT_SUPERVISOR = "E6_P2_WITHOUT_SUPERVISOR"
+
+
+def _p2_supervision(run_adapter: Any) -> tuple[str, ...]:
+    """D130: why a formal plan may not start on the P2 the run adapter shows
+    (empty: it may). ``p2_launch()`` gives P2's arguments after its program
+    (``agent_core_broker``), as P2 was started; asked within
+    ``ADAPTER_CALL_LIMIT_S`` (the run adapter's other calls carry their own
+    deadlines). An adapter without it, one that fails, does not answer in
+    time or answers anything but a list of strings: ``P2_LAUNCH_UNKNOWN``;
+    a P2 that does not serve with its supervisor (``supervision_problem``):
+    ``P2_WITHOUT_SUPERVISOR``. Either refuses the plan at its start."""
+    what = "run_adapter.p2_launch"
+    try:
+        argv = _call_open(
+            run_adapter,
+            lambda: run_adapter.p2_launch(),
+            limit=ADAPTER_CALL_LIMIT_S,
+            name=f"e6-call-{what}",
+            busy=lambda: AdapterCallTimeoutError(f"{ADAPTER_CALL_TIMEOUT}: {what}: {CALL_OUT}"),
+            late=lambda: AdapterCallTimeoutError(
+                f"{ADAPTER_CALL_TIMEOUT}: {what} ({ADAPTER_CALL_LIMIT_S:g} s)"
+            ),
+        )
+        if not isinstance(argv, (list, tuple)) or not all(isinstance(a, str) for a in argv):
+            raise TypeError(f"P2's launch is not a list of strings: {type(argv).__name__}")
+    except Exception as exc:  # noqa: BLE001 -- recorded: the plan is refused
+        return (f"{P2_LAUNCH_UNKNOWN}: {type(exc).__name__}: {exc}",)
+    problem = supervision_problem(argv)
+    return (f"{P2_WITHOUT_SUPERVISOR}: {problem}",) if problem is not None else ()
+
+
+def _calls_time_limited(adapters: AdapterSet) -> AdapterSet:
+    """D130: the run's adapters with the calls of ``TIME_LIMITED_CALLS``
+    time-limited (a missing adapter is left as it is: still reported
+    missing)."""
+    changes = {
+        name: _TimeLimitedCalls(getattr(adapters, name), name, methods)
+        for name, methods in TIME_LIMITED_CALLS.items()
+        if not is_missing(getattr(adapters, name))
+    }
+    return replace(adapters, **changes)
 
 
 @dataclass

@@ -8,10 +8,13 @@ others. Prints ``serving`` once the socket accepts connections.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import os
 import stat
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from agent_core.types.ids import BrokerInstanceId, SiteId
@@ -42,7 +45,7 @@ def _instance() -> BrokerInstanceId:
     return BrokerInstanceId.compose(SITE, time.time_ns() // 1_000_000, random_bits)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent_core_broker")
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
@@ -66,7 +69,47 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--supervisor-key-file", type=Path, default=None)
     serve.add_argument("--supervisor-uid", type=int, default=None)
     serve.add_argument("--diagnostics-without-supervisor", action="store_true")
-    args = parser.parse_args(argv)
+    return parser
+
+
+# D130: why a P2 started with given arguments may not serve a formal run
+NOT_SERVE = "P2 was not started with serve"
+UNPARSED = "P2's arguments do not parse"
+WITHOUT_SUPERVISOR = "P2 serves without a supervisor (--diagnostics-without-supervisor)"
+NO_SUPERVISOR = (
+    "P2 serves with no supervisor (--supervisor-socket, --supervisor-key-file, --supervisor-uid)"
+)
+
+
+def supervision_problem(argv: Sequence[str]) -> str | None:
+    """D130: why a P2 started with ``argv`` (its arguments after the program,
+    as ``main`` takes them) may not serve a formal run, or None. A formal run
+    needs P2 serving with its supervisor; the dev environment's
+    fixed-diagnostics mode (``--diagnostics-without-supervisor``, D17) is
+    refused, also when the supervisor is named too. The arguments are read by
+    ``main``'s own parser (an abbreviation means what it means there);
+    nothing is started and nothing is printed."""
+    args_list = list(argv)
+    if not args_list or args_list[0] != "serve":
+        return NOT_SERVE
+    try:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            args = _parser().parse_args(args_list)
+    except SystemExit:
+        return UNPARSED
+    if args.diagnostics_without_supervisor:
+        return WITHOUT_SUPERVISOR
+    if (
+        args.supervisor_socket is None
+        or args.supervisor_key_file is None
+        or args.supervisor_uid is None
+    ):
+        return NO_SUPERVISOR
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
     if args.command == "init":
         ExecutionRecord.create(args.record, _key(args.key_file)).close()
         print("record created")

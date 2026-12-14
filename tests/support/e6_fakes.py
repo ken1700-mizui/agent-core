@@ -424,6 +424,15 @@ def target_of(receipt: str) -> str:
     return parent_name(ReceiptId(receipt))
 
 
+# D130: a P2 serving with its supervisor (what a formal run needs)
+SUPERVISED_P2 = (
+    "serve", "--socket", "/run/agent-core/p2.sock", "--record", "/var/lib/agent-core/p2.db",
+    "--key-file", "/etc/agent-core/p2.key", "--p1-uid", "1001", "--backend", "docker",
+    "--supervisor-socket", "/run/agent-core/ds.sock",
+    "--supervisor-key-file", "/etc/agent-core/ds-client.key", "--supervisor-uid", "1003",
+)  # fmt: skip
+
+
 @dataclass
 class FakeRun:
     """The bounded-lifecycle adapter (``e6_evidence.RunAdapter``) with an
@@ -437,6 +446,12 @@ class FakeRun:
     armed: list[str] = field(default_factory=list)  # tokens never verified released
     arms: int = 0
     disarm_takes: float = 0.0  # D67: synthetic seconds a release uses (after the check)
+    p2_args: tuple[str, ...] = ()  # D130: P2's launch; () is SUPERVISED_P2
+
+    def p2_launch(self) -> list[str]:
+        """D130: P2's arguments after its program, as P2 was started."""
+        self.calls.append("p2_launch")
+        return list(self.p2_args or SUPERVISED_P2)
 
     def arm_emergency_stop(self, until: float) -> str:
         self.calls.append("arm")
