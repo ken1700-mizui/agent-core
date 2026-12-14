@@ -356,23 +356,27 @@ def test_t14_the_planner_pairs_a_free_tip_with_a_paid_article(w: World) -> None:
 
 
 def test_t15_the_price_is_the_owners(w: World) -> None:
+    # S5 (P141 note 4): the price is the owner's signed PRICE record of a recorded pair;
+    # the page has no setter (``with_price`` is gone)
     p = w.planner.pair(w.book.account("acct-t"), w.book.account("acct-n"), (Topic("t"),), 1)[0]
     _, paid = w.writer.write_pair(p, w.book.account("acct-t"), w.book.account("acct-n"), checked())
     page = _note(w, paid)
-    priced = page.with_price(980)
+    w.record_pair("acct-t", "acct-n", "t")
+    w.set_price("acct-n", p.pair_id, 980)
+    priced = _note(w, paid)
     assert priced.price == 980
     assert "値段: 980 円" in priced.text()
     assert page.price is None
     for bad in (0, -5, True, 1.5, "980"):
         with pytest.raises(HarnessRefusedError) as exc:
-            page.with_price(bad)
+            w.set_price("acct-n", p.pair_id, bad)
         assert exc.value.reason == "BAD_PRICE"
     unpaid = _note(w, replace(paid, pair_id=None, text=paid.text.replace(PAID_MARK, "--")))
     assert not unpaid.paid
     assert "値段" not in unpaid.text()
     with pytest.raises(HarnessRefusedError) as exc:
-        unpaid.with_price(500)
-    assert exc.value.reason == "NOT_PAID"
+        w.set_price("acct-t", p.pair_id, 500)  # not a note account
+    assert exc.value.reason == "BAD_PRICE"
 
 
 def test_t16_a_paid_page_needs_one_paid_mark(w: World) -> None:

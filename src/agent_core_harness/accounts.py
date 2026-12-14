@@ -26,6 +26,14 @@ lead to a note account's paid articles at a rate (``note_guide_percent``). The A
 has three default choices; the owner picks one with a LABEL record (one of the choices
 only), and until then ``ai_label`` is empty.
 
+S5 (P141): two more owner-signed records. ``PAIR`` records a free tip and its paid
+article (``tips.pair_id`` of the two accounts and the title; a Threads account and the
+note account it names, of the same owner); only a recorded pair is sent. ``PRICE`` sets
+the price of a recorded pair's paid article (a whole number of yen, 1 to
+``tips.MAX_PRICE_YEN``; a later record replaces it): a note page shows only this price.
+An AI label choice and the picked label have at least ``tips.MIN_LABEL_CHARS`` visible
+characters (at ``ACCOUNT`` and again at ``LABEL``).
+
 Each account has its own approver key and its own destination: no two accounts share
 either, so an approval or a destination of one account is never valid for another.
 """
@@ -36,6 +44,7 @@ import json
 import re
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Protocol
 
@@ -44,7 +53,15 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from agent_core.spend.types import Signature
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.store import Journal, MemoryJournal, keep
-from agent_core_harness.tips import AI_LABEL_CHOICES, DEFAULT_VERIFY_DAYS, MAX_VERIFY_DAYS
+from agent_core_harness.tips import (
+    AI_LABEL_CHOICES,
+    DEFAULT_VERIFY_DAYS,
+    MAX_PRICE_YEN,
+    MAX_VERIFY_DAYS,
+    MIN_LABEL_CHARS,
+    label_ok,
+    pair_id,
+)
 
 BOOK_DOMAIN = b"agent-core/v1/sns/account-book\x00"
 
@@ -119,6 +136,11 @@ class Account(BaseModel):
             raise ValueError("a note account has no destination; every other account has one")
         if not self.ai_label_choices:
             raise ValueError("an account has at least one AI label choice")
+        # S5: a label a post must carry has enough characters to be seen
+        if not all(label_ok(c) for c in self.ai_label_choices) or (
+            self.ai_label and not label_ok(self.ai_label)
+        ):
+            raise ValueError(f"an AI label has at least {MIN_LABEL_CHARS} visible characters")
         if self.note_account_id is not None and self.platform is not Platform.THREADS:
             raise ValueError("only a Threads account leads to note articles")
 
@@ -153,6 +175,31 @@ def limit_document(account_id: str, daily_limit: int) -> dict[str, object]:
 def label_document(account_id: str, ai_label: str) -> dict[str, object]:
     """S4: the owner's pick of an account's AI label (one of its choices)."""
     return {"account_id": account_id, "ai_label": ai_label}
+
+
+def pair_document(
+    pair: str, free_account_id: str, paid_account_id: str, title: str
+) -> dict[str, object]:
+    """S5: the owner's record of a free tip and its paid article."""
+    return {
+        "pair_id": pair,
+        "free_account_id": free_account_id,
+        "paid_account_id": paid_account_id,
+        "title": title,
+    }
+
+
+def price_document(account_id: str, pair: str, yen: object) -> dict[str, object]:
+    """S5: the owner's price of a recorded pair's paid article."""
+    return {"account_id": account_id, "pair_id": pair, "yen": yen}
+
+
+@dataclass(frozen=True)
+class RecordedPair:
+    pair_id: str
+    free_account_id: str
+    paid_account_id: str
+    title: str
 
 
 ALL = "ALL"  # S2: the scope of a stop of the whole harness
@@ -204,6 +251,8 @@ class AccountBook:
         self._limits: dict[str, int] = {}
         self._stops: dict[str, str] = {}
         self._held: dict[str, str] = {}  # S3: stops held whose records are not kept yet
+        self._pairs: dict[str, RecordedPair] = {}  # S5
+        self._prices: dict[tuple[str, str], int] = {}  # S5
         self._records: list[tuple[int, str, dict[str, object], Signature]] = []
         self._lock = threading.Lock()
         for record in self._journal.records():
@@ -242,6 +291,18 @@ class AccountBook:
         with self._lock:
             self._known_live()
             self._change("LABEL", label_document(account_id, ai_label), owner_signature)
+
+    def record_pair(self, document: dict[str, object], *, owner_signature: Signature) -> None:
+        """S5: record a free tip and its paid article, on the owner's signature only."""
+        with self._lock:
+            self._known_live()
+            self._change("PAIR", dict(document), owner_signature)
+
+    def set_price(self, document: dict[str, object], *, owner_signature: Signature) -> None:
+        """S5: the price of a recorded pair's paid article, on the owner's signature only."""
+        with self._lock:
+            self._known_live()
+            self._change("PRICE", dict(document), owner_signature)
 
     def stop(
         self,
@@ -353,6 +414,10 @@ class AccountBook:
             return self._check_limit(seq, document, sig)
         if kind == "LABEL":
             return self._check_label(seq, document, sig)
+        if kind == "PAIR":
+            return self._check_pair(seq, document, sig)
+        if kind == "PRICE":
+            return self._check_price(seq, document, sig)
         if kind in ("STOP", "RESUME"):
             return self._check_stop(kind, seq, document, sig)
         raise HarnessRefusedError("BOOK_RECORD_BROKEN")
@@ -419,10 +484,68 @@ class AccountBook:
             raise HarnessRefusedError("UNKNOWN_ACCOUNT")
         if not isinstance(ai_label, str) or ai_label not in found.ai_label_choices:
             raise HarnessRefusedError("BAD_LABEL")
+        if not label_ok(ai_label):  # S5: on its own, whatever the choices hold
+            raise HarnessRefusedError("BAD_LABEL")
         self._owner_signed("LABEL", seq, document, sig)
 
         def apply() -> None:
             self._accounts[account_id] = found.model_copy(update={"ai_label": ai_label})
+
+        return apply
+
+    def _check_pair(
+        self, seq: int, document: dict[str, object], sig: Signature
+    ) -> Callable[[], None]:
+        keys = {"pair_id", "free_account_id", "paid_account_id", "title"}
+        values = [document.get(k) for k in ("pair_id", "free_account_id", "paid_account_id")]
+        title = document.get("title")
+        if set(document) != keys or not all(isinstance(v, str) for v in (*values, title)):
+            raise HarnessRefusedError("BAD_PAIR")
+        pair, free_id, paid_id = (str(v) for v in values)
+        if not isinstance(title, str) or not title.strip() or len(title) > 200:
+            raise HarnessRefusedError("BAD_PAIR")
+        free, paid = self._accounts.get(free_id), self._accounts.get(paid_id)
+        if free is None or paid is None:
+            raise HarnessRefusedError("UNKNOWN_ACCOUNT")
+        if (
+            free.platform is not Platform.THREADS
+            or paid.platform is not Platform.NOTE
+            or free.note_account_id != paid.account_id
+            or free.owner != paid.owner
+            or pair != pair_id(free_id, paid_id, title)
+        ):
+            raise HarnessRefusedError("BAD_PAIR")
+        if pair in self._pairs:
+            raise HarnessRefusedError("PAIR_TAKEN")
+        self._owner_signed("PAIR", seq, document, sig)
+
+        def apply() -> None:
+            self._pairs[pair] = RecordedPair(pair, free_id, paid_id, title)
+
+        return apply
+
+    def _check_price(
+        self, seq: int, document: dict[str, object], sig: Signature
+    ) -> Callable[[], None]:
+        account_id, pair, yen = (document.get(k) for k in ("account_id", "pair_id", "yen"))
+        if set(document) != {"account_id", "pair_id", "yen"}:
+            raise HarnessRefusedError("BAD_PRICE")
+        if not isinstance(account_id, str) or not isinstance(pair, str):
+            raise HarnessRefusedError("BAD_PRICE")
+        if type(yen) is not int or not 1 <= yen <= MAX_PRICE_YEN:
+            raise HarnessRefusedError("BAD_PRICE")
+        found = self._accounts.get(account_id)
+        if found is None:
+            raise HarnessRefusedError("UNKNOWN_ACCOUNT")
+        if found.platform is not Platform.NOTE:
+            raise HarnessRefusedError("BAD_PRICE")
+        recorded = self._pairs.get(pair)
+        if recorded is None or recorded.paid_account_id != account_id:
+            raise HarnessRefusedError("UNKNOWN_PAIR")
+        self._owner_signed("PRICE", seq, document, sig)
+
+        def apply() -> None:
+            self._prices[(account_id, pair)] = yen
 
         return apply
 
@@ -472,6 +595,14 @@ class AccountBook:
     def limit(self, account_id: str) -> int:
         self.account(account_id)
         return self._limits[account_id]
+
+    def pair(self, pair: str) -> RecordedPair | None:
+        """S5: the owner's record of ``pair``, or None."""
+        return self._pairs.get(pair)
+
+    def price(self, account_id: str, pair: str) -> int | None:
+        """S5: the owner's price of ``pair``'s paid article, or None."""
+        return self._prices.get((account_id, pair))
 
     def account_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._accounts))

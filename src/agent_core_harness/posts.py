@@ -5,6 +5,11 @@ Threads takes ``text``, Instagram ``caption`` and ``image_ref``. The text a read
 the draft's text, then its hashtags on a line of their own. Character and hashtag limits
 are this skeleton's values (Threads 500 characters, Instagram 2,200 and 30 hashtags; not
 checked against the platforms' current documents, which this session does not read).
+
+S5 (P141 note 5): a draft with records (its check, the tips it quotes) carries their hash
+(``check_sha256``, ``tips.records_sha256``) in its body: the approval binds the body, so
+a record changed after the approval makes another request, refused before the send. A
+draft without records keeps the body it had.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from dataclasses import dataclass
 
 from agent_core_harness.accounts import Account, Platform
 from agent_core_harness.errors import HarnessRefusedError
-from agent_core_harness.tips import Verification
+from agent_core_harness.tips import Verification, records_sha256
 
 PATHS: dict[Platform, str] = {
     Platform.THREADS: "/v1/threads/posts",
@@ -74,6 +79,9 @@ def post_body(account: Account, draft: Draft) -> bytes:
         }
     else:
         raise HarnessRefusedError("MANUAL_ONLY")
+    check_sha256 = records_sha256(draft)
+    if check_sha256 is not None:
+        document["check_sha256"] = check_sha256
     return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
     )

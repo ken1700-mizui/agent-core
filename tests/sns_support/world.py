@@ -14,9 +14,8 @@ verifiers only.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +41,8 @@ from agent_core_harness.accounts import (
     default_limit,
     label_document,
     limit_document,
+    pair_document,
+    price_document,
     resume_document,
     stop_document,
 )
@@ -54,6 +55,7 @@ from agent_core_harness.publisher import PostLog, Publisher
 from agent_core_harness.roles import Collector, Planner, Writer
 from agent_core_harness.stop import SnsRuns, SnsStop
 from agent_core_harness.store import FileOps, SnsFolder, SnsMarkFolder
+from agent_core_harness.tips import pair_id, tokyo_today
 from pre3a_support.chain import (
     _ID_SITE,
     _ID_TS,
@@ -219,6 +221,18 @@ class World:
             label,
             owner_signature=self.owner_signs("LABEL", label_document(account_id, label)),
         )
+
+    def record_pair(self, free_account_id: str, paid_account_id: str, title: str) -> str:
+        """S5: the owner records a free tip and its paid article; the pair's id."""
+        pair = pair_id(free_account_id, paid_account_id, title)
+        document = pair_document(pair, free_account_id, paid_account_id, title)
+        self.book.record_pair(document, owner_signature=self.owner_signs("PAIR", document))
+        return pair
+
+    def set_price(self, account_id: str, pair: str, yen: object) -> None:
+        """S5: the owner prices a recorded pair's paid article."""
+        document = price_document(account_id, pair, yen)
+        self.book.set_price(document, owner_signature=self.owner_signs("PRICE", document))
 
     def stop(self, scope: str, reason: str = "owner") -> None:
         self.stop_with(scope, reason, self.owner_signs("STOP", stop_document(scope, reason)))
@@ -506,11 +520,6 @@ def tip_accounts() -> tuple[tuple[Account, HmacSha256Signer], ...]:
     return ((free, approver("t")), (paid, approver("n")))
 
 
-def _utc_day(wall: Any) -> Callable[[], date]:
-    """The checker's clock: the wall clock's UTC day (it reaches the wall clock only)."""
-    return lambda: wall.now().astimezone(UTC).date()
-
-
 def _build(
     chain: Chain,
     *,
@@ -539,7 +548,7 @@ def _build(
         audit_key=AUDIT_KEY,
         history=log,
         banned_words=BANNED,
-        today=_utc_day(chain.wall),
+        today=tokyo_today(chain.wall),  # S5: the reader's day, Asia/Tokyo
     )
 
     hasher = RequestHashOf(chain.registry)

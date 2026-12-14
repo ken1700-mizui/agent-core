@@ -21,6 +21,16 @@ Reasons (all are reported, the first is raised by ``require``):
   ``NOT_VERIFIED`` (the draft, or a tip it quotes, has no record of a passed check of a
   day not after today) and ``STALE`` (a record older than the account's ``verify_days``).
   Without a clock (``today``) a tip account's draft is ``NO_CLOCK``.
+- S5 (P141): the text is read as the PEP sends it (``tips.canonical``: format characters
+  removed) for the AI label, banned words, hype, promotional URLs and PR marks. A PR mark
+  counts only in what the platform gets (Threads and Instagram: the text and hashtags;
+  note: the title too, its page shows it), and not inside a URL. The records are checked
+  on every draft that has one, quotes tips or belongs to a pair, whatever the account's
+  ``tips``. ``BAD_GUIDE``: a guide line (``tips.guide_lines``) on a draft of no pair, of
+  an account that leads to no note account, to another owner's, or to a URL other than
+  the account's ``note_url``. ``GUIDE_RATE``: one more guided post would put the guided
+  share of the account's counted posts (the post log) over its ``note_guide_percent``,
+  rounded up. The clock (``today``) gives the day in Asia/Tokyo (``tips.tokyo_today``).
 """
 
 from __future__ import annotations
@@ -31,10 +41,20 @@ from collections.abc import Callable, Iterable
 from datetime import date
 from typing import Protocol
 
-from agent_core_harness.accounts import AccountBook, Platform
+from agent_core_harness.accounts import Account, AccountBook, Platform
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.posts import MAX_CHARS, MAX_HASHTAGS, Draft
-from agent_core_harness.tips import has_pr_mark, hype_found, is_stale, promo_urls, record_ok
+from agent_core_harness.tips import (
+    canonical,
+    guide_lines,
+    guide_urls,
+    has_pr_mark,
+    hype_found,
+    is_stale,
+    promo_urls,
+    record_ok,
+    without_urls,
+)
 
 DEFAULT_OVERLAP = 0.6
 _HASHTAG = re.compile(r"^#\w{1,50}$")
@@ -104,7 +124,9 @@ class PostChecker:
         out: list[str] = []
         full = draft.full_text()
         labels = account.labels()
-        own = _without(draft.text, labels)
+        text = canonical(draft.text)  # S5: as the PEP sends it
+        sent_labels = tuple(canonical(label) for label in labels)
+        own = _without(text, sent_labels)
         if not own.strip():
             out.append("EMPTY")
         if len(full) > MAX_CHARS[account.platform]:
@@ -117,21 +139,24 @@ class PostChecker:
             out.append("NO_IMAGE")
         if account.platform is Platform.NOTE and not (draft.title or "").strip():
             out.append("NO_TITLE")
-        if not any(label in draft.text for label in labels):
+        if not any(label in text for label in sent_labels):
             out.append("NO_AI_LABEL")
-        folded = unicodedata.normalize("NFKC", full + "\n" + (draft.title or "")).casefold()
-        words = (*self._banned, *account.banned_words)
-        if any(unicodedata.normalize("NFKC", w).casefold() in folded for w in words):
-            out.append("BANNED_WORD")
         shown = full + "\n" + (draft.title or "")
+        folded = unicodedata.normalize("NFKC", canonical(shown)).casefold()
+        words = (*self._banned, *account.banned_words)
+        if any(unicodedata.normalize("NFKC", canonical(w)).casefold() in folded for w in words):
+            out.append("BANNED_WORD")
         if hype_found(shown, account.hype_words):
             out.append("HYPE")
+        # S5: the mark counts only in what the platform gets, and not inside a URL
+        sent = shown if account.platform is Platform.NOTE else full
         if promo_urls(shown, account.promo_domains, account.promo_queries) and not has_pr_mark(
-            shown, account.pr_marks
+            without_urls(sent), account.pr_marks
         ):
             out.append("PROMO_WITHOUT_PR")
-        if account.tips:
+        if account.tips or draft.verification is not None or draft.quotes or draft.pair_id:
             out.extend(self._tip_reasons(draft, account.verify_days))
+        out.extend(self._guide_reasons(draft, account))
         scanned = "\n".join((draft.title or "", full, *draft.image_refs))
         if self._scanner.scan(scanned.encode("utf-8"), self._audit_key):
             out.append("SECRET")
@@ -139,10 +164,36 @@ class PostChecker:
         if any(BIDI_CONTROLS.intersection(part) for part in parts):
             out.append("BIDI_CONTROL")
         for earlier in self._history.texts(draft.account_id):
-            if similarity(own, _without(earlier, labels)) >= self._overlap:
+            if similarity(own, _without(canonical(earlier), sent_labels)) >= self._overlap:
                 out.append("OVERLAP")
                 break
         return tuple(out)
+
+    def _guide_reasons(self, draft: Draft, account: Account) -> tuple[str, ...]:
+        """S5: a guide goes only to the same owner's paired note account, at its rate."""
+        lines = guide_lines(draft.text)
+        if not lines or account.platform is Platform.NOTE:  # a paid article guides no one
+            return ()
+        partner = None
+        if account.platform is Platform.THREADS and account.note_account_id is not None:
+            try:
+                partner = self._book.account(account.note_account_id)
+            except HarnessRefusedError:
+                partner = None
+        allowed = set(guide_urls(account.note_url)) if account.note_url else set()
+        if (
+            partner is None
+            or partner.platform is not Platform.NOTE
+            or partner.owner != account.owner
+            or not draft.pair_id
+            or any(url not in allowed for line in lines for url in guide_urls(line))
+        ):
+            return ("BAD_GUIDE",)
+        earlier = tuple(self._history.texts(draft.account_id))
+        guided = sum(1 for t in earlier if guide_lines(t))
+        if (guided + 1) * 100 > (len(earlier) + 1) * account.note_guide_percent + 99:
+            return ("GUIDE_RATE",)
+        return ()
 
     def _tip_reasons(self, draft: Draft, verify_days: int) -> tuple[str, ...]:
         if self._today is None:

@@ -14,6 +14,9 @@ post's last record decides its stage, and ``SENT``, ``STARTED`` and ``UNKNOWN`` 
 toward the limit. So a post whose process ended in the middle counts after the restart.
 S3: an answer after a send attempt that cannot say nothing was sent is kept as
 ``UNKNOWN`` (``_kept``).
+S5 (P141 note 3): a post of a pair goes only when the pair is the owner's ``PAIR`` record
+of this account and the note account it leads to (``PAIR_UNKNOWN`` otherwise); the
+checker, run again here, checks the guide's target and rate against the post log.
 """
 
 from __future__ import annotations
@@ -168,6 +171,14 @@ class Publisher:
             if request.body != post_body(account, draft):
                 raise HarnessRefusedError("BODY_MISMATCH")
             self._checker.require(draft)
+            if draft.pair_id is not None:  # S5: only the owner's recorded pair
+                recorded = self._book.pair(draft.pair_id)
+                if (
+                    recorded is None
+                    or recorded.free_account_id != account.account_id
+                    or recorded.paid_account_id != account.note_account_id
+                ):
+                    raise HarnessRefusedError("PAIR_UNKNOWN")
             post_id = str(post.signed.approval.approval_id)
             if self._log.counted(post_id):  # a refused attempt may be tried again
                 raise HarnessRefusedError("ALREADY_POSTED")

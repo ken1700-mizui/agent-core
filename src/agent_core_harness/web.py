@@ -34,6 +34,12 @@ refused by the checker (``BIDI_CONTROL``).
 S4: the draft page shows a tip's check record (tool, version, day, the steps' result) and,
 for an old record, the mark 「古い」 asking for a new check; while the account's AI label is
 not picked yet (empty), the page warns.
+
+S5 (P141 low 1, note 5): the PEP removes format characters before the send (the same rule
+as ``tips.canonical``). Every such character (variation selectors too) is shown as
+``⟨U+XXXX⟩``, and the draft page says which ones the send removes (「送る時に除く字」, or
+「なし」). The page also shows the hash of the tip's records, which the approved body
+carries (``check_sha256``).
 """
 
 from __future__ import annotations
@@ -57,6 +63,8 @@ from agent_core.spend.types import Signature
 from agent_core.types.safety import SignedApproval
 from agent_core_harness.approval import ApprovalDesk, DeviceApproval, Proposal
 from agent_core_harness.errors import HarnessRefusedError
+from agent_core_harness.tips import records_sha256
+from agent_core_textscan.text import is_format_char
 
 LOOPBACK = {"127.0.0.1": socket.AF_INET, "::1": socket.AF_INET6}
 MAX_FORM_BYTES = 64 * 1024
@@ -302,6 +310,7 @@ class ApprovalWeb:
         inner = (
             f'<div class="card"><pre>{html.escape(visible(p.shown_text))}</pre>'
             f"{html.escape(_hidden_line(p.shown_text))}<br>"
+            f"{html.escape(_removed_line(p.shown_text))}<br>"
             f"アカウント: {html.escape(account)}<br>宛先: {html.escape(p.request.destination_id)}"
             f"<br>{label}{_tip_line(p)}<br>検査: {_findings(p)}"
             f'<br>本文の SHA-256: <span class="hash">{html.escape(p.text_sha256)}</span></div>'
@@ -373,6 +382,9 @@ def _tip_line(p: Proposal) -> str:
     line = f"<br>{html.escape(visible(text))}"
     if p.draft.quotes:
         line += f"<br>引用する小技の記録: {len(p.draft.quotes)} 件"
+    sha = records_sha256(p.draft)
+    if sha is not None:  # S5: the approved body carries it
+        line += f'<br>記録の SHA-256: <span class="hash">{html.escape(sha)}</span>'
     if "STALE" in p.checks:
         line += (
             '<br><span class="ng">古い: 確かめた日から日数が過ぎています。'
@@ -402,12 +414,21 @@ def _device_answer(text: str) -> DeviceApproval:
 def _hidden(char: str) -> bool:
     if char in "\n\t":
         return False
-    return unicodedata.category(char) in ("Cf", "Cc", "Zl", "Zp")
+    return unicodedata.category(char) in ("Cf", "Cc", "Zl", "Zp") or is_format_char(char)
 
 
 def visible(text: str) -> str:
     """S3: ``text`` with each character that cannot be seen shown as ``⟨U+XXXX⟩``."""
     return "".join(f"⟨U+{ord(c):04X}⟩" if _hidden(c) else c for c in text)
+
+
+def _removed_line(text: str) -> str:
+    """S5: the characters the send removes (the PEP's canonical form)."""
+    found = Counter(f"U+{ord(c):04X}" for c in text if is_format_char(c))
+    if not found:
+        return "送る時に除く字: なし"
+    listed = "、".join(f"{code} x{n}" for code, n in sorted(found.items()))
+    return f"送る時に除く字: {listed}(送る本文はこの字を除いた文です)"
 
 
 def _hidden_line(text: str) -> str:

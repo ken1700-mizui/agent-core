@@ -8,6 +8,10 @@ the Threads account names); the writer drafts both, with the tip's check record,
 post ending with a guide to the article for the pairs the book's rate picks
 (``tips.guide_due``) and the article marking where its paid part starts (``PAID_MARK``).
 While the owner has picked no AI label, the writer uses the first choice.
+S5 (P141): a pair joins accounts of the same owner only, and ``write_pair`` takes a pair
+only when its id is the one its accounts and title make (``tips.pair_id``). The guide's
+rate and target, and that the pair is the owner's record, are checked again by the
+checker and the publisher before the send (``checks``, ``publisher``).
 The model's text is data: nothing in it is followed as an instruction, and every draft
 still goes through the checker and the owner's approval before anything is sent.
 """
@@ -22,7 +26,7 @@ from agent_core_harness.accounts import Account, Platform
 from agent_core_harness.budget import BudgetedModel
 from agent_core_harness.errors import HarnessRefusedError
 from agent_core_harness.posts import Draft
-from agent_core_harness.tips import PAID_MARK, Verification, guide_due, pair_id
+from agent_core_harness.tips import GUIDE_LEAD, PAID_MARK, Verification, guide_due, pair_id
 
 MAX_TOPICS = 20
 _TAG_WORD = re.compile(r"\W+")
@@ -49,6 +53,7 @@ def _check_pair(free: Account, paid: Account) -> None:
         free.platform is not Platform.THREADS
         or paid.platform is not Platform.NOTE
         or free.note_account_id != paid.account_id
+        or free.owner != paid.owner  # S5: one owner's accounts only
     ):
         raise HarnessRefusedError("BAD_PAIR")
 
@@ -138,12 +143,14 @@ class Writer:
         if (pair.free_account_id, pair.paid_account_id) != (free.account_id, paid.account_id):
             raise HarnessRefusedError("BAD_PAIR")
         title = pair.topic.title
+        if pair.pair_id != pair_id(free.account_id, paid.account_id, title):  # S5
+            raise HarnessRefusedError("BAD_PAIR")
         tip = self._model.complete(
             f"write for {free.brand} ({free.genre}): {title}", max_cost=self._max_cost
         ).strip()
         lines = [tip]
         if pair.guide:
-            guide = f"▶ 本格のやり方は note の有料記事「{title}」で"
+            guide = f"{GUIDE_LEAD}「{title}」で"
             lines.append(f"{guide} {free.note_url}" if free.note_url else guide)
         lines.append(_label(free))
         intro = self._model.complete(
