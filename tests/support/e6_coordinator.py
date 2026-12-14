@@ -1332,17 +1332,19 @@ def _kills_time_limited(adapters: AdapterSet) -> AdapterSet:
 # deadline and the external emergency stop outside the VM is their
 # enforcement), the P1 journal reader (it reads P1's journal through a
 # connection usable only on the thread that opened it; SQLite's own busy
-# timeout bounds its wait), the run's ``finish``, the record reading of the
-# run (``DiagnosticSource``) and the trusted collector.
+# timeout bounds its wait), the dispatch monitor (the trusted boundary in
+# this process: its calls check and consume an authorization here and wait
+# on nothing outside; ``mark``/``identify`` are not called on this path),
+# the run's ``finish``, the record reading of the run (``DiagnosticSource``)
+# and the trusted collector.
 ADAPTER_CALL_LIMIT_S = 10.0
 ADAPTER_CALL_TIMEOUT = "the adapter's call passed its time limit"
 CALL_OUT = "an earlier call of the adapter passed its time limit and has not returned"
 TIME_LIMITED_CALLS: dict[str, frozenset[str]] = {
     "trace_source": frozenset({"start", "stop", "is_active"}),
     "unit_inspector": frozenset({"invocation_id", "result_of"}),
-    "admission_prober": frozenset({"probe", "head", "events"}),
+    "admission_prober": frozenset({"probe", "head", "events", "window"}),
     "fault_adapter": frozenset({"apply", "restore", "is_active"}),
-    "dispatch_monitor": frozenset({"mark", "identify"}),
 }
 _ABSENT = object()
 

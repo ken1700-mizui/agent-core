@@ -59,9 +59,8 @@ DIAG_P2 = (*SUPERVISED[:11], "--diagnostics-without-supervisor")
 LIMITED = {
     "trace_source": frozenset({"start", "stop", "is_active"}),
     "unit_inspector": frozenset({"invocation_id", "result_of"}),
-    "admission_prober": frozenset({"probe", "head", "events"}),
+    "admission_prober": frozenset({"probe", "head", "events", "window"}),
     "fault_adapter": frozenset({"apply", "restore", "is_active"}),
-    "dispatch_monitor": frozenset({"mark", "identify"}),
 }
 
 
@@ -366,8 +365,9 @@ def test_t_3_calls_of_one_adapter_may_nest_and_answers_pass(short: None) -> None
 
 def test_t_4_run_e6_time_limits_the_listed_adapters() -> None:
     """T-4 (new): ``run_e6``'s adapters: each listed adapter that is there
-    is wrapped; a missing one is left missing; the run adapter and the P1
-    journal reader are not wrapped."""
+    is wrapped; a missing one is left missing; the run adapter, the P1
+    journal reader and the dispatch monitor (the trusted boundary in this
+    process) are not wrapped."""
     from support import e6_adapters as ad
 
     made = coord._calls_time_limited(ad.AdapterSet(trace_source=_Stuck(), run_adapter=_Stuck()))
@@ -375,12 +375,16 @@ def test_t_4_run_e6_time_limits_the_listed_adapters() -> None:
     assert ad.is_missing(made.unit_inspector)
     assert not isinstance(made.run_adapter, coord._TimeLimitedCalls)
     assert not isinstance(made.p1_journal_reader, coord._TimeLimitedCalls)
+    monitor = _Stuck()
+    made = coord._calls_time_limited(ad.AdapterSet(dispatch_monitor=monitor))
+    assert made.dispatch_monitor is monitor
 
 
 @pytest.mark.parametrize(
     ("case", "adapter", "method", "named"),
     [
         ("FC-08", "admission_prober", "head", f"{CALL_TIMEOUT}: admission_prober.head"),
+        ("FC-08", "admission_prober", "window", f"{CALL_TIMEOUT}: admission_prober.window"),
         ("FC-01", "fault_adapter", "restore", "not shown recovered (AdapterCallTimeoutError)"),
     ],
 )
