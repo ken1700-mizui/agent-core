@@ -1151,6 +1151,41 @@ def _reading_out(observer: Any) -> bool:
             return slot.thread is not None
 
 
+class _Start:
+    """D131 (B5-recheck3): the beginning of a call's thread, as its caller
+    and the thread itself see it. The thread marks its beginning first
+    (``begin``) and asks its target only if its caller has not given it up.
+    When ``thread.start()`` raised (a ``KeyboardInterrupt`` while it waited
+    for the new thread, for example), the caller gives the thread up
+    (``abandon``) only when it surely has not begun: no ``ident``, not
+    alive, and no mark. Then a thread that runs later after all does not
+    ask its target. Otherwise (it began, or it is not known) the caller keeps
+    the call as out: the thread removes it when it ends, and one that never
+    ends keeps its target BUSY (the safe side)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._began = False
+        self._abandoned = False
+
+    def begin(self) -> bool:
+        """On the call's thread, before anything else: whether to go on."""
+        with self._lock:
+            if self._abandoned:
+                return False
+            self._began = True
+            return True
+
+    def abandon(self, thread: threading.Thread) -> bool:
+        """By the caller after ``thread.start()`` raised: whether the thread
+        surely has not begun (it is given up; it will not ask its target)."""
+        with self._lock:
+            if self._began or thread.ident is not None or thread.is_alive():
+                return False
+            self._abandoned = True
+            return True
+
+
 def _call_limited(
     target: Any,
     fn: Callable[[], Any],
@@ -1165,10 +1200,15 @@ def _call_limited(
     seconds at most (``late()`` is raised then; the answer that comes later is
     dropped). While a call of ``target`` is out, ``busy()`` is raised at once
     and ``target`` is not asked. The answer and the call's own failure pass
-    unchanged."""
+    unchanged. D131: when ``thread.start()`` raises, the claim is removed
+    only if the thread surely has not begun (``_Start``); otherwise the
+    thread's own end removes it."""
     held: dict[str, Any] = {}
+    start = _Start()
 
     def call() -> None:
+        if not start.begin():
+            return  # given up by its caller: the claim is already removed
         try:
             held["answer"] = fn()
         except BaseException as exc:  # noqa: BLE001 -- raised again in the caller
@@ -1182,7 +1222,8 @@ def _call_limited(
     try:
         thread.start()
     except BaseException:
-        _release(target, thread)
+        if start.abandon(thread):
+            _release(target, thread)
         raise
     thread.join(limit)
     if thread.is_alive():
@@ -1218,11 +1259,16 @@ def _call_open(
     is dropped). Calls of one adapter may overlap and nest (a probe reads
     the record while it runs); only a call that passed its limit and has not
     returned keeps ``target`` from being asked again (``busy()`` at once).
-    The answer and the call's own failure pass unchanged."""
+    The answer and the call's own failure pass unchanged. D131: a call
+    whose ``thread.start()`` raised is kept like a call past its limit
+    unless its thread surely has not begun (``_Start``)."""
     held: dict[str, Any] = {}
     state = {"done": False}
+    start = _Start()
 
     def call() -> None:
+        if not start.begin():
+            return  # given up by its caller: never kept
         try:
             held["answer"] = fn()
         except BaseException as exc:  # noqa: BLE001 -- raised again in the caller
@@ -1239,7 +1285,14 @@ def _call_open(
     if _past_limit(target):
         raise busy()
     thread = threading.Thread(target=call, name=name, daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        if not start.abandon(thread):
+            with _PAST_LIMIT_LOCK:
+                if not state["done"]:
+                    _PAST_LIMIT.setdefault(id(target), set()).add(thread)
+        raise
     thread.join(limit)
     with _PAST_LIMIT_LOCK:
         if not state["done"]:
@@ -1328,15 +1381,20 @@ def _kills_time_limited(adapters: AdapterSet) -> AdapterSet:
 # the collection is interrupted and recorded (the case is not collected; the
 # run is never accepted on it), a probe's or a recovery's call fails like any
 # failure of the adapter. NOT time-limited (the list is
-# ``TIME_LIMITED_CALLS``): the run adapter's calls (each carries its own
-# deadline and the external emergency stop outside the VM is their
-# enforcement), the P1 journal reader (it reads P1's journal through a
-# connection usable only on the thread that opened it; SQLite's own busy
-# timeout bounds its wait), the dispatch monitor (the trusted boundary in
-# this process: its calls check and consume an authorization here and wait
-# on nothing outside; ``mark``/``identify`` are not called on this path),
-# the run's ``finish``, the record reading of the run (``DiagnosticSource``)
-# and the trusted collector.
+# ``TIME_LIMITED_CALLS``): the run adapter's calls (``arm_emergency_stop``,
+# ``apply_limits``, ``execute`` and ``cleanup`` carry their own deadline by
+# contract; ``disarm_emergency_stop`` has none), the P1 journal reader (it
+# reads P1's journal through a connection usable only on the thread that
+# opened it; SQLite's busy timeout bounds only its wait for a lock), the
+# dispatch monitor (the trusted boundary in this process: its calls check
+# and consume an authorization here and wait on nothing outside;
+# ``mark``/``identify`` are not called on this path), the run's ``finish``,
+# the record reading of the run (``DiagnosticSource``) and the trusted
+# collector. D131 (B5-recheck3): the budgets of ``finish`` and of the
+# record reading do not cut off a call that does not return. When one of
+# these calls does not return, the last guard is the time cap on the whole
+# run from outside (W-C11: the launcher stops the process past it, and the
+# run is not accepted); in this process nothing ends such a call.
 ADAPTER_CALL_LIMIT_S = 10.0
 ADAPTER_CALL_TIMEOUT = "the adapter's call passed its time limit"
 CALL_OUT = "an earlier call of the adapter passed its time limit and has not returned"
@@ -1358,7 +1416,16 @@ class _TimeLimitedCalls:
     """D130: an adapter whose listed calls are time-limited. The method is
     looked up on the call's thread, inside the limit (D129 G); every other
     attribute passes unchanged. A listed name the adapter does not have
-    stays absent (``getattr(..., None)`` still finds nothing)."""
+    stays absent (``getattr(..., None)`` still finds nothing).
+
+    D131 (B5-recheck3): a listed name the adapter makes on demand
+    (``__getattr__``) is first looked up inside the limit as well, on its
+    own thread (as D129 did for the kill observer's attribute). An absent
+    name stays absent (``AttributeError``). A lookup that does not return
+    ends for its caller at the limit (``AdapterCallTimeoutError``, raised
+    by the lookup; the adapter is not asked again until it returns); one
+    that raises anything else passes that failure unchanged, also from the
+    lookup (as before D131, now within the limit)."""
 
     def __init__(self, inner: Any, label: str, methods: frozenset[str]) -> None:
         self._inner, self._label, self._methods = inner, label, methods
@@ -1367,12 +1434,25 @@ class _TimeLimitedCalls:
         inner = self._inner
         if name not in self._methods:
             return getattr(inner, name)
+        what = f"{self._label}.{name}"
         if inspect.getattr_static(inner, name, _ABSENT) is _ABSENT:
-            getattr(inner, name)  # one made on demand is there; an absent one raises
+            # D131: made on demand, or absent: looked up inside the limit (an
+            # absent one raises AttributeError; any other failure, the time
+            # limit included, is raised here, to the caller of the lookup)
+            limit = ADAPTER_CALL_LIMIT_S
+            _call_open(
+                inner,
+                lambda: getattr(inner, name),
+                limit=limit,
+                name=f"e6-lookup-{what}",
+                busy=lambda: AdapterCallTimeoutError(f"{ADAPTER_CALL_TIMEOUT}: {what}: {CALL_OUT}"),
+                late=lambda: AdapterCallTimeoutError(
+                    f"{ADAPTER_CALL_TIMEOUT}: {what} (lookup, {limit:g} s)"
+                ),
+            )
 
         def call(*args: Any, **kwargs: Any) -> Any:
             limit = ADAPTER_CALL_LIMIT_S
-            what = f"{self._label}.{name}"
             return _call_open(
                 inner,
                 lambda: getattr(inner, name)(*args, **kwargs),
