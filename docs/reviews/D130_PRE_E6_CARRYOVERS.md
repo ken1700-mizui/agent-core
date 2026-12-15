@@ -1,6 +1,6 @@
 # D130：E-6 の前の持ち越し 3 つ（B5-recheck2・正式の単位での supervisor 無しの診断の拒否・ほかの adapter の期限）
 
-> 文書の状態：**DRAFT**（開発の側の記録。独立の審査は受けていない）。D128 の文書（`docs/reviews/D128_B5_FIXES.md`、11 章が D129）の続き。
+> 文書の状態：**DRAFT**（開発の側の記録。独立の審査は受けていない）。D128 の文書（`docs/reviews/D128_B5_FIXES.md`、11 章が D129）の続き。D131（2026-12-15、B5-recheck3 の直し）は 9 章に追記し、3.1・3.2・8 章にも D131 の注を入れた。
 > 作成：2026-12-14（Claude Code ①、main-dev）
 > 対象：A `impl/phase-2-evaluation`、B `dev/weekend-e6-development`
 > 凍結の木：A `71805fe`、B `47d16fc`（始める前に remote の A・B がこの SHA のままであることを確かめた）
@@ -64,7 +64,7 @@
 
 ### 3.1 形
 
-- `_TimeLimitedCalls(inner, label, methods)`：一覧の method の呼び出しを、それぞれ別の daemon thread で走らせ、`ADAPTER_CALL_LIMIT_S`（10 秒、実の秒）で打ち切る（`AdapterCallTimeoutError`：`the adapter's call passed its time limit: <adapter>.<method> (10 s)`）。method の取得も呼び出しの thread の中（D129 G の形）。一覧に無い属性はそのまま通す。adapter に無い method は無いまま（`getattr(..., None)` は None）。
+- `_TimeLimitedCalls(inner, label, methods)`：一覧の method の呼び出しを、それぞれ別の daemon thread で走らせ、`ADAPTER_CALL_LIMIT_S`（10 秒、実の秒）で打ち切る（`AdapterCallTimeoutError`：`the adapter's call passed its time limit: <adapter>.<method> (10 s)`）。method の取得も呼び出しの thread の中（D129 G の形）。ただし adapter がその名を `__getattr__` で作る時、「あるか」を確かめる最初の取得は呼び出し元の thread で、期限の外だった（B5-recheck3。D131 で期限の中に移した。9 章）。一覧に無い属性はそのまま通す。adapter に無い method は無いまま（`getattr(..., None)` は None）。
 - `_call_open`：kill の観測器と違い、**1 つの adapter の呼び出しは重なってよく、入れ子も可**（probe の中で record を読む：`AllocationProber` の `phase_now` が `events()` を呼ぶ）。期限を過ぎて戻っていない呼び出しがある間だけ、同じ adapter の次の呼び出しはすぐ断る（`... has not returned`。D128 の形）。戻れば、また尋ねる。遅い答えは捨てる。
 - `run_e6` の始めで `_kills_time_limited` の後に `_calls_time_limited` を掛ける。欠けた adapter は包まない（欠けたまま報告される）。
 - 期限切れの扱い：collection の中の失敗は「collection interrupted: AdapterCallTimeoutError: …」として case の理由に残り、case は集まらず、run は FAIL（T-5）。fault の戻し（`restore`）の期限切れは「the fault not shown recovered (AdapterCallTimeoutError)」（片付けを確かめられない扱い）。合格にはならない。
@@ -79,12 +79,15 @@
 | `fault_adapter` | `apply`・`restore`・`is_active` | 広げた | 故障を入れる・戻す外の操作 |
 | `kill_observer` | `kills` | 広げた（D128・D129、今回 1 章） | 1 つの観測器で 1 つだけ |
 | run adapter | `p2_launch` | 広げた（今回の 2 章） | 正式の計画の始めの確かめ |
-| run adapter | `arm_emergency_stop`・`apply_limits`・`execute`・`cleanup`・`disarm_emergency_stop` | 広げなかった | それぞれ自分の deadline を持ち、VM の外の緊急停止が強制の道（`e6_evidence` の契約、守る部品） |
-| `p1_journal_reader` | `outcomes` | 広げなかった | P1 の journal の SQLite の接続が、作った thread でしか使えない（`check_same_thread=True`、src の設計）。別の thread に移すと必ず失敗する（試して確かめた：115 回の `ProgrammingError`）。待ちは SQLite の `busy_timeout` が限る |
+| run adapter | `arm_emergency_stop`・`apply_limits`・`execute`・`cleanup` | 広げなかった | 契約（`e6_evidence` の `RunAdapter`、守る部品）で自分の deadline を持つ（`arm_emergency_stop` は止める時刻 `until`）。強制は VM の外の緊急停止。ただし adapter がその契約を破って戻らない時、この process の中に打ち切るものは無い（D131 で直した。下の注） |
+| run adapter | `disarm_emergency_stop` | 広げなかった | **期限が無い**（引数は token だけ。D130 の版では「それぞれ自分の deadline を持つ」と書いたが誤り。D131 で直した） |
+| `p1_journal_reader` | `outcomes` | 広げなかった | P1 の journal の SQLite の接続が、作った thread でしか使えない（`check_same_thread=True`、src の設計）。別の thread に移すと必ず失敗する（試して確かめた：115 回の `ProgrammingError`）。SQLite の `busy_timeout` が限るのは**ロックの待ちだけ**で、戻らない呼び出しの打ち切りは保証しない（D130 の版の「待ちは `busy_timeout` が限る」を D131 で直した） |
 | `dispatch_monitor` | `open`・`close`・`plan_for`・`authorized`（と `mark`・`identify`） | 広げなかった | この process の中の信頼された境界（`DispatchMonitor`）。許可を確かめて使うだけで、外を待たない。`mark`・`identify` は今の道では呼ばれていない |
-| run の `finish` | — | 広げなかった | 呼ぶ側の責任の範囲（D121）。finalization の予算の中 |
-| `DiagnosticSource`（記録の読み） | — | 広げなかった | 信頼された collector の側の読み。D121 で予算の中の呼び出し |
+| run の `finish` | — | 広げなかった | 呼ぶ側の責任の範囲（D121）。finalization の予算の中。ただし予算は**戻らない呼び出しの打ち切りを保証しない**（D131 で直した） |
+| `DiagnosticSource`（記録の読み） | — | 広げなかった | 信頼された collector の側の読み。D121 で予算の中の呼び出し。予算は**戻らない呼び出しの打ち切りを保証しない**（D131 で直した） |
 | 信頼された collector | — | 広げなかった | この process の中 |
+
+注（D131 で足した）：この表の「広げなかった」呼び出し（run adapter の 5 つ、P1 の journal reader、`finish`、`DiagnosticSource`）が戻らない時、この process の中にそれを打ち切るものは無い。最後の守りは、**W-C11 で launcher に入れる「run 全体の外からの時間の上限」**（越えたら process を止め、その run は合格にしない）。この上限はまだ作っていない（STATUS 1.3 の W-C11 の行）。D130 の版の書き方（自分の deadline・`busy_timeout`・予算が限る）は、この守りが要らないように読めたので直した。
 
 ## 4. 試験
 
@@ -172,7 +175,112 @@
 ## 8. 判断を仰ぐ点
 
 1. ほかの adapter の期限の値（今は kill の読み取りと同じ 10 秒、`ADAPTER_CALL_LIMIT_S`）。承認済みの上限（`RunBounds`）に入れるか。
-2. run adapter の呼び出しを包まないこと（自分の deadline と VM の外の緊急停止に任せる）。
+2. run adapter の呼び出しを包まないこと（自分の deadline と VM の外の緊急停止に任せる）。D131 の注：`disarm_emergency_stop` には deadline が無く、どれも戻らない時の最後の守りは W-C11 の run 全体の外からの時間の上限（3.2 の注）。
 3. P1 の journal reader を包まないこと（SQLite の接続の thread の制約。待ちは `busy_timeout`）。
 4. P2 の起動の確かめを run adapter の `p2_launch`（申告）に置いたこと。P2 の記録（`supervised="dev-diagnostics-without-supervisor"`）を読んで後から FAIL にする道も足すか。
 5. ほかの adapter は「期限を過ぎて戻っていない呼び出しがある間だけ断る」（入れ子・重なりは許す）、kill の観測器は「1 つだけ」。この違いでよいか。
+
+## 9. D131：Codex の B5-recheck3 の直し【確認済み（偽物と real world の上）】
+
+> 作成：2026-12-15（Claude Code ①、main-dev）。始めの木：A `d679e68`、B `736eb8f`（remote の A・B がこの SHA のままであることを確かめた）。
+> 入力：D131 の指示文（`evid/instruction/D131_instruction.txt`）。Codex の B5-recheck3 の報告そのものは、この会話では受け取っていない。指示文に書かれた指摘の要約だけを使った（全文との照合はしていない）。
+> 変えたのは B の `tests/support/e6_coordinator.py`（試験の支え）と新しい試験だけ。A には coordinator が無い（D130 の 0 章のとおり B だけ）ので、A は文書だけ。src は変えていない。守るクラス `_Gate`・`tests/prototypes/c6_foundation`・`e6_c6.py`・`e6_trust` の判定の規則・`e6_evidence` は変えていない（AST で 11 の定義が同じ、9.6）。
+
+### 9.1 指示 1（中）：`thread.start()` が割り込まれた時の登録
+
+- 開いていたこと（B `736eb8f`）：kill の読み取り（`_call_limited`）は、thread を始める前に登録し（D130）、`thread.start()` が `BaseException` を出すと登録をすぐ外していた。`start()` は新しい thread が始まるのを待つ（`_started.wait()`）ので、その待ちの間の `KeyboardInterrupt` では、thread はもう観測器を尋ねているのに登録が外れ、次の読み取りが重なれた（K-2 の赤）。
+- 直しの形（`_Start`）：thread は最初に「始めた」印を付け（`begin`）、呼び出し元に見捨てられていればそこで終わる（target を尋ねない）。呼び出し元は `start()` が例外を出した時、**thread が始まっていないと確かめられた時だけ**（`ident` が無い・`is_alive()` が偽・印が無い、を lock の中で一度に見る）見捨てて登録を外す（`abandon`）。始まっていた、または分からない時（`ident` だけがある等）は登録を残し、thread が終わる時に自分で外す。終わらない thread は観測器を BUSY のままにする（安全な側）。見捨てた後に thread が遅れて走っても観測器は尋ねない（K-1）。
+- 同じ穴が、ほかの adapter の呼び出し（`_call_open`）にもあった（`start()` が割り込まれると、走っている呼び出しがどこにも残らない）。同じ規則で、始まっていた・分からない呼び出しを「期限を過ぎて戻っていない呼び出し」として残す（次の呼び出しはすぐ断る）。指示の行（1118・1183 付近）より少し広い。判断を仰ぐ点 9.7 の 1。
+
+### 9.2 指示 2（中）：期限付き adapter の動的な属性取得
+
+- 開いていたこと：`_TimeLimitedCalls.__getattr__` は、一覧の名が adapter のクラスに無い時（`__getattr__` で作る adapter）、「あるか」を確かめる最初の `getattr` を**呼び出し元の thread で、期限の外で**していた。その取得が戻らないと run が終わらない（R-1 の赤：FC-08 の `head`・`window` で 12 秒、FC-01 の `restore` で 24 秒待った）。
+- 直しの形：その最初の取得も `_call_open` で別の thread（`e6-lookup-<adapter>.<名>`）に移し、期限の中で行う（D129 の kill の属性取得と同じ形）。
+  - 無い名：`AttributeError` のまま（`getattr(..., None)` は None。A-3）。
+  - 戻らない取得：期限で `AdapterCallTimeoutError: the adapter's call passed its time limit: <adapter>.<名> (lookup, 10 s)`。戻るまで同じ adapter はすぐ断る（A-1）。
+  - 例外を出す取得：その例外のまま（A-2）。
+  - 失敗は取得の場（属性を読んだ所）で出る。D130 までと同じ位置で、違いは期限の中になったこと。
+- 試して採らなかった形：取得の失敗を呼び出しの時まで遅らせる形を試した。すると FC-01 で、`restore` の取得が例外を出しても、fault の adapter の `is_active` が「無い」と答えるので、回復が確かめられた扱いになり **run が PASS になった**。指示（合格にならないこと）に反するので採らなかった。
+- 気づいた点（直していない）：fault の `restore` の取得が失敗すると、その例外は `e6_collect.recover` の外へ出る。同じ `recover` の残り（trace の窓の undo）は走らない。run は FAIL になる（R-1・R-2）。D131 より前から同じ（取得が呼び出し元で失敗した時も同じ道）。判断を仰ぐ点 9.7 の 2。
+
+### 9.3 指示 3（指摘）：D130 の文書 3.2 の誤り
+
+- 3.2 の表を直した。
+  - run adapter の `disarm_emergency_stop` は期限が無い（行を分けた）。
+  - SQLite の `busy_timeout` はロックの待ちだけを限る。
+  - `finish`・`DiagnosticSource` の予算は、戻らない呼び出しの打ち切りを保証しない。
+- 表の後に注を足した。これらが戻らない時の最後の守りは、W-C11 で launcher に入れる「run 全体の外からの時間の上限」（越えたら process を止め、合格にしない）。まだ作っていない。
+- 3.1 と 8 章の 2 にも注を足した。
+- B の `e6_coordinator.py` の「期限で包まない呼び出し」の注釈も同じ中身に直した。
+- STATUS 1.3 の W-C11 の行に、この上限を足した（A・B）。
+
+### 9.4 指示 4：Codex の環境で走らなかった 3 件
+
+D130 の T-5（`test_t_5_a_call_that_does_not_return_in_a_case_ends_the_run`）の 3 件を、①の環境（Linux 6.18、Python 3.12.3）で、両 UID、wrapper（SIGINT・SIGHUP を既定に戻す。SigIgn `0000000001001000`）経由で走らせた。期限は試験の 0.5 秒、「戻らない」呼び出しは 12 秒止まる。
+
+| case | 止まる呼び出し | D131 の木（B 作業中の変更、`8d6e4e3` と同じ中身） UID 1000 / UID 0 | D130 の木（凍結 `736eb8f`） UID 1000 / UID 0 | 結果 |
+|---|---|---|---|---|
+| FC-08 | `admission_prober.head` | 0.71 s / 0.71 s | 0.69 s / 0.71 s | PASSED（run は FAIL、理由に `admission_prober.head` の期限切れ） |
+| FC-08 | `admission_prober.window` | 0.65 s / 0.72 s | 0.68 s / 0.67 s | PASSED（同 `window`） |
+| FC-01 | `fault_adapter.restore` | 0.65 s / 0.65 s | 0.65 s / 0.65 s | PASSED（run は FAIL、`the fault not shown recovered (AdapterCallTimeoutError)`） |
+
+どれも run は 1 秒未満で終わり、FAIL（合格でない）。D130 の木でも D131 の木でも同じ。
+
+### 9.5 試験・赤・変異
+
+- 新しい試験：`tests/unit/test_d131_b5_recheck3.py`（B だけ、16 件）。
+  - K-1〜K-3：kill の読み取りの `start()` の割り込み。K-1 は始まる前（登録は外れ、遅れて走っても尋ねない）、K-2 は始まった後（BUSY のまま、終われば外れる）、K-3 は分からない（`ident` だけ。BUSY のまま）。
+  - K-4〜K-6：ほかの adapter の呼び出しで同じ 3 つ。
+  - A-1〜A-4：属性の取得。戻らない、例外、無い名、作られる名。
+  - R-1：run の中で取得が戻らない（FC-08 `head`・`window`、FC-01 `restore`）。有限の時間で終わり、理由に名が残り、FAIL。
+  - R-2：取得が例外を出す（同じ 3 つ）。有限の時間で終わり、理由に例外が残り、FAIL。
+- 割り込みの作り方：`threading.Thread.start` を、名が `e6-kill-reading` か `e6-call-` で始まる thread についてだけ置き換える。始める前・始めた後・`ident` だけ付けて、`KeyboardInterrupt` を出す。
+- 赤（凍結の木 B `736eb8f` に新しい試験だけを入れて、両 UID、wrapper 経由）：両 UID で 13 failed・3 passed。
+  - 落ちたのは K-1〜K-6・A-1〜A-4・R-1×3。
+  - 通ったのは R-2×3。前の code でも取得の例外は呼び出し元で出て run は FAIL になるので、R-2 は守りの試験として置いた。
+  - 試験を 9.2 の形に合わせて直した後に、もう一度とった（同じ数）。最初の版の記録も証拠に残した。
+- 変異（変えた所だけ、両 UID、wrapper 経由。試験は D128〜D131 の 4 file、76 件）：9 個、両 UID で全部 KILLED。
+
+| 変異 | 殺した試験 |
+|---|---|
+| M1 `begin` が見捨てを見ない | K-1, K-4 |
+| M2 見捨ての印を付けない | K-1, K-4 |
+| M3 `abandon` が `ident` を見ない | K-3, K-6 |
+| M4 kill の読み取りの登録を必ず外す（D130 の形） | K-1, K-2, K-3 |
+| M5 kill の読み取りの thread が見捨てを見ない | K-1 |
+| M6 ほかの呼び出しを割り込みの後に残さない | K-5, K-6 |
+| M7 ほかの呼び出しの thread が見捨てを見ない | K-4 |
+| M8 取得を呼び出し元の thread で行う（D130 の形） | A-1, A-2, A-3, A-4, R-1×3 |
+| M9 取得の期限切れに `lookup` の名が無い | A-1, R-1×3 |
+
+### 9.6 回帰・静的な検査・秘密の検査
+
+- 全体の回帰（`tests/` 全部、git clone の中、wrapper 経由、SigIgn `0000000001001000`、印 `not privileged and not sandbox and not simulation and not e5 and not e6`）：
+
+| 木 | UID 1000 | UID 0 |
+|---|---|---|
+| A `d679e68`（code の変更なし） | 7479 passed、141 deselected、失敗 0 | 7479 passed、141 deselected、失敗 0 |
+| B `8d6e4e3` | 8389 passed、141 deselected、失敗 0 | 8389 passed、141 deselected、失敗 0 |
+
+- 文書だけの commit の後に、文書を読む試験を両 UID でもう一度走らせた（証拠の `docs_reg_*`）。
+
+- 静的な検査（B `8d6e4e3`）：
+  - `ruff check`：通った。`ruff format --check`：521 file が整形済み。
+  - `mypy`：521 file で問題なし。
+  - `lint-imports`（`PYTHONPATH=src`）：10 の契約が守られ、破れは 0。
+  - 守る定義の AST（`736eb8f` との比較）：11 の定義が同じ。守る file（c6_foundation・`e6_c6.py`・`e6_trust.py`・`e6_evidence.py`・src）の差分は無い。
+  - A は code を変えていない。
+- 秘密の検査（`tools/secret_scan.py`）：commit ごとに `--mode index` と `--mode commit`。全部 rc 0。
+
+### 9.7 未確認のこと・判断を仰ぐ点
+
+未確認：
+- 実の adapter（tracefs・systemd・DS の client・故障の adapter）が `__getattr__` で method を作るか、別の thread から取得されて安全かは確かめていない（偽物と real world の上だけ）。
+- `start()` の割り込みは試験の中の置き換えで作った。本物の `KeyboardInterrupt` が `_started.wait()` の中に届く時刻は狙っていない。
+- 「分からない」の判定は CPython 3.12 の `Thread`（`ident` は thread の始まりで付き、`is_alive()` は始まりの合図の後に真）に頼る。版を上げる時に見直す。
+- run 全体の外からの時間の上限（W-C11）は作っていない（STATUS 1.3）。
+
+判断を仰ぐ点：
+1. 指示 1 の規則を、kill の読み取りだけでなく、ほかの adapter の呼び出し（`_call_open`）にも当てたこと（9.1）。
+2. fault の `restore` の取得が失敗した時、`recover` の残り（trace の窓の undo）が走らないこと（9.2。run は FAIL）。`recover` の中で、取得の失敗も一つの undo の失敗として扱い、残りを続ける形に直すか。その形だと FC-01 では `is_active` の答え次第で PASS になりうるので、取得の失敗を「確かめられない」扱いにする規則も要る。
+3. 「分からない」時に BUSY のままにすること。その観測器・adapter は、その process の中では二度と尋ねられない。
